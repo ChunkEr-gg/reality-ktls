@@ -545,15 +545,31 @@ impl KtlsHandler {
             .await
             .map_err(KtlsSessionError::Relay)?;
         report.relay = "copy";
-        if let RelayEnd::Done(up, down) = rr_ktls::relay::copy(client, upstream, self.idle_timeout)
-            .await
-            .map_err(KtlsSessionError::Relay)?
-        {
-            report.uplink_bytes = up.saturating_add(buffered.len() as u64);
-            report.downlink_bytes = down;
+        match rr_ktls::relay::copy(client, upstream, self.idle_timeout).await {
+            Ok(RelayEnd::Done(up, down)) => {
+                report.uplink_bytes = up.saturating_add(buffered.len() as u64);
+                report.downlink_bytes = down;
+            }
+            Ok(_) => {}
+            // The web server answering a probe usually rejects the request
+            // and hangs up while the client is still sending, and the client
+            // often hangs up on a response it did not expect. Either is the
+            // normal end of a fallback session, not a failure worth a warning.
+            Err(error) if peer_hung_up(&error) => {}
+            Err(error) => return Err(KtlsSessionError::Relay(error)),
         }
         Ok(report)
     }
+}
+
+/// Whether a relay error only says that one side closed the connection.
+fn peer_hung_up(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
 }
 
 /// Empty addons, or addons whose flow is empty: anything else (Vision) is not
@@ -688,7 +704,22 @@ impl Error for KtlsSessionError {
 
 #[cfg(test)]
 mod tests {
-    use super::addons_are_flow_none;
+    use std::io;
+
+    use super::{addons_are_flow_none, peer_hung_up};
+
+    #[test]
+    fn a_hang_up_ends_a_fallback_session_quietly() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            assert!(peer_hung_up(&io::Error::from(kind)));
+        }
+        assert!(!peer_hung_up(&io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(!peer_hung_up(&io::Error::from(io::ErrorKind::InvalidData)));
+    }
 
     #[test]
     fn only_an_empty_flow_is_served() {
