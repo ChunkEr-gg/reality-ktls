@@ -1,0 +1,31 @@
+This software is licensed under either of the Apache License, Version 2.0
+(LICENSE-APACHE) or the MIT License (LICENSE-MIT), at your option.
+
+It includes code from the following projects.
+
+rust-reality
+  https://github.com/jacek4yang/rust-reality, commit
+  16b3a79c213398f774bdf7231b16da42e52a3b45
+  Copyright (c) 2026 rust-reality contributors
+  Licensed under MIT OR Apache-2.0.
+  Everything outside crates/rr-ktls, src/server/ktls.rs and
+  src/server/address_policy.rs is derived from it. STRIPPED.md lists the
+  changes.
+
+ktls
+  https://github.com/rustls/ktls, version 6.0.2
+  Copyright (c) the ktls contributors
+  Licensed under MIT OR Apache-2.0.
+  Vendored in crates/rr-ktls/src/vendor_ktls/. Each file names its source
+  file, and local changes are marked "vless-ktls:".
+
+vless-ktls
+  The ktls listener (crates/rr-ktls, src/server/ktls.rs,
+  src/server/address_policy.rs) is ported from vless-ktls, by the same
+  author as this tree, and is distributed under the same terms.
+
+No Xray-core (MPL-2.0) source code is included. Xray-core was used only as a
+reference and as the client and server in interoperability testing.
+
+Third-party dependencies listed in Cargo.lock keep their own licenses;
+deny.toml restricts them to a permissive allow-list.

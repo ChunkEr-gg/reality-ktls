@@ -1,4 +1,4 @@
-# What was removed from rust-reality
+# What was removed from rust-reality, and what was added
 
 This tree is a strip-down of
 [rust-reality](https://github.com/jacek4yang/rust-reality) at commit
@@ -48,7 +48,7 @@ pool's only user.
 | Removed | Notes |
 |---|---|
 | `explain --route` and the `routing:` section of `explain` | `EXPLAIN_SCHEMA_VERSION` went from 3 to 4. |
-| `doctor` client and landing branches | `doctor` reports configuration, role and cover only. |
+| `doctor` client and landing branches | `doctor` reports configuration, role, cover and (since the ktls listener) each `ktls` listener's certificate, kernel TLS and fallback. |
 | `generate psk` subcommand | It only produced NXR/Handoff pre-shared keys. `generate psk` now fails to parse. |
 | `runtime::client` (client-role runtime wiring) | `src/runtime/client.rs` |
 | Log events `HandoffUdpSessionEnded`, `HandoffRotationWindowOpen`, `TransportPoolSummary`, the `HandoffUdpEndReason` enum, and the `handoff_server_sequence` field of `ConnectionCompleted` | `src/logging/sink.rs`, `src/logging/mod.rs`. Nothing could emit them any more. |
@@ -138,3 +138,30 @@ left was kept and adapted.
 - `deploy/rust-reality-vps.service`.
 
 `LICENSE-MIT` and `LICENSE-APACHE` are kept unchanged.
+
+## Added after the strip: the `ktls` listener
+
+A listener with `"type": "ktls"` serves VLESS (flow none) over ordinary TLS
+1.3 with its own certificate, moves the session into the kernel when it can,
+and relays TCP with `splice(2)`. It is ported from vless-ktls.
+
+| Added | Where |
+|---|---|
+| kTLS, splice and relay code, the TLS acceptor, VLESS UDP relay. All `unsafe` code lives here, because the root crate denies it. | `crates/rr-ktls` (vendored `ktls` 6.0.2 in `src/vendor_ktls`, with local changes marked) |
+| The listener: handshake, VLESS request, constant-time user check, fallback forwarding, TCP / UDP / XUDP (Mux) commands | `src/server/ktls.rs` |
+| Listener fields `type`, `cert`, `key`, `users`, `alpn`, `fallback`, with validation | `src/config/node/listener.rs`, `src/config/semantics.rs` |
+| `reality` and top-level `users` became optional; they are required exactly when a REALITY listener exists | `src/config/node/entry.rs`, `src/config/semantics.rs` |
+| `network.blockPrivate` (default `true`): refuses non-public destinations for both listener types, TCP and UDP | `src/server/address_policy.rs`, `src/server/connector.rs` |
+| One `ConnectionRuntime` per `ktls` listener next to the shared REALITY runtime, under the same global connection admission (`runtime.limits.maxConnections`) | `src/server/production/snapshot.rs`, `connection.rs` |
+| Log events `ktls_listener_ready`, `ktls_listener_warning` (no fallback; kernel TLS unavailable), `ktls_session_completed` (debug) | `src/logging/sink.rs`, `src/server/production/supervisor.rs` |
+| `run --no-ktls` | `src/cli/model.rs`, `src/cli/commands.rs` |
+| A semantic error about an absent field now puts the rule in the title, because it has no excerpt to attach a label to (needed for "`reality` is required when …") | `src/config/diagnostic/mod.rs` |
+
+Upstream behaviour that changed:
+
+- `DestinationConnector` filters destinations through `blockPrivate`.
+  `DestinationConnector::new` (used for operator-configured targets: the
+  cover and a `ktls` fallback) does not.
+- Test fixtures that dial loopback set `blockPrivate: false`.
+- `crypto_boundary` lists `src/server/ktls.rs` (for `subtle`) and the
+  `rr-ktls` files that name `ring`.

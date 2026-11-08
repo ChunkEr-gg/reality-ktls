@@ -1,7 +1,12 @@
 [Unit]
-Description=rust-reality VLESS REALITY Vision proxy
+Description=rust-reality VLESS server (REALITY + Vision and kTLS listeners)
 After=network-online.target
 Wants=network-online.target
+
+# The ktls listener uses kernel TLS when the `tls` module is loaded. This
+# service has no CAP_NET_ADMIN, so the kernel will not load it on demand:
+# add `tls` to /etc/modules-load.d/tls.conf. Without it the listener still
+# works, in userspace TLS, and logs a warning.
 
 [Service]
 Type=simple
@@ -26,6 +31,8 @@ ProtectKernelLogs=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
 ProtectSystem=strict
+StateDirectory=rust-reality
+LogsDirectory=rust-reality
 ReadWritePaths=/var/lib/rust-reality /var/log/rust-reality
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
