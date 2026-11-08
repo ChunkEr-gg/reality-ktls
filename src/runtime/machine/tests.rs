@@ -7,7 +7,7 @@ use super::{
 #[test]
 fn an_unreadable_cgroup_sample_falls_back_to_resident_set_size() {
     let sampler = super::MemorySampler::CgroupV2(std::path::PathBuf::from(
-        "/nonexistent/rust-reality/memory.current",
+        "/nonexistent/reality-ktls/memory.current",
     ));
     let sample = sampler.sample();
     assert!(
@@ -192,7 +192,7 @@ fn a_conservative_report_disables_the_memory_dimension() {
 #[test]
 fn cgroup_detection_reads_synthetic_files() {
     let root = test_directory("cgroup");
-    let cgroup_dir = root.join("sys/fs/cgroup/machine.slice/rust-reality.service");
+    let cgroup_dir = root.join("sys/fs/cgroup/machine.slice/reality-ktls.service");
     std::fs::create_dir_all(&cgroup_dir).expect("cgroup directory must be created");
     std::fs::write(cgroup_dir.join("cpu.max"), "200000 100000\n").expect("cpu.max");
     std::fs::write(cgroup_dir.join("cpuset.cpus.effective"), "0-3\n").expect("cpuset");
@@ -202,7 +202,7 @@ fn cgroup_detection_reads_synthetic_files() {
     let proc_cgroup = root.join("proc/self/cgroup");
     std::fs::create_dir_all(proc_cgroup.parent().expect("parent exists"))
         .expect("proc directory must be created");
-    std::fs::write(&proc_cgroup, "0::/machine.slice/rust-reality.service\n").expect("proc cgroup");
+    std::fs::write(&proc_cgroup, "0::/machine.slice/reality-ktls.service\n").expect("proc cgroup");
 
     let reading = super::read_cgroup_v2(&proc_cgroup, &root.join("sys/fs/cgroup"))
         .expect("a v2 cgroup must be detected");
@@ -285,7 +285,7 @@ fn host_detection_produces_a_coherent_report() {
 
 fn test_directory(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "rust-reality-machine-test-{name}-{}",
+        "reality-ktls-machine-test-{name}-{}",
         std::process::id()
     ));
     let _ignored = std::fs::remove_dir_all(&path);

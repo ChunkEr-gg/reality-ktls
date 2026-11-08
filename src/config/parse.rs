@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn an_oversized_file_is_refused_before_it_is_parsed() {
         let directory = std::env::temp_dir().join(format!(
-            "rust-reality-parse-bound-{}-{:?}",
+            "reality-ktls-parse-bound-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_reports_the_path() {
-        let error = parse_file(Path::new("/nonexistent/rust-reality/config.json"))
+        let error = parse_file(Path::new("/nonexistent/reality-ktls/config.json"))
             .expect_err("a missing file must be refused");
 
         assert!(matches!(error, ParseError::Io { .. }));

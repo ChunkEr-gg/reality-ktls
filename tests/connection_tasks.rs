@@ -4,7 +4,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
 };
 
-use rust_reality::runtime::connection::{ConnectionTaskResult, ConnectionTasks};
+use reality_ktls::runtime::connection::{ConnectionTaskResult, ConnectionTasks};
 
 #[tokio::test(flavor = "current_thread")]
 async fn isolates_connection_failure_from_sibling_task() {

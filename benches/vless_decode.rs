@@ -4,7 +4,7 @@ use std::{
 };
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use rust_reality::protocol::vless::{Command, VERSION, decode_request};
+use reality_ktls::protocol::vless::{Command, VERSION, decode_request};
 
 const USER_ID: [u8; 16] = [0x11; 16];
 

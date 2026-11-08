@@ -2,7 +2,7 @@
 //!
 //! # Why assembly, and why this assembly
 //!
-//! rust-reality performs three X25519 operations per public REALITY session
+//! reality-ktls performs three X25519 operations per public REALITY session
 //! (REALITY static agreement, TLS ephemeral public derivation, TLS ephemeral
 //! agreement), which together measured **14.6% of server CPU per session**.
 //! Its incumbent is `aws-lc-rs`, whose X25519 is these exact s2n-bignum
@@ -35,7 +35,7 @@
 //!
 //! The committed assembly emits ELF directives (`.section .rodata`,
 //! `.note.GNU-stack`, `.type ..., %object`), so this module is gated to
-//! `x86_64` **Linux**. rust-reality is a Linux-only product, so that is the
+//! `x86_64` **Linux**. reality-ktls is a Linux-only product, so that is the
 //! whole of its release matrix for this architecture; upstream also ships
 //! Mach-O forms, and adding them would be work for a consumer that does not
 //! exist.

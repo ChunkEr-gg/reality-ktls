@@ -8,7 +8,7 @@ use std::{path::PathBuf, process::Command};
 
 fn workspace(name: &str, contents: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
-        "rust-reality-cli-diagnostics-{}-{name}",
+        "reality-ktls-cli-diagnostics-{}-{name}",
         std::process::id()
     ));
     std::fs::create_dir_all(&directory).expect("workspace must be creatable");
@@ -18,7 +18,7 @@ fn workspace(name: &str, contents: &str) -> PathBuf {
 }
 
 fn check(path: &PathBuf) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_rust-reality"))
+    Command::new(env!("CARGO_BIN_EXE_reality-ktls"))
         .arg("check")
         .arg("--config")
         .arg(path)
@@ -39,7 +39,7 @@ fn check_can_read_an_intentionally_inherited_configuration_descriptor() {
             "rr-inherited-config",
         ])
         .arg(&path)
-        .arg(env!("CARGO_BIN_EXE_rust-reality"))
+        .arg(env!("CARGO_BIN_EXE_reality-ktls"))
         .output()
         .expect("isolated descriptor-passing child must run");
     assert!(

@@ -1,5 +1,5 @@
 [package]
-name = "rust-reality-fuzz"
+name = "reality-ktls-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -12,7 +12,7 @@ arbitrary = { version = "1.4", features = ["derive"] }
 libfuzzer-sys = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
-rust-reality = { path = "..", features = ["fuzzing"] }
+reality-ktls = { path = "..", features = ["fuzzing"] }
 rr-session = { path = "../crates/rr-session" }
 
 [[bin]]

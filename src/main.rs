@@ -1,6 +1,6 @@
 //! Process entrypoint: parse the CLI, dispatch, and map errors to exit codes.
 //!
-//! All CLI model and behavior lives in the [`cli`](rust_reality::cli) module.
+//! All CLI model and behavior lives in the [`cli`](reality_ktls::cli) module.
 
 use std::{
     io::{self, Write},
@@ -8,10 +8,10 @@ use std::{
 };
 
 use clap::Parser as _;
-use rust_reality::cli::{Cli, CliError};
+use reality_ktls::cli::{Cli, CliError};
 
 fn main() -> ExitCode {
-    match rust_reality::cli::run(Cli::parse()) {
+    match reality_ktls::cli::run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Configuration decode/validation failures render as complete

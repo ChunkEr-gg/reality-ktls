@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rust_reality::protocol::{
+use reality_ktls::protocol::{
     reality::ClientHello,
     vless::{
         Command, decode_request, decode_response, encode_vision_tcp_request,

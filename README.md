@@ -1,4 +1,4 @@
-# rust-reality (two-listener build)
+# reality-ktls
 
 A single Linux binary that runs a VLESS server with two kinds of listener:
 
@@ -32,7 +32,7 @@ cargo build --release --locked
 ```
 
 ```bash
-sudo install -m 0755 target/release/rust-reality /usr/local/bin/rust-reality
+sudo install -m 0755 target/release/reality-ktls /usr/local/bin/reality-ktls
 ```
 
 ## Kernel TLS
@@ -54,7 +54,7 @@ The kernel loads the module on demand only for a process with
 `modules-load.d` entry matters. TLS 1.3 kTLS needs a recent kernel (5.10 or
 newer is a safe baseline). At startup the server probes which cipher suites
 the kernel accepts and logs them in `ktls_listener_ready`.
-`rust-reality run --no-ktls` keeps every `ktls` listener in userspace, to rule
+`reality-ktls run --no-ktls` keeps every `ktls` listener in userspace, to rule
 the kernel out while debugging.
 
 ## Quick start
@@ -63,21 +63,21 @@ Pick a cover site for the REALITY listener and test it **from the server**,
 because the answer depends on the network path:
 
 ```bash
-rust-reality check-cover --cover www.microsoft.com:443
+reality-ktls check-cover --cover www.microsoft.com:443
 ```
 
 Generate the values that must not be typed by hand:
 
 ```bash
-rust-reality generate x25519      # private half -> server, public half -> REALITY clients
+reality-ktls generate x25519      # private half -> server, public half -> REALITY clients
 ```
 
 ```bash
-rust-reality generate uuid 2      # one per user
+reality-ktls generate uuid 2      # one per user
 ```
 
 ```bash
-rust-reality generate short-id    # REALITY only
+reality-ktls generate short-id    # REALITY only
 ```
 
 The `ktls` listener needs a certificate for a domain that points at the
@@ -85,7 +85,7 @@ server, for example from Let's Encrypt. Xray 26 removed `allowInsecure`, so a
 self-signed certificate works only if every client pins it
 (`pinnedPeerCertSha256`).
 
-Write `/etc/rust-reality/config.json`:
+Write `/etc/reality-ktls/config.json`:
 
 ```json
 {
@@ -95,8 +95,8 @@ Write `/etc/rust-reality/config.json`:
     {
       "port": 8443,
       "type": "ktls",
-      "cert": "/etc/rust-reality/tls/fullchain.pem",
-      "key": "/etc/rust-reality/tls/privkey.pem",
+      "cert": "/etc/reality-ktls/tls/fullchain.pem",
+      "key": "/etc/reality-ktls/tls/privkey.pem",
       "users": [
         { "id": "2b1d4c3e-5f60-4781-92a3-b4c5d6e7f809", "label": "alice-ktls" }
       ],
@@ -124,15 +124,15 @@ Every key and ID above is an example. Generate your own.
 Check the file offline, then against this machine and network, then run it:
 
 ```bash
-rust-reality check -c /etc/rust-reality/config.json
+reality-ktls check -c /etc/reality-ktls/config.json
 ```
 
 ```bash
-rust-reality doctor -c /etc/rust-reality/config.json
+reality-ktls doctor -c /etc/reality-ktls/config.json
 ```
 
 ```bash
-rust-reality run -c /etc/rust-reality/config.json
+reality-ktls run -c /etc/reality-ktls/config.json
 ```
 
 `check` never touches the network or the filesystem beyond the config.
@@ -146,7 +146,7 @@ A node with only `ktls` listeners leaves out `reality` and the top-level
 ## Configuration
 
 Anything not listed here is upstream's configuration, unchanged.
-`rust-reality explain -c <config>` prints what a configuration resolves to on
+`reality-ktls explain -c <config>` prints what a configuration resolves to on
 the current machine.
 
 ### Listeners
@@ -215,27 +215,27 @@ not put a datagram of 8000 bytes or more into an XUDP stream (its cap is
 
 ## Deployment
 
-[`deploy/rust-reality.service`](deploy/rust-reality.service) is a hardened
-systemd unit. It runs as user `rust-reality`, which must be able to read the
+[`deploy/reality-ktls.service`](deploy/reality-ktls.service) is a hardened
+systemd unit. It runs as user `reality-ktls`, which must be able to read the
 configuration and the `ktls` key:
 
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin rust-reality
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin reality-ktls
 ```
 
 ```bash
-sudo chown -R root:rust-reality /etc/rust-reality && sudo chmod -R g+rX,o-rwx /etc/rust-reality
+sudo chown -R root:reality-ktls /etc/reality-ktls && sudo chmod -R g+rX,o-rwx /etc/reality-ktls
 ```
 
 ```bash
-sudo install -m 0644 deploy/rust-reality.service /etc/systemd/system/
+sudo install -m 0644 deploy/reality-ktls.service /etc/systemd/system/
 ```
 
 ```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now rust-reality
+sudo systemctl daemon-reload && sudo systemctl enable --now reality-ktls
 ```
 
-`systemctl reload rust-reality` (SIGHUP) validates and publishes a new
+`systemctl reload reality-ktls` (SIGHUP) validates and publishes a new
 configuration. Established connections keep the one that admitted them. A
 change to `listeners`, `network` or `runtime` is refused by name and the
 running configuration keeps serving. After renewing the certificate, restart

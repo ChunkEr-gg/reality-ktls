@@ -309,7 +309,7 @@ fn the_status_snapshot_reports_bounds_and_the_last_transition() {
 #[test]
 fn the_status_file_is_written_atomically_and_read_back() {
     let directory = std::env::temp_dir().join(format!(
-        "rust-reality-adaptive-test-{}-{:x}",
+        "reality-ktls-adaptive-test-{}-{:x}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -360,14 +360,14 @@ fn the_status_file_is_written_atomically_and_read_back() {
 
 #[test]
 fn read_status_reports_a_missing_or_invalid_file() {
-    let missing = std::path::Path::new("/nonexistent/rust-reality/status.json");
+    let missing = std::path::Path::new("/nonexistent/reality-ktls/status.json");
     assert!(matches!(
         read_status(missing),
         Err(super::StatusReadError::Io { .. })
     ));
 
     let directory = std::env::temp_dir().join(format!(
-        "rust-reality-adaptive-invalid-{}",
+        "reality-ktls-adaptive-invalid-{}",
         std::process::id()
     ));
     std::fs::create_dir_all(&directory).expect("temporary directory must be created");

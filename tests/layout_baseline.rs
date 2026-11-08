@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use rust_reality::{
+use reality_ktls::{
     protocol::{
         reality::{ClientHello, ReplayCache, tls13::TlsApplicationIo},
         vless::{VisionDecoder, VisionEncoder},

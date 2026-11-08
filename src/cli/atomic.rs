@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn atomic_output_is_complete_owner_only_and_replaceable() {
         let directory = std::env::temp_dir().join(format!(
-            "rust-reality-atomic-output-{}-{:?}",
+            "reality-ktls-atomic-output-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

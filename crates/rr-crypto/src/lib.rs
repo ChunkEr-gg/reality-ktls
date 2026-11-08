@@ -4,14 +4,14 @@
 //! # Why this is a crate
 //!
 //! The main crate is `#![deny(unsafe_code)]` and stays that way. Assembly
-//! cannot live there, so an implementation rust-reality owns needs a home with
+//! cannot live there, so an implementation reality-ktls owns needs a home with
 //! a different, narrower safety policy — the same reasoning
 //! [ADR 0015](../../../docs/adr/0015-rr-linux-is-a-no-std-linux-abi-boundary.md)
 //! used for `rr-linux`, applied to arithmetic instead of syscalls. See
 //! [ADR 0023](../../../docs/adr/0023-rr-crypto-is-the-unsafe-crypto-boundary.md).
 //!
 //! This is not a cryptography library and is not trying to become one. It holds
-//! the primitives rust-reality performs, in the shapes rust-reality performs
+//! the primitives reality-ktls performs, in the shapes reality-ktls performs
 //! them, and nothing else.
 //!
 //! # Safety policy
@@ -29,7 +29,7 @@
 //!
 //! # `no_std`
 //!
-//! `core` only — no `alloc`, no allocation on any path. rust-reality's protocol
+//! `core` only — no `alloc`, no allocation on any path. reality-ktls's protocol
 //! core is `no_std`-ready and mechanically enforced (ADR 0016), and the reason
 //! the binary carries two X25519 implementations today is that its provider
 //! requires `std`. A boundary that reintroduced that would have missed the

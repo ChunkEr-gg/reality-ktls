@@ -1056,7 +1056,7 @@ mod tests {
     fn test_directory() -> PathBuf {
         let sequence = TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "rust-reality-log-test-{}-{sequence}",
+            "reality-ktls-log-test-{}-{sequence}",
             std::process::id()
         ));
         fs::create_dir(&path).expect("unique test directory must be created");

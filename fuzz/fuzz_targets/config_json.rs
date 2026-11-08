@@ -2,7 +2,7 @@
 
 use arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use rust_reality::config::fuzz_load;
+use reality_ktls::config::fuzz_load;
 use serde_json::{Map, Value, json};
 
 // Structured configuration target. A small custom generator builds JSON shaped

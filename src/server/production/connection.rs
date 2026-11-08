@@ -335,7 +335,7 @@ mod tests {
 
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let directory = std::env::temp_dir().join(format!(
-            "rust-reality-barrier-log-{}-{}",
+            "reality-ktls-barrier-log-{}-{}",
             std::process::id(),
             SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));

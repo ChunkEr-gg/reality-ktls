@@ -1,7 +1,9 @@
 This software is licensed under either of the Apache License, Version 2.0
 (LICENSE-APACHE) or the MIT License (LICENSE-MIT), at your option.
 
-It includes code from the following projects.
+reality-ktls is an independent derivative of rust-reality and is not affiliated
+with or endorsed by the rust-reality project. It includes code from the
+following projects.
 
 rust-reality
   https://github.com/jacek4yang/rust-reality, commit

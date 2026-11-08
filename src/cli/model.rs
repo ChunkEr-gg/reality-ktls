@@ -21,7 +21,7 @@ use crate::{
 
 /// The `--version` body: the release version, then the source commit.
 ///
-/// The first line stays exactly `rust-reality <version>`, which is the release
+/// The first line stays exactly `reality-ktls <version>`, which is the release
 /// contract asserted by the musl CI check, the release workflow and the release
 /// smoke test. The commit follows on its own line so an operator reporting a
 /// problem, and the measurement harness attributing a benchmark, can both name
@@ -41,7 +41,7 @@ fn long_version() -> &'static str {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "rust-reality",
+    name = "reality-ktls",
     version,
     long_version = long_version(),
     about = "Linux-focused VLESS + REALITY + Vision proxy"
@@ -253,14 +253,14 @@ mod tests {
 
     #[test]
     fn long_version_states_the_release_line_then_the_source_commit() {
-        // Three release checks match a whole line against `rust-reality
+        // Three release checks match a whole line against `reality-ktls
         // <version>` — the musl CI check, the release workflow, and the release
         // smoke test — so the first line is a contract, not a preference.
-        let rendered = format!("rust-reality {}", super::long_version());
+        let rendered = format!("reality-ktls {}", super::long_version());
         let mut lines = rendered.lines();
         assert_eq!(
             lines.next().unwrap(),
-            concat!("rust-reality ", env!("CARGO_PKG_VERSION"))
+            concat!("reality-ktls ", env!("CARGO_PKG_VERSION"))
         );
 
         // The second line is what the measurement harness reads to attribute a
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn every_config_command_accepts_the_short_flag() {
         for verb in ["run", "check", "doctor", "explain", "format"] {
-            let cli = parse(&["rust-reality", verb, "-c", "/etc/rust-reality/config.json"]);
+            let cli = parse(&["reality-ktls", verb, "-c", "/etc/reality-ktls/config.json"]);
             let path = match &cli.command {
                 Command::Run(arguments) => &arguments.config,
                 Command::Check(arguments) | Command::Doctor(arguments) => &arguments.config,
@@ -289,7 +289,7 @@ mod tests {
                 Command::Format(arguments) => &arguments.config,
                 other => panic!("{verb} parsed as {other:?}"),
             };
-            assert_eq!(path.to_string_lossy(), "/etc/rust-reality/config.json");
+            assert_eq!(path.to_string_lossy(), "/etc/reality-ktls/config.json");
         }
     }
 
@@ -297,7 +297,7 @@ mod tests {
     fn a_configuration_path_is_required() {
         for verb in ["run", "check", "doctor", "explain", "format"] {
             assert!(
-                Cli::try_parse_from(["rust-reality", verb]).is_err(),
+                Cli::try_parse_from(["reality-ktls", verb]).is_err(),
                 "{verb} must require a configuration"
             );
         }
@@ -306,32 +306,32 @@ mod tests {
     #[test]
     fn generate_covers_every_kind_of_material_a_configuration_names() {
         assert!(matches!(
-            parse(&["rust-reality", "generate", "uuid"]).command,
+            parse(&["reality-ktls", "generate", "uuid"]).command,
             Command::Generate {
                 command: GenerateCommand::Uuid { count: 1, .. }
             }
         ));
         assert!(matches!(
-            parse(&["rust-reality", "generate", "x25519"]).command,
+            parse(&["reality-ktls", "generate", "x25519"]).command,
             Command::Generate {
                 command: GenerateCommand::X25519 { .. }
             }
         ));
         assert!(matches!(
-            parse(&["rust-reality", "generate", "short-id", "4"]).command,
+            parse(&["reality-ktls", "generate", "short-id", "4"]).command,
             Command::Generate {
                 command: GenerateCommand::ShortId { count: 4, .. }
             }
         ));
-        assert!(Cli::try_parse_from(["rust-reality", "generate", "psk"]).is_err());
+        assert!(Cli::try_parse_from(["reality-ktls", "generate", "psk"]).is_err());
     }
 
     #[test]
     fn generate_bounds_its_counts_and_sizes() {
-        assert!(Cli::try_parse_from(["rust-reality", "generate", "uuid", "0"]).is_err());
-        assert!(Cli::try_parse_from(["rust-reality", "generate", "short-id", "0"]).is_err());
+        assert!(Cli::try_parse_from(["reality-ktls", "generate", "uuid", "0"]).is_err());
+        assert!(Cli::try_parse_from(["reality-ktls", "generate", "short-id", "0"]).is_err());
         assert!(
-            Cli::try_parse_from(["rust-reality", "generate", "short-id", "--bytes", "9"]).is_err(),
+            Cli::try_parse_from(["reality-ktls", "generate", "short-id", "--bytes", "9"]).is_err(),
             "a short ID is at most eight bytes on the wire"
         );
     }
@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn check_cover_defaults_its_name_to_the_cover_host() {
         let cli = parse(&[
-            "rust-reality",
+            "reality-ktls",
             "check-cover",
             "--cover",
             "www.example.com:443",
@@ -355,13 +355,13 @@ mod tests {
 
     #[test]
     fn format_writes_in_place_only_when_asked() {
-        let printing = parse(&["rust-reality", "format", "-c", "config.json"]);
+        let printing = parse(&["reality-ktls", "format", "-c", "config.json"]);
         let Command::Format(arguments) = printing.command else {
             panic!("must be the formatter");
         };
         assert!(!arguments.write, "printing is the default");
 
-        let writing = parse(&["rust-reality", "format", "-c", "config.json", "--write"]);
+        let writing = parse(&["reality-ktls", "format", "-c", "config.json", "--write"]);
         let Command::Format(arguments) = writing.command else {
             panic!("must be the formatter");
         };
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn run_accepts_no_ktls() {
-        let cli = parse(&["rust-reality", "run", "-c", "/etc/c.json", "--no-ktls"]);
+        let cli = parse(&["reality-ktls", "run", "-c", "/etc/c.json", "--no-ktls"]);
         let Command::Run(arguments) = cli.command else {
             panic!("run must parse as run");
         };
@@ -380,10 +380,10 @@ mod tests {
     #[test]
     fn the_existing_systemd_serve_invocation_runs_the_same_server() {
         let cli = Cli::try_parse_from([
-            "rust-reality",
+            "reality-ktls",
             "serve",
             "--config",
-            "/etc/rust-reality/current/config.json",
+            "/etc/reality-ktls/current/config.json",
         ])
         .expect("the deployed v1.8 unit must remain usable");
         let Command::Run(arguments) = cli.command else {
@@ -391,7 +391,7 @@ mod tests {
         };
         assert_eq!(
             arguments.config,
-            std::path::PathBuf::from("/etc/rust-reality/current/config.json")
+            std::path::PathBuf::from("/etc/reality-ktls/current/config.json")
         );
     }
 
@@ -410,7 +410,7 @@ mod tests {
             vec!["runtime", "explain", "-c", "config.json"],
             vec!["runtime", "report", "--status-file", "s.json"],
         ] {
-            let mut arguments = vec!["rust-reality"];
+            let mut arguments = vec!["reality-ktls"];
             arguments.extend(removed.iter().copied());
             assert!(
                 Cli::try_parse_from(&arguments).is_err(),

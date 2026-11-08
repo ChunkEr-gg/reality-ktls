@@ -1297,7 +1297,7 @@ name = "rr-session"
 version = "0.1.0"
 
 [[package]]
-name = "rust-reality"
+name = "reality-ktls"
 version = "2.4.1"
 dependencies = [
  "aes-gcm",
@@ -1332,13 +1332,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-reality-fuzz"
+name = "reality-ktls-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
  "libfuzzer-sys",
  "rr-session",
- "rust-reality",
+ "reality-ktls",
  "serde",
  "serde_json",
 ]

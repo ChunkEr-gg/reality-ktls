@@ -43,7 +43,7 @@
 //! retained transition record per knob. Transitions are observable through
 //! one structured log event per knob change and, when `runtime.statusFile`
 //! is set, an atomically rewritten JSON snapshot read by
-//! `rust-reality runtime report`.
+//! `reality-ktls runtime report`.
 
 use std::{
     fmt,

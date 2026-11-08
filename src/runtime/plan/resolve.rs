@@ -89,7 +89,7 @@ pub struct PolicyResolution {
     pub plan: Option<PlannedPolicy>,
 }
 
-/// Resolves the effective policy for the serve path and `rust-reality explain`.
+/// Resolves the effective policy for the serve path and `reality-ktls explain`.
 ///
 /// Derivation always runs: there is one policy channel, and an absent limit
 /// means "let the machine decide" rather than "use a fixed number". Each field

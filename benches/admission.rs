@@ -4,7 +4,7 @@ use std::{
 };
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use rust_reality::runtime::{DirectBarrier, policy::DirectBarrierPolicy};
+use reality_ktls::runtime::{DirectBarrier, policy::DirectBarrierPolicy};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CONTENDED_WORKERS: usize = 4;
@@ -46,7 +46,7 @@ trait BenchBarrier: Clone + Send + Sync + 'static {
 }
 
 impl BenchBarrier for DirectBarrier {
-    type Permit = rust_reality::runtime::DirectPermit;
+    type Permit = reality_ktls::runtime::DirectPermit;
 
     fn acquire(&self) -> Self::Permit {
         self.try_acquire()

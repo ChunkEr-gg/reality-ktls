@@ -26,7 +26,7 @@ pub(super) fn free_port() -> u16 {
         assert!(values[0] <= values[1]);
         (values[0], values[1])
     });
-    let root = std::env::temp_dir().join("rust-reality-process-test-ports");
+    let root = std::env::temp_dir().join("reality-ktls-process-test-ports");
     std::fs::create_dir_all(&root).expect("test port lease directory");
     const COUNT: usize = 65_536 - 1024;
     for _ in 0..COUNT {

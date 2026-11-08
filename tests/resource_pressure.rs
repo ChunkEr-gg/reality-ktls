@@ -9,7 +9,7 @@
 
 use std::io;
 
-use rust_reality::{
+use reality_ktls::{
     config::{ValidatedConfig, load_bytes},
     server::production::ProductionServer,
 };
@@ -27,7 +27,7 @@ fn dedicated_mode_raises_the_soft_limit_in_a_child_process() {
         let before = rr_linux::descriptor_limit();
         assert_eq!(before.soft, 256, "the parent must lower the soft limit");
         let target =
-            rust_reality::runtime::machine::soft_limit_raise_target(before.soft, before.hard)
+            reality_ktls::runtime::machine::soft_limit_raise_target(before.soft, before.hard)
                 .expect("a lower soft limit must plan a raise");
         let after = rr_linux::raise_descriptor_soft_limit(target).expect("raise must succeed");
         assert_eq!(

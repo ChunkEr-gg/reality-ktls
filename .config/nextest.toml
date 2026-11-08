@@ -14,7 +14,7 @@ inherits = "default"
 
 [profile.ci.junit]
 path = "junit.xml"
-report-name = "rust-reality"
+report-name = "reality-ktls"
 store-success-output = false
 store-failure-output = true
 

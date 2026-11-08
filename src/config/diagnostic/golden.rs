@@ -247,19 +247,19 @@ fn golden_short_ids_are_redacted() {
 #[test]
 fn golden_reports_the_configured_path() {
     let rendered = render_error_at(
-        "/etc/rust-reality/config.json",
+        "/etc/reality-ktls/config.json",
         &entry_with(r#""role": "entry""#, r#""role": "entry", "nope": 1"#),
     );
 
     assert!(
-        rendered.contains("/etc/rust-reality/config.json:2:"),
+        rendered.contains("/etc/reality-ktls/config.json:2:"),
         "{rendered}"
     );
 }
 
 #[test]
 fn a_missing_file_has_no_excerpt() {
-    let error = crate::config::load(Path::new("/nonexistent/rust-reality/config.json"))
+    let error = crate::config::load(Path::new("/nonexistent/reality-ktls/config.json"))
         .expect_err("a missing file must fail");
 
     assert!(matches!(error, LoadError::Parse(_)));

@@ -1,6 +1,6 @@
 //! The one place this binary asks the operating system for randomness.
 //!
-//! Every cryptographic secret, nonce and blinding value in rust-reality comes
+//! Every cryptographic secret, nonce and blinding value in reality-ktls comes
 //! from [`fill`]. Two non-cryptographic uses are deliberately not routed here
 //! and are named in `tests/crypto_boundary.rs`: the uniqueness suffixes in the
 //! asset-cache and status-file atomic writes, which need a value unlikely to

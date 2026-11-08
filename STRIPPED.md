@@ -165,3 +165,12 @@ Upstream behaviour that changed:
 - Test fixtures that dial loopback set `blockPrivate: false`.
 - `crypto_boundary` lists `src/server/ktls.rs` (for `subtle`) and the
   `rr-ktls` files that name `ring`.
+
+## Renamed
+
+The package, binary and library crate are renamed from `rust-reality` /
+`rust_reality` to `reality-ktls` / `reality_ktls`, version 0.1.0, so the
+derivative is not confused with the original project. The systemd unit is
+`deploy/reality-ktls.service` (user `reality-ktls`, `/etc/reality-ktls`). One
+internal domain-separation string, `rust-reality/client-hello-profile/v2`,
+keeps its value so derived values do not change.

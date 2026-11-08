@@ -1,6 +1,6 @@
 //! X25519 key agreement.
 //!
-//! Two secret types, because rust-reality performs X25519 in exactly two
+//! Two secret types, because reality-ktls performs X25519 in exactly two
 //! shapes and they have different ownership rules:
 //!
 //! * [`StaticSecret`] — the configured REALITY private key. Imported once when
@@ -39,7 +39,7 @@
 //!
 //! # Availability
 //!
-//! x86_64 and AArch64 Linux, which is rust-reality's entire release matrix.
+//! x86_64 and AArch64 Linux, which is reality-ktls's entire release matrix.
 //! The architecture crates supply s2n-bignum's assembly; there is deliberately
 //! **no portable fallback**, because a portable X25519 measured 1.85x the
 //! incumbent and would be a regression pretending to be a fallback. On any
@@ -165,7 +165,7 @@ impl EphemeralSecret {
     ///
     /// `fill` is handed the scalar's final location, so the secret is never
     /// written anywhere else and the caller is not left holding a copy to
-    /// clear. In rust-reality that argument is `getrandom::fill`, whose
+    /// clear. In reality-ktls that argument is `getrandom::fill`, whose
     /// signature this is shaped for.
     ///
     /// What this does *not* claim: Rust makes no promise that a returned value

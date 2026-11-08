@@ -1,7 +1,7 @@
 //! Stock Xray client → this server, UDP over XUDP.
 //!
 //! Run with `XRAY_BIN=/path/to/xray cargo test --test xudp_stock_xray_interop
-//! -- --ignored --exact stock_xray_client_udp_echo_via_rust_reality_entry`.
+//! -- --ignored --exact stock_xray_client_udp_echo_via_reality_ktls_entry`.
 //! The test panics if `XRAY_BIN` is missing rather than passing silently.
 //!
 //! The upstream file also drove this project's client role against a stock
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MARKER: &[u8] = b"rust-reality-xudp-stock-interop-ok";
+const MARKER: &[u8] = b"reality-ktls-xudp-stock-interop-ok";
 
 struct KillOnDrop(Child);
 impl Drop for KillOnDrop {
@@ -88,7 +88,7 @@ fn wait_port(port: u16, budget: Duration) {
 }
 
 fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rust-reality"))
+    PathBuf::from(env!("CARGO_BIN_EXE_reality-ktls"))
 }
 
 fn generate(subcommand: &str) -> String {
@@ -290,7 +290,7 @@ fn start_openssl_cover(root: &Path) -> (u16, KillOnDrop) {
 
 #[test]
 #[ignore = "requires pinned stock Xray via XRAY_BIN; Exact-head Native runs with --ignored --exact"]
-fn stock_xray_client_udp_echo_via_rust_reality_entry() {
+fn stock_xray_client_udp_echo_via_reality_ktls_entry() {
     let xray = require_stock_xray_bin();
     let root = std::env::temp_dir().join(format!("rr-xudp-xray-client-{}", free_port()));
     fs::create_dir_all(&root).unwrap();

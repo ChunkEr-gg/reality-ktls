@@ -341,7 +341,7 @@ mod tests {
         let rendered = render(
             "error",
             "invalid value for `runtime.profile`",
-            "/etc/rust-reality/config.json",
+            "/etc/reality-ktls/config.json",
             Some(&excerpt),
             Some("expected \"auto\", \"shared\", or \"dedicated\""),
             &[
@@ -352,7 +352,7 @@ mod tests {
         );
         let expected = concat!(
             "error: invalid value for `runtime.profile`\n",
-            " --> /etc/rust-reality/config.json:2:14\n",
+            " --> /etc/reality-ktls/config.json:2:14\n",
             "  |\n",
             "2 |   \"profile\": \"server\"\n",
             "  |              ^^^^^^^^ expected \"auto\", \"shared\", or \"dedicated\"\n",

@@ -1477,6 +1477,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "reality-ktls"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "aho-corasick",
+ "allocation-counter",
+ "arc-swap",
+ "aws-lc-rs",
+ "base64",
+ "chacha20",
+ "chacha20poly1305",
+ "clap",
+ "criterion",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hickory-resolver",
+ "hkdf",
+ "hmac",
+ "ml-kem",
+ "p256",
+ "regex",
+ "ring",
+ "rr-crypto",
+ "rr-ktls",
+ "rr-linux",
+ "rr-session",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2",
+ "subtle",
+ "tokio",
+ "uuid",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1584,46 +1624,6 @@ dependencies = [
 [[package]]
 name = "rr-session"
 version = "0.1.0"
-
-[[package]]
-name = "rust-reality"
-version = "2.4.1"
-dependencies = [
- "aes-gcm",
- "aho-corasick",
- "allocation-counter",
- "arc-swap",
- "aws-lc-rs",
- "base64",
- "chacha20",
- "chacha20poly1305",
- "clap",
- "criterion",
- "ed25519-dalek",
- "futures-util",
- "getrandom 0.4.3",
- "hickory-resolver",
- "hkdf",
- "hmac",
- "ml-kem",
- "p256",
- "regex",
- "ring",
- "rr-crypto",
- "rr-ktls",
- "rr-linux",
- "rr-session",
- "schemars",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "sha2",
- "subtle",
- "tokio",
- "uuid",
- "x25519-dalek",
- "zeroize",
-]
 
 [[package]]
 name = "rustc_version"

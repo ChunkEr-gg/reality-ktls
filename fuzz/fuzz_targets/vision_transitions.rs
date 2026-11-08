@@ -2,7 +2,7 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use rust_reality::protocol::vless::{
+use reality_ktls::protocol::vless::{
     UserId, VisionCommand, VisionDecoder, VisionEncoder, VisionMode,
 };
 

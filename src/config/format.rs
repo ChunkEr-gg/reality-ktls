@@ -1,6 +1,6 @@
 //! The canonical rendering of a configuration: the other half of loading.
 //!
-//! One function, because there is one canonical form. `rust-reality format`
+//! One function, because there is one canonical form. `reality-ktls format`
 //! writes it, the formatter's contract tests assert it, and `cargo dev docs
 //! check` holds every documented example to it. If those three had their own
 //! renderers, the documentation could drift from the binary while every test

@@ -2,7 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use rust_reality::protocol::reality::tls13::fuzz_key_update_fragments;
+use reality_ktls::protocol::reality::tls13::fuzz_key_update_fragments;
 
 const MAX_FRAGMENTS: usize = 16;
 const MAX_FRAGMENT_LEN: usize = 16;

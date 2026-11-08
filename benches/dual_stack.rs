@@ -10,7 +10,7 @@ use std::{
 };
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use rust_reality::{
+use reality_ktls::{
     config::node::network::{DialPolicy, NetworkConfig},
     network::DialTuning,
     network::{ConnectionPlanner, NetworkEnvironment},
@@ -43,14 +43,14 @@ impl LoopbackFixture {
             (ipv4, ipv6)
         });
         let (mixed_ipv4, mixed_ipv6) = runtime.block_on(async {
-            let ipv4 = rust_reality::transport::tcp::TcpAcceptor::bind(SocketAddr::new(
+            let ipv4 = reality_ktls::transport::tcp::TcpAcceptor::bind(SocketAddr::new(
                 Ipv4Addr::LOCALHOST.into(),
                 0,
             ))
             .await
             .expect("mixed IPv4 loopback must bind");
             let port = ipv4.local_addr().expect("read mixed IPv4 address").port();
-            let ipv6 = rust_reality::transport::tcp::TcpAcceptor::bind(SocketAddr::new(
+            let ipv6 = reality_ktls::transport::tcp::TcpAcceptor::bind(SocketAddr::new(
                 Ipv6Addr::LOCALHOST.into(),
                 port,
             ))
@@ -80,7 +80,7 @@ impl LoopbackFixture {
     }
 }
 
-async fn drain_acceptor(acceptor: rust_reality::transport::tcp::TcpAcceptor) {
+async fn drain_acceptor(acceptor: reality_ktls::transport::tcp::TcpAcceptor) {
     while let Ok((stream, _)) = acceptor.accept().await {
         drop(stream);
     }

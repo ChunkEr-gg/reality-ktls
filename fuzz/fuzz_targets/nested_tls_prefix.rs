@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rust_reality::server::vision::fuzz_nested_tls_header_prefix;
+use reality_ktls::server::vision::fuzz_nested_tls_header_prefix;
 
 fuzz_target!(|input: &[u8]| {
     // A prefix is plausible exactly when it can extend to the pre-existing

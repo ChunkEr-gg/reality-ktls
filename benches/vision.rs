@@ -1,7 +1,7 @@
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use rr_session::{Direction, DirectionState, RawRelayTransition};
-use rust_reality::protocol::vless::{UserId, VisionCommand, VisionDecoder, VisionEncoder};
+use reality_ktls::protocol::vless::{UserId, VisionCommand, VisionDecoder, VisionEncoder};
 
 const USER: UserId = UserId::new([0x11; 16]);
 

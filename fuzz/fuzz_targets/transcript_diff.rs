@@ -2,7 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use rust_reality::protocol::reality::tls13::{HashAlgorithm, fuzz_transcript_snapshot_matches};
+use reality_ktls::protocol::reality::tls13::{HashAlgorithm, fuzz_transcript_snapshot_matches};
 
 // Differential target: the incremental handshake-transcript hash must equal
 // the one-shot digest over the concatenated messages for every chunking.

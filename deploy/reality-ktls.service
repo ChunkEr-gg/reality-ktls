@@ -1,5 +1,5 @@
 [Unit]
-Description=rust-reality VLESS server (REALITY + Vision and kTLS listeners)
+Description=reality-ktls VLESS server (REALITY + Vision and kTLS listeners)
 After=network-online.target
 Wants=network-online.target
 
@@ -10,9 +10,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=rust-reality
-Group=rust-reality
-ExecStart=/usr/local/bin/rust-reality run -c /etc/rust-reality/config.json
+User=reality-ktls
+Group=reality-ktls
+ExecStart=/usr/local/bin/reality-ktls run -c /etc/reality-ktls/config.json
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
@@ -31,9 +31,9 @@ ProtectKernelLogs=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
 ProtectSystem=strict
-StateDirectory=rust-reality
-LogsDirectory=rust-reality
-ReadWritePaths=/var/lib/rust-reality /var/log/rust-reality
+StateDirectory=reality-ktls
+LogsDirectory=reality-ktls
+ReadWritePaths=/var/lib/reality-ktls /var/log/reality-ktls
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 RestrictRealtime=true

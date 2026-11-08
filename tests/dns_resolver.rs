@@ -12,11 +12,11 @@ use std::{
     time::Duration,
 };
 
-use rust_reality::config::node::dns::{DnsCacheConfig, DnsConfig};
-use rust_reality::runtime::ResourceGovernor;
-use rust_reality::runtime::policy::ResourceGovernorPolicy;
-use rust_reality::server::connector::DestinationConnector;
-use rust_reality::server::dns::{DnsError, DnsResolver, IpFamily, install_shared};
+use reality_ktls::config::node::dns::{DnsCacheConfig, DnsConfig};
+use reality_ktls::runtime::ResourceGovernor;
+use reality_ktls::runtime::policy::ResourceGovernorPolicy;
+use reality_ktls::server::connector::DestinationConnector;
+use reality_ktls::server::dns::{DnsError, DnsResolver, IpFamily, install_shared};
 use tokio::{
     net::{TcpListener, UdpSocket},
     task::JoinHandle,

@@ -1,4 +1,4 @@
-use rust_reality::protocol::vless::{Address, Command, DecodeError, VERSION, decode_request};
+use reality_ktls::protocol::vless::{Address, Command, DecodeError, VERSION, decode_request};
 
 // VLESS request packet, 38 bytes.
 #[rustfmt::skip]

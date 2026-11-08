@@ -1,7 +1,7 @@
 //! X25519 on AArch64, computed by s2n-bignum's assembly.
 //!
 //! The AArch64 counterpart of `fastcrypto-x86`'s import, and it exists for the
-//! same reason: rust-reality ships an `aarch64-unknown-linux-gnu` release, and
+//! same reason: reality-ktls ships an `aarch64-unknown-linux-gnu` release, and
 //! `aws-lc-rs` cannot be removed from its dependency graph while X25519 on that
 //! target still needs it. Porting x86_64 alone would not simplify anything — it
 //! would leave the ~2.6 MB vendored C libcrypto and its `CMake` build in place for
@@ -26,7 +26,7 @@
 //! outputs may not overlap.
 //!
 //! The committed assembly emits ELF directives, so this module is gated to
-//! AArch64 **Linux**, which is rust-reality's whole ARM release matrix.
+//! AArch64 **Linux**, which is reality-ktls's whole ARM release matrix.
 //!
 //! # Dispatch
 //!

@@ -1,6 +1,6 @@
 //! TLS P-256 agreement against the existing independent AWS-LC dev oracle.
 use aws_lc_rs::agreement::{ECDH_P256, PrivateKey, UnparsedPublicKey, agree};
-use rust_reality::crypto::EphemeralP256Key;
+use reality_ktls::crypto::EphemeralP256Key;
 
 #[test]
 fn tls_p256_secrets_match_independent_provider() {

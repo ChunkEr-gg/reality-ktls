@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use rust_reality::{
+use reality_ktls::{
     protocol::{
         reality::{
             ClientHello, RealityAuthError, ReplayCache, ReplayError, SESSION_ID_OFFSET,

@@ -289,13 +289,13 @@ mod tests {
     #[test]
     fn a_missing_file_reports_its_path_and_carries_no_excerpt() {
         let error =
-            load(Path::new("/nonexistent/rust-reality/config.json")).expect_err("must not load");
+            load(Path::new("/nonexistent/reality-ktls/config.json")).expect_err("must not load");
 
         assert!(error.diagnostic().is_none());
         assert!(error.to_string().contains("config.json"));
         assert_eq!(
             super::errored_path(&error).map(|path| path.to_string_lossy().into_owned()),
-            Some("/nonexistent/rust-reality/config.json".to_owned())
+            Some("/nonexistent/reality-ktls/config.json".to_owned())
         );
     }
 }

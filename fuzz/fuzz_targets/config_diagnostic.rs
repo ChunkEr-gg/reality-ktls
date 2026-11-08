@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rust_reality::config::fuzz_load;
+use reality_ktls::config::fuzz_load;
 
 // Diagnostic-render target: arbitrary bytes go through the exact `load` path
 // and every failure is rendered. The span scanner, classifier, redaction, and

@@ -335,7 +335,7 @@ mod tests {
             // A status file is meaningful only under `adaptive`, and
             // validation says so, so the fixture states one only there.
             let status = if mode == "adaptive" {
-                r#", "statusFile": "/run/rust-reality/status.json""#
+                r#", "statusFile": "/run/reality-ktls/status.json""#
             } else {
                 ""
             };
@@ -364,7 +364,7 @@ mod tests {
     async fn adaptive_mode_publishes_a_status_file_and_shuts_down_cleanly() {
         let port = unused_loopback_port();
         let directory = std::env::temp_dir().join(format!(
-            "rust-reality-adaptive-server-{}-{:x}",
+            "reality-ktls-adaptive-server-{}-{:x}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

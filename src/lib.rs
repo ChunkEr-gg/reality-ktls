@@ -1,4 +1,4 @@
-//! Core library for the rust-reality server.
+//! Core library for the reality-ktls server.
 
 /// The source commit this binary was built from, or `unknown`.
 ///

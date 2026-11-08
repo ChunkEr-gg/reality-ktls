@@ -8,7 +8,7 @@
 //! two secrets are the same secret.
 //!
 //! This stays offline. It resolves no name, opens no socket, and reads no
-//! file, because `rust-reality check` promises exactly that and an operator
+//! file, because `reality-ktls check` promises exactly that and an operator
 //! validating a configuration for another host must get the same answer as one
 //! validating it in place.
 //!
@@ -219,7 +219,7 @@ fn validate_users(entry: &EntryConfig) -> Result<(), SemanticError> {
         if !syntax::is_uuid(&user.id) {
             return fail(
                 format!("{path}.id"),
-                "must be a canonical hyphenated UUID from `rust-reality generate uuid`",
+                "must be a canonical hyphenated UUID from `reality-ktls generate uuid`",
             );
         }
         if !identities.insert(user.id.to_ascii_lowercase()) {

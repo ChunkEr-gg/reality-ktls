@@ -2,7 +2,7 @@
 //!
 //! Two values are irreducible operator input: the cover target, which must be
 //! a real TLS 1.3 host the operator has chosen and verified, and the private
-//! key, which `rust-reality generate x25519` produces. Everything else has a
+//! key, which `reality-ktls generate x25519` produces. Everything else has a
 //! defensible default derived from those two.
 
 use schemars::JsonSchema;
@@ -17,7 +17,7 @@ pub struct RealityConfig {
     /// Cover target in `host:port` form.
     ///
     /// Required: only the operator can choose a host that is plausible for
-    /// this server to be fronting, and `rust-reality check-cover` exists to
+    /// this server to be fronting, and `reality-ktls check-cover` exists to
     /// evaluate candidates before one is committed here.
     pub cover: String,
     /// X25519 private key, URL-safe unpadded base64.

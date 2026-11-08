@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use rust_reality::transport::tcp::TcpAcceptor;
+use reality_ktls::transport::tcp::TcpAcceptor;
 use tokio::net::TcpStream;
 
 #[tokio::test(flavor = "current_thread")]

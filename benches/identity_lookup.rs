@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use rust_reality::protocol::vless::{UserId, UserRegistry};
+use reality_ktls::protocol::vless::{UserId, UserRegistry};
 
 const CARDINALITIES: &[usize] = &[1, 16, 32, 64, 128, 256, 4_096];
 

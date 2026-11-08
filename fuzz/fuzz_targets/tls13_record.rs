@@ -2,7 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use rust_reality::protocol::reality::tls13::{
+use reality_ktls::protocol::reality::tls13::{
     CipherSuite, ContentType, Tls13RecordLayer, TrafficKeys,
 };
 

@@ -30,10 +30,10 @@ use hickory_resolver::{
     config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts},
     net::runtime::TokioRuntimeProvider,
 };
-use rust_reality::config::node::dns::{DnsCacheConfig, DnsConfig};
-use rust_reality::runtime::ResourceGovernor;
-use rust_reality::runtime::policy::ResourceGovernorPolicy;
-use rust_reality::server::dns::{DnsResolver, IpFamily};
+use reality_ktls::config::node::dns::{DnsCacheConfig, DnsConfig};
+use reality_ktls::runtime::ResourceGovernor;
+use reality_ktls::runtime::policy::ResourceGovernorPolicy;
+use reality_ktls::server::dns::{DnsResolver, IpFamily};
 use tokio::net::UdpSocket;
 
 const QUERY_DELAY: Duration = Duration::from_millis(5);

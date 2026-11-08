@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct UserConfig {
-    /// Canonical UUID, from `rust-reality generate uuid`.
+    /// Canonical UUID, from `reality-ktls generate uuid`.
     pub id: String,
     /// REALITY short IDs owned exclusively by this identity, from
-    /// `rust-reality generate short-id`.
+    /// `reality-ktls generate short-id`.
     ///
     /// A client picks one per connection. Several values allow staged
     /// client-side rotation without sharing an authentication identity with

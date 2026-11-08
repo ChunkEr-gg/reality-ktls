@@ -7,7 +7,7 @@
 //! byte-identical across payload sizes, commands, padding modes and random
 //! fragmentation, and that the decoder accepts both.
 
-use rust_reality::protocol::vless::{
+use reality_ktls::protocol::vless::{
     UserId, VISION_FRAME_SIZE, VisionCommand, VisionDecoder, VisionEncoder, VisionMode,
 };
 

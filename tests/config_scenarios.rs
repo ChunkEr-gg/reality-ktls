@@ -3,11 +3,11 @@
 //! Every other configuration test asks whether one file is valid. This one
 //! asserts that the documented standalone file validates, is already
 //! canonical (so a documentation page can show it verbatim and
-//! `rust-reality format` is a no-op on it), and places the right half of the
+//! `reality-ktls format` is a no-op on it), and places the right half of the
 //! REALITY key pair on the server. The multi-node LINE→LANDING topologies of
 //! upstream were removed with the landing role (see `STRIPPED.md`).
 
-use rust_reality::{
+use reality_ktls::{
     config::{ValidatedConfig, canonical, load_bytes},
     crypto::{generate_short_id, generate_uuid, generate_x25519_key_pair},
 };
@@ -29,7 +29,7 @@ fn assert_canonical(name: &str, json: &str) {
     let formatted = canonical(&config);
     assert_eq!(
         formatted, json,
-        "{name} is not canonical; `rust-reality format` would rewrite it"
+        "{name} is not canonical; `reality-ktls format` would rewrite it"
     );
 }
 

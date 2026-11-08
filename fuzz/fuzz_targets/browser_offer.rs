@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use rust_reality::protocol::reality::{
+use reality_ktls::protocol::reality::{
     AuthPlaintext, BrowserFingerprint, CLIENT_VERSION, ClientHello, ClientKeyAgreement,
     build_client_hello,
 };

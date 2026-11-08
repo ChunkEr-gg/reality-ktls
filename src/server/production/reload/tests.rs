@@ -133,10 +133,10 @@ fn status_file_drift_requires_restart() {
   "runtime": {{ "tuning": "adaptive", "statusFile": "{path}" }}"#
         )))
     };
-    let server = ProductionServer::from_config(with_status("/tmp/rust-reality-a.json"))
+    let server = ProductionServer::from_config(with_status("/tmp/reality-ktls-a.json"))
         .expect("server must compile");
     let previous = server.runtime.load();
-    let replacement = with_status("/tmp/rust-reality-b.json").into_node();
+    let replacement = with_status("/tmp/reality-ktls-b.json").into_node();
 
     assert!(matches!(
         server.runtime.publish(replacement),

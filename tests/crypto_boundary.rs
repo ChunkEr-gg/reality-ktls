@@ -187,7 +187,7 @@ fn the_normal_dependency_graph_excludes_retired_and_research_providers() {
             "--offline",
             "--all-features",
             "--package",
-            "rust-reality",
+            "reality-ktls",
             "--edges",
             "normal",
             "--prefix",
@@ -203,7 +203,7 @@ fn the_normal_dependency_graph_excludes_retired_and_research_providers() {
     );
     let graph = String::from_utf8(output.stdout).expect("Cargo graph must be UTF-8");
     assert!(
-        graph.starts_with("rust-reality v"),
+        graph.starts_with("reality-ktls v"),
         "Cargo returned no root graph"
     );
     for line in graph.lines() {

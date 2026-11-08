@@ -1,4 +1,4 @@
-//! The `no_std` Linux ABI boundary for rust-reality.
+//! The `no_std` Linux ABI boundary for reality-ktls.
 //!
 //! This crate is the only place the project speaks to the kernel. It exists so
 //! the protocol crate can stay `#![deny(unsafe_code)]` and runtime-agnostic

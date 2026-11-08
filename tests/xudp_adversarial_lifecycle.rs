@@ -19,11 +19,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rust_reality::protocol::vless::{
+use reality_ktls::protocol::vless::{
     Address, Destination, XUDP_MAX_PAYLOAD_LEN, XudpCodecError, XudpSessionStatus,
     decode_xudp_packet, encode_xudp_packet,
 };
-use rust_reality::server::xudp::{
+use reality_ktls::server::xudp::{
     XUDP_ASSOCIATION_IDLE, XUDP_MAX_ASSOCIATIONS, XudpDirectAssociation, XudpGlobalMap,
     XudpSessionError, drain_xudp_frames,
 };
@@ -37,7 +37,7 @@ fn packet_new(
     dest: &Destination,
     payload: &[u8],
     gid: Option<[u8; 8]>,
-) -> rust_reality::protocol::vless::XudpPacket {
+) -> reality_ktls::protocol::vless::XudpPacket {
     let mut wire = Vec::new();
     encode_xudp_packet(dest, payload, true, gid, false, &mut wire).expect("encode New");
     decode_xudp_packet(&wire).expect("decode New").0
@@ -46,7 +46,7 @@ fn packet_new(
 fn packet_keep_rewrite(
     dest: &Destination,
     payload: &[u8],
-) -> rust_reality::protocol::vless::XudpPacket {
+) -> reality_ktls::protocol::vless::XudpPacket {
     let mut wire = Vec::new();
     encode_xudp_packet(dest, payload, false, None, true, &mut wire).expect("encode Keep rewrite");
     decode_xudp_packet(&wire).expect("decode Keep").0
