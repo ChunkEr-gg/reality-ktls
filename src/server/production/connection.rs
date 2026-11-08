@@ -22,6 +22,7 @@ use super::{
     snapshot::{ConnectionHandler, ConnectionRuntime},
 };
 use crate::server::{
+    ktls::{KtlsSessionError, KtlsSessionReport},
     reality::{RealityAcceptError, RealityAcceptOutcome},
     vision::VisionSessionError,
 };
@@ -35,6 +36,7 @@ pub(super) async fn run_connection(
 ) -> io::Result<()> {
     let started = std::time::Instant::now();
     let mut completion = None;
+    let mut ktls_report: Option<KtlsSessionReport> = None;
     let result = async {
         match &state.handler {
             ConnectionHandler::Public { reality, vision } => {
@@ -66,6 +68,9 @@ pub(super) async fn run_connection(
                     RealityAcceptOutcome::Fallback(_) => {}
                 }
             }
+            ConnectionHandler::Ktls(handler) => {
+                ktls_report = Some(handler.handle(stream).await?);
+            }
         }
         Ok::<(), ConnectionRunError>(())
     }
@@ -88,6 +93,21 @@ pub(super) async fn run_connection(
                     uplink_handoff_delay_us: stats.uplink_handoff_delay_us(),
                     downlink_handoff_delay_us: stats.downlink_handoff_delay_us(),
                     pipe_capacity_downgraded: stats.pipe_capacity_downgraded(),
+                });
+            }
+            if let Some(report) = ktls_report {
+                emit_debug(logger, || LogEvent::KtlsSessionCompleted {
+                    peer,
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    mode: report.mode,
+                    suite: report.suite,
+                    alpn: report.alpn,
+                    command: report.command,
+                    relay: report.relay,
+                    rejection: report.rejection,
+                    kernel_tls_unavailable: report.ktls_unavailable,
+                    uplink_bytes: report.uplink_bytes,
+                    downlink_bytes: report.downlink_bytes,
                 });
             }
             emit_debug(logger, || LogEvent::ConnectionClosed { peer });
@@ -125,6 +145,7 @@ pub(super) fn emit_connection_failure(
 pub(super) enum ConnectionRunError {
     Reality(RealityAcceptError),
     Vision(VisionSessionError),
+    Ktls(KtlsSessionError),
 }
 
 impl ConnectionRunError {
@@ -135,6 +156,7 @@ impl ConnectionRunError {
             Self::Reality(RealityAcceptError::Fallback(_)) => RejectionReason::Outbound,
             Self::Reality(_) => RejectionReason::Authentication,
             Self::Vision(error) => vision_rejection_reason(error),
+            Self::Ktls(error) => ktls_rejection_reason(error),
         }
     }
 
@@ -142,6 +164,9 @@ impl ConnectionRunError {
         use crate::server::outbound::OutboundConnectError;
         match self {
             Self::Vision(VisionSessionError::Outbound(OutboundConnectError::Admission(denied))) => {
+                Some(*denied)
+            }
+            Self::Ktls(KtlsSessionError::Outbound(OutboundConnectError::Admission(denied))) => {
                 Some(*denied)
             }
             _ => None,
@@ -206,6 +231,37 @@ fn vision_rejection_reason(error: &VisionSessionError) -> RejectionReason {
     }
 }
 
+fn ktls_rejection_reason(error: &KtlsSessionError) -> RejectionReason {
+    match error {
+        KtlsSessionError::HandshakeTimeout | KtlsSessionError::RequestTimeout => {
+            RejectionReason::Timeout
+        }
+        // A failed handshake is almost always a scanner or a client with the
+        // wrong certificate pin; it is not malformed VLESS input.
+        KtlsSessionError::Handshake(_) => RejectionReason::Authentication,
+        KtlsSessionError::Outbound(error) => outbound_rejection_reason(error),
+        KtlsSessionError::Resolve(error) | KtlsSessionError::Fallback(error) => {
+            destination_rejection_reason(error)
+        }
+        KtlsSessionError::Relay(error) if is_write_stall_timeout_abort(error) => {
+            RejectionReason::Timeout
+        }
+        KtlsSessionError::Relay(error) | KtlsSessionError::Io(error) => {
+            connect_io_rejection_reason(error)
+        }
+        KtlsSessionError::Xudp(_) => RejectionReason::Outbound,
+        KtlsSessionError::MissingDestination | KtlsSessionError::UnsupportedCommand => {
+            RejectionReason::Protocol
+        }
+    }
+}
+
+impl From<KtlsSessionError> for ConnectionRunError {
+    fn from(source: KtlsSessionError) -> Self {
+        Self::Ktls(source)
+    }
+}
+
 impl From<RealityAcceptError> for ConnectionRunError {
     fn from(source: RealityAcceptError) -> Self {
         Self::Reality(source)
@@ -223,6 +279,7 @@ impl fmt::Display for ConnectionRunError {
         match self {
             Self::Reality(source) => source.fmt(formatter),
             Self::Vision(source) => source.fmt(formatter),
+            Self::Ktls(source) => source.fmt(formatter),
         }
     }
 }
@@ -232,6 +289,7 @@ impl Error for ConnectionRunError {
         match self {
             Self::Reality(source) => Some(source),
             Self::Vision(source) => Some(source),
+            Self::Ktls(source) => Some(source),
         }
     }
 }

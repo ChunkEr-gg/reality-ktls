@@ -95,7 +95,10 @@ async fn drain_connections(listener: TcpListener) {
 fn connector(mode: DialPolicy, environment: NetworkEnvironment) -> DestinationConnector {
     DestinationConnector::with_environment(
         Duration::from_secs(1),
-        NetworkConfig { ip: Some(mode) },
+        NetworkConfig {
+            ip: Some(mode),
+            block_private: Some(false),
+        },
         environment,
     )
 }

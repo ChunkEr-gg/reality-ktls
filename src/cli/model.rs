@@ -55,7 +55,7 @@ pub struct Cli {
 pub enum Command {
     /// Serve traffic until SIGINT or SIGTERM.
     #[command(alias = "serve")]
-    Run(ConfigPath),
+    Run(RunArgs),
     /// Check that a configuration is internally valid. Never touches the
     /// network, binds a port, or downloads anything.
     Check(ConfigPath),
@@ -118,6 +118,18 @@ pub struct ConfigPath {
     /// Configuration path.
     #[arg(short, long, value_name = "PATH")]
     pub config: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Configuration path.
+    #[arg(short, long, value_name = "PATH")]
+    pub config: PathBuf,
+    /// Keep `ktls` listeners in userspace rustls instead of handing the
+    /// session keys to the kernel. Useful to rule kernel TLS out when
+    /// debugging; also disables splice for those listeners.
+    #[arg(long)]
+    pub no_ktls: bool,
 }
 
 #[derive(Debug, Args)]
@@ -271,9 +283,8 @@ mod tests {
         for verb in ["run", "check", "doctor", "explain", "format"] {
             let cli = parse(&["rust-reality", verb, "-c", "/etc/rust-reality/config.json"]);
             let path = match &cli.command {
-                Command::Run(arguments)
-                | Command::Check(arguments)
-                | Command::Doctor(arguments) => &arguments.config,
+                Command::Run(arguments) => &arguments.config,
+                Command::Check(arguments) | Command::Doctor(arguments) => &arguments.config,
                 Command::Explain(arguments) => &arguments.config,
                 Command::Format(arguments) => &arguments.config,
                 other => panic!("{verb} parsed as {other:?}"),
@@ -355,6 +366,15 @@ mod tests {
             panic!("must be the formatter");
         };
         assert!(arguments.write);
+    }
+
+    #[test]
+    fn run_accepts_no_ktls() {
+        let cli = parse(&["rust-reality", "run", "-c", "/etc/c.json", "--no-ktls"]);
+        let Command::Run(arguments) = cli.command else {
+            panic!("run must parse as run");
+        };
+        assert!(arguments.no_ktls);
     }
 
     #[test]

@@ -159,6 +159,7 @@ async fn connects_to_numeric_ipv6_destination_without_dns() {
         Duration::from_secs(1),
         NetworkConfig {
             ip: Some(DialPolicy::Ipv6Only),
+            block_private: Some(false),
         },
         NetworkEnvironment::with_routes_and_primary(
             DialPolicy::Ipv6Only,
@@ -562,4 +563,43 @@ async fn reuses_pre_resolved_address_without_second_dns_lookup() {
             .expect("client stream should have a local address"),
         peer_addr
     );
+}
+
+#[tokio::test]
+async fn the_default_network_policy_refuses_private_destinations() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("address").port();
+    let connector = DestinationConnector::with_environment(
+        Duration::from_secs(1),
+        NetworkConfig::default(),
+        NetworkEnvironment::detect(),
+    );
+    for address in [
+        Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+        Address::Domain("127.0.0.1".into()),
+        Address::Domain("localhost".into()),
+    ] {
+        let error = connector
+            .connect(&Destination::new(address.clone(), port))
+            .await
+            .expect_err("loopback must be refused by default");
+        assert!(
+            matches!(error, DestinationConnectError::PrivateDestination),
+            "{address:?}: {error}"
+        );
+    }
+    let permissive = DestinationConnector::with_environment(
+        Duration::from_secs(1),
+        NetworkConfig {
+            block_private: Some(false),
+            ..NetworkConfig::default()
+        },
+        NetworkEnvironment::detect(),
+    );
+    permissive
+        .connect(&Destination::new(Address::Ipv4(std::net::Ipv4Addr::LOCALHOST), port))
+        .await
+        .expect("blockPrivate=false dials loopback");
 }

@@ -1,7 +1,8 @@
-//! The entry role: a public node that terminates VLESS + REALITY + Vision.
+//! The entry role: a public node that terminates VLESS.
 //!
-//! An entry node is what clients dial. It owns the REALITY identity and the
-//! user list, and connects every authenticated request directly.
+//! An entry node is what clients dial. Its `reality` listeners share the
+//! node's REALITY identity and user list; its `ktls` listeners carry their own
+//! certificate and users. Every authenticated request is connected directly.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,12 +18,16 @@ use super::{
 pub struct EntryConfig {
     /// Always `entry`.
     pub role: EntryRole,
-    /// Public listening endpoints. Several endpoints share one REALITY
+    /// Public listening endpoints. `reality` listeners share one REALITY
     /// identity.
     pub listeners: Vec<ListenerConfig>,
-    /// REALITY identity and cover target.
-    pub reality: RealityConfig,
-    /// Authorized client identities.
+    /// REALITY identity and cover target. Required when any listener has type
+    /// `reality`; must be absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality: Option<RealityConfig>,
+    /// Client identities of the `reality` listeners. Required when any
+    /// listener has type `reality`; must be absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserConfig>,
     /// Where traffic goes: always `{ "default": "direct" }`.
     pub routing: RoutingConfig,
@@ -38,6 +43,16 @@ pub struct EntryConfig {
     /// Resource posture and expert limit overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeConfig>,
+}
+
+impl EntryConfig {
+    /// Whether any listener is a `reality` listener.
+    #[must_use]
+    pub fn has_reality_listener(&self) -> bool {
+        self.listeners
+            .iter()
+            .any(|listener| listener.kind() == super::listener::ListenerKind::Reality)
+    }
 }
 
 /// The role tag of an entry node.

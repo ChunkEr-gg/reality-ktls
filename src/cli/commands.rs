@@ -17,7 +17,7 @@ use crate::{
 use serde_json::json;
 
 use super::model::{
-    CheckCoverArgs, Cli, CliError, Command, ConfigPath, ExplainArgs, GenerateCommand,
+    CheckCoverArgs, Cli, CliError, Command, ConfigPath, ExplainArgs, GenerateCommand, RunArgs,
 };
 
 pub fn run(cli: Cli) -> Result<(), CliError> {
@@ -39,7 +39,12 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-pub(crate) fn run_server(arguments: ConfigPath) -> Result<(), CliError> {
+pub(crate) fn run_server(arguments: RunArgs) -> Result<(), CliError> {
+    if arguments.no_ktls {
+        // Before the configuration is compiled: the support probe is taken
+        // once, on the first ktls listener.
+        crate::server::ktls::disable_kernel_tls();
+    }
     // Bootstrap order: parse the CLI, load and validate the configuration,
     // inspect the cgroup/machine view, choose the runtime topology, build the
     // runtime, then serve. Detection is one cheap pass of /proc and rlimit
@@ -129,11 +134,15 @@ pub(crate) fn run_doctor(arguments: ConfigPath) -> Result<(), CliError> {
     let network = entry.network.unwrap_or_default();
     let cover_reports = runtime.block_on(async {
         let mut reports = Vec::new();
+        // A ktls-only node has no cover target to probe.
+        let Some(reality) = entry.reality.as_ref() else {
+            return Ok(reports);
+        };
         let network_environment = crate::network::NetworkEnvironment::detect();
-        for server_name in entry.reality.effective_server_names() {
+        for server_name in reality.effective_server_names() {
             reports.push(
                 crate::server::probe::probe_destination_pattern_with_network(
-                    &entry.reality.cover,
+                    &reality.cover,
                     server_name,
                     probe_timeout,
                     &network,
@@ -144,12 +153,68 @@ pub(crate) fn run_doctor(arguments: ConfigPath) -> Result<(), CliError> {
         }
         Ok::<_, DestinationProbeError>(reports)
     })?;
+    let ktls_reports = doctor_ktls_listeners(node.listeners(), probe_timeout, &runtime);
     let output = serde_json::to_string_pretty(&json!({
         "configuration": "ok",
         "role": node.role().as_str(),
         "cover": cover_reports,
+        "ktls": ktls_reports,
     }))?;
     write_stdout(format_args!("{output}\n"))
+}
+
+/// Checks what a `ktls` listener needs from this machine: loadable
+/// certificate and key, kernel TLS, and a reachable fallback.
+fn doctor_ktls_listeners(
+    listeners: &[crate::config::node::listener::ListenerConfig],
+    timeout: Duration,
+    runtime: &tokio::runtime::Runtime,
+) -> Vec<serde_json::Value> {
+    use crate::config::node::listener::ListenerKind;
+    let support = crate::server::ktls::kernel_tls_support();
+    listeners
+        .iter()
+        .filter(|listener| listener.kind() == ListenerKind::Ktls)
+        .map(|listener| {
+            let certificate = match (&listener.cert, &listener.key) {
+                (Some(cert), Some(key)) => {
+                    match crate::server::ktls::KtlsHandler::check_files(
+                        cert,
+                        key,
+                        &listener.ktls_alpn(),
+                    ) {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => error.to_string(),
+                    }
+                }
+                _ => "missing".to_owned(),
+            };
+            let fallback = listener.fallback.as_deref().map(|target| {
+                let reached = runtime.block_on(async {
+                    tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)).await
+                });
+                match reached {
+                    Ok(Ok(_)) => json!({ "target": target, "reachable": true }),
+                    Ok(Err(error)) => {
+                        json!({ "target": target, "reachable": false, "error": error.to_string() })
+                    }
+                    Err(_) => json!({ "target": target, "reachable": false, "error": "timed out" }),
+                }
+            });
+            json!({
+                "port": listener.port,
+                "certificate": certificate,
+                "kernelTls": {
+                    "available": support.any(),
+                    "aes128Gcm": support.aes_128_gcm,
+                    "aes256Gcm": support.aes_256_gcm,
+                    "chacha20Poly1305": support.chacha20_poly1305,
+                    "error": support.error,
+                },
+                "fallback": fallback,
+            })
+        })
+        .collect()
 }
 
 /// Evaluates a candidate REALITY cover target before it is committed to a

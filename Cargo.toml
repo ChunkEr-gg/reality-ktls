@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rr-crypto", "crates/rr-linux", "crates/rr-session"]
+members = [".", "crates/rr-crypto", "crates/rr-ktls", "crates/rr-linux", "crates/rr-session"]
 resolver = "3"
 
 [package]
@@ -65,6 +65,9 @@ hickory-resolver = { version = "0.26.3", default-features = false, features = ["
 # `#![deny(unsafe_code)]`. It enables no mechanism: rr-linux's implementation
 # also compiles with `--no-default-features`.
 rr-linux = { path = "crates/rr-linux", version = "0.1.0", default-features = false, features = ["std"] }
+# The ktls listener's unsafe boundary: kernel TLS setup, control records and
+# splice(2), plus its rustls handshake.
+rr-ktls = { path = "crates/rr-ktls", version = "0.1.0" }
 
 [lints.rust]
 unsafe_code = "deny"

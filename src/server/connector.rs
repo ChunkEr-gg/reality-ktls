@@ -69,13 +69,21 @@ pub(crate) async fn connect_target(target: &str) -> io::Result<TcpStream> {
 pub struct DestinationConnector {
     connect_timeout: Duration,
     planner: ConnectionPlanner,
+    block_private: bool,
 }
 
 impl DestinationConnector {
+    /// A connector for operator-configured targets (the cover, a fallback),
+    /// with the default dial policy and **no** private-destination filter.
+    /// Client-requested destinations go through [`Self::with_environment`]
+    /// with the node's `network` section instead.
     pub fn new(connect_timeout: Duration) -> Self {
         Self::with_environment(
             connect_timeout,
-            NetworkConfig::default(),
+            NetworkConfig {
+                block_private: Some(false),
+                ..NetworkConfig::default()
+            },
             NetworkEnvironment::detect(),
         )
     }
@@ -90,6 +98,7 @@ impl DestinationConnector {
         Self {
             connect_timeout,
             planner: ConnectionPlanner::new(DialTuning::for_policy(config.ip()), environment),
+            block_private: config.block_private(),
         }
     }
 
@@ -104,6 +113,7 @@ impl DestinationConnector {
         Self {
             connect_timeout,
             planner: self.planner.clone(),
+            block_private: self.block_private,
         }
     }
 
@@ -222,7 +232,27 @@ impl DestinationConnector {
             })
     }
 
+    /// Client-requested destination candidates after `network.blockPrivate`.
     async fn destination_addresses(
+        &self,
+        destination: &Destination,
+        resolved_ips: &[IpAddr],
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, DestinationConnectError> {
+        let mut addresses = self
+            .unfiltered_destination_addresses(destination, resolved_ips, deadline)
+            .await?;
+        if self.block_private {
+            let before = addresses.len();
+            addresses.retain(|address| !super::address_policy::is_blocked(address.ip()));
+            if addresses.is_empty() && before > 0 {
+                return Err(DestinationConnectError::PrivateDestination);
+            }
+        }
+        Ok(addresses)
+    }
+
+    async fn unfiltered_destination_addresses(
         &self,
         destination: &Destination,
         resolved_ips: &[IpAddr],
@@ -713,6 +743,10 @@ pub enum DestinationConnectError {
 
     /// A caller supplied more addresses than the bounded connector accepts.
     TooManyResolvedAddresses,
+
+    /// Every address of the destination is private and
+    /// `network.blockPrivate` is on.
+    PrivateDestination,
 }
 
 impl fmt::Display for DestinationConnectError {
@@ -733,6 +767,9 @@ impl fmt::Display for DestinationConnectError {
             Self::TooManyResolvedAddresses => {
                 formatter.write_str("pre-resolved destination address count exceeds 64")
             }
+            Self::PrivateDestination => formatter.write_str(
+                "destination resolves only to private addresses (network.blockPrivate)",
+            ),
         }
     }
 }
@@ -745,7 +782,7 @@ impl Error for DestinationConnectError {
             | Self::Allocation
             | Self::NoAddressesForPolicy => None,
             Self::Io(error) => Some(error),
-            Self::TooManyResolvedAddresses => None,
+            Self::TooManyResolvedAddresses | Self::PrivateDestination => None,
         }
     }
 }
@@ -766,6 +803,7 @@ impl DestinationConnectError {
             Self::NoAddressesForPolicy | Self::TooManyResolvedAddresses => {
                 io::Error::new(io::ErrorKind::InvalidInput, self)
             }
+            Self::PrivateDestination => io::Error::new(io::ErrorKind::PermissionDenied, self),
         }
     }
 }

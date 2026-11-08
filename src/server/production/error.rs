@@ -25,6 +25,7 @@ pub enum RuntimeUpdateError {
     Load(LoadError),
     Log(LogWriteError),
     Reality(RealityAcceptorConfigError),
+    Ktls(crate::server::ktls::KtlsConfigError),
     DuplicateListener(SocketAddr),
     ListenerTopologyChanged,
     NetworkDialPolicyChanged,
@@ -41,6 +42,7 @@ impl fmt::Display for RuntimeUpdateError {
             Self::Load(source) => source.fmt(formatter),
             Self::Log(source) => source.fmt(formatter),
             Self::Reality(source) => source.fmt(formatter),
+            Self::Ktls(source) => source.fmt(formatter),
             Self::DuplicateListener(address) => write!(formatter, "duplicate listener {address}"),
             Self::ListenerTopologyChanged => {
                 formatter.write_str("listener addresses require a process restart")
@@ -67,6 +69,7 @@ impl Error for RuntimeUpdateError {
             Self::Load(source) => Some(source),
             Self::Log(source) => Some(source),
             Self::Reality(source) => Some(source),
+            Self::Ktls(source) => Some(source),
             Self::Relay(source) => Some(source),
             Self::DuplicateListener(_)
             | Self::ListenerTopologyChanged

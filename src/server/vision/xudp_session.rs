@@ -45,6 +45,25 @@ pub(super) fn preferred_udp_egress_ip(
     }
 }
 
+/// Resolves an XUDP New/Keep destination to the one address egress uses,
+/// under the connector's dial and `network.blockPrivate` policy.
+///
+/// Shared by the Vision and ktls listeners.
+pub(crate) async fn resolve_xudp_destination(
+    connector: &crate::server::connector::DestinationConnector,
+    dest: &crate::protocol::vless::Destination,
+) -> Result<crate::protocol::vless::Destination, crate::server::connector::DestinationConnectError> {
+    let ips = connector.resolve_destination(dest).await?;
+    let ip = preferred_udp_egress_ip(&ips, crate::server::xudp::udp_route_available).ok_or(
+        crate::server::connector::DestinationConnectError::NoAddressesForPolicy,
+    )?;
+    let address = match ip {
+        IpAddr::V4(v4) => crate::protocol::vless::Address::Ipv4(v4),
+        IpAddr::V6(v6) => crate::protocol::vless::Address::Ipv6(v6),
+    };
+    Ok(crate::protocol::vless::Destination::new(address, dest.port()))
+}
+
 impl VisionHandler {
     /// Authorizes an XUDP New/Keep destination and resolves it to one address.
     ///
@@ -53,21 +72,9 @@ impl VisionHandler {
         &self,
         dest: &crate::protocol::vless::Destination,
     ) -> Result<crate::protocol::vless::Destination, VisionSessionError> {
-        let ips = self
-            .outbound
-            .connector()
-            .resolve_destination(dest)
+        resolve_xudp_destination(self.outbound.connector(), dest)
             .await
-            .map_err(VisionSessionError::Resolve)?;
-        let ip = preferred_udp_egress_ip(&ips, crate::server::xudp::udp_route_available)
-            .ok_or(VisionSessionError::Resolve(
-                crate::server::connector::DestinationConnectError::NoAddressesForPolicy,
-            ))?;
-        let address = match ip {
-            IpAddr::V4(v4) => crate::protocol::vless::Address::Ipv4(v4),
-            IpAddr::V6(v6) => crate::protocol::vless::Address::Ipv6(v6),
-        };
-        Ok(crate::protocol::vless::Destination::new(address, dest.port()))
+            .map_err(VisionSessionError::Resolve)
     }
 
     /// Serves one REALITY-authenticated Vision **XUDP** (Mux) session.

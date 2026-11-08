@@ -60,6 +60,7 @@ use relay_downlink::relay_downlink;
 use relay_uplink::relay_uplink;
 
 mod xudp_session;
+pub(crate) use xudp_session::resolve_xudp_destination;
 
 /// Immutable Vision data path: every authenticated request connects directly.
 #[derive(Clone)]

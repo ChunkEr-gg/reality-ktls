@@ -43,13 +43,17 @@ impl TransportTelemetry {
             generation: current.generation,
             ..TransportTelemetrySnapshot::default()
         };
-        // RuntimeSnapshot::compile creates one handler shared by every bound
-        // address. Count its cover pool once, including dual-stack listeners.
-        if let Some(connection) = current.connections.values().next() {
-            let ConnectionHandler::Public { reality, .. } = &connection.handler;
-            if let Some(pool) = reality.cover_pool_snapshot() {
-                result.cover.add(pool);
+        // RuntimeSnapshot::compile creates one REALITY handler shared by every
+        // reality listener. Count its cover pool once, including dual-stack
+        // listeners; ktls listeners have no cover pool.
+        if let Some(reality) = current.connections.values().find_map(|connection| {
+            match &connection.handler {
+                ConnectionHandler::Public { reality, .. } => Some(reality),
+                ConnectionHandler::Ktls(_) => None,
             }
+        }) && let Some(pool) = reality.cover_pool_snapshot()
+        {
+            result.cover.add(pool);
         }
         Some(result)
     }
@@ -202,7 +206,9 @@ mod tests {
             .expect("fixture must compile");
         let current = server.runtime.load();
         let connection = current.connections.values().next().expect("one handler");
-        let ConnectionHandler::Public { reality, .. } = &connection.handler;
+        let ConnectionHandler::Public { reality, .. } = &connection.handler else {
+            panic!("the fixture has one reality listener");
+        };
         let mut pool = reality.cover_pool_snapshot().expect("cover pool exists");
         pool.checkout_total = u64::MAX;
         pool.backoff_remaining_ms = 100;

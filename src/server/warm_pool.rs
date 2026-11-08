@@ -260,7 +260,8 @@ impl DialFailureCounts {
                 &mut self.resource
             }
             DestinationConnectError::NoAddressesForPolicy
-            | DestinationConnectError::TooManyResolvedAddresses => &mut self.policy,
+            | DestinationConnectError::TooManyResolvedAddresses
+            | DestinationConnectError::PrivateDestination => &mut self.policy,
             DestinationConnectError::Io(error) => match error.kind() {
                 std::io::ErrorKind::TimedOut => &mut self.timeout,
                 std::io::ErrorKind::OutOfMemory => &mut self.resource,

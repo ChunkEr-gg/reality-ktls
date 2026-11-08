@@ -59,10 +59,14 @@ impl Diagnostic {
     pub(super) fn validation(path: &Path, text: &str, config_path: &str, message: &str) -> Self {
         let map = SourceMap::scan(text);
         let span = map.lookup(config_path).map(source_map::Node::value_span);
-        let mut classified = Classified::plain(
-            format!("invalid value for `{config_path}`"),
-            SpanTarget::None,
-        );
+        // A rule about an absent field has no excerpt to hang its label on,
+        // so the rule becomes the title instead of being dropped.
+        let title = if span.is_some() {
+            format!("invalid value for `{config_path}`")
+        } else {
+            format!("`{config_path}` {message}")
+        };
+        let mut classified = Classified::plain(title, SpanTarget::None);
         classified.label = Some(message.to_owned());
         Self::assemble(path, &map, text, classified, span)
     }

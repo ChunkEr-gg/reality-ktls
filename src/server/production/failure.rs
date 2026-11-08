@@ -7,6 +7,7 @@ use crate::{
     protocol::reality::tls13::{Tls13RecordError, TlsApplicationIoError, TlsRecordReadErrorKind},
     server::{
         connector::DestinationConnectError,
+        ktls::KtlsSessionError,
         outbound::OutboundConnectError,
         vision::VisionSessionError,
         xudp::XudpSessionError,
@@ -32,6 +33,16 @@ pub(super) fn detail(error: &ConnectionRunError) -> Option<FailureDetail> {
         ConnectionRunError::Vision(
             VisionSessionError::Relay(error) | VisionSessionError::Io(error),
         ) => (Stage::SessionRelay, io_cause(error)),
+        ConnectionRunError::Ktls(KtlsSessionError::Outbound(error)) => {
+            (Stage::OutboundConnect, outbound(error))
+        }
+        ConnectionRunError::Ktls(
+            KtlsSessionError::Resolve(error) | KtlsSessionError::Fallback(error),
+        ) => (Stage::OutboundConnect, destination(error)),
+        ConnectionRunError::Ktls(KtlsSessionError::Xudp(error)) => (Stage::XudpRelay, xudp(error)),
+        ConnectionRunError::Ktls(KtlsSessionError::Relay(error) | KtlsSessionError::Io(error)) => {
+            (Stage::SessionRelay, io_cause(error))
+        }
         // REALITY accept stays out of this projection until a dedicated
         // public-node stage is defined.
         _ => return None,
@@ -80,7 +91,8 @@ fn destination(error: &DestinationConnectError) -> CauseAndErrno {
         DestinationConnectError::DescriptorBudget => Cause::DescriptorBudget,
         DestinationConnectError::Allocation => Cause::Allocation,
         DestinationConnectError::NoAddressesForPolicy
-        | DestinationConnectError::TooManyResolvedAddresses => Cause::Policy,
+        | DestinationConnectError::TooManyResolvedAddresses
+        | DestinationConnectError::PrivateDestination => Cause::Policy,
     };
     (cause, None)
 }

@@ -23,7 +23,7 @@ use super::{
     node::{
         BUILTIN_DIRECT, EntryConfig, NodeConfig, Role, RoutingConfig,
         dns::DnsConfig,
-        listener::ListenerConfig,
+        listener::{ListenerConfig, ListenerKind},
         log::{LogConfig, LogOutput},
         runtime::{LimitOverrides, RuntimeConfig},
     },
@@ -126,8 +126,23 @@ pub fn validate(node: NodeConfig) -> Result<ValidatedConfig, SemanticError> {
 
 fn validate_entry(entry: &EntryConfig) -> Result<(), SemanticError> {
     validate_listeners(&entry.listeners)?;
-    validate_reality(entry)?;
-    validate_users(entry)?;
+    if entry.has_reality_listener() {
+        validate_reality(entry)?;
+        validate_users(entry)?;
+    } else {
+        if entry.reality.is_some() {
+            return fail(
+                "reality",
+                "no listener has type `reality`; remove this block or add a reality listener",
+            );
+        }
+        if !entry.users.is_empty() {
+            return fail(
+                "users",
+                "no listener has type `reality`; `ktls` listeners take their own `users`",
+            );
+        }
+    }
     validate_routing(&entry.routing)?;
     validate_dns(entry.dns.as_ref())?;
     validate_log(entry.log.as_ref())?;
@@ -135,7 +150,12 @@ fn validate_entry(entry: &EntryConfig) -> Result<(), SemanticError> {
 }
 
 fn validate_reality(entry: &EntryConfig) -> Result<(), SemanticError> {
-    let reality = &entry.reality;
+    let Some(reality) = &entry.reality else {
+        return fail(
+            "reality",
+            "is required when any listener has type `reality` (the default type)",
+        );
+    };
     if let Err(rule) = syntax::check_endpoint(&reality.cover) {
         return fail("reality.cover", rule);
     }
@@ -260,6 +280,85 @@ fn validate_listeners(listeners: &[ListenerConfig]) -> Result<(), SemanticError>
                 );
             }
         }
+        match listener.kind() {
+            ListenerKind::Reality => validate_reality_listener(&path, listener)?,
+            ListenerKind::Ktls => validate_ktls_listener(&path, listener)?,
+        }
+    }
+    Ok(())
+}
+
+fn validate_reality_listener(path: &str, listener: &ListenerConfig) -> Result<(), SemanticError> {
+    let ktls_only = [
+        ("cert", listener.cert.is_some()),
+        ("key", listener.key.is_some()),
+        ("users", listener.users.is_some()),
+        ("alpn", listener.alpn.is_some()),
+        ("fallback", listener.fallback.is_some()),
+    ];
+    for (field, present) in ktls_only {
+        if present {
+            return fail(
+                format!("{path}.{field}"),
+                "applies only to `\"type\": \"ktls\"` listeners; a reality listener uses the node's `reality` block and `users`",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_ktls_listener(path: &str, listener: &ListenerConfig) -> Result<(), SemanticError> {
+    for (field, value) in [("cert", &listener.cert), ("key", &listener.key)] {
+        match value {
+            None => return fail(format!("{path}.{field}"), "is required for a ktls listener"),
+            Some(file) if file.as_os_str().is_empty() => {
+                return fail(format!("{path}.{field}"), "must be a file path");
+            }
+            Some(_) => {}
+        }
+    }
+    let users = listener.users.as_deref().unwrap_or_default();
+    if users.is_empty() {
+        return fail(
+            format!("{path}.users"),
+            "must contain at least one client identity",
+        );
+    }
+    let mut identities = HashSet::new();
+    for (index, user) in users.iter().enumerate() {
+        let user_path = format!("{path}.users[{index}].id");
+        if !syntax::is_uuid(&user.id) {
+            return fail(
+                user_path,
+                "must be a canonical hyphenated UUID from `generate uuid`",
+            );
+        }
+        if !identities.insert(user.id.to_ascii_lowercase()) {
+            return fail(user_path, "identity is configured more than once");
+        }
+    }
+    if let Some(alpn) = &listener.alpn {
+        if alpn.is_empty() {
+            return fail(
+                format!("{path}.alpn"),
+                "must name at least one protocol, or be omitted for [\"http/1.1\"]",
+            );
+        }
+        let mut seen = HashSet::new();
+        for (index, protocol) in alpn.iter().enumerate() {
+            let protocol_path = format!("{path}.alpn[{index}]");
+            if protocol.is_empty() || protocol.len() > 255 || !protocol.is_ascii() {
+                return fail(protocol_path, "must be 1 to 255 ASCII bytes");
+            }
+            if !seen.insert(protocol.as_str()) {
+                return fail(protocol_path, "protocol is listed more than once");
+            }
+        }
+    }
+    if let Some(fallback) = &listener.fallback
+        && let Err(rule) = syntax::check_endpoint(fallback)
+    {
+        return fail(format!("{path}.fallback"), rule);
     }
     Ok(())
 }

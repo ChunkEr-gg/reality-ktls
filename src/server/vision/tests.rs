@@ -1722,7 +1722,11 @@ fn direct_handler(governor: &ResourceGovernorPolicy) -> VisionHandler {
         crate::runtime::DirectBarrier::new(&barrier),
         Duration::from_millis(governor.connect_timeout_ms),
         crate::transport::FdBudget::new(4_096),
-        &crate::config::node::network::NetworkConfig::default(),
+        // The tests dial loopback destinations.
+        &crate::config::node::network::NetworkConfig {
+            block_private: Some(false),
+            ..Default::default()
+        },
         crate::network::NetworkEnvironment::detect(),
     );
     VisionHandler::new(outbound, relay, governor)

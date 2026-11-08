@@ -1,8 +1,16 @@
 //! Listening endpoints.
 //!
-//! An entry listener faces the public internet on a normal HTTPS port.
+//! A listener faces the public internet on a normal HTTPS port. It is one of
+//! two types:
+//!
+//! - `reality` (the default): VLESS + REALITY + XTLS Vision, using the node's
+//!   `reality` block and `users`.
+//! - `ktls`: VLESS over ordinary TLS 1.3 with the operator's own certificate,
+//!   flow none, the record layer moved into Linux kernel TLS where available.
+//!   It carries its own `cert`, `key`, `users`, `alpn` and `fallback`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,10 +40,87 @@ pub struct ListenerConfig {
     /// Absent means every IPv6 address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<Ipv6Addr>,
+    /// Listener type. Absent means [`ListenerKind::Reality`].
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ListenerKind>,
+    /// `ktls` only: PEM certificate chain file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<PathBuf>,
+    /// `ktls` only: PEM private key file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+    /// `ktls` only: the client identities this listener accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<Vec<KtlsUserConfig>>,
+    /// `ktls` only: ALPN protocols offered, in server preference order.
+    ///
+    /// Absent means `["http/1.1"]`, which matches a `fallback` web server that
+    /// speaks HTTP/1.1. Offer `h2` only if the fallback speaks HTTP/2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<Vec<String>>,
+    /// `ktls` only: `host:port` of a local web server. A connection that is
+    /// not a valid VLESS request for a known user is forwarded there with
+    /// everything it sent, so probes see a web site instead of a closed
+    /// connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
+
+/// The two listener types.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListenerKind {
+    /// VLESS + REALITY + XTLS Vision.
+    #[default]
+    Reality,
+    /// VLESS over TLS 1.3 with the operator's certificate, using kernel TLS.
+    Ktls,
+}
+
+impl ListenerKind {
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reality => "reality",
+            Self::Ktls => "ktls",
+        }
+    }
+}
+
+/// One identity accepted by a `ktls` listener.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KtlsUserConfig {
+    /// Canonical UUID, from `generate uuid`.
+    pub id: String,
+    /// Non-secret operator label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// The ALPN list a `ktls` listener offers when `alpn` is absent.
+pub const DEFAULT_KTLS_ALPN: &[&str] = &["http/1.1"];
 
 
 impl ListenerConfig {
+    /// The listener type, applying the `reality` default.
+    #[must_use]
+    pub fn kind(&self) -> ListenerKind {
+        self.kind.unwrap_or_default()
+    }
+
+    /// The ALPN list of a `ktls` listener, applying the default.
+    #[must_use]
+    pub fn ktls_alpn(&self) -> Vec<String> {
+        self.alpn.clone().unwrap_or_else(|| {
+            DEFAULT_KTLS_ALPN
+                .iter()
+                .map(|protocol| (*protocol).to_owned())
+                .collect()
+        })
+    }
+
     /// The address family policy, applying the `auto` default.
     #[must_use]
     pub fn family(&self) -> ListenFamily {
@@ -156,6 +241,26 @@ mod tests {
         assert!(serde_json::from_str::<ListenerConfig>(r#"{"port":443,"mode":"auto"}"#).is_err());
         assert!(serde_json::from_str::<ListenerConfig>(r#"{"port":443,"ip":"ipv4"}"#).is_err());
         assert!(serde_json::from_str::<ListenerConfig>(r#"{"ip":"auto"}"#).is_err());
+    }
+
+    #[test]
+    fn the_type_defaults_to_reality_and_ktls_fields_decode() {
+        assert_eq!(parse(r#"{"port":443}"#).kind(), super::ListenerKind::Reality);
+        let ktls = parse(
+            r#"{"port":8443,"type":"ktls","cert":"/c.pem","key":"/k.pem",
+                "users":[{"id":"11111111-1111-4111-8111-111111111111"}],
+                "fallback":"127.0.0.1:8080"}"#,
+        );
+        assert_eq!(ktls.kind(), super::ListenerKind::Ktls);
+        assert_eq!(ktls.ktls_alpn(), ["http/1.1"]);
+        assert_eq!(ktls.users.as_ref().map(Vec::len), Some(1));
+        assert!(serde_json::from_str::<ListenerConfig>(r#"{"port":1,"type":"tls"}"#).is_err());
+        assert!(
+            serde_json::from_str::<ListenerConfig>(
+                r#"{"port":1,"type":"ktls","users":[{"id":"x","flow":"none"}]}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

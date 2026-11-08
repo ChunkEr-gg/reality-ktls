@@ -110,11 +110,15 @@ fn golden_missing_required_field() {
 }"#,
     );
 
+    // `reality` is optional to the decoder (a ktls-only node has none), so
+    // its absence is a semantic rule; the rule must still reach the operator.
     assert!(
-        rendered.starts_with("error: missing required field `reality`"),
+        rendered.starts_with(
+            "error: `reality` is required when any listener has type `reality`"
+        ),
         "{rendered}"
     );
-    assert!(rendered.contains("config.json:"), "{rendered}");
+    assert!(rendered.contains("config.json"), "{rendered}");
 }
 
 #[test]

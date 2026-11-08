@@ -20,6 +20,12 @@ pub struct NetworkConfig {
     /// Absent means [`DialPolicy::Auto`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<DialPolicy>,
+    /// Refuse client-requested destinations that resolve only to loopback,
+    /// private, link-local, CGNAT, multicast or reserved addresses.
+    ///
+    /// Absent means `true`. Applies to both listener types.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_private: Option<bool>,
 }
 
 impl NetworkConfig {
@@ -27,6 +33,12 @@ impl NetworkConfig {
     #[must_use]
     pub fn ip(&self) -> DialPolicy {
         self.ip.unwrap_or_default()
+    }
+
+    /// Whether private destinations are refused, applying the `true` default.
+    #[must_use]
+    pub fn block_private(&self) -> bool {
+        self.block_private.unwrap_or(true)
     }
 }
 

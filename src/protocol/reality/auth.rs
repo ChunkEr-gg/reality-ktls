@@ -194,6 +194,8 @@ pub mod fuzzing {
 /// A decoded REALITY setting cannot be compiled into authentication state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RealityAuthConfigError {
+    /// The node has no `reality` block.
+    MissingReality,
     /// The URL-safe private key is not exactly 32 bytes.
     InvalidPrivateKey,
     /// A configured short ID is not valid even-length hexadecimal up to eight bytes.
@@ -213,6 +215,7 @@ pub enum RealityAuthConfigError {
 impl fmt::Display for RealityAuthConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingReality => formatter.write_str("the node has no `reality` block"),
             Self::InvalidPrivateKey => formatter.write_str("invalid REALITY private key"),
             Self::InvalidShortId => formatter.write_str("invalid REALITY short ID"),
             Self::MissingServerName => formatter.write_str("REALITY server name set is empty"),
@@ -491,7 +494,11 @@ impl RealityAuthenticator {
                     .map(|short_id| (user_id, short_id.as_str())),
             );
         }
-        Self::compile(&entry.reality, short_ids)
+        let reality = entry
+            .reality
+            .as_ref()
+            .ok_or(RealityAuthConfigError::MissingReality)?;
+        Self::compile(reality, short_ids)
     }
 
     fn compile<'a>(

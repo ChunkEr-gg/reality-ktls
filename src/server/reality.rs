@@ -313,7 +313,9 @@ impl RealityAcceptor {
         network_environment: NetworkEnvironment,
         warm: Option<(u64, WarmPoolAuthority, &WarmConnectionPolicy)>,
     ) -> Result<Self, RealityAcceptorConfigError> {
-        let reality = &inbound.reality;
+        let reality = inbound.reality.as_ref().ok_or(
+            RealityAcceptorConfigError::Authentication(RealityAuthConfigError::MissingReality),
+        )?;
         let cover_optimization = reality.cover_optimization.unwrap_or_default();
         let authenticator = RealityAuthenticator::from_entry(inbound)
             .map_err(RealityAcceptorConfigError::Authentication)?;

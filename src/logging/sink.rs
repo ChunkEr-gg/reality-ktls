@@ -281,6 +281,57 @@ pub enum LogEvent {
         /// Validated profile classes at retirement.
         cover_profile_validated: u32,
     },
+    /// A `ktls` listener is ready to serve.
+    KtlsListenerReady {
+        /// Bound address.
+        address: SocketAddr,
+        /// Whether the kernel accepted the TLS ULP at startup.
+        kernel_tls: bool,
+        /// Cipher suites the kernel can offload.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        kernel_suites: Vec<&'static str>,
+        /// Offered ALPN protocols.
+        alpn: Vec<String>,
+        /// Number of configured users.
+        users: usize,
+        /// Whether rejected requests are forwarded to a fallback web server.
+        fallback: bool,
+    },
+    /// A `ktls` listener configuration that works but weakens the deployment.
+    KtlsListenerWarning {
+        /// Bound address.
+        address: SocketAddr,
+        /// Fixed warning identifier.
+        warning: &'static str,
+    },
+    /// One `ktls` session finished. Emitted only at debug level.
+    KtlsSessionCompleted {
+        /// Remote address.
+        peer: SocketAddr,
+        /// Session wall-clock duration.
+        duration_ms: u64,
+        /// `ktls`, `rustls`, or `rustls-fallback`.
+        mode: &'static str,
+        /// Negotiated cipher suite.
+        suite: String,
+        /// Negotiated ALPN protocol.
+        alpn: String,
+        /// `tcp`, `udp`, `xudp`, or `fallback`.
+        command: &'static str,
+        /// `splice` or `copy`; empty for UDP.
+        #[serde(skip_serializing_if = "str::is_empty")]
+        relay: &'static str,
+        /// Why the request went to the fallback.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rejection: Option<&'static str>,
+        /// Why kTLS was not used for this session, if it was not.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kernel_tls_unavailable: Option<String>,
+        /// Client bytes delivered to the destination.
+        uplink_bytes: u64,
+        /// Destination bytes delivered to the client.
+        downlink_bytes: u64,
+    },
     /// A connection completed. Emitted only at debug level.
     ConnectionClosed {
         /// Remote address.
@@ -528,6 +579,7 @@ impl LogEvent {
             Self::ServerStarting
             | Self::ConfigurationPublished { .. }
             | Self::ListenerStarted { .. }
+            | Self::KtlsListenerReady { .. }
             | Self::ListenerTopologyActive { .. }
             | Self::OutboundNetworkInitialized { .. }
             | Self::RelayBackendReport { .. }
@@ -542,7 +594,8 @@ impl LogEvent {
             | Self::ConnectionAccepted { .. }
             | Self::ConnectionClosed { .. }
             | Self::CoverFlightSelected { .. }
-            | Self::ConnectionCompleted { .. } => LogLevel::Debug,
+            | Self::ConnectionCompleted { .. }
+            | Self::KtlsSessionCompleted { .. } => LogLevel::Debug,
             Self::ConnectionRejected { .. }
             | Self::AdmissionLimited { .. }
             | Self::ConfigurationRejected { .. }
@@ -551,7 +604,8 @@ impl LogEvent {
             | Self::ResourcePressureChanged { .. }
             | Self::MemorySamplerChanged { .. }
             | Self::AdaptiveStatusWriteFailed { .. }
-            | Self::AcceptErrorRecovered { .. } => LogLevel::Warn,
+            | Self::AcceptErrorRecovered { .. }
+            | Self::KtlsListenerWarning { .. } => LogLevel::Warn,
             Self::AdaptiveCeilingChanged { .. } => LogLevel::Info,
         }
     }

@@ -57,6 +57,11 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         &[
             "src/protocol/reality/tls13/record.rs",
             "src/protocol/reality/tls13/record/tests.rs",
+            // The ktls listener: rustls' ring provider for its TLS 1.3
+            // handshake, and the kTLS suite mapping that hands ring-negotiated
+            // keys to the kernel.
+            "crates/rr-ktls/src/tls.rs",
+            "crates/rr-ktls/src/vendor_ktls/mod.rs",
         ],
     ),
     // The RustCrypto AEADs. `record.rs` is the `--no-default-features`
@@ -159,13 +164,14 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         ],
     ),
     // Constant-time comparison: server ClientFinished and client certificate
-    // binding / Finished checks.
+    // binding / Finished checks, and the ktls listener's VLESS user lookup.
     (
         "subtle",
         &[
             "src/protocol/reality/client_handshake.rs",
             "src/protocol/reality/client_verify.rs",
             "src/protocol/reality/tls13/handshake.rs",
+            "src/server/ktls.rs",
         ],
     ),
 ];

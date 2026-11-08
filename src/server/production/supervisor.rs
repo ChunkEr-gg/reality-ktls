@@ -71,6 +71,9 @@ where
                 address: local_address,
             },
         );
+        if let super::snapshot::ConnectionHandler::Ktls(handler) = &state.handler {
+            emit_ktls_ready(&initial.logger, local_address, handler);
+        }
         listener_tasks.spawn(run_listener(
             acceptor,
             address,
@@ -275,6 +278,59 @@ pub(super) async fn shutdown_signal() -> Result<(), io::Error> {
     }
 }
 
+
+/// Reports a `ktls` listener's capabilities and the two configurations that
+/// work but weaken it.
+fn emit_ktls_ready(
+    logger: &Logger,
+    address: SocketAddr,
+    handler: &crate::server::ktls::KtlsHandler,
+) {
+    let support = handler.support();
+    let mut kernel_suites = Vec::new();
+    if support.aes_128_gcm {
+        kernel_suites.push("TLS13_AES_128_GCM_SHA256");
+    }
+    if support.aes_256_gcm {
+        kernel_suites.push("TLS13_AES_256_GCM_SHA384");
+    }
+    if support.chacha20_poly1305 {
+        kernel_suites.push("TLS13_CHACHA20_POLY1305_SHA256");
+    }
+    emit(
+        logger,
+        &LogEvent::KtlsListenerReady {
+            address,
+            kernel_tls: support.any(),
+            kernel_suites,
+            alpn: handler.alpn().to_vec(),
+            users: handler.user_count(),
+            fallback: handler.fallback().is_some(),
+        },
+    );
+    if !support.any() {
+        // Sessions still work through userspace rustls, without splice.
+        emit(
+            logger,
+            &LogEvent::KtlsListenerWarning {
+                address,
+                warning: "kernel_tls_unavailable_using_userspace_tls",
+            },
+        );
+    }
+    if handler.fallback().is_none() {
+        // Without a fallback a probe that sends anything but a valid VLESS
+        // request sees the connection close right after the handshake, which
+        // is a recognizable fingerprint.
+        emit(
+            logger,
+            &LogEvent::KtlsListenerWarning {
+                address,
+                warning: "no_fallback_rejected_requests_are_closed",
+            },
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

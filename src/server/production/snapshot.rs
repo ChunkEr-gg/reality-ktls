@@ -11,7 +11,10 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use crate::{
-    config::{NodeConfig, node::listener::ListenerConfig},
+    config::{
+        NodeConfig,
+        node::listener::{ListenerConfig, ListenerKind},
+    },
     logging::{LogEvent, Logger},
     protocol::reality::ReplayCache,
     runtime::policy::EffectivePolicy,
@@ -19,7 +22,7 @@ use crate::{
 };
 
 use crate::runtime::ResourceGovernor;
-use crate::server::{reality::RealityAcceptor, vision::VisionHandler};
+use crate::server::{ktls::KtlsHandler, reality::RealityAcceptor, vision::VisionHandler};
 
 use super::{error::RuntimeUpdateError, event::emit, store::ProcessAuthorities};
 
@@ -42,28 +45,66 @@ impl RuntimeSnapshot {
         let logger = Logger::new(&config.log())?;
         let network = config.network();
 
-        // One node, so one handler shared by every bound address.
+        // Every `reality` listener shares one handler (one REALITY identity,
+        // one cover pool); every `ktls` listener gets its own (its own
+        // certificate and users).
         let NodeConfig::Entry(entry) = &config;
-        let handler = compile_entry_handler(
-            entry,
-            policy,
-            generation,
-            &replay,
-            &tcp_relay,
-            authorities,
-            &network,
-        )?;
-
-        let runtime = Arc::new(ConnectionRuntime {
-            tag: Arc::from(config.role().as_str()),
-            governor: authorities.governor.clone(),
-            handler,
-            _retirement: GenerationRetirement {
+        let reality_runtime = if entry.has_reality_listener() {
+            let handler = compile_entry_handler(
+                entry,
+                policy,
                 generation,
-                logger: logger.clone(),
-            },
-        });
-        let connections = bind_connection_map(&config, &runtime)?;
+                &replay,
+                &tcp_relay,
+                authorities,
+                &network,
+            )?;
+            Some(Arc::new(ConnectionRuntime {
+                tag: Arc::from(ListenerKind::Reality.as_str()),
+                governor: authorities.governor.clone(),
+                handler,
+                _retirement: GenerationRetirement {
+                    generation,
+                    logger: logger.clone(),
+                },
+            }))
+        } else {
+            None
+        };
+        let mut runtimes = Vec::with_capacity(config.listeners().len());
+        for listener in config.listeners() {
+            let runtime = match listener.kind() {
+                ListenerKind::Reality => reality_runtime
+                    .clone()
+                    .ok_or(RuntimeUpdateError::Unavailable)?,
+                ListenerKind::Ktls => {
+                    let outbound = crate::server::outbound::DirectOutbound::new(
+                        authorities.direct_barrier.clone(),
+                        std::time::Duration::from_millis(policy.governor.connect_timeout_ms),
+                        tcp_relay.fd_budget().clone(),
+                        &network,
+                        authorities.network_environment.clone(),
+                    );
+                    let handler = KtlsHandler::from_listener(
+                        listener,
+                        outbound,
+                        std::time::Duration::from_millis(policy.governor.handshake_timeout_ms),
+                    )
+                    .map_err(RuntimeUpdateError::Ktls)?;
+                    Arc::new(ConnectionRuntime {
+                        tag: Arc::from(format!("ktls:{}", listener.port)),
+                        governor: authorities.governor.clone(),
+                        handler: ConnectionHandler::Ktls(Box::new(handler)),
+                        _retirement: GenerationRetirement {
+                            generation,
+                            logger: logger.clone(),
+                        },
+                    })
+                }
+            };
+            runtimes.push((listener, runtime));
+        }
+        let connections = bind_connection_map(&runtimes)?;
 
         Ok(Self {
             generation,
@@ -75,15 +116,15 @@ impl RuntimeSnapshot {
 
     pub(super) fn activate_warm_pools(&self) {
         for connection in self.connections.values() {
-            let ConnectionHandler::Public { reality, .. } = &connection.handler;
-            reality.activate_cover_pool();
+            if let ConnectionHandler::Public { reality, .. } = &connection.handler {
+                reality.activate_cover_pool();
+            }
         }
     }
 
     pub(super) fn deactivate_warm_pools(&self) {
         for connection in self.connections.values() {
-            let ConnectionHandler::Public { reality, .. } = &connection.handler;
-            {
+            if let ConnectionHandler::Public { reality, .. } = &connection.handler {
                 let snapshot = reality.cover_pool_snapshot();
                 let profile_snapshot = reality.cover_profile_snapshot();
                 let _deactivated = reality.deactivate_cover_pool();
@@ -173,6 +214,7 @@ pub(super) enum ConnectionHandler {
         reality: Box<RealityAcceptor>,
         vision: VisionHandler,
     },
+    Ktls(Box<KtlsHandler>),
 }
 
 /// Builds the public REALITY + Vision handler.
@@ -210,26 +252,26 @@ fn compile_entry_handler(
     })
 }
 
-/// Maps every bound listener address of `config` to the shared `runtime`.
+/// Maps every bound listener address to its listener's runtime.
 ///
 /// Fails with `Unavailable` if the map cannot reserve capacity and with
 /// `DuplicateListener` on the first address bound twice.
 fn bind_connection_map(
-    config: &NodeConfig,
-    runtime: &Arc<ConnectionRuntime>,
+    runtimes: &[(&ListenerConfig, Arc<ConnectionRuntime>)],
 ) -> Result<HashMap<SocketAddr, Arc<ConnectionRuntime>>, RuntimeUpdateError> {
     let mut connections = HashMap::new();
-    let bound: Vec<SocketAddr> = config
-        .listeners()
+    let count = runtimes
         .iter()
-        .flat_map(ListenerConfig::bind_addresses)
-        .collect();
+        .map(|(listener, _)| listener.bind_addresses().len())
+        .sum();
     connections
-        .try_reserve(bound.len())
+        .try_reserve(count)
         .map_err(|_| RuntimeUpdateError::Unavailable)?;
-    for address in bound {
-        if connections.insert(address, Arc::clone(runtime)).is_some() {
-            return Err(RuntimeUpdateError::DuplicateListener(address));
+    for (listener, runtime) in runtimes {
+        for address in listener.bind_addresses() {
+            if connections.insert(address, Arc::clone(runtime)).is_some() {
+                return Err(RuntimeUpdateError::DuplicateListener(address));
+            }
         }
     }
     Ok(connections)
