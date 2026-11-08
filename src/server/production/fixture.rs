@@ -4,14 +4,14 @@
 //! needs a server needs a *configuration* — composing one is exactly what an
 //! operator does. Every fixture here is the smallest file that exercises its
 //! case, and the differences between them are the point: `entry_config` and
-//! `with_extra_outbound` differ by one hot field, `entry_config` and
+//! `with_extra_user` differ by one hot field, `entry_config` and
 //! `cold_variant` by one cold field.
 
 use std::{io, sync::Arc};
 
 use crate::config::{NodeConfig, ValidatedConfig, node::fixture};
 
-use super::snapshot::{ConnectionHandler, ConnectionRuntime, RuntimeSnapshot};
+use super::snapshot::{ConnectionRuntime, RuntimeSnapshot};
 
 /// A valid entry node bound to one loopback port.
 pub(super) fn entry_config(port: u16) -> ValidatedConfig {
@@ -21,24 +21,23 @@ pub(super) fn entry_config(port: u16) -> ValidatedConfig {
     )))
 }
 
-/// A hot-reloadable variant of the same node: one extra routing rule,
-/// which changes nothing structural.
-pub(super) fn with_extra_rule(port: u16, label: &str) -> ValidatedConfig {
-    fixture::validated(&fixture::entry_without_routing(&format!(
-        r#""listeners": [{{ "port": {port}, "ip": "ipv4Only", "ipv4": "127.0.0.1" }}],
-  "routing": {{ "default": "direct",
-    "rules": [{{ "name": "{label}", "ip": ["10.0.0.0/8"], "outbound": "block" }}] }}"#
-    )))
-}
-
-/// The same node with one declared outbound added: a hot change.
-pub(super) fn with_extra_outbound(port: u16, name: &str) -> NodeConfig {
-    fixture::validated(&fixture::entry_without_routing(&format!(
-        r#""listeners": [{{ "port": {port}, "ip": "ipv4Only", "ipv4": "127.0.0.1" }}],
-  "outbounds": {{ "{name}": {{ "type": "socks5", "address": "10.0.0.9", "port": 1080,
-                              "warmTcp": false }} }},
-  "routing": {{ "default": "direct" }}"#
-    )))
+/// The same node with one more authorized user: a hot change.
+pub(super) fn with_extra_user(port: u16, seed: u8) -> NodeConfig {
+    fixture::validated(&format!(
+        r#"{{
+  "role": "entry",
+  "listeners": [{{ "port": {port}, "ip": "ipv4Only", "ipv4": "127.0.0.1" }}],
+  "reality": {{ "cover": "www.example.com:443", "privateKey": "{}" }},
+  "users": [
+    {{ "id": "{}", "shortIds": ["0123456789abcdef"] }},
+    {{ "id": "{}", "shortIds": ["{seed:02x}"] }}
+  ],
+  "routing": {{ "default": "direct" }}
+}}"#,
+        fixture::key(1),
+        fixture::uuid(0x11),
+        fixture::uuid(seed),
+    ))
     .into_node()
 }
 
@@ -86,20 +85,4 @@ pub(super) fn only_listener(snapshot: &RuntimeSnapshot) -> Arc<ConnectionRuntime
         "this test assumes a single listener"
     );
     state
-}
-
-/// Resolves the outbound table a snapshot's listener actually compiled.
-///
-/// Reaching through the handler rather than the config is the point: this is
-/// the table a live connection would consult, so a crossing between
-/// generations would be visible here and nowhere else.
-pub(super) fn outbounds_of(
-    state: &ConnectionRuntime,
-) -> &crate::server::outbound::OutboundRegistry {
-    match &state.handler {
-        ConnectionHandler::Public { vision, .. } => vision.outbounds(),
-        ConnectionHandler::Nxr(_) | ConnectionHandler::Handoff(_) => {
-            panic!("the fixture listener must be a public VLESS listener")
-        }
-    }
 }

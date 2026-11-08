@@ -134,19 +134,16 @@ fn path_help(path: &str) -> Option<&'static str> {
     }
 }
 
-/// Diagnostics for fields removed in v1.6, per AGENTS.md §7: recognizing a
-/// removed field name solely to emit a targeted fatal error is acceptable.
 /// Names a field the v1.9 configuration reset removed, so an operator holding
 /// an older file learns what happened instead of reading "unknown field".
 ///
 /// This recognises the name only to fail with a better message; nothing here
-/// accepts, translates, or migrates an old value. `AGENTS.md` §9 permits
-/// exactly that and nothing more.
+/// accepts, translates, or migrates an old value.
 fn removed_field(path: &str) -> Option<Classified> {
     let (title, help) = match path {
         "inbounds" => (
             "field `inbounds` was removed in v1.9",
-            "a node now declares one `role` (\"entry\" or \"landing\") with its own              `listeners`; see the configuration guide",
+            "a node now declares `\"role\": \"entry\"` with its own `listeners`; see the configuration guide",
         ),
         "advanced" => (
             "field `advanced` was removed in v1.9",

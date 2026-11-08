@@ -19,8 +19,7 @@
 //!   a second transport grant, that the two directions never split a bilateral
 //!   pair across arbitrary interleavings, that per-direction state growth stays
 //!   bounded, that a terminal direction stays terminal for the rest of an
-//!   arbitrary sequence, and that an authenticated transfer never authorizes an
-//!   attempt after its irreversible boundary.
+//!   arbitrary sequence.
 //!
 //! `reference_rank` is kept here because it is the oracle for the bounded-growth
 //! property: production nowhere states a progress rank, so counting accepted
@@ -33,8 +32,7 @@
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use rr_session::{
-    AttemptTransport, Direction, DirectionState, PairRendezvous, RawDecision, RawRelayTransition,
-    RendezvousStep, RetryableProgress, WriteProgress,
+    Direction, DirectionState, PairRendezvous, RawDecision, RawRelayTransition, RendezvousStep,
 };
 
 /// Bound on driven events so a single input cannot run unboundedly long.
@@ -95,11 +93,6 @@ enum Event {
         direction: bool,
         peer_observations: u8,
     },
-    /// A new authenticated single-message transfer starts. `warm` models whether
-    /// a warm pool offered a prepaid socket for the first attempt.
-    BeginTransfer { warm: bool },
-    /// The current transfer's next authorized attempt reaches a write boundary.
-    WriteBoundary { written: u16, length: u16 },
 }
 
 #[derive(Arbitrary, Debug)]
@@ -115,173 +108,6 @@ fn direction_of(flag: bool) -> Direction {
     }
 }
 
-/// The modelled state of one authenticated single-message transfer.
-///
-/// Production permits at most one prepaid warm attempt followed by the mandatory
-/// cold dial. The whole attempt sequence is driven by the engine's own
-/// functions: `AttemptTransport::alternate_attempt` decides whether another
-/// attempt exists, and `WriteProgress::permits_fresh_attempt` decides whether the
-/// irreversible boundary forbids one. Nothing here restates those answers, so an
-/// engine regression changes the model's behaviour and trips an assertion.
-struct Transfer {
-    /// Transport the next authorized attempt would use, `None` once exhausted.
-    next: Option<AttemptTransport>,
-    /// Transport used by the most recent attempt, if any.
-    last_transport: Option<AttemptTransport>,
-    /// Progress reported by the most recent attempt, if any.
-    last: Option<WriteProgress>,
-    /// Whether this transfer reached its irreversible boundary.
-    committed: bool,
-    /// Attempts actually run, bounded by the warm-then-cold chain.
-    attempts: u8,
-}
-
-/// Warm-then-cold is two attempts; cold-only is one.
-const MAX_ATTEMPTS: u8 = 2;
-
-impl Transfer {
-    const fn begin(warm: bool) -> Self {
-        Self {
-            next: Some(if warm {
-                AttemptTransport::Warm
-            } else {
-                AttemptTransport::Cold
-            }),
-            last_transport: None,
-            last: None,
-            committed: false,
-            attempts: 0,
-        }
-    }
-
-    /// Runs one attempt if the engine authorizes it, and checks what that implies.
-    fn write_boundary(&mut self, written: usize, length: usize) {
-        // The runtime consults the engine before authorizing another attempt.
-        let permitted_by_boundary = self.last.is_none_or(WriteProgress::permits_fresh_attempt);
-        let Some(transport) = self.next else {
-            // Invariant: the chain only ends for a reason the engine gave —
-            // either the irreversible boundary was reached, or the last
-            // attempt's transport had no alternate. A cold-only transfer is
-            // legitimately exhausted after a single failed attempt.
-            assert!(
-                self.committed
-                    || self
-                        .last_transport
-                        .is_some_and(|used| !used.permits_alternate_attempt()),
-                "the attempt chain ended without a commit or an exhausted alternate"
-            );
-            assert!(
-                self.committed || !permitted_by_boundary || self.attempts > 0,
-                "the attempt chain was exhausted before running any attempt"
-            );
-            return;
-        };
-        // Invariant: no retry after an irreversible complete write. If the engine
-        // ever reported that a committed write permits a fresh attempt, the chain
-        // would still be open here and this assertion would fail.
-        assert!(
-            permitted_by_boundary,
-            "the engine authorized an attempt after its irreversible boundary"
-        );
-        assert!(
-            !self.committed,
-            "an attempt was authorized after this transfer already committed"
-        );
-
-        self.attempts += 1;
-        self.last_transport = Some(transport);
-        // Invariant: bounded attempts. The warm-then-cold chain cannot grow.
-        assert!(
-            self.attempts <= MAX_ATTEMPTS,
-            "transfer ran {} attempts, above the {MAX_ATTEMPTS} bound",
-            self.attempts
-        );
-
-        let progress = WriteProgress::from_written(written, length);
-        self.last = Some(progress);
-        match progress.split() {
-            Ok(committed) => {
-                assert!(
-                    !progress.permits_fresh_attempt(),
-                    "a committed write claimed to permit a fresh attempt"
-                );
-                // Consuming the witness is what binds the session to this
-                // transport; the transfer is over.
-                committed.commit_transport_ownership();
-                self.committed = true;
-                self.next = None;
-            }
-            Err(retryable) => {
-                assert!(
-                    progress.permits_fresh_attempt(),
-                    "retryable progress forbade a fresh attempt"
-                );
-                assert_eq!(
-                    retryable.progress(),
-                    progress,
-                    "projection lost information"
-                );
-                // Invariant: a permitted retry never resumes from an offset; the
-                // discarded prefix is reported for accounting only.
-                assert_eq!(
-                    retryable.bytes_discarded(),
-                    written,
-                    "discarded byte count disagreed with the failed attempt"
-                );
-                assert!(
-                    matches!(
-                        retryable,
-                        RetryableProgress::NoBytesWritten | RetryableProgress::PartialWrite { .. }
-                    ),
-                    "retryable progress reached an impossible variant"
-                );
-                // Only the speculative warm attempt has an alternate.
-                let alternate = transport.alternate_attempt();
-                assert_eq!(
-                    alternate.is_some(),
-                    transport.permits_alternate_attempt(),
-                    "alternate availability disagreed with the transport predicate"
-                );
-                if let Some(next) = alternate {
-                    assert_eq!(
-                        next,
-                        AttemptTransport::Cold,
-                        "warm fell back to a non-cold attempt"
-                    );
-                    assert!(
-                        !next.permits_alternate_attempt(),
-                        "the cold dial offered a further alternate"
-                    );
-                }
-                self.next = alternate;
-            }
-        }
-    }
-
-    fn check_final(&self) {
-        assert!(self.attempts <= MAX_ATTEMPTS);
-        // A warm-started chain is the only one that can run two attempts.
-        if self.attempts == MAX_ATTEMPTS {
-            assert_eq!(
-                self.last_transport,
-                Some(AttemptTransport::Cold),
-                "a second attempt ran on a transport other than the cold dial"
-            );
-        }
-        if self.committed {
-            assert!(
-                self.next.is_none(),
-                "a committed transfer kept an open attempt"
-            );
-            assert!(
-                self.last
-                    .is_some_and(|progress| !progress.permits_fresh_attempt()),
-                "a committed transfer did not record an irreversible boundary"
-            );
-        }
-    }
-}
-
 /// The whole observable state of one modelled session.
 struct Session {
     uplink: DirectionState,
@@ -292,8 +118,6 @@ struct Session {
     grants: [u8; 2],
     /// The decision each direction committed to, if it reached the boundary.
     decisions: [Option<RawDecision>; 2],
-    /// The authenticated transfer currently modelled, if one has begun.
-    transfer: Option<Transfer>,
 }
 
 impl Session {
@@ -304,7 +128,6 @@ impl Session {
             transitions: [0, 0],
             grants: [0, 0],
             decisions: [None, None],
-            transfer: None,
         }
     }
 
@@ -517,41 +340,10 @@ impl Session {
                 );
             }
         }
-
-        if let Some(transfer) = &self.transfer {
-            transfer.check_final();
-        }
     }
 }
 
 fuzz_target!(|bytes: &[u8]| {
-    let mut race = rr_session::ClientRace::new();
-    let mut grants = 0;
-    let mut alternate_starts = 0;
-    let mut terminal = false;
-    for byte in bytes.iter().take(MAX_EVENTS) {
-        use rr_session::ClientCandidate::{Alternate, Primary};
-        match byte % 6 {
-            0 => alternate_starts += u8::from(race.start_alternate()),
-            1 => {
-                let accepted = race.fail(Primary);
-                assert!(!terminal || !accepted);
-            }
-            2 => {
-                let accepted = race.fail(Alternate);
-                assert!(!terminal || !accepted);
-            }
-            3 => grants += u8::from(race.adopt(Primary).is_some()),
-            4 => grants += u8::from(race.adopt(Alternate).is_some()),
-            _ => {
-                let _ = race.cancel();
-            }
-        }
-        assert!(grants <= 1 && alternate_starts <= 1);
-        assert!(!terminal || race.is_terminal());
-        terminal = race.is_terminal();
-    }
-
     let mut unstructured = Unstructured::new(bytes);
     let Ok(input) = Input::arbitrary(&mut unstructured) else {
         return;
@@ -571,17 +363,6 @@ fuzz_target!(|bytes: &[u8]| {
                 peer_observations,
             } => {
                 session.plan_raw_relay(direction_of(direction), peer_observations);
-            }
-            Event::BeginTransfer { warm } => {
-                if let Some(previous) = &session.transfer {
-                    previous.check_final();
-                }
-                session.transfer = Some(Transfer::begin(warm));
-            }
-            Event::WriteBoundary { written, length } => {
-                if let Some(transfer) = &mut session.transfer {
-                    transfer.write_boundary(usize::from(written), usize::from(length));
-                }
             }
         }
     }

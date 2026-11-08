@@ -14,14 +14,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 rust-reality = { path = "..", features = ["fuzzing"] }
 rr-session = { path = "../crates/rr-session" }
-rr-fingerprint = { path = "../tools/rr-fingerprint" }
-
-[[bin]]
-name = "fingerprint_capture"
-path = "fuzz_targets/fingerprint_capture.rs"
-test = false
-doc = false
-bench = false
 
 [[bin]]
 name = "wire_parsers"
@@ -33,27 +25,6 @@ bench = false
 [[bin]]
 name = "vision_decoder"
 path = "fuzz_targets/vision_decoder.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "handoff_header"
-path = "fuzz_targets/handoff_header.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "handoff_blob"
-path = "fuzz_targets/handoff_blob.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "handoff_open_transfer"
-path = "fuzz_targets/handoff_open_transfer.rs"
 test = false
 doc = false
 bench = false
@@ -94,34 +65,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "handoff_round_trip"
-path = "fuzz_targets/handoff_round_trip.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "handoff_udp_packets"
-path = "fuzz_targets/handoff_udp_packets.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "nxr_round_trip"
-path = "fuzz_targets/nxr_round_trip.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "nxr_udp_frames"
-path = "fuzz_targets/nxr_udp_frames.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "transcript_diff"
 path = "fuzz_targets/transcript_diff.rs"
 test = false
@@ -155,13 +98,6 @@ members = ["."]
 [[bin]]
 name = "nested_tls_prefix"
 path = "fuzz_targets/nested_tls_prefix.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "stability_evidence"
-path = "fuzz_targets/stability_evidence.rs"
 test = false
 doc = false
 bench = false

@@ -25,7 +25,7 @@ use crate::runtime::pressure::{PressureGauge, ResourcePressure};
 pub enum AdmissionKind {
     /// Accepted client sockets.
     Connection,
-    /// Accepted Handoff/NXR sockets that have not sent a protocol byte.
+    /// Accepted sockets that have not sent a protocol byte (currently unused).
     PreAuthIdle,
     /// Incomplete authenticated handshakes.
     Handshake,

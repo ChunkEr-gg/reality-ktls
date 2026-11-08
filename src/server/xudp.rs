@@ -1,17 +1,11 @@
-//! Server-side XUDP association and egress authorization.
+//! Server-side XUDP associations.
 //!
-//! Framing and Vision UDP/443 policy live in [`crate::protocol::vless`] (`encode_xudp_packet` / `decode_xudp_packet`).
-//! This module owns Direct UDP sockets, GlobalID affinity, resource limits, and
-//! capability-aware egress authorization ([`authorize_xudp_egress`]).
-//!
-//! ADR 0060 / Issue #314: NXR and Handoff are **authorized** route classes (not
-//! silently remapped to Direct). NXR landward uses framed datagrams over the
-//! existing LINE→LANDING TCP hop ([`XudpNxrAssociation`]). Handoff UDP uses the
-//! native LINE→LANDING UDP channel (ADR 0069,
-//! [`crate::server::handoff::udp::XudpHandoffUdpAssociation`]) — never silently as Direct.
+//! Framing and Vision UDP/443 policy live in [`crate::protocol::vless`]
+//! (`encode_xudp_packet` / `decode_xudp_packet`). This module owns the direct
+//! UDP sockets, GlobalID affinity, and resource limits.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     error::Error,
     fmt,
     net::{IpAddr, SocketAddr},
@@ -19,22 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
-};
+use tokio::net::UdpSocket;
 
-use crate::protocol::{
-    nxr_udp::{
-        DIR_LANDING_TO_LINE, DIR_LINE_TO_LANDING, FRAME_TYPE_CLOSE, FRAME_TYPE_DATAGRAM,
-        NxrUdpError, NxrUdpSeq, NxrUdpSessionKey, drain_frames, encode_frame,
-    },
-    vless::{
-        Address, Destination, XudpCodecError, XudpGlobalId, XudpPacket, XudpSessionStatus,
-        decode_xudp_packet, encode_xudp_packet,
-    },
+use crate::protocol::vless::{
+    Address, Destination, XudpCodecError, XudpGlobalId, XudpPacket, XudpSessionStatus,
+    decode_xudp_packet, encode_xudp_packet,
 };
-use crate::server::outbound::{OutboundPermit, OutboundRegistry};
 
 /// Maximum concurrent GlobalID-keyed associations retained by this process.
 pub const XUDP_MAX_ASSOCIATIONS: usize = 256;
@@ -48,146 +32,11 @@ pub const XUDP_MAX_DATAGRAM: usize = crate::protocol::vless::XUDP_MAX_PAYLOAD_LE
 /// One FD-budget unit charged per Direct UDP socket.
 pub const XUDP_FD_UNITS: u32 = 1;
 
-/// Why an XUDP session cannot use a selected outbound.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum XudpOutboundUnsupported {
-    Nxr,
-    Handoff,
-    Block,
-    /// SOCKS5 or any other non-Direct outbound.
-    Other,
-}
-
-impl fmt::Display for XudpOutboundUnsupported {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Nxr => formatter.write_str(
-                "XUDP NXR egress cannot open Direct landward sockets (use the NXR framed carrier)",
-            ),
-            Self::Handoff => formatter.write_str(
-                "XUDP Handoff egress uses the native Handoff UDP channel; LINE opens no direct landward sockets for it",
-            ),
-            Self::Block => formatter.write_str("XUDP destination is blocked by routing"),
-            Self::Other => formatter.write_str(
-                "XUDP outbound is not UDP-capable (SOCKS5 or unknown); Block/unknown stay fail-closed",
-            ),
-        }
-    }
-}
-
-impl Error for XudpOutboundUnsupported {}
-
-/// Public classification of a routed outbound for XUDP eligibility.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum XudpRouteClass {
-    /// Builtin or equivalent Direct TCP/UDP egress.
-    Direct,
-    Nxr,
-    Handoff,
-    Block,
-    /// SOCKS5 or other non-UDP-capable outbounds.
-    Unsupported,
-}
-
-/// Authorized XUDP egress owner for a routed destination (ADR 0060).
-///
-/// Distinct variants are intentional: NXR/Handoff MUST NOT be collapsed into
-/// [`Self::Direct`]. Callers that only speak Direct UDP sockets must call
-/// [`require_direct_xudp_landward`]. NXR landward uses [`XudpNxrAssociation`].
-/// Handoff landward UDP is never opened on LINE (transfer to LANDING instead).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum XudpEgressCapability {
-    /// Local Direct UDP sockets on the entry / LINE process.
-    Direct,
-    /// LINE→LANDING NXR UDP (framed TCP carrier per ADR 0060 Option A).
-    Nxr,
-    /// LINE→LANDING Handoff UDP (TLS ownership on LANDING; policy snapshot).
-    Handoff,
-}
-
-/// Authorize an XUDP New/Keep destination's routed outbound class.
-///
-/// Returns a distinct capability for Direct, NXR, and Handoff. Block and
-/// unknown/non-UDP outbounds fail closed. Never remaps NXR/Handoff to Direct.
-///
-/// # Errors
-///
-/// [`XudpOutboundUnsupported::Block`] or [`XudpOutboundUnsupported::Other`].
-pub fn authorize_xudp_egress(
-    class: XudpRouteClass,
-) -> Result<XudpEgressCapability, XudpOutboundUnsupported> {
-    match class {
-        XudpRouteClass::Direct => Ok(XudpEgressCapability::Direct),
-        XudpRouteClass::Nxr => Ok(XudpEgressCapability::Nxr),
-        XudpRouteClass::Handoff => Ok(XudpEgressCapability::Handoff),
-        XudpRouteClass::Block => Err(XudpOutboundUnsupported::Block),
-        XudpRouteClass::Unsupported => Err(XudpOutboundUnsupported::Other),
-    }
-}
-
-/// Returns `Ok(())` only when local Direct UDP landward sockets may be opened.
-///
-/// Use after [`authorize_xudp_egress`] when the caller is the Direct association
-/// path. NXR/Handoff capabilities fail closed here so they cannot silently open
-/// Direct sockets.
-///
-/// # Errors
-///
-/// Any non-Direct capability or rejected class maps to [`XudpOutboundUnsupported`].
-pub fn require_direct_xudp_landward(
-    capability: XudpEgressCapability,
-) -> Result<(), XudpOutboundUnsupported> {
-    match capability {
-        XudpEgressCapability::Direct => Ok(()),
-        XudpEgressCapability::Nxr => Err(XudpOutboundUnsupported::Nxr),
-        XudpEgressCapability::Handoff => Err(XudpOutboundUnsupported::Handoff),
-    }
-}
-
-/// Returns `Ok(())` only when the NXR framed landward carrier may be opened.
-///
-/// # Errors
-///
-/// Non-NXR capabilities (including Direct and Handoff) fail closed.
-pub fn require_nxr_xudp_landward(
-    capability: XudpEgressCapability,
-) -> Result<(), XudpOutboundUnsupported> {
-    match capability {
-        XudpEgressCapability::Nxr => Ok(()),
-        XudpEgressCapability::Direct => Err(XudpOutboundUnsupported::Other),
-        XudpEgressCapability::Handoff => Err(XudpOutboundUnsupported::Handoff),
-    }
-}
-
-/// Admits Handoff landward UDP on LINE: datagrams go to LANDING over the
-/// native UDP channel (ADR 0069) after LINE authorized them.
-///
-/// # Errors
-///
-/// Direct and NXR capabilities fail closed here so they cannot silently use
-/// the Handoff channel.
-pub fn require_handoff_xudp_landward(
-    capability: XudpEgressCapability,
-) -> Result<(), XudpOutboundUnsupported> {
-    match capability {
-        XudpEgressCapability::Handoff => Ok(()),
-        XudpEgressCapability::Direct => Err(XudpOutboundUnsupported::Other),
-        XudpEgressCapability::Nxr => Err(XudpOutboundUnsupported::Nxr),
-    }
-}
-
 /// Errors from server XUDP association handling.
 #[derive(Debug)]
 pub enum XudpSessionError {
     Codec(XudpCodecError),
-    Outbound(XudpOutboundUnsupported),
     Io(std::io::Error),
-    /// LINE→LANDING NXR UDP carrier failed to dial or authenticate.
-    NxrConnect(crate::server::outbound::OutboundConnectError),
-    /// NXR UDP frame codec / MAC / sequence error on the LINE carrier.
-    NxrCarrier(NxrUdpError),
-    /// Mid-association Keep rewrite changed egress capability (no silent remapping).
-    EgressCapabilityChanged,
     AssociationLimit,
     FdBudgetExhausted,
     MissingNewDestination,
@@ -199,24 +48,13 @@ pub enum XudpSessionError {
     AssociationConflict,
     /// Client sent a Vision Direct command on an XUDP (UDP-only) session.
     UnexpectedVisionDirect,
-    /// Native Handoff UDP channel packet construction failed on LINE.
-    HandoffUdp(crate::protocol::handoff::udp::UdpPacketError),
-    /// LANDING never acknowledged the native Handoff UDP open.
-    HandoffUdpOpenTimeout,
-    /// LANDING closed the native Handoff UDP session.
-    HandoffUdpClosed,
 }
 
 impl fmt::Display for XudpSessionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Codec(error) => write!(formatter, "XUDP framing error: {error}"),
-            Self::Outbound(error) => error.fmt(formatter),
             Self::Io(error) => write!(formatter, "XUDP UDP I/O error: {error}"),
-            Self::NxrConnect(error) => write!(formatter, "XUDP NXR carrier connect error: {error}"),
-            Self::NxrCarrier(error) => write!(formatter, "XUDP NXR carrier frame error: {error}"),
-            Self::EgressCapabilityChanged => formatter
-                .write_str("XUDP Keep rewrite changed egress capability (no silent remapping)"),
             Self::AssociationLimit => write!(
                 formatter,
                 "XUDP association limit ({XUDP_MAX_ASSOCIATIONS}) reached"
@@ -236,14 +74,6 @@ impl fmt::Display for XudpSessionError {
             Self::UnexpectedVisionDirect => {
                 formatter.write_str("Vision Direct is not valid on an XUDP session")
             }
-            Self::HandoffUdp(error) => write!(formatter, "XUDP Handoff UDP channel error: {error}"),
-            Self::HandoffUdpOpenTimeout => formatter.write_str(
-                "XUDP Handoff UDP open was not acknowledged by LANDING \
-                 (check that the landing UDP port is reachable from this node)",
-            ),
-            Self::HandoffUdpClosed => {
-                formatter.write_str("XUDP Handoff UDP session was closed by LANDING")
-            }
         }
     }
 }
@@ -252,11 +82,7 @@ impl Error for XudpSessionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Codec(error) => Some(error),
-            Self::Outbound(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::NxrConnect(error) => Some(error),
-            Self::NxrCarrier(error) => Some(error),
-            Self::HandoffUdp(error) => Some(error),
             _ => None,
         }
     }
@@ -268,11 +94,6 @@ impl From<XudpCodecError> for XudpSessionError {
     }
 }
 
-impl From<XudpOutboundUnsupported> for XudpSessionError {
-    fn from(error: XudpOutboundUnsupported) -> Self {
-        Self::Outbound(error)
-    }
-}
 
 /// Resolve a VLESS [`Destination`] to a UDP [`SocketAddr`] for Direct egress.
 pub fn destination_to_socket_addr(
@@ -419,8 +240,7 @@ pub fn process_xudp_global_map() -> &'static XudpGlobalMap {
 /// XUDP Keep frames may name a new destination on every packet, and a
 /// resolved domain may be IPv4 or IPv6 independently of the first
 /// destination. The association therefore owns one ephemeral socket per
-/// address family, created lazily, exactly like the LANDING per-session
-/// egress slots of the native Handoff UDP channel (ADR 0069). A datagram the
+/// address family, created lazily. A datagram the
 /// host cannot route (no IPv6 route, IPv6 disabled, a family the bind address
 /// cannot reach) is dropped like any lost UDP datagram instead of tearing down
 /// every other flow multiplexed on the same XUDP session.
@@ -510,10 +330,9 @@ impl<'a> XudpDirectAssociation<'a> {
     /// remember that destination. The other family's socket is created on
     /// first use.
     ///
-    /// When `bind_ip` is set (Handoff/NXR LANDING), sockets of that family are
-    /// bound to that address so peers observe LANDING's IP on multi-address
-    /// hosts (e.g. LANDING on `127.0.0.2`). Direct egress passes `None`
-    /// (wildcard).
+    /// When `bind_ip` is set, sockets of that family are bound to that address
+    /// so peers observe that IP on multi-address hosts. Direct egress passes
+    /// `None` (wildcard).
     pub async fn open(
         destination: &Destination,
         global_id: Option<XudpGlobalId>,
@@ -657,224 +476,6 @@ impl<'a> XudpDirectAssociation<'a> {
     }
 }
 
-/// Bound on unreassembled NXR UDP frame bytes buffered on the LINE carrier.
-const NXR_LINE_FRAME_BUFFER: usize = 256 * 1024;
-
-/// One XUDP association whose landward UDP sockets live on an NXR LANDING node.
-///
-/// LINE retains routing authority: every New/Keep destination is authorized
-/// locally, then integrity-protected inside NXR UDP frames (ADR 0060 Option A).
-pub struct XudpNxrAssociation<'a> {
-    stream: TcpStream,
-    _permit: OutboundPermit,
-    session: NxrUdpSessionKey,
-    seq_out: NxrUdpSeq,
-    seq_in: NxrUdpSeq,
-    last_uplink_destination: Destination,
-    inbound_buf: Vec<u8>,
-    pending_downlink: VecDeque<crate::protocol::nxr_udp::NxrUdpFrame>,
-    global_lease: Option<XudpGlobalLease<'a>>,
-    last_activity: Instant,
-    uplink_datagrams: u64,
-    downlink_datagrams: u64,
-}
-
-impl<'a> XudpNxrAssociation<'a> {
-    /// Dial LANDING with a UDP-mode open and register GlobalID affinity.
-    pub async fn open(
-        outbounds: &OutboundRegistry,
-        outbound_tag: &str,
-        destination: &Destination,
-        user_id: [u8; 16],
-        global_id: Option<XudpGlobalId>,
-        globals: &'a XudpGlobalMap,
-        now: Instant,
-    ) -> Result<Self, XudpSessionError> {
-        let global_lease = global_id
-            .map(|id| globals.acquire(id, user_id, now))
-            .transpose()?;
-        let (connection, session) = outbounds
-            .connect_nxr_udp(outbound_tag, destination, user_id)
-            .await
-            .map_err(XudpSessionError::NxrConnect)?;
-        let (stream, permit) = connection.into_parts();
-        Ok(Self {
-            stream,
-            _permit: permit,
-            session,
-            seq_out: NxrUdpSeq::new(),
-            seq_in: NxrUdpSeq::new(),
-            last_uplink_destination: destination.clone(),
-            inbound_buf: Vec::new(),
-            pending_downlink: VecDeque::new(),
-            global_lease,
-            last_activity: now,
-            uplink_datagrams: 0,
-            downlink_datagrams: 0,
-        })
-    }
-
-    pub fn last_activity(&self) -> Instant {
-        self.last_activity
-    }
-
-    pub fn uplink_datagrams(&self) -> u64 {
-        self.uplink_datagrams
-    }
-
-    pub fn downlink_datagrams(&self) -> u64 {
-        self.downlink_datagrams
-    }
-
-    /// Apply one uplink XUDP packet over the NXR framed carrier.
-    pub async fn handle_uplink_packet(
-        &mut self,
-        packet: &XudpPacket,
-        authorized_destination: Option<&Destination>,
-        now: Instant,
-    ) -> Result<(), XudpSessionError> {
-        match packet.status {
-            XudpSessionStatus::End | XudpSessionStatus::KeepAlive => {
-                self.last_activity = now;
-                return Ok(());
-            }
-            XudpSessionStatus::New | XudpSessionStatus::Keep => {}
-        }
-        let mut dest_for_frame = None;
-        if packet.destination.is_some() {
-            let dest = authorized_destination.ok_or(XudpSessionError::UnauthorizedRewrite)?;
-            if dest != &self.last_uplink_destination {
-                dest_for_frame = Some(dest.clone());
-                self.last_uplink_destination = dest.clone();
-            } else if packet.status == XudpSessionStatus::New {
-                // Open already carried this destination; omit redundant field.
-                dest_for_frame = None;
-            }
-        } else if packet.status == XudpSessionStatus::New {
-            return Err(XudpSessionError::MissingNewDestination);
-        }
-        if !packet.payload.is_empty() || dest_for_frame.is_some() {
-            let seq = self
-                .seq_out
-                .next_out()
-                .map_err(XudpSessionError::NxrCarrier)?;
-            let mut wire = Vec::new();
-            encode_frame(
-                &self.session,
-                DIR_LINE_TO_LANDING,
-                FRAME_TYPE_DATAGRAM,
-                seq,
-                dest_for_frame.as_ref(),
-                &packet.payload,
-                &mut wire,
-            )
-            .map_err(XudpSessionError::NxrCarrier)?;
-            self.stream
-                .write_all(&wire)
-                .await
-                .map_err(XudpSessionError::Io)?;
-            if !packet.payload.is_empty() {
-                self.uplink_datagrams = self.uplink_datagrams.saturating_add(1);
-            }
-        }
-        self.last_activity = now;
-        Ok(())
-    }
-
-    /// Receive one downlink NXR datagram frame and encode an XUDP Keep frame.
-    pub async fn recv_downlink_frame(
-        &mut self,
-        _buf: &mut [u8],
-        output: &mut Vec<u8>,
-        now: Instant,
-    ) -> Result<usize, XudpSessionError> {
-        loop {
-            if let Some(frame) = self.pending_downlink.pop_front() {
-                return self.finish_downlink_frame(frame, output, now);
-            }
-            while self.inbound_buf.len() >= 4 {
-                let frames =
-                    drain_frames(&mut self.inbound_buf, &self.session, DIR_LANDING_TO_LINE)
-                        .map_err(XudpSessionError::NxrCarrier)?;
-                if frames.is_empty() {
-                    break;
-                }
-                self.pending_downlink.extend(frames);
-                if let Some(frame) = self.pending_downlink.pop_front() {
-                    return self.finish_downlink_frame(frame, output, now);
-                }
-            }
-            let n = self
-                .stream
-                .read_buf(&mut self.inbound_buf)
-                .await
-                .map_err(XudpSessionError::Io)?;
-            if n == 0 {
-                return Err(XudpSessionError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "NXR UDP carrier closed",
-                )));
-            }
-            if self.inbound_buf.len() > NXR_LINE_FRAME_BUFFER {
-                return Err(XudpSessionError::NxrCarrier(NxrUdpError::Length));
-            }
-        }
-    }
-
-    fn finish_downlink_frame(
-        &mut self,
-        frame: crate::protocol::nxr_udp::NxrUdpFrame,
-        output: &mut Vec<u8>,
-        now: Instant,
-    ) -> Result<usize, XudpSessionError> {
-        self.seq_in
-            .accept_in(frame.seq)
-            .map_err(XudpSessionError::NxrCarrier)?;
-        if frame.frame_type == FRAME_TYPE_CLOSE {
-            return Err(XudpSessionError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "NXR UDP association closed by LANDING",
-            )));
-        }
-        if frame.frame_type != FRAME_TYPE_DATAGRAM {
-            return Err(XudpSessionError::NxrCarrier(NxrUdpError::FrameType));
-        }
-        // LANDING must identify the actual UDP source. Inferring it from an
-        // uplink target mislabels delayed replies after a destination rewrite.
-        let dest = frame
-            .destination
-            .as_ref()
-            .ok_or(XudpSessionError::NxrCarrier(NxrUdpError::Address))?;
-        output.clear();
-        encode_xudp_packet(dest, &frame.payload, false, None, true, output)?;
-        self.downlink_datagrams = self.downlink_datagrams.saturating_add(1);
-        self.last_activity = now;
-        Ok(output.len())
-    }
-
-    pub async fn close(mut self, now: Instant) {
-        let mut wire = Vec::new();
-        if let Ok(seq) = self.seq_out.next_out()
-            && encode_frame(
-                &self.session,
-                DIR_LINE_TO_LANDING,
-                FRAME_TYPE_CLOSE,
-                seq,
-                None,
-                &[],
-                &mut wire,
-            )
-            .is_ok()
-        {
-            let _ = self.stream.write_all(&wire).await;
-        }
-        let _ = self.stream.shutdown().await;
-        if let Some(lease) = self.global_lease {
-            lease.release(now);
-        }
-    }
-}
-
 /// Decode and drain complete XUDP frames from a Vision plaintext buffer.
 pub fn drain_xudp_frames(buffer: &mut Vec<u8>) -> Result<Vec<XudpPacket>, XudpSessionError> {
     let mut packets = Vec::new();
@@ -900,67 +501,6 @@ mod tests {
     use super::*;
     use crate::protocol::vless::VISION_FLOW;
     use std::net::Ipv4Addr;
-
-    #[test]
-    fn authorize_direct_ok_and_landward_direct() {
-        let cap = authorize_xudp_egress(XudpRouteClass::Direct).unwrap();
-        assert_eq!(cap, XudpEgressCapability::Direct);
-        require_direct_xudp_landward(cap).unwrap();
-    }
-
-    #[test]
-    fn require_nxr_xudp_landward_only_accepts_nxr() {
-        require_nxr_xudp_landward(XudpEgressCapability::Nxr).unwrap();
-        assert_eq!(
-            require_nxr_xudp_landward(XudpEgressCapability::Direct),
-            Err(XudpOutboundUnsupported::Other)
-        );
-        assert_eq!(
-            require_nxr_xudp_landward(XudpEgressCapability::Handoff),
-            Err(XudpOutboundUnsupported::Handoff)
-        );
-        // ADR 0069: Handoff XUDP is served on LINE over the native channel.
-        require_handoff_xudp_landward(XudpEgressCapability::Handoff).unwrap();
-        assert_eq!(
-            require_handoff_xudp_landward(XudpEgressCapability::Direct),
-            Err(XudpOutboundUnsupported::Other)
-        );
-        assert_eq!(
-            require_handoff_xudp_landward(XudpEgressCapability::Nxr),
-            Err(XudpOutboundUnsupported::Nxr)
-        );
-    }
-
-    #[test]
-    fn authorize_nxr_and_handoff_are_distinct_not_direct() {
-        let nxr = authorize_xudp_egress(XudpRouteClass::Nxr).unwrap();
-        let handoff = authorize_xudp_egress(XudpRouteClass::Handoff).unwrap();
-        assert_eq!(nxr, XudpEgressCapability::Nxr);
-        assert_eq!(handoff, XudpEgressCapability::Handoff);
-        assert_ne!(nxr, XudpEgressCapability::Direct);
-        assert_ne!(handoff, XudpEgressCapability::Direct);
-        // Direct landward path must not accept them (no silent Direct sockets).
-        assert_eq!(
-            require_direct_xudp_landward(nxr),
-            Err(XudpOutboundUnsupported::Nxr)
-        );
-        assert_eq!(
-            require_direct_xudp_landward(handoff),
-            Err(XudpOutboundUnsupported::Handoff)
-        );
-    }
-
-    #[test]
-    fn authorize_block_and_unsupported_fail_closed() {
-        assert_eq!(
-            authorize_xudp_egress(XudpRouteClass::Block),
-            Err(XudpOutboundUnsupported::Block)
-        );
-        assert_eq!(
-            authorize_xudp_egress(XudpRouteClass::Unsupported),
-            Err(XudpOutboundUnsupported::Other)
-        );
-    }
 
     #[test]
     fn process_global_map_is_shared_across_calls() {
@@ -1241,41 +781,6 @@ mod tests {
         assert!(matches!(err, XudpSessionError::UnauthorizedRewrite));
         assert_eq!(assoc.uplink_datagrams(), 0);
         assoc.close(Instant::now());
-    }
-
-    #[test]
-    fn keep_rewrite_route_class_red_green() {
-        // GREEN: Direct→Direct rewrite stays authorized as Direct.
-        assert_eq!(
-            authorize_xudp_egress(XudpRouteClass::Direct).unwrap(),
-            XudpEgressCapability::Direct
-        );
-        // RED: Block / Unsupported fail closed (no inheritance from a prior Direct).
-        assert_eq!(
-            authorize_xudp_egress(XudpRouteClass::Block),
-            Err(XudpOutboundUnsupported::Block)
-        );
-        assert_eq!(
-            authorize_xudp_egress(XudpRouteClass::Unsupported),
-            Err(XudpOutboundUnsupported::Other)
-        );
-        // NXR/Handoff authorize as themselves — never as Direct — and Direct
-        // landward still rejects them (no silent Direct fallback).
-        for (class, cap, landward_err) in [
-            (
-                XudpRouteClass::Nxr,
-                XudpEgressCapability::Nxr,
-                XudpOutboundUnsupported::Nxr,
-            ),
-            (
-                XudpRouteClass::Handoff,
-                XudpEgressCapability::Handoff,
-                XudpOutboundUnsupported::Handoff,
-            ),
-        ] {
-            assert_eq!(authorize_xudp_egress(class).unwrap(), cap);
-            assert_eq!(require_direct_xudp_landward(cap), Err(landward_err));
-        }
     }
 
     #[tokio::test]

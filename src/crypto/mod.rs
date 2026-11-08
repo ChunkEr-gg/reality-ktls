@@ -67,7 +67,7 @@ mod x25519;
 
 pub use entropy::EntropyError;
 pub use keygen::{
-    X25519KeyPair, generate_node_key, generate_short_id, generate_uuid, generate_x25519_key_pair,
+    X25519KeyPair, generate_short_id, generate_uuid, generate_x25519_key_pair,
 };
 #[cfg(any(test, feature = "fuzzing"))]
 pub use p256_ecdh::fuzz_p256_agreement;

@@ -37,8 +37,6 @@ mod telemetry;
 
 #[cfg(test)]
 mod fixture;
-#[cfg(test)]
-mod reload_io;
 
 pub use error::{ProductionServerError, RuntimeUpdateError};
 pub use telemetry::{TransportPoolTotals, TransportTelemetry, TransportTelemetrySnapshot};

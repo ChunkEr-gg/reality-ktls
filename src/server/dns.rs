@@ -1,7 +1,7 @@
 //! Shared DNS resolution front-end for every connector-side lookup path.
 //!
-//! One [`DnsResolver`] serves fallback cover targets, fixed SOCKS5/NXR/Handoff
-//! peers, and per-session destinations. It provides a TTL-bounded positive
+//! One [`DnsResolver`] serves the REALITY cover target and per-session
+//! destinations. It provides a TTL-bounded positive
 //! cache, a bounded negative cache, singleflight coalescing of concurrent
 //! identical lookups, one absolute timeout, and upstream concurrency governed
 //! by the same `DnsLookup` admission pool as the routing path.

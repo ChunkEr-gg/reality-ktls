@@ -25,19 +25,6 @@ fn entry_json(body: &str) -> String {
     )
 }
 
-fn landing_json(body: &str) -> String {
-    format!(
-        r#"{{
-              "role": "landing",
-              "listeners": [{{ "port": 7443 }}],
-              "landing": {{ "protocol": "handoff", "psk": "{}", "privateKey": "{}" }}
-              {body}
-            }}"#,
-        key(2),
-        key(3)
-    )
-}
-
 fn check(json: &str) -> Result<ValidatedConfig, super::SemanticError> {
     let node = parse_bytes(Path::new("config.json"), json.as_bytes())
         .unwrap_or_else(|error| panic!("must parse before it can be validated: {error}"));
@@ -59,35 +46,6 @@ fn a_minimal_standalone_node_validates() {
     let validated = accept(&entry_json(""));
 
     assert_eq!(validated.role(), crate::config::node::Role::Entry);
-}
-
-#[test]
-fn a_minimal_landing_validates() {
-    accept(&landing_json(""));
-}
-
-#[test]
-fn a_line_node_with_a_handoff_landing_validates() {
-    accept(&format!(
-        r#"{{
-              "role": "entry",
-              "listeners": [{{ "port": 443 }}],
-              "reality": {{ "cover": "www.example.com:443", "privateKey": "{}" }},
-              "users": [{{ "id": "11111111-1111-4111-8111-111111111111",
-                           "shortIds": ["ab"], "policy": "split" }}],
-              "outbounds": {{ "landing-1": {{ "type": "handoff", "address": "10.0.0.2",
-                              "port": 7443, "psk": "{}", "landingPublicKey": "{}" }} }},
-              "routing": {{
-                "default": "landing-1",
-                "rules": [{{ "ip": ["geoip:private"], "outbound": "block" }}],
-                "policies": {{ "split": {{ "default": "landing-1",
-                  "rules": [{{ "domain": ["geosite:cn"], "outbound": "direct" }}] }} }}
-              }}
-            }}"#,
-        key(1),
-        key(2),
-        key(3)
-    ));
 }
 
 // -------------------------------------------------------------- listeners
@@ -249,231 +207,20 @@ fn identities_and_short_ids_must_be_unique_across_the_node() {
     );
 }
 
-#[test]
-fn a_user_policy_must_name_a_declared_policy() {
-    let error = reject(&format!(
-        r#"{{"role":"entry","listeners":[{{"port":443}}],
-                 "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
-                 "users":[{{"id":"11111111-1111-4111-8111-111111111111",
-                            "shortIds":["ab"],"policy":"missing"}}],
-                 "routing":{{"default":"direct"}}}}"#,
-        key(1)
-    ));
-
-    assert_eq!(error.path(), "users[0].policy");
-    assert!(error.message().contains("missing"), "{error}");
-}
-
 // ---------------------------------------------------------------- routing
 
 #[test]
-fn every_outbound_reference_must_resolve_and_names_the_alternatives() {
+fn routing_must_name_the_direct_outbound() {
     let error = reject(&format!(
         r#"{{"role":"entry","listeners":[{{"port":443}}],
                  "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
                  "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
-                 "routing":{{"default":"nowhere"}}}}"#,
+                 "routing":{{"default":"landing-1"}}}}"#,
         key(1)
     ));
 
     assert_eq!(error.path(), "routing.default");
-    assert!(error.message().contains("nowhere"), "{error}");
-    assert!(
-        error.message().contains("direct") && error.message().contains("block"),
-        "the message must list what does exist: {error}"
-    );
-}
-
-#[test]
-fn a_rule_without_a_condition_is_refused() {
-    let error = reject(&format!(
-        r#"{{"role":"entry","listeners":[{{"port":443}}],
-                 "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
-                 "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
-                 "routing":{{"default":"direct",
-                             "rules":[{{"outbound":"block"}}]}}}}"#,
-        key(1)
-    ));
-
-    assert_eq!(error.path(), "routing.rules[0]");
-    assert!(error.message().contains("shadow"), "{error}");
-}
-
-#[test]
-fn matchers_are_validated_inside_policies_too() {
-    let error = reject(&format!(
-        r#"{{"role":"entry","listeners":[{{"port":443}}],
-                 "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
-                 "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
-                 "routing":{{"default":"direct","policies":{{"p":{{"default":"direct",
-                   "rules":[{{"ip":["10.0.0.0/99"],"outbound":"block"}}]}}}}}}}}"#,
-        key(1)
-    ));
-
-    assert_eq!(error.path(), "routing.policies.p.rules[0].ip[0]");
-}
-
-// -------------------------------------------------------------- outbounds
-
-#[test]
-fn a_built_in_name_cannot_be_redeclared() {
-    let error = reject(&format!(
-        r#"{{"role":"entry","listeners":[{{"port":443}}],
-                 "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
-                 "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
-                 "outbounds":{{"direct":{{"type":"socks5","address":"10.0.0.9","port":1080}}}},
-                 "routing":{{"default":"direct"}}}}"#,
-        key(1)
-    ));
-
-    assert_eq!(error.path(), "outbounds.direct");
-    assert!(error.message().contains("built in"), "{error}");
-}
-
-#[test]
-fn socks5_credentials_must_come_as_a_pair() {
-    let socks = |credentials: &str| {
-        format!(
-            r#"{{"role":"entry","listeners":[{{"port":443}}],
-                     "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
-                     "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
-                     "outbounds":{{"up":{{"type":"socks5","address":"10.0.0.9","port":1080{credentials}}}}},
-                     "routing":{{"default":"up"}}}}"#,
-            key(1)
-        )
-    };
-
-    accept(&socks(""));
-    accept(&socks(r#","username":"u","password":"p""#));
-    assert_eq!(reject(&socks(r#","username":"u""#)).path(), "outbounds.up");
-    assert_eq!(
-        reject(&socks(r#","username":"","password":"p""#)).path(),
-        "outbounds.up.username"
-    );
-}
-
-#[test]
-fn a_handoff_outbound_must_answer_after_it_connects() {
-    let handoff = |timeouts: &str| {
-        format!(
-            r#"{{"role":"entry","listeners":[{{"port":443}}],
-                     "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
-                     "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
-                     "outbounds":{{"l":{{"type":"handoff","address":"10.0.0.2","port":7443,
-                       "psk":"{}","landingPublicKey":"{}"{timeouts}}}}},
-                     "routing":{{"default":"l"}}}}"#,
-            key(1),
-            key(2),
-            key(3)
-        )
-    };
-
-    accept(&handoff(""));
-    let error = reject(&handoff(
-        r#","connectTimeoutMs":20000,"firstByteTimeoutMs":10000"#,
-    ));
-    assert_eq!(error.path(), "outbounds.l.firstByteTimeoutMs");
-    assert!(
-        error.message().contains("exceed connectTimeoutMs"),
-        "{error}"
-    );
-}
-
-// ---------------------------------------------------------------- landing
-
-#[test]
-fn a_landing_egress_may_not_chain_to_another_landing() {
-    let error = reject(&format!(
-        r#"{{"role":"landing","listeners":[{{"port":7443}}],
-                 "landing":{{"protocol":"handoff","psk":"{}","privateKey":"{}"}},
-                 "outbounds":{{"next":{{"type":"handoff","address":"10.0.0.3","port":7443,
-                   "psk":"{}","landingPublicKey":"{}"}}}},
-                 "egress":"next"}}"#,
-        key(2),
-        key(3),
-        key(4),
-        key(5)
-    ));
-
-    assert_eq!(error.path(), "egress");
-    assert!(error.message().contains("another landing"), "{error}");
-}
-
-#[test]
-fn an_unknown_egress_is_refused_and_direct_is_the_default() {
-    accept(&landing_json(""));
-    accept(&landing_json(r#","egress":"block""#));
-    assert_eq!(
-        reject(&landing_json(r#","egress":"nowhere""#)).path(),
-        "egress"
-    );
-}
-
-#[test]
-fn a_rotation_window_is_bounded_and_may_not_relist_the_active_key() {
-    let rotate = |previous: &str| {
-        format!(
-            r#"{{"role":"landing","listeners":[{{"port":7443}}],
-                     "landing":{{"protocol":"handoff","psk":"{}","privateKey":"{}",
-                                 "previousPsks":{previous}}}}}"#,
-            key(2),
-            key(3)
-        )
-    };
-
-    accept(&rotate(&format!(r#"["{}"]"#, key(9))));
-    accept(&rotate(&format!(r#"["{}","{}"]"#, key(9), key(10))));
-
-    let too_many = reject(&rotate(&format!(
-        r#"["{}","{}","{}"]"#,
-        key(9),
-        key(10),
-        key(11)
-    )));
-    assert_eq!(too_many.path(), "landing.previousPsks");
-
-    let active = reject(&rotate(&format!(r#"["{}"]"#, key(2))));
-    assert_eq!(active.path(), "landing.previousPsks[0]");
-    assert!(active.message().contains("active key"), "{active}");
-
-    let repeat = reject(&rotate(&format!(r#"["{}","{}"]"#, key(9), key(9))));
-    assert_eq!(repeat.path(), "landing.previousPsks[1]");
-}
-
-// ----------------------------------------------------------- key reuse
-
-#[test]
-fn two_values_may_not_carry_the_same_key_material() {
-    let error = reject(&format!(
-        r#"{{"role":"entry","listeners":[{{"port":443}}],
-                 "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
-                 "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
-                 "outbounds":{{"l":{{"type":"nxr","address":"10.0.0.2","port":7443,"psk":"{}"}}}},
-                 "routing":{{"default":"l"}}}}"#,
-        key(1),
-        key(1)
-    ));
-
-    assert_eq!(error.path(), "outbounds.l.psk");
-    assert!(error.message().contains("reality.privateKey"), "{error}");
-    assert!(error.message().contains("independently"), "{error}");
-}
-
-#[test]
-fn pasting_a_private_key_where_the_public_half_belongs_is_caught() {
-    let error = reject(&format!(
-        r#"{{"role":"landing","listeners":[{{"port":7443}}],
-                 "landing":{{"protocol":"handoff","psk":"{}","privateKey":"{}"}},
-                 "outbounds":{{"up":{{"type":"handoff","address":"10.0.0.3","port":7443,
-                   "psk":"{}","landingPublicKey":"{}"}}}}}}"#,
-        key(2),
-        key(3),
-        key(4),
-        key(3)
-    ));
-
-    assert_eq!(error.path(), "outbounds.up.landingPublicKey");
-    assert!(error.message().contains("landing.privateKey"), "{error}");
+    assert!(error.message().contains("direct"), "{error}");
 }
 
 // ------------------------------------------------------------------- dns
@@ -585,20 +332,4 @@ fn a_zero_limit_is_refused_rather_than_silently_disabling_the_server() {
         reject(&entry_json(r#","runtime":{"limits":{"maxConnections":0}}"#)).path(),
         "runtime.limits.maxConnections"
     );
-}
-
-// ---------------------------------------------------------------- assets
-
-#[test]
-fn asset_sources_must_be_https() {
-    assert_eq!(
-        reject(&entry_json(
-            r#","assets":{"geoip":"http://example.com/geoip.dat"}"#
-        ))
-        .path(),
-        "assets.geoip"
-    );
-    accept(&entry_json(
-        r#","assets":{"geoip":"https://example.com/geoip.dat"}"#,
-    ));
 }

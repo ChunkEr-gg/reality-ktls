@@ -3,18 +3,15 @@
 use std::{
     fmt,
     io::{self, Write},
-    sync::Arc,
     time::Duration,
 };
 
 use crate::{
-    assets::AssetSnapshot,
     config::{load, node::reality::RealityConfig},
-    crypto::{generate_node_key, generate_short_id, generate_uuid, generate_x25519_key_pair},
+    crypto::{generate_short_id, generate_uuid, generate_x25519_key_pair},
     server::{
         probe::{DestinationProbeError, probe_destination},
         production::ProductionServer,
-        routing::RoutingTable,
     },
 };
 use serde_json::json;
@@ -42,16 +39,6 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-fn run_client_node(client: &crate::config::node::ClientConfig) -> Result<(), CliError> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(crate::client::run_client(client));
-    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-    result.map_err(|error| CliError::Io(std::io::Error::other(error.to_string())))?;
-    Ok(())
-}
-
 pub(crate) fn run_server(arguments: ConfigPath) -> Result<(), CliError> {
     // Bootstrap order: parse the CLI, load and validate the configuration,
     // inspect the cgroup/machine view, choose the runtime topology, build the
@@ -59,9 +46,6 @@ pub(crate) fn run_server(arguments: ConfigPath) -> Result<(), CliError> {
     // reads — never a benchmark — so readiness is not delayed, and the server
     // reuses this report instead of detecting again.
     let config = load(&arguments.config)?;
-    if let Some(client) = config.node().as_client() {
-        return run_client_node(client);
-    }
     let machine = crate::runtime::machine::MachineReport::detect();
     let resource_mode =
         crate::runtime::policy::resolve_resource_mode(config.node().runtime().profile(), &machine);
@@ -90,16 +74,6 @@ pub(crate) fn run_server(arguments: ConfigPath) -> Result<(), CliError> {
 /// derivation `run` would perform, and no listener, socket, or file write.
 pub(crate) fn run_explain(arguments: ExplainArgs) -> Result<(), CliError> {
     let config = load(&arguments.config)?;
-    if let Some(destination) = &arguments.route {
-        let answer = crate::explain::explain_route(config.node(), destination)?;
-        return if arguments.json {
-            let mut output = serde_json::to_string_pretty(&answer)?;
-            output.push('\n');
-            write_stdout(output)
-        } else {
-            write_stdout(format_args!("{answer}"))
-        };
-    }
     let machine = crate::runtime::machine::MachineReport::detect();
     let explanation = crate::explain::explain_config(config.node(), &machine);
     if arguments.json {
@@ -148,24 +122,7 @@ pub(crate) fn run_doctor(arguments: ConfigPath) -> Result<(), CliError> {
     .policy;
     let probe_timeout = Duration::from_millis(policy.governor.connect_timeout_ms);
 
-    let Some(entry) = node.as_entry() else {
-        // A landing node has no cover target and no routing, so there is
-        // nothing to reach out to; validation is the whole check.
-        let output = serde_json::to_string_pretty(&json!({
-            "configuration": "ok",
-            "role": node.role().as_str(),
-        }))?;
-        return write_stdout(format_args!("{output}\n"));
-    };
-
-    let assets = Arc::new(AssetSnapshot::load(entry)?);
-    let summary = assets.summary();
-    RoutingTable::compile(
-        &entry.routing,
-        &entry.users,
-        assets,
-        crate::runtime::ResourceGovernor::new(&policy.governor),
-    )?;
+    let crate::config::NodeConfig::Entry(entry) = node;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -190,8 +147,6 @@ pub(crate) fn run_doctor(arguments: ConfigPath) -> Result<(), CliError> {
     let output = serde_json::to_string_pretty(&json!({
         "configuration": "ok",
         "role": node.role().as_str(),
-        "assets": summary,
-        "routing": "ok",
         "cover": cover_reports,
     }))?;
     write_stdout(format_args!("{output}\n"))
@@ -295,14 +250,6 @@ fn generate_into(command: GenerateCommand, out: &mut dyn Write) -> Result<(), Cl
                 write_out(out, values.join("\n") + "\n")
             }
         }
-        GenerateCommand::Psk { json } => {
-            let key = generate_node_key()?;
-            if json {
-                emit_json(out, &json!({ "psk": key.expose() }))
-            } else {
-                write_out(out, format_args!("{}\n", key.expose()))
-            }
-        }
     }
 }
 
@@ -340,7 +287,6 @@ mod tests {
                 bytes: 8,
                 json: true,
             },
-            GenerateCommand::Psk { json: true },
         ] {
             let mut sink = Vec::new();
             generate_into(command, &mut sink).expect("a generator must not need a configuration");
@@ -349,8 +295,7 @@ mod tests {
             assert!(
                 value.get("uuids").is_some()
                     || value.get("privateKey").is_some()
-                    || value.get("shortIds").is_some()
-                    || value.get("psk").is_some(),
+                    || value.get("shortIds").is_some(),
                 "unexpected generator payload: {value}"
             );
         }

@@ -5,8 +5,8 @@ use crate::{
     server::production::{
         ProductionServer, RuntimeUpdateError,
         fixture::{
-            cold_variant, entry_config, only_listener, outbounds_of, tiny_ceiling_config,
-            unused_loopback_port, with_extra_outbound, with_extra_rule,
+            cold_variant, entry_config, only_listener, tiny_ceiling_config, unused_loopback_port,
+            with_extra_user,
         },
     },
 };
@@ -16,7 +16,7 @@ fn atomically_publishes_hot_runtime_generation() {
     let config = entry_config(8443);
     let server = ProductionServer::from_config(config.clone()).expect("server must compile");
     let previous = server.runtime.load();
-    let replacement = with_extra_rule(8443, "hot").into_node();
+    let replacement = with_extra_user(8443, 0x22);
 
     assert_eq!(
         server
@@ -64,11 +64,11 @@ fn generations_increment_by_exactly_one_and_never_repeat() {
 
     for round in 1..=4u64 {
         let accepted =
-            with_extra_outbound(config.node().listeners()[0].port, &format!("probe-{round}"));
+            with_extra_user(config.node().listeners()[0].port, 0x20 + round as u8);
         let published = server
             .runtime
             .publish(accepted)
-            .expect("an added outbound is a hot-compatible change");
+            .expect("an added user is a hot-compatible change");
         assert_eq!(
             published, round,
             "each accepted publication must advance the generation by exactly one"
@@ -92,71 +92,6 @@ fn generations_increment_by_exactly_one_and_never_repeat() {
 }
 
 #[test]
-fn outbound_tables_are_replaced_wholesale_across_a_publication() {
-    let config = entry_config(unused_loopback_port());
-    let server = ProductionServer::from_config(config.clone()).expect("server must compile");
-    let before = only_listener(&server.runtime.load());
-    assert!(outbounds_of(&before).contains("direct"));
-    assert!(
-        !outbounds_of(&before).contains("crossed"),
-        "the first generation cannot know a tag introduced later"
-    );
-
-    server
-        .runtime
-        .publish(with_extra_outbound(
-            config.node().listeners()[0].port,
-            "crossed",
-        ))
-        .expect("an added outbound is hot-compatible");
-
-    let after = only_listener(&server.runtime.load());
-    assert!(
-        outbounds_of(&after).contains("crossed"),
-        "the published generation must expose its own outbound table"
-    );
-    assert!(
-        outbounds_of(&after).contains("direct"),
-        "the published table must be complete, not a partial overlay"
-    );
-    assert!(
-        !Arc::ptr_eq(&before, &after),
-        "a publication must install a freshly compiled listener runtime"
-    );
-}
-
-#[test]
-fn an_in_flight_connection_keeps_its_own_generation_outbound_table() {
-    let config = entry_config(unused_loopback_port());
-    let server = ProductionServer::from_config(config.clone()).expect("server must compile");
-
-    // A live connection holds exactly this: an Arc taken at accept time.
-    let in_flight = only_listener(&server.runtime.load());
-
-    server
-        .runtime
-        .publish(with_extra_outbound(
-            config.node().listeners()[0].port,
-            "next-generation",
-        ))
-        .expect("an added outbound is hot-compatible");
-
-    assert!(
-        !outbounds_of(&in_flight).contains("next-generation"),
-        "a connection that started before the reload must never observe the new \
-             generation's outbound table"
-    );
-    assert!(
-        outbounds_of(&in_flight).contains("direct"),
-        "the retired generation must stay usable until its sessions finish"
-    );
-    assert!(
-        outbounds_of(&only_listener(&server.runtime.load())).contains("next-generation"),
-        "newly accepted connections must observe the published generation"
-    );
-}
-
-#[test]
 fn retired_connection_runtime_is_released_after_its_last_connection() {
     let config = entry_config(unused_loopback_port());
     let server = ProductionServer::from_config(config.clone()).expect("server must compile");
@@ -168,45 +103,12 @@ fn retired_connection_runtime_is_released_after_its_last_connection() {
 
     server
         .runtime
-        .publish(with_extra_outbound(
-            config.node().listeners()[0].port,
-            "replacement",
-        ))
+        .publish(with_extra_user(config.node().listeners()[0].port, 0x33))
         .expect("hot publication must succeed");
     assert!(old_snapshot.upgrade().is_none());
     assert!(old_runtime.upgrade().is_some());
     drop(connection);
     assert!(old_runtime.upgrade().is_none());
-}
-
-#[test]
-fn retiring_a_generation_deactivates_only_its_own_pre_auth_pool() {
-    let config = entry_config(unused_loopback_port());
-    let server = ProductionServer::from_config(config.clone()).expect("server must compile");
-    let retired = server.runtime.load();
-
-    server
-        .runtime
-        .publish(with_extra_outbound(
-            config.node().listeners()[0].port,
-            "pool-probe",
-        ))
-        .expect("an added outbound is hot-compatible");
-
-    let published = server.runtime.load();
-    assert!(
-        !Arc::ptr_eq(&retired, &published),
-        "the retired and published generations must be distinct objects"
-    );
-    assert!(
-        !retired.pre_auth_generation.is_active(),
-        "publish must retire the old generation's pre-auth pool"
-    );
-    assert!(
-        published.pre_auth_generation.is_active(),
-        "retiring the old generation must not deactivate the published one, or a \
-             reload would strand every subsequent pre-auth connection"
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]

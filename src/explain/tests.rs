@@ -99,9 +99,7 @@ fn the_human_summary_reports_decisions_not_the_field_table() {
     assert!(rendered.contains("role: entry"), "{rendered}");
     assert!(rendered.contains("listeners:"), "{rendered}");
     assert!(rendered.contains("0.0.0.0:443"), "{rendered}");
-    assert!(rendered.contains("routing:"), "{rendered}");
-    assert!(rendered.contains("default: direct"), "{rendered}");
-    assert!(rendered.contains("outbounds: direct, block"), "{rendered}");
+    assert!(!rendered.contains("routing:"), "{rendered}");
     assert!(rendered.contains("posture:"), "{rendered}");
 
     // Not the twenty-five-line policy table: that is `--json`.
@@ -139,89 +137,4 @@ fn the_human_summary_lists_exactly_what_the_operator_pinned() {
         !rendered.contains("governor.maxHandshakes"),
         "a derived sibling must not be listed: {rendered}"
     );
-}
-
-#[test]
-fn a_route_query_names_the_rule_that_selected_the_outbound() {
-    let config = crate::config::node::fixture::validated(
-        &crate::config::node::fixture::entry_without_routing(
-            r#""listeners": [{ "port": 443 }],
-  "routing": { "default": "direct",
-    "rules": [{ "name": "block-private", "ip": ["10.0.0.0/8"], "outbound": "block" }] }"#,
-        ),
-    )
-    .into_node();
-
-    let blocked = super::explain_route(&config, "10.1.2.3:443").expect("the query must answer");
-    assert_eq!(blocked.outbound, "block");
-    assert_eq!(blocked.matched, "block-private");
-    assert_eq!(blocked.scope, "global rule");
-    assert!(
-        blocked.caveat.is_none(),
-        "a configuration with no geo condition needs no caveat"
-    );
-
-    let defaulted = super::explain_route(&config, "example.com").expect("the query must answer");
-    assert_eq!(defaulted.outbound, "direct");
-    assert_eq!(defaulted.scope, "default outbound");
-}
-
-#[test]
-fn a_route_query_says_when_it_could_not_evaluate_geo_rules() {
-    let config = crate::config::node::fixture::validated(
-        &crate::config::node::fixture::entry_without_routing(
-            r#""listeners": [{ "port": 443 }],
-  "routing": { "default": "direct",
-    "rules": [{ "name": "cn", "domain": ["geosite:cn"], "outbound": "block" }] }"#,
-        ),
-    )
-    .into_node();
-
-    let answer = super::explain_route(&config, "www.example.cn").expect("the query must answer");
-
-    assert_eq!(
-        answer.outbound, "direct",
-        "an unevaluated geo rule must not match"
-    );
-    let caveat = answer
-        .caveat
-        .expect("the answer must state what it skipped");
-    assert!(caveat.contains("geosite:"), "{caveat}");
-    assert!(caveat.contains("doctor"), "{caveat}");
-}
-
-#[test]
-fn a_landing_node_has_no_route_to_explain() {
-    let config =
-        crate::config::node::fixture::validated(&crate::config::node::fixture::landing_json())
-            .into_node();
-
-    let error =
-        super::explain_route(&config, "example.com").expect_err("a landing node does not route");
-
-    assert!(matches!(error, super::RouteQueryError::NotAnEntryNode));
-    assert!(error.to_string().contains("egress"), "{error}");
-}
-
-#[test]
-fn destinations_parse_with_and_without_a_port() {
-    use super::split_destination;
-
-    assert_eq!(split_destination("example.com"), Some(("example.com", 443)));
-    assert_eq!(
-        split_destination("example.com:8443"),
-        Some(("example.com", 8443))
-    );
-    assert_eq!(split_destination("10.0.0.1:80"), Some(("10.0.0.1", 80)));
-    assert_eq!(split_destination("2001:db8::1"), Some(("2001:db8::1", 443)));
-    assert_eq!(
-        split_destination("[2001:db8::1]:8443"),
-        Some(("2001:db8::1", 8443))
-    );
-    assert_eq!(
-        split_destination("[2001:db8::1]"),
-        Some(("2001:db8::1", 443))
-    );
-    assert_eq!(split_destination(""), None);
-    assert_eq!(split_destination("example.com:notaport"), None);
 }

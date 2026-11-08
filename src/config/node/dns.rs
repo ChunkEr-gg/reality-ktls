@@ -63,9 +63,8 @@ impl DnsConfig {
 /// With the system resolver there are no TTLs, so only single-flight
 /// coalescing applies and nothing is cached, unless `systemReuseMs` opens a
 /// short reuse window. With real resolvers every cached answer carries the
-/// upstream TTL clamped to these bounds. Statically configured peers — the
-/// REALITY cover and fixed SOCKS5, NXR, or Handoff endpoints — are the
-/// exception and are cached in every mode, because the operator owns their
+/// upstream TTL clamped to these bounds. The statically configured REALITY cover
+/// target is the exception and are cached in every mode, because the operator owns their
 /// staleness through `staticTtlSeconds`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

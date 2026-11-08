@@ -11,21 +11,17 @@
 //! about the machine it landed on.
 
 use std::{
-    collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Mutex, atomic::AtomicU64},
-    time::Duration,
 };
 
 use arc_swap::ArcSwap;
 
 use crate::{
-    config::{
-        NodeConfig, ValidatedConfig, node::landing::LandingProtocol, node::listener::ListenFamily,
-    },
+    config::{NodeConfig, ValidatedConfig, node::listener::ListenFamily},
     logging::LogEvent,
     network::{DialTuning, NetworkEnvironment},
-    protocol::{handoff::HandoffReplayCache, reality::ReplayCache},
+    protocol::reality::ReplayCache,
     runtime::{
         DirectBarrier, PressureGauge, ResourceGovernor,
         machine::MachineReport,
@@ -41,13 +37,10 @@ use super::{
     resources::{
         ResourceStartup, derive_fd_budget, maximum_warm_pool_count, resolve_startup_resource_mode,
     },
-    snapshot::{RuntimeSnapshot, canonical_listener_address},
-    store::{ListenerReplays, ProcessAuthorities, RuntimeStore},
+    snapshot::RuntimeSnapshot,
+    store::{ProcessAuthorities, RuntimeStore},
 };
-use crate::server::{
-    dns::DnsResolver, handoff::HandoffLandingConfigError, nxr::NxrReplayCache,
-    warm_pool::WarmPoolAuthority,
-};
+use crate::server::{dns::DnsResolver, warm_pool::WarmPoolAuthority};
 
 /// One listener's tag and the concrete addresses its declaration expands to.
 #[derive(Clone, Debug)]
@@ -81,7 +74,7 @@ const fn compile_tcp_relay_config(policy: &RelayPolicy) -> TcpRelayConfig {
 ///
 /// # Errors
 ///
-/// Returns a validation, logger, asset, routing, REALITY, descriptor-budget,
+/// Returns a validation, logger, REALITY, descriptor-budget,
 /// or DNS error. Nothing here binds a socket; the first bind happens in
 /// [`super::supervisor`].
 pub(super) fn build(
@@ -92,11 +85,6 @@ pub(super) fn build(
     // built: the policy derivation and the descriptor budget share this
     // one detection.
     let node = config.into_node();
-    if node.as_client().is_some() {
-        return Err(ProductionServerError::Runtime(
-            RuntimeUpdateError::UnsupportedRole("client"),
-        ));
-    }
     let runtime = node.runtime();
     let (resource_mode, machine) = match machine {
         Some(machine) => (resolve_resource_mode(runtime.profile(), &machine), machine),
@@ -116,8 +104,8 @@ pub(super) fn build(
     .policy;
     let topology = plan::RuntimeTopology::for_mode(resource_mode, machine.effective_cpus());
     let pressure = PressureGauge::new();
-    // Process-lifetime authorities: reload generations swap routing and
-    // protocol snapshots only — admission ceilings and the direct-dial
+    // Process-lifetime authorities: reload generations swap protocol
+    // snapshots only — admission ceilings and the direct-dial
     // barrier must never multiply while old sessions hold old permits.
     let authorities = build_process_authorities(&node, &policy, &pressure);
     // Process-lifetime shared resolver: the configured DNS backend and the
@@ -128,10 +116,6 @@ pub(super) fn build(
             .map_err(ProductionServerError::Dns)?,
     );
     let replay = ReplayCache::new(authorities.governor.clone(), &policy.governor);
-    let listener_replays = ListenerReplays {
-        nxr: compile_nxr_replays(&node)?,
-        handoff: compile_handoff_replays(&node)?,
-    };
     let startup = derive_fd_budget(&node, &policy, resource_mode, machine)
         .map_err(ProductionServerError::DescriptorBudget)?;
     let tcp_relay = TcpRelay::new(
@@ -144,9 +128,7 @@ pub(super) fn build(
         &policy,
         0,
         replay.clone(),
-        &listener_replays,
         tcp_relay.clone(),
-        &pressure,
         &authorities,
     )?;
     let listeners = initial
@@ -173,7 +155,6 @@ pub(super) fn build(
             current: ArcSwap::from(Arc::new(initial)),
             policy,
             replay,
-            listener_replays,
             tcp_relay,
             fd_budget: startup.budget,
             authorities,
@@ -295,52 +276,6 @@ fn emit_startup_report(
             generation: initial.generation,
         },
     );
-}
-
-/// Builds the Handoff replay cache for every address a landing binds.
-///
-/// The capacity and retention are derived from the accepted clock skew rather
-/// than configured: the cache exists to bound memory while covering the window
-/// in which a replayed transfer could still be accepted.
-pub(super) fn compile_handoff_replays(
-    node: &NodeConfig,
-) -> Result<HashMap<SocketAddr, HandoffReplayCache>, RuntimeUpdateError> {
-    let mut replays = HashMap::new();
-    let Some(landing) = node.as_landing() else {
-        return Ok(replays);
-    };
-    let LandingProtocol::Handoff(settings) = &landing.landing else {
-        return Ok(replays);
-    };
-    let address = canonical_listener_address(node);
-    let replay = HandoffReplayCache::new(
-        usize::try_from(crate::server::nxr::REPLAY_NONCE_CAPACITY)
-            .map_err(|_| HandoffLandingConfigError::Capacity)
-            .map_err(RuntimeUpdateError::Handoff)?,
-        Duration::from_secs(settings.nonce_retention_seconds()),
-    )
-    .map_err(HandoffLandingConfigError::Replay)
-    .map_err(RuntimeUpdateError::Handoff)?;
-    replays.insert(address, replay);
-    Ok(replays)
-}
-
-/// Builds the NXR replay cache for every address a landing binds.
-pub(super) fn compile_nxr_replays(
-    node: &NodeConfig,
-) -> Result<HashMap<SocketAddr, NxrReplayCache>, RuntimeUpdateError> {
-    let mut replays = HashMap::new();
-    let Some(landing) = node.as_landing() else {
-        return Ok(replays);
-    };
-    let LandingProtocol::Nxr(settings) = &landing.landing else {
-        return Ok(replays);
-    };
-    replays.insert(
-        canonical_listener_address(node),
-        NxrReplayCache::from_landing(settings)?,
-    );
-    Ok(replays)
 }
 
 #[cfg(test)]

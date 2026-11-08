@@ -6,6 +6,6 @@ mod sink;
 pub use failure::{FailureCause, FailureDetail, FailureStage};
 
 pub use sink::{
-    AdmissionResource, BackendStatus, HandoffUdpEndReason, LogEvent, LogWriteError, Logger,
+    AdmissionResource, BackendStatus, LogEvent, LogWriteError, Logger,
     RejectionReason,
 };

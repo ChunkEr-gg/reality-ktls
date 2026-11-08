@@ -1,9 +1,8 @@
 //! Authenticated Vision session: request parse, route, outbound, and dual relays.
 //!
-//! [`VisionHandler`] sits after REALITY (or a resumed Handoff) has produced
-//! application I/O. It reads the Vision request, compiles routing against the
-//! inbound's UUID groups, selects an outbound, then runs uplink/downlink
-//! (including XUDP and Handoff splice helpers) under request and I/O timeouts.
+//! [`VisionHandler`] sits after REALITY has produced application I/O. It reads
+//! the Vision request, dials the destination through the direct outbound, then
+//! runs uplink/downlink (or an XUDP association) under request and I/O timeouts.
 //! Nested-TLS padding decisions stay local to this module tree.
 
 use std::{sync::Arc, time::Duration};
@@ -13,14 +12,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use crate::protocol::reality::tls13::{TlsApplicationReader, TlsApplicationWriter};
 use crate::protocol::vless::VERSION;
 
-use super::{
-    direct::DirectHandoff,
-    outbound::{OutboundConnectOutcome, OutboundRegistry, SessionOutboundOutcome},
-    reality::RealityEstablished,
-    routing::{AssetMatcher, RoutingCompileError, RoutingTable},
-};
+use super::{direct::DirectHandoff, outbound::DirectOutbound, reality::RealityEstablished};
 use crate::config::node::entry::EntryConfig;
-use crate::config::node::routing::DomainStrategy;
 use crate::io_activity::{SessionActivity, WRITE_STALL_TIMEOUT};
 use crate::runtime::policy::EffectivePolicy;
 use crate::runtime::policy::ResourceGovernorPolicy;
@@ -66,182 +59,65 @@ use relay::{SessionContext, join_directions};
 use relay_downlink::relay_downlink;
 use relay_uplink::relay_uplink;
 
-mod handoff_relay;
-mod handoff_resume;
 mod xudp_session;
 
-pub(crate) use handoff_resume::run_resumed_session;
-
-/// Immutable Vision data path with UUID-grouped routing and outbound selection.
+/// Immutable Vision data path: every authenticated request connects directly.
 #[derive(Clone)]
 pub struct VisionHandler {
-    outbounds: OutboundRegistry,
-    routing: RoutingTable,
+    outbound: DirectOutbound,
     relay: TcpRelay,
     request_timeout: Duration,
     io_timeout: Duration,
-    dns_strategy: DomainStrategy,
-    dns_timeout: Duration,
 }
 
 impl VisionHandler {
-    /// Compiles validated config and one immutable asset snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns a routing matcher or UUID compilation error.
-    pub fn from_config(
-        entry: &EntryConfig,
-        policy: &EffectivePolicy,
-        assets: Arc<dyn AssetMatcher>,
-        relay: TcpRelay,
-    ) -> Result<Self, RoutingCompileError> {
-        Self::build(entry, policy, assets, relay, None)
+    /// Builds the data path from validated config with fresh dial authorities.
+    #[must_use]
+    pub fn from_config(entry: &EntryConfig, policy: &EffectivePolicy, relay: TcpRelay) -> Self {
+        let outbound = DirectOutbound::new(
+            crate::runtime::DirectBarrier::new(&policy.direct_barrier),
+            Duration::from_millis(policy.governor.connect_timeout_ms),
+            relay.fd_budget().clone(),
+            &entry.network.unwrap_or_default(),
+            crate::network::NetworkEnvironment::detect(),
+        );
+        Self::new(outbound, relay, &policy.governor)
     }
 
-    /// Compiles the data path with a pressure-aware outbound registry.
-    ///
-    /// # Errors
-    ///
-    /// Returns a routing matcher or UUID compilation error.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one parameter per process-lifetime authority and generation input"
-    )]
-    pub(crate) fn from_config_with_pressure(
+    /// Builds the data path on process-lifetime dial authorities.
+    #[must_use]
+    pub(crate) fn with_authorities(
         entry: &EntryConfig,
         policy: &EffectivePolicy,
-        assets: Arc<dyn AssetMatcher>,
         relay: TcpRelay,
-        pressure: &crate::runtime::PressureGauge,
         direct_barrier: crate::runtime::DirectBarrier,
-        governor: crate::runtime::ResourceGovernor,
         network_environment: crate::network::NetworkEnvironment,
-        generation: u64,
-        warm_authority: super::warm_pool::WarmPoolAuthority,
-    ) -> Result<Self, RoutingCompileError> {
-        Self::build(
-            entry,
-            policy,
-            assets,
-            relay,
-            Some((
-                pressure.clone(),
-                direct_barrier,
-                governor,
-                network_environment,
-                generation,
-                warm_authority,
-            )),
-        )
-    }
-
-    fn build(
-        entry: &EntryConfig,
-        policy: &EffectivePolicy,
-        assets: Arc<dyn AssetMatcher>,
-        relay: TcpRelay,
-        authorities: Option<(
-            crate::runtime::PressureGauge,
-            crate::runtime::DirectBarrier,
-            crate::runtime::ResourceGovernor,
-            crate::network::NetworkEnvironment,
-            u64,
-            super::warm_pool::WarmPoolAuthority,
-        )>,
-    ) -> Result<Self, RoutingCompileError> {
-        let governor = &policy.governor;
-        let connect_timeout = Duration::from_millis(governor.connect_timeout_ms);
-        let declared = entry.outbounds.clone().unwrap_or_default();
-        let network = entry.network.unwrap_or_default();
-        let (outbounds, dns_governor) = match authorities {
-            Some((
-                _pressure,
-                direct_barrier,
-                dns_governor,
-                network_environment,
-                generation,
-                warm_authority,
-            )) => (
-                OutboundRegistry::with_warm_pools(
-                    &declared,
-                    direct_barrier,
-                    connect_timeout,
-                    relay.fd_budget().clone(),
-                    &network,
-                    network_environment,
-                    generation,
-                    warm_authority,
-                    &policy.warm_connections,
-                ),
-                dns_governor,
-            ),
-            None => (
-                OutboundRegistry::with_barrier_and_network(
-                    &declared,
-                    crate::runtime::DirectBarrier::new(&policy.direct_barrier),
-                    connect_timeout,
-                    relay.fd_budget().clone(),
-                    &network,
-                    crate::network::NetworkEnvironment::detect(),
-                ),
-                crate::runtime::ResourceGovernor::new(governor),
-            ),
-        };
-        Ok(Self::new_with_dns(
-            outbounds,
-            RoutingTable::compile(&entry.routing, &entry.users, assets, dns_governor)?,
-            relay,
-            governor,
-            entry.routing.strategy(),
-            Duration::from_millis(entry.dns.clone().unwrap_or_default().timeout_ms()),
-        ))
-    }
-
-    /// Returns the shared outbound registry, for Handoff landings whose
-    /// configured egress dials through the same compiled transports.
-    #[must_use]
-    pub const fn outbounds(&self) -> &OutboundRegistry {
-        &self.outbounds
-    }
-
-    /// Binds compiled routing and outbound snapshots to bounded session timeouts.
-    #[must_use]
-    pub fn new(
-        outbounds: OutboundRegistry,
-        routing: RoutingTable,
-        relay: TcpRelay,
-        governor: &ResourceGovernorPolicy,
     ) -> Self {
-        Self::new_with_dns(
-            outbounds,
-            routing,
-            relay,
-            governor,
-            DomainStrategy::AsIs,
-            Duration::from_secs(5),
-        )
+        let outbound = DirectOutbound::new(
+            direct_barrier,
+            Duration::from_millis(policy.governor.connect_timeout_ms),
+            relay.fd_budget().clone(),
+            &entry.network.unwrap_or_default(),
+            network_environment,
+        );
+        Self::new(outbound, relay, &policy.governor)
     }
 
-    /// Binds routing to an explicit bounded DNS strategy.
+    /// Binds the direct outbound to bounded session timeouts.
     #[must_use]
-    pub fn new_with_dns(
-        outbounds: OutboundRegistry,
-        routing: RoutingTable,
-        relay: TcpRelay,
-        governor: &ResourceGovernorPolicy,
-        dns_strategy: DomainStrategy,
-        dns_timeout: Duration,
-    ) -> Self {
+    pub fn new(outbound: DirectOutbound, relay: TcpRelay, governor: &ResourceGovernorPolicy) -> Self {
         Self {
-            outbounds,
-            routing,
+            outbound,
             relay,
             request_timeout: Duration::from_millis(governor.handshake_timeout_ms),
             io_timeout: WRITE_STALL_TIMEOUT,
-            dns_strategy,
-            dns_timeout,
         }
+    }
+
+    /// The shared direct outbound.
+    #[must_use]
+    pub const fn outbound(&self) -> &DirectOutbound {
+        &self.outbound
     }
 
     /// Reads, authorizes, connects, and relays one established REALITY session.
@@ -258,8 +134,7 @@ impl VisionHandler {
         &self,
         established: RealityEstablished,
     ) -> Result<VisionRelayStats, VisionSessionError> {
-        let client_random = *established.client_random();
-        let (application, inbound_tag, authenticated_user_id) = established.into_parts();
+        let (application, _inbound_tag, authenticated_user_id) = established.into_parts();
         let (mut client_reader, client_writer) = application.into_owned_split();
         let request = read_vision_request(
             &mut client_reader,
@@ -277,35 +152,24 @@ impl VisionHandler {
                 .handle_xudp(
                     client_reader,
                     client_writer,
-                    inbound_tag.as_ref(),
                     user_id,
                     buffer,
                     prefetched,
                 )
                 .await;
         }
-        self.handle_tcp_session(
-            client_reader,
-            client_writer,
-            inbound_tag.as_ref(),
-            request,
-            client_random,
-        )
-        .await
+        self.handle_tcp_session(client_reader, client_writer, request)
+            .await
     }
 
-    /// Routes, dials, and relays one authenticated Vision TCP session.
-    ///
-    /// Handoff outbounds transfer before any client-visible response; Direct
-    /// and NXR paths write the fixed VLESS response header and join the two
-    /// relay directions under one session coordinator.
+    /// Dials and relays one authenticated Vision TCP session: writes the fixed
+    /// VLESS response header and joins the two relay directions under one
+    /// session coordinator.
     async fn handle_tcp_session(
         &self,
         client_reader: TlsApplicationReader<OwnedReadHalf>,
-        mut client_writer: TlsApplicationWriter<OwnedWriteHalf>,
-        inbound_tag: &str,
+        client_writer: TlsApplicationWriter<OwnedWriteHalf>,
         request: AcceptedVisionRequest,
-        client_random: [u8; 32],
     ) -> Result<VisionRelayStats, VisionSessionError> {
         let AcceptedVisionRequest::Tcp {
             user_id,
@@ -316,93 +180,74 @@ impl VisionHandler {
         else {
             unreachable!("Xudp branch returned above");
         };
-        let route = self
-            .routing
-            .select_with_dns(
-                user_id,
-                inbound_tag,
-                &destination,
-                self.dns_strategy,
-                self.dns_timeout,
-            )
-            .await
-            .map_err(VisionSessionError::Route)?;
-        let outcome = self
-            .outbounds
-            .connect_session_resolved(
-                route.decision().outbound(),
-                &destination,
-                route.resolved_ips(),
-            )
+        let connection = self
+            .outbound
+            .connect(&destination)
             .await
             .map_err(VisionSessionError::Outbound)?;
-        // The session-handoff boundary: routing has selected the outbound, no
-        // client-visible response has been written, and no Vision encoder or
-        // decoder exists yet. The downlink TLS sequence is zero normally or
-        // one after a cover-shaped empty ApplicationData record. A handoff
-        // outbound transfers that exact state to the landing node here.
-        let outcome = match outcome {
-            SessionOutboundOutcome::Handoff(line) => {
-                return self
-                    .relay_via_handoff(
-                        &line,
-                        client_reader,
-                        client_writer,
-                        AcceptedVisionRequest::Tcp {
-                            user_id,
-                            destination,
-                            buffer,
-                            prefetched,
-                        },
-                        client_random,
-                        inbound_tag,
-                    )
-                    .await;
-            }
-            SessionOutboundOutcome::Connected(outcome) => outcome,
-        };
-        let OutboundConnectOutcome::Connected(connection) = outcome else {
-            client_writer
-                .shutdown(self.io_timeout)
-                .await
-                .map_err(VisionSessionError::Tls)?;
-            return Ok(VisionRelayStats::default());
-        };
         let (destination_stream, outbound_permit) = connection.into_parts();
-        let (destination_reader, destination_writer) = destination_stream.into_split();
-        // The decoder accepted VLESS v0 and this inbound never negotiates
-        // response Addons, so the response is a fixed stack value.
-        let response_header = [VERSION, 0];
-
-        // One coordinator per session. It holds two atomics, four socket-half
-        // slots, and a version watch; never a queue and never a payload.
-        let handoff = DirectHandoff::new();
-        let activity = Arc::new(SessionActivity::default());
-        let context = SessionContext {
-            activity: &activity,
-            timeout: self.io_timeout,
-            handoff: &handoff,
-            relay: &self.relay,
-        };
-        let uplink = relay_uplink(
+        let stats = relay_connected(
             client_reader,
-            destination_writer,
+            client_writer,
+            destination_stream,
             user_id,
             buffer,
             prefetched,
-            &context,
-        );
-        let downlink = relay_downlink(
-            destination_reader,
-            client_writer,
-            user_id,
-            &response_header,
-            &context,
-        );
-        let (uplink, downlink) = join_directions(uplink, downlink, &activity).await?;
+            &self.relay,
+            self.io_timeout,
+        )
+        .await;
         drop(outbound_permit);
-        Ok(session_stats(uplink, downlink))
+        stats
     }
+}
+
+/// Relays one authenticated Vision session over an already connected
+/// destination: writes the fixed VLESS response header and joins the two relay
+/// directions under one session coordinator.
+#[allow(clippy::too_many_arguments, reason = "explicit relay boundary fields")]
+async fn relay_connected(
+    client_reader: TlsApplicationReader<OwnedReadHalf>,
+    client_writer: TlsApplicationWriter<OwnedWriteHalf>,
+    destination: tokio::net::TcpStream,
+    user_id: crate::protocol::vless::UserId,
+    buffer: Vec<u8>,
+    prefetched: std::ops::Range<usize>,
+    relay: &TcpRelay,
+    timeout: Duration,
+) -> Result<VisionRelayStats, VisionSessionError> {
+    let (destination_reader, destination_writer) = destination.into_split();
+    // The decoder accepted VLESS v0 and this inbound never negotiates
+    // response Addons, so the response is a fixed stack value.
+    let response_header = [VERSION, 0];
+
+    // One coordinator per session. It holds two atomics, four socket-half
+    // slots, and a version watch; never a queue and never a payload.
+    let handoff = DirectHandoff::new();
+    let activity = Arc::new(SessionActivity::default());
+    let context = SessionContext {
+        activity: &activity,
+        timeout,
+        handoff: &handoff,
+        relay,
+    };
+    let uplink = relay_uplink(
+        client_reader,
+        destination_writer,
+        user_id,
+        buffer,
+        prefetched,
+        &context,
+    );
+    let downlink = relay_downlink(
+        destination_reader,
+        client_writer,
+        user_id,
+        &response_header,
+        &context,
+    );
+    let (uplink, downlink) = join_directions(uplink, downlink, &activity).await?;
+    Ok(session_stats(uplink, downlink))
 }
 
 #[cfg(test)]

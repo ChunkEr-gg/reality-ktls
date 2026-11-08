@@ -14,13 +14,9 @@ use std::{error::Error, fmt, io, path::PathBuf, sync::OnceLock};
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
-    assets::AssetLoadError,
     config::LoadError,
     crypto::EntropyError,
-    server::{
-        probe::DestinationProbeError, production::ProductionServerError,
-        routing::RoutingCompileError,
-    },
+    server::{probe::DestinationProbeError, production::ProductionServerError},
 };
 
 /// The `--version` body: the release version, then the source commit.
@@ -95,8 +91,8 @@ pub enum GenerateCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Generate an X25519 key pair, for `reality.privateKey` or a Handoff
-    /// landing's `landing.privateKey`. Generate one pair per purpose.
+    /// Generate an X25519 key pair, for `reality.privateKey`. The public half
+    /// goes into the client as `pbk`.
     X25519 {
         /// Print machine-readable JSON.
         #[arg(long)]
@@ -111,13 +107,6 @@ pub enum GenerateCommand {
         /// characters.
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=8))]
         bytes: u8,
-        /// Print machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Generate a 32-byte pre-shared key, for an NXR or Handoff `psk`.
-    /// Generate one per landing.
-    Psk {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -139,10 +128,6 @@ pub struct ExplainArgs {
     /// Print the machine-readable JSON report instead of the human summary.
     #[arg(long)]
     pub json: bool,
-    /// Answer which outbound one destination would take, instead of reporting
-    /// the whole configuration. Accepts `host` or `host:port`.
-    #[arg(long, value_name = "HOST")]
-    pub route: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -174,9 +159,6 @@ pub enum CliError {
     Config(LoadError),
     Key(EntropyError),
     Probe(DestinationProbeError),
-    Assets(AssetLoadError),
-    Routing(RoutingCompileError),
-    Route(crate::explain::RouteQueryError),
     Server(ProductionServerError),
     Json(serde_json::Error),
     Io(io::Error),
@@ -189,9 +171,6 @@ impl fmt::Display for CliError {
             Self::Config(source) => source.fmt(formatter),
             Self::Key(source) => source.fmt(formatter),
             Self::Probe(source) => source.fmt(formatter),
-            Self::Assets(source) => source.fmt(formatter),
-            Self::Routing(source) => source.fmt(formatter),
-            Self::Route(source) => source.fmt(formatter),
             Self::Server(source) => source.fmt(formatter),
             Self::Json(_) => formatter.write_str("failed to encode JSON output"),
             Self::Io(_) => formatter.write_str("failed to write command output"),
@@ -206,9 +185,6 @@ impl Error for CliError {
             Self::Config(source) => Some(source),
             Self::Key(source) => Some(source),
             Self::Probe(source) => Some(source),
-            Self::Assets(source) => Some(source),
-            Self::Routing(source) => Some(source),
-            Self::Route(source) => Some(source),
             Self::Server(source) => Some(source),
             Self::Json(source) => Some(source),
             Self::Io(source) => Some(source),
@@ -232,24 +208,6 @@ impl From<EntropyError> for CliError {
 impl From<DestinationProbeError> for CliError {
     fn from(source: DestinationProbeError) -> Self {
         Self::Probe(source)
-    }
-}
-
-impl From<AssetLoadError> for CliError {
-    fn from(source: AssetLoadError) -> Self {
-        Self::Assets(source)
-    }
-}
-
-impl From<RoutingCompileError> for CliError {
-    fn from(source: RoutingCompileError) -> Self {
-        Self::Routing(source)
-    }
-}
-
-impl From<crate::explain::RouteQueryError> for CliError {
-    fn from(source: crate::explain::RouteQueryError) -> Self {
-        Self::Route(source)
     }
 }
 
@@ -354,12 +312,7 @@ mod tests {
                 command: GenerateCommand::ShortId { count: 4, .. }
             }
         ));
-        assert!(matches!(
-            parse(&["rust-reality", "generate", "psk", "--json"]).command,
-            Command::Generate {
-                command: GenerateCommand::Psk { json: true }
-            }
-        ));
+        assert!(Cli::try_parse_from(["rust-reality", "generate", "psk"]).is_err());
     }
 
     #[test]

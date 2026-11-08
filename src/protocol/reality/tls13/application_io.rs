@@ -1190,6 +1190,7 @@ where
 
     /// Transfers idle write storage to the connection's upload reader.
     /// The caller returns it for sealing through `write_filled_storage`.
+    #[cfg(test)]
     pub(crate) fn take_write_storage(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.write_record)
     }
@@ -1198,6 +1199,7 @@ where
     /// Swapping ownership avoids retaining a second plaintext/ciphertext buffer.
     /// Cancellation retains storage in this writer and the canonical sealed-write
     /// guard invalidates the write direction. Successful completion returns it.
+    #[cfg(test)]
     pub(crate) async fn write_filled_storage(
         &mut self,
         storage: &mut Vec<u8>,

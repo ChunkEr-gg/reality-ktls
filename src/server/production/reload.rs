@@ -2,8 +2,8 @@
 //!
 //! Cold is structural: which sockets exist, how this process dials, which
 //! resolver it installed, and the resource posture every pool was sized
-//! against. Everything else — users, routing, outbounds, log level, assets,
-//! landing keys — is hot, and a reload simply publishes a new generation.
+//! against. Everything else — users, REALITY keys and short IDs, log level —
+//! is hot, and a reload simply publishes a new generation.
 //!
 //! The comparison is deliberately a *shape* comparison, not a field-by-field
 //! diff of numbers. Since the effective policy stopped living inside the
@@ -14,7 +14,7 @@
 use std::{collections::HashMap, net::SocketAddr};
 
 use crate::{
-    config::{NodeConfig, node::landing::LandingProtocol, node::listener::ListenFamily},
+    config::{NodeConfig, node::listener::ListenFamily},
     runtime::{machine::MachineReport, policy::resolve_resource_mode},
 };
 
@@ -24,7 +24,7 @@ use super::{error::RuntimeUpdateError, snapshot::RuntimeSnapshot};
 ///
 /// The cold set is structural: which sockets exist, how this process dials,
 /// which resolver it installed, and the resource posture the pools were sized
-/// against. Everything else — users, routing, outbounds, log level, assets —
+/// against. Everything else — users, REALITY keys and short IDs, log level —
 /// is hot, and a new generation simply replaces the old one.
 ///
 /// The effective policy is *not* recompared here. It is derived once at
@@ -49,12 +49,6 @@ pub(super) fn ensure_hot_compatible(
     if candidate.dns() != current.node.dns() {
         return Err(RuntimeUpdateError::DnsPolicyChanged);
     }
-    // Nonces and their original expiry deadlines survive generation changes.
-    // Rebuilding the cache would permit replay; silently keeping it would
-    // ignore the new policy. Retention changes therefore require a restart.
-    if replay_retention(&candidate) != replay_retention(&current.node) {
-        return Err(RuntimeUpdateError::ReplayPolicyChanged);
-    }
     // The runtime posture is cold: the descriptor budget, the memory monitor,
     // and every admission ceiling were sized against it before the first
     // listener bound. The resource mode compares resolved values against one
@@ -76,24 +70,11 @@ pub(super) fn ensure_hot_compatible(
     Ok(candidate)
 }
 
-fn replay_retention(node: &NodeConfig) -> Option<u64> {
-    node.as_landing().map(|landing| match &landing.landing {
-        LandingProtocol::Handoff(settings) => settings.nonce_retention_seconds(),
-        LandingProtocol::Nxr(settings) => crate::server::nxr::replay_retention_seconds(
-            settings.timing().max_time_difference_seconds,
-        ),
-    })
-}
-
 /// What a bound socket speaks, for the reload topology comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ListenerRole {
     /// Public VLESS + REALITY + Vision.
     Entry,
-    /// Internal NXR.
-    Nxr,
-    /// Internal Handoff.
-    Handoff,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,14 +86,6 @@ struct ListenerTopology {
 fn listener_topology(node: &NodeConfig) -> HashMap<SocketAddr, ListenerTopology> {
     let protocol = match node {
         NodeConfig::Entry(_) => ListenerRole::Entry,
-        NodeConfig::Landing(landing) => match landing.landing {
-            LandingProtocol::Nxr(_) => ListenerRole::Nxr,
-            LandingProtocol::Handoff(_) => ListenerRole::Handoff,
-        },
-        NodeConfig::Client(_) => {
-            // Client nodes never enter ProductionServer reload.
-            ListenerRole::Entry
-        }
     };
     node.listeners()
         .iter()

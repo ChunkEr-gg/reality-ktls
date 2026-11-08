@@ -57,21 +57,9 @@ pub(super) fn theoretical_fd_peak(node: &NodeConfig, policy: &EffectivePolicy) -
 
 /// The largest number of warm TCP pools one generation can create.
 ///
-/// An entry node keeps at most one cover pool; every declared outbound that
-/// pre-establishes connections keeps one more.
+/// An entry node keeps at most one cover pool.
 pub(super) fn maximum_warm_pool_count(node: &NodeConfig) -> usize {
-    let cover = usize::from(node.as_entry().is_some());
-    let declared = match node {
-        NodeConfig::Entry(entry) => entry.outbounds.as_ref(),
-        NodeConfig::Landing(landing) => landing.outbounds.as_ref(),
-        NodeConfig::Client(_) => None,
-    };
-    let outbound = declared
-        .into_iter()
-        .flatten()
-        .filter(|(_, outbound)| outbound.warm_tcp())
-        .count();
-    cover.saturating_add(outbound)
+    usize::from(node.as_entry().is_some())
 }
 
 /// Everything the startup resource derivation decided, before any listener

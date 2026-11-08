@@ -1,10 +1,4 @@
-//! Client identities.
-//!
-//! A user owns its credentials and its routing policy in one place. The
-//! previous model declared the UUID once under the inbound and again under
-//! `routing.users[].userIds`, which forced validation to prove that every
-//! identity was assigned to exactly one group. Here that is structural: a
-//! user has at most one policy because it has one `policy` field.
+//! Client identities: a UUID, its REALITY short IDs, and an optional label.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,11 +19,6 @@ pub struct UserConfig {
     /// Non-secret operator label, for logs and for the operator's own records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Routing policy this user follows, naming a key of `routing.policies`.
-    ///
-    /// Absent means the top-level `routing` default and rules apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy: Option<String>,
 }
 
 #[cfg(test)]
@@ -46,7 +35,6 @@ mod tests {
         assert_eq!(user.id, "11111111-1111-4111-8111-111111111111");
         assert_eq!(user.short_ids, ["ab"]);
         assert!(user.label.is_none());
-        assert!(user.policy.is_none());
     }
 
     #[test]

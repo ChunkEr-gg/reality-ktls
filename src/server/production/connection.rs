@@ -22,8 +22,6 @@ use super::{
     snapshot::{ConnectionHandler, ConnectionRuntime},
 };
 use crate::server::{
-    handoff::HandoffLandingError,
-    nxr::NxrLandingError,
     reality::{RealityAcceptError, RealityAcceptOutcome},
     vision::VisionSessionError,
 };
@@ -68,12 +66,6 @@ pub(super) async fn run_connection(
                     RealityAcceptOutcome::Fallback(_) => {}
                 }
             }
-            ConnectionHandler::Nxr(handler) => {
-                handler.handle(stream).await?;
-            }
-            ConnectionHandler::Handoff(handler) => {
-                handler.handle(stream).await?;
-            }
         }
         Ok::<(), ConnectionRunError>(())
     }
@@ -95,18 +87,9 @@ pub(super) async fn run_connection(
                     downlink_backend: stats.downlink_backend().map(RelayBackend::as_str),
                     uplink_handoff_delay_us: stats.uplink_handoff_delay_us(),
                     downlink_handoff_delay_us: stats.downlink_handoff_delay_us(),
-                    handoff_server_sequence: stats.handoff_server_sequence(),
                     pipe_capacity_downgraded: stats.pipe_capacity_downgraded(),
                 });
             }
-            emit_debug(logger, || LogEvent::ConnectionClosed { peer });
-            Ok(())
-        }
-        Err(error) if error.is_quiet_pre_auth_retirement() => {
-            // READY-socket lifetime rotation closes a zero-byte transport by
-            // design. It granted no authority and started no authentication,
-            // so reporting it as a warn-level authentication rejection would
-            // turn ordinary idle maintenance into unbounded log I/O.
             emit_debug(logger, || LogEvent::ConnectionClosed { peer });
             Ok(())
         }
@@ -142,67 +125,25 @@ pub(super) fn emit_connection_failure(
 pub(super) enum ConnectionRunError {
     Reality(RealityAcceptError),
     Vision(VisionSessionError),
-    Nxr(NxrLandingError),
-    Handoff(HandoffLandingError),
 }
 
 impl ConnectionRunError {
-    pub(super) const fn is_quiet_pre_auth_retirement(&self) -> bool {
-        matches!(
-            self,
-            Self::Nxr(
-                NxrLandingError::PreAuthPeerClosed | NxrLandingError::PreAuthGenerationRetired,
-            ) | Self::Handoff(
-                HandoffLandingError::PreAuthPeerClosed
-                    | HandoffLandingError::PreAuthGenerationRetired,
-            )
-        )
-    }
-
     pub(super) fn rejection_reason(&self) -> RejectionReason {
         match self {
             Self::Reality(RealityAcceptError::Admission(_)) => RejectionReason::ResourceLimit,
-            Self::Nxr(NxrLandingError::Admission(_) | NxrLandingError::Reclaimed)
-            | Self::Handoff(HandoffLandingError::Admission(_) | HandoffLandingError::Reclaimed) => {
-                RejectionReason::ResourceLimit
-            }
-            Self::Reality(RealityAcceptError::HandshakeWriteTimeout)
-            | Self::Nxr(NxrLandingError::Timeout)
-            | Self::Handoff(HandoffLandingError::Timeout) => RejectionReason::Timeout,
+            Self::Reality(RealityAcceptError::HandshakeWriteTimeout) => RejectionReason::Timeout,
             Self::Reality(RealityAcceptError::Fallback(_)) => RejectionReason::Outbound,
             Self::Reality(_) => RejectionReason::Authentication,
-            Self::Vision(error) | Self::Handoff(HandoffLandingError::Session(error)) => {
-                vision_rejection_reason(error)
-            }
-            Self::Handoff(HandoffLandingError::Egress(error)) => outbound_rejection_reason(error),
-            Self::Nxr(NxrLandingError::DescriptorBudget)
-            | Self::Handoff(HandoffLandingError::DescriptorBudget) => {
-                RejectionReason::ResourceLimit
-            }
-            Self::Nxr(NxrLandingError::Destination(error))
-            | Self::Handoff(HandoffLandingError::Destination(error)) => {
-                destination_rejection_reason(error)
-            }
-            Self::Nxr(NxrLandingError::Relay(error)) if is_write_stall_timeout_abort(error) => {
-                RejectionReason::Timeout
-            }
-            Self::Nxr(NxrLandingError::Relay(_) | NxrLandingError::UdpIo(_)) => {
-                RejectionReason::Outbound
-            }
-            Self::Nxr(_) | Self::Handoff(_) => RejectionReason::Authentication,
+            Self::Vision(error) => vision_rejection_reason(error),
         }
     }
 
     pub(super) const fn admission_denial(&self) -> Option<AdmissionDenied> {
         use crate::server::outbound::OutboundConnectError;
         match self {
-            Self::Vision(VisionSessionError::Outbound(OutboundConnectError::Admission(denied)))
-            | Self::Handoff(HandoffLandingError::Egress(OutboundConnectError::Admission(denied)))
-            | Self::Handoff(HandoffLandingError::Session(VisionSessionError::Outbound(
-                OutboundConnectError::Admission(denied),
-            ))) => Some(*denied),
-            Self::Nxr(NxrLandingError::Admission(denied))
-            | Self::Handoff(HandoffLandingError::Admission(denied)) => Some(*denied),
+            Self::Vision(VisionSessionError::Outbound(OutboundConnectError::Admission(denied))) => {
+                Some(*denied)
+            }
             _ => None,
         }
     }
@@ -241,45 +182,25 @@ fn outbound_rejection_reason(
             RejectionReason::ResourceLimit
         }
         OutboundConnectError::Direct(error) => destination_rejection_reason(error),
-        OutboundConnectError::SocksConnect(error) | OutboundConnectError::NxrConnect(error) => {
-            connect_io_rejection_reason(error)
-        }
-        OutboundConnectError::SocksTimeout | OutboundConnectError::NxrTimeout => {
-            RejectionReason::Timeout
-        }
-        _ => RejectionReason::Outbound,
     }
 }
 
 fn vision_rejection_reason(error: &VisionSessionError) -> RejectionReason {
-    use crate::server::handoff::HandoffLineError;
     match error {
-        VisionSessionError::Timeout
-        | VisionSessionError::HandoffLine(HandoffLineError::Timeout) => RejectionReason::Timeout,
-        VisionSessionError::AllocationFailed
-        | VisionSessionError::HandoffLine(HandoffLineError::DescriptorBudget) => {
-            RejectionReason::ResourceLimit
-        }
+        VisionSessionError::Timeout => RejectionReason::Timeout,
+        VisionSessionError::AllocationFailed => RejectionReason::ResourceLimit,
         VisionSessionError::Outbound(error) => outbound_rejection_reason(error),
-        VisionSessionError::HandoffLine(HandoffLineError::Connect(error)) => {
-            connect_io_rejection_reason(error)
-        }
+        VisionSessionError::Resolve(error) => destination_rejection_reason(error),
         VisionSessionError::Tls(error) => match super::failure::tls_cause(error).0 {
             crate::logging::FailureCause::Timeout => RejectionReason::Timeout,
             crate::logging::FailureCause::Allocation => RejectionReason::ResourceLimit,
             _ => RejectionReason::Protocol,
         },
-        VisionSessionError::Relay(error)
-        | VisionSessionError::HandoffLine(HandoffLineError::Relay(error))
-            if is_write_stall_timeout_abort(error) =>
-        {
+        VisionSessionError::Relay(error) if is_write_stall_timeout_abort(error) => {
             RejectionReason::Timeout
         }
         VisionSessionError::Relay(error) | VisionSessionError::Io(error) => {
             connect_io_rejection_reason(error)
-        }
-        VisionSessionError::Route(_) | VisionSessionError::HandoffLine(_) => {
-            RejectionReason::Outbound
         }
         _ => RejectionReason::Protocol,
     }
@@ -297,25 +218,11 @@ impl From<VisionSessionError> for ConnectionRunError {
     }
 }
 
-impl From<NxrLandingError> for ConnectionRunError {
-    fn from(source: NxrLandingError) -> Self {
-        Self::Nxr(source)
-    }
-}
-
-impl From<HandoffLandingError> for ConnectionRunError {
-    fn from(source: HandoffLandingError) -> Self {
-        Self::Handoff(source)
-    }
-}
-
 impl fmt::Display for ConnectionRunError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Reality(source) => source.fmt(formatter),
             Self::Vision(source) => source.fmt(formatter),
-            Self::Nxr(source) => source.fmt(formatter),
-            Self::Handoff(source) => source.fmt(formatter),
         }
     }
 }
@@ -325,8 +232,6 @@ impl Error for ConnectionRunError {
         match self {
             Self::Reality(source) => Some(source),
             Self::Vision(source) => Some(source),
-            Self::Nxr(source) => Some(source),
-            Self::Handoff(source) => Some(source),
         }
     }
 }
@@ -338,78 +243,7 @@ mod tests {
     use super::ConnectionRunError;
     use crate::{
         config::node::log::{LogConfig, LogLevel, LogOutput},
-        server::{handoff::HandoffLandingError, nxr::NxrLandingError},
     };
-
-    #[test]
-    fn nested_landing_failures_retain_resource_and_timeout_categories() {
-        use crate::{
-            logging::RejectionReason,
-            runtime::AdmissionDenied,
-            server::{
-                connector::DestinationConnectError, outbound::OutboundConnectError,
-                vision::VisionSessionError,
-            },
-        };
-        let cases = [
-            (
-                HandoffLandingError::Egress(OutboundConnectError::DescriptorBudget),
-                RejectionReason::ResourceLimit,
-            ),
-            (
-                HandoffLandingError::Egress(OutboundConnectError::Admission(
-                    AdmissionDenied::DirectConcurrency,
-                )),
-                RejectionReason::ResourceLimit,
-            ),
-            (
-                HandoffLandingError::Egress(OutboundConnectError::SocksTimeout),
-                RejectionReason::Timeout,
-            ),
-            (
-                HandoffLandingError::Session(VisionSessionError::Timeout),
-                RejectionReason::Timeout,
-            ),
-            (
-                HandoffLandingError::Session(VisionSessionError::Relay(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    io::Error::new(io::ErrorKind::TimedOut, "stall"),
-                ))),
-                RejectionReason::Timeout,
-            ),
-            (
-                HandoffLandingError::Destination(DestinationConnectError::TimedOut {
-                    timeout: std::time::Duration::from_secs(1),
-                }),
-                RejectionReason::Timeout,
-            ),
-            (
-                HandoffLandingError::Destination(DestinationConnectError::Io(io::Error::from(
-                    io::ErrorKind::ConnectionRefused,
-                ))),
-                RejectionReason::Outbound,
-            ),
-        ];
-        for (error, expected) in cases {
-            assert_eq!(
-                ConnectionRunError::Handoff(error).rejection_reason(),
-                expected
-            );
-        }
-        for error in [
-            HandoffLandingError::Egress(OutboundConnectError::Admission(
-                AdmissionDenied::DirectRate,
-            )),
-            HandoffLandingError::Session(VisionSessionError::Outbound(
-                OutboundConnectError::Admission(AdmissionDenied::DirectRate),
-            )),
-        ] {
-            assert_eq!(
-                ConnectionRunError::Handoff(error).admission_denial(),
-                Some(AdmissionDenied::DirectRate)
-            );
-        }
-    }
 
     #[test]
     fn established_socket_failures_are_not_malformed_protocol_input() {
@@ -428,30 +262,6 @@ mod tests {
             ConnectionRunError::Vision(VisionSessionError::DestinationTruncatedTlsRecord)
                 .rejection_reason(),
             RejectionReason::Protocol,
-        );
-    }
-
-    #[test]
-    fn zero_byte_warm_retirement_is_quiet_for_both_landing_protocols() {
-        assert!(
-            ConnectionRunError::Handoff(HandoffLandingError::PreAuthPeerClosed)
-                .is_quiet_pre_auth_retirement()
-        );
-        assert!(
-            ConnectionRunError::Nxr(NxrLandingError::PreAuthPeerClosed)
-                .is_quiet_pre_auth_retirement()
-        );
-        assert!(
-            ConnectionRunError::Handoff(HandoffLandingError::PreAuthGenerationRetired)
-                .is_quiet_pre_auth_retirement()
-        );
-        assert!(
-            !ConnectionRunError::Nxr(NxrLandingError::Read(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "peer stalled after byte one",
-            )))
-            .is_quiet_pre_auth_retirement(),
-            "EOF after authentication starts must remain a rejection"
         );
     }
 

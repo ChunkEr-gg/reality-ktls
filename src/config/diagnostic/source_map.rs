@@ -51,22 +51,6 @@ impl Node {
         self.value
     }
 
-    /// Returns the span of the scalar content (unquoted for strings).
-    pub(super) fn content_span(&self) -> Span {
-        self.content
-    }
-
-    /// Returns the first member with `name`.
-    pub(super) fn member(&self, name: &str) -> Option<&Node> {
-        match &self.kind {
-            NodeKind::Object(members) => members
-                .iter()
-                .find(|member| member.name == name)
-                .map(|member| &member.node),
-            NodeKind::Array(_) | NodeKind::Scalar => None,
-        }
-    }
-
     /// Returns the last member with `name` (the offending one for duplicates).
     fn last_member(&self, name: &str) -> Option<&Node> {
         match &self.kind {

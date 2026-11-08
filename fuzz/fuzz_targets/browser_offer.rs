@@ -24,7 +24,5 @@ fuzz_target!(|input: &[u8]| {
         let parsed = ClientHello::parse_record(&wire).expect("serialized hello parses");
         assert_eq!(parsed.server_name(), Some(name.as_ref()));
         let _ = parsed.normalized_profile_class();
-        let independent = rr_fingerprint::decode(&wire).expect("independent decoder");
-        assert_eq!(independent.records.len(), 1);
     }
 });

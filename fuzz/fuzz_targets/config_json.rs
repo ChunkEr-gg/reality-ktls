@@ -176,96 +176,18 @@ fn gen_user(u: &mut Unstructured<'_>) -> Result<Value> {
     if u.ratio(1, 3)? {
         user.insert("label".into(), json!(gen_text(u, 10)?));
     }
-    if u.ratio(1, 3)? {
-        user.insert("policy".into(), json!(gen_pick(u, &["split", "missing"])?));
-    }
     Ok(Value::Object(user))
-}
-
-fn gen_outbound(u: &mut Unstructured<'_>) -> Result<Value> {
-    let mut outbound = Map::new();
-    let kind = gen_pick(u, &["socks5", "nxr", "handoff"])?;
-    outbound.insert("type".into(), json!(kind.clone()));
-    outbound.insert("address".into(), json!(gen_pick(u, &["10.0.0.2", "a.example", "-bad-"])?));
-    outbound.insert("port".into(), json!(gen_port(u)?));
-    match kind.as_str() {
-        "socks5" => {
-            if u.ratio(1, 3)? {
-                outbound.insert("username".into(), json!(gen_text(u, 8)?));
-            }
-            if u.ratio(1, 3)? {
-                outbound.insert("password".into(), json!(gen_text(u, 8)?));
-            }
-        }
-        "nxr" => {
-            outbound.insert("psk".into(), json!(gen_key(u)?));
-        }
-        _ => {
-            outbound.insert("psk".into(), json!(gen_key(u)?));
-            outbound.insert("landingPublicKey".into(), json!(gen_key(u)?));
-            if u.ratio(1, 3)? {
-                outbound.insert("connectTimeoutMs".into(), json!(gen_u64(u)?));
-                outbound.insert("firstByteTimeoutMs".into(), json!(gen_u64(u)?));
-            }
-        }
-    }
-    Ok(Value::Object(outbound))
-}
-
-fn gen_rule(u: &mut Unstructured<'_>) -> Result<Value> {
-    let mut rule = Map::new();
-    if u.ratio(1, 2)? {
-        rule.insert("name".into(), json!(gen_text(u, 8)?));
-    }
-    if u.ratio(2, 3)? {
-        rule.insert(
-            "ip".into(),
-            json!([gen_pick(u, &["geoip:private", "10.0.0.0/8", "10.0.0.0/99"])?]),
-        );
-    }
-    if u.ratio(2, 3)? {
-        rule.insert(
-            "domain".into(),
-            json!([gen_pick(
-                u,
-                &["geosite:cn", "full:example.com", "regexp:^a", "ext:x:y"]
-            )?]),
-        );
-    }
-    if u.ratio(1, 3)? {
-        rule.insert(
-            "port".into(),
-            json!([gen_pick(u, &["443", "1-1024", "443-80", "0"])?]),
-        );
-    }
-    rule.insert("outbound".into(), json!(gen_outbound_name(u)?));
-    Ok(Value::Object(rule))
 }
 
 fn gen_routing(u: &mut Unstructured<'_>) -> Result<Value> {
     let mut routing = Map::new();
     routing.insert("default".into(), json!(gen_outbound_name(u)?));
-    if u.ratio(1, 2)? {
+    if u.ratio(1, 8)? {
+        // Removed routing fields must still reach the unknown-field reject.
         routing.insert(
-            "strategy".into(),
-            json!(gen_pick(
-                u,
-                &["asIs", "resolveIfNoMatch", "resolveOnDemand"]
-            )?),
+            gen_pick(u, &["rules", "policies", "strategy"])?,
+            json!([]),
         );
-    }
-    if u.ratio(3, 4)? {
-        let mut rules = Vec::new();
-        for _ in 0..u.int_in_range(0..=3_usize)? {
-            rules.push(gen_rule(u)?);
-        }
-        routing.insert("rules".into(), Value::Array(rules));
-    }
-    if u.ratio(1, 3)? {
-        let mut policy = Map::new();
-        policy.insert("default".into(), json!(gen_outbound_name(u)?));
-        policy.insert("rules".into(), json!([gen_rule(u)?]));
-        routing.insert("policies".into(), json!({ "split": Value::Object(policy) }));
     }
     Ok(Value::Object(routing))
 }
@@ -300,51 +222,12 @@ fn gen_entry(u: &mut Unstructured<'_>) -> Result<Map<String, Value>> {
     }
     node.insert("users".into(), Value::Array(users));
 
-    if u.ratio(1, 2)? {
-        let mut outbounds = Map::new();
-        for _ in 0..u.int_in_range(0..=2_usize)? {
-            outbounds.insert(gen_outbound_name(u)?, gen_outbound(u)?);
-        }
-        node.insert("outbounds".into(), Value::Object(outbounds));
-    }
     node.insert("routing".into(), gen_routing(u)?);
-    if u.ratio(1, 4)? {
+    if u.ratio(1, 8)? {
+        // Sections of removed roles must still reach the unknown-field reject.
         node.insert(
-            "assets".into(),
-            json!({ "geoip": gen_pick(u, &["https://a.example/geoip.dat", "http://a/x"])? }),
-        );
-    }
-    Ok(node)
-}
-
-fn gen_landing(u: &mut Unstructured<'_>) -> Result<Map<String, Value>> {
-    let mut node = Map::new();
-    node.insert("role".into(), json!("landing"));
-    node.insert("listeners".into(), gen_listeners(u)?);
-
-    let mut landing = Map::new();
-    let protocol = gen_pick(u, &["handoff", "nxr"])?;
-    landing.insert("protocol".into(), json!(protocol.clone()));
-    landing.insert("psk".into(), json!(gen_key(u)?));
-    if protocol == "handoff" {
-        landing.insert("privateKey".into(), json!(gen_key(u)?));
-        if u.ratio(1, 3)? {
-            landing.insert("previousPsks".into(), json!([gen_key(u)?, gen_key(u)?]));
-        }
-    }
-    if u.ratio(1, 3)? {
-        landing.insert("maxTimeDifferenceSeconds".into(), json!(gen_u64(u)?));
-        landing.insert("authenticationTimeoutMs".into(), json!(gen_u64(u)?));
-    }
-    node.insert("landing".into(), Value::Object(landing));
-
-    if u.ratio(1, 3)? {
-        node.insert("egress".into(), json!(gen_outbound_name(u)?));
-    }
-    if u.ratio(1, 3)? {
-        node.insert(
-            "outbounds".into(),
-            json!({ gen_outbound_name(u)?: gen_outbound(u)? }),
+            gen_pick(u, &["outbounds", "assets", "landing"])?,
+            json!({}),
         );
     }
     Ok(node)
@@ -352,8 +235,7 @@ fn gen_landing(u: &mut Unstructured<'_>) -> Result<Map<String, Value>> {
 
 fn gen_structured(u: &mut Unstructured<'_>) -> Result<Vec<u8>> {
     let mut node = match u.int_in_range(0..=3_u8)? {
-        0..=1 => gen_entry(u)?,
-        2 => gen_landing(u)?,
+        0..=2 => gen_entry(u)?,
         _ => {
             // An unknown or missing role must reach the dispatch reject.
             let mut node = Map::new();

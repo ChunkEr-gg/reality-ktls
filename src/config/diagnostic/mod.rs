@@ -46,7 +46,7 @@ impl Diagnostic {
         error: &serde_json::Error,
     ) -> Self {
         let map = SourceMap::scan(text);
-        let serde_path = refine_tagged_enum_path(&map, text, serde_path, error);
+        let serde_path = serde_path.to_owned();
         let classified = classify::classify(&serde_path, error);
         let span = resolve_span(&map, &classified, text, error);
         Self::assemble(path, &map, text, classified, span)
@@ -141,104 +141,6 @@ fn resolve_span(
             .lookup_member(parent, name)
             .map(|node| node.key_span().unwrap_or_else(|| node.value_span())),
         SpanTarget::None => None,
-    }
-}
-
-/// Recovers the precise path inside an internally tagged object.
-///
-/// `serde` buffers the content of an internally tagged enum, so
-/// `serde_path_to_error` reports only the object that holds the tag —
-/// `outbounds.landing-1` instead of `outbounds.landing-1.psk`. When the
-/// reported path names one such object, its tag selects the concrete variant
-/// type and the source subtree is re-deserialized on the error path; if the
-/// same failure reappears with a deeper path, that path wins.
-///
-/// Two objects are tagged in the current schema: a declared outbound, by
-/// `type`, and a landing's protocol block, by `protocol`. The role itself is
-/// not tagged this way — [`crate::config::parse`] dispatches it manually for
-/// exactly this reason — so it needs no repair.
-fn refine_tagged_enum_path(
-    map: &SourceMap,
-    text: &str,
-    path: &str,
-    error: &serde_json::Error,
-) -> String {
-    if error.classify() != serde_json::error::Category::Data {
-        return path.to_owned();
-    }
-    let tag = if path == "landing" {
-        "protocol"
-    } else if path
-        .strip_prefix("outbounds.")
-        .is_some_and(|name| !name.is_empty())
-    {
-        "type"
-    } else {
-        return path.to_owned();
-    };
-    let Some(element) = map.lookup(path) else {
-        return path.to_owned();
-    };
-    let Some(variant) = element.member(tag).and_then(|node| {
-        let span = node.content_span();
-        text.get(span.start..span.end)
-    }) else {
-        return path.to_owned();
-    };
-    let element_span = element.value_span();
-    let Some(element_text) = text.get(element_span.start..element_span.end) else {
-        return path.to_owned();
-    };
-    // The variant structs reject the tag itself, so the subtree is
-    // re-deserialized from a `Value` with the tag removed.
-    let sub = match (tag, variant) {
-        ("type", "socks5") => {
-            repath_value::<super::node::outbound::Socks5Config>(element_text, tag, error)
-        }
-        ("type", "nxr") => {
-            repath_value::<super::node::outbound::NxrOutboundConfig>(element_text, tag, error)
-        }
-        ("type", "handoff") => {
-            repath_value::<super::node::outbound::HandoffOutboundConfig>(element_text, tag, error)
-        }
-        ("protocol", "handoff") => {
-            repath_value::<super::node::landing::HandoffLandingConfig>(element_text, tag, error)
-        }
-        ("protocol", "nxr") => {
-            repath_value::<super::node::landing::NxrLandingConfig>(element_text, tag, error)
-        }
-        _ => None,
-    };
-    match sub {
-        Some(sub) if !sub.is_empty() && sub != "." => format!("{path}.{sub}"),
-        _ => {
-            // The tag itself is the only enum-level value: when no variant
-            // reproduced the error and it names an unknown variant, the
-            // offending value is the tag.
-            if classify::strip_location(error).starts_with("unknown variant `") {
-                format!("{path}.{tag}")
-            } else {
-                path.to_owned()
-            }
-        }
-    }
-}
-
-/// Re-deserializes one subtree against a concrete variant struct, dropping the
-/// internally tagged member first, and returns the failing sub-path when the
-/// identical failure reappears deeper inside it.
-fn repath_value<T: serde::de::DeserializeOwned>(
-    subtree: &str,
-    tag: &str,
-    error: &serde_json::Error,
-) -> Option<String> {
-    let mut value: serde_json::Value = serde_json::from_str(subtree).ok()?;
-    value.as_object_mut()?.remove(tag);
-    let tracked = serde_path_to_error::deserialize::<_, T>(value).err()?;
-    if classify::strip_location(tracked.inner()) == classify::strip_location(error) {
-        Some(tracked.path().to_string())
-    } else {
-        None
     }
 }
 

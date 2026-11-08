@@ -50,8 +50,6 @@ fn the_minimal_fixture_is_valid() {
         .expect("the golden fixture must itself be a valid configuration");
     load_bytes(Path::new("config.json"), fixture::entry_json().as_bytes())
         .expect("the shared fixture must be valid");
-    load_bytes(Path::new("config.json"), fixture::landing_json().as_bytes())
-        .expect("the shared landing fixture must be valid");
 }
 
 #[test]
@@ -74,8 +72,7 @@ fn golden_unknown_field() {
 }
 
 /// A section this release removed gets a targeted error naming its
-/// replacement, which is the one thing `AGENTS.md` §9 permits a removed name
-/// to do.
+/// replacement; the name is recognised only to fail with a better message.
 #[test]
 fn golden_removed_section() {
     let rendered = render_error(&entry_with(
@@ -133,9 +130,8 @@ fn golden_unknown_role_lists_the_roles_that_exist() {
     let rendered = render_error(r#"{ "role": "line", "listeners": [] }"#);
 
     assert!(rendered.contains("entry"), "{rendered}");
-    assert!(rendered.contains("landing"), "{rendered}");
     assert!(
-        !rendered.contains("vless"),
+        !rendered.contains("vless") && !rendered.contains("landing"),
         "removed vocabulary must not be offered: {rendered}"
     );
 }
@@ -181,26 +177,6 @@ fn golden_duplicate_field() {
 }
 
 #[test]
-fn golden_duplicate_outbound_name() {
-    let rendered = render_error(&entry_with(
-        r#"  "routing": { "default": "direct" }"#,
-        r#"  "outbounds": {
-    "up": { "type": "nxr", "address": "10.0.0.2", "port": 7443,
-            "psk": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI" },
-    "up": { "type": "nxr", "address": "10.0.0.3", "port": 7443,
-            "psk": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM" }
-  },
-  "routing": { "default": "up" }"#,
-    ));
-
-    assert!(rendered.contains("duplicate name `up`"), "{rendered}");
-    assert!(
-        rendered.contains("rename one of them"),
-        "the remedy must be stated: {rendered}"
-    );
-}
-
-#[test]
 fn golden_malformed_json() {
     let rendered = render_error(
         r#"{
@@ -229,8 +205,8 @@ fn golden_semantic_failure_points_at_the_offending_value() {
         "the excerpt must show what was written: {rendered}"
     );
     assert!(
-        rendered.contains("direct") && rendered.contains("block"),
-        "the known outbounds must be listed: {rendered}"
+        rendered.contains("must be `direct`"),
+        "the only accepted outbound must be named: {rendered}"
     );
 }
 
@@ -261,67 +237,6 @@ fn golden_short_ids_are_redacted() {
     assert!(
         !rendered.contains("0123456789abcdef"),
         "short IDs authenticate a user and must be redacted: {rendered}"
-    );
-}
-
-#[test]
-fn golden_landing_rejects_an_entry_section() {
-    let rendered = render_error(
-        r#"{
-  "role": "landing",
-  "listeners": [{ "port": 7443 }],
-  "landing": { "protocol": "nxr", "psk": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI" },
-  "routing": { "default": "direct" }
-}"#,
-    );
-
-    assert!(rendered.contains("unknown field `routing`"), "{rendered}");
-    assert!(rendered.contains("config.json:5:3"), "{rendered}");
-}
-
-#[test]
-fn golden_landing_protocol_variant_refines_the_path() {
-    let rendered = render_error(
-        r#"{
-  "role": "landing",
-  "listeners": [{ "port": 7443 }],
-  "landing": {
-    "protocol": "nxr",
-    "psk": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
-    "privateKey": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
-  }
-}"#,
-    );
-
-    assert!(
-        rendered.contains("unknown field `privateKey`"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("config.json:7:"),
-        "the variant's own field must be located: {rendered}"
-    );
-}
-
-#[test]
-fn golden_outbound_variant_refines_the_path() {
-    let rendered = render_error(&entry_with(
-        r#"  "routing": { "default": "direct" }"#,
-        r#"  "outbounds": {
-    "up": {
-      "type": "socks5",
-      "address": "10.0.0.9",
-      "port": 1080,
-      "psk": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI"
-    }
-  },
-  "routing": { "default": "up" }"#,
-    ));
-
-    assert!(rendered.contains("unknown field `psk`"), "{rendered}");
-    assert!(
-        rendered.contains("config.json:16:"),
-        "the offending line inside the variant must be located: {rendered}"
     );
 }
 

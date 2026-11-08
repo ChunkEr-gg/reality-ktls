@@ -131,6 +131,21 @@ impl DestinationConnector {
         Ok(stream)
     }
 
+    /// Resolves `destination` to its candidate addresses under the connect
+    /// deadline, exactly as a TCP connect would, without dialing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a timeout, DNS, or address-policy error.
+    pub async fn resolve_destination(
+        &self,
+        destination: &Destination,
+    ) -> Result<Vec<IpAddr>, DestinationConnectError> {
+        let deadline = self.deadline()?;
+        let addresses = self.destination_addresses(destination, &[], deadline).await?;
+        Ok(addresses.into_iter().map(|address| address.ip()).collect())
+    }
+
     /// Connects while reserving one descriptor per live candidate. The
     /// winning permit is returned with the socket; cancelled and failed
     /// candidates release theirs through RAII before this method returns.
@@ -374,12 +389,6 @@ pub struct AccountedTcpStream {
 }
 
 impl AccountedTcpStream {
-    /// Reassembles an already connected socket and its lifetime reservation.
-    #[must_use]
-    pub(crate) fn from_parts(stream: TcpStream, fd_permit: FdPermit) -> Self {
-        Self { stream, fd_permit }
-    }
-
     /// Separates the socket and its lifetime permit.
     #[must_use]
     pub fn into_parts(self) -> (TcpStream, FdPermit) {

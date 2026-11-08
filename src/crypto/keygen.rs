@@ -98,18 +98,6 @@ pub fn generate_x25519_key_pair() -> Result<X25519KeyPair, EntropyError> {
     })
 }
 
-/// Generates one independent 32-byte NXR pre-shared key.
-///
-/// # Errors
-///
-/// Returns an error if the operating system cannot provide random bytes.
-pub fn generate_node_key() -> Result<SecretString, EntropyError> {
-    let mut bytes = entropy::bytes::<32>()?;
-    let encoded = BASE64_URL_SAFE_NO_PAD.encode(bytes);
-    bytes.zeroize();
-    Ok(SecretString::new(encoded))
-}
-
 #[cfg(test)]
 mod tests {
     use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
@@ -119,7 +107,7 @@ mod tests {
     // tautology. Production no longer uses it here.
     use x25519_dalek::{PublicKey, StaticSecret};
 
-    use super::{generate_node_key, generate_short_id, generate_uuid, generate_x25519_key_pair};
+    use super::{generate_short_id, generate_uuid, generate_x25519_key_pair};
 
     #[test]
     fn generates_rfc4122_version_four_uuid() {
@@ -169,14 +157,4 @@ mod tests {
         assert!(!format!("{pair:?}").contains(pair.private_key().expose()));
     }
 
-    #[test]
-    fn node_key_contains_32_random_bytes() {
-        let key = generate_node_key().expect("OS randomness must be available in tests");
-        let decoded = BASE64_URL_SAFE_NO_PAD
-            .decode(key.expose())
-            .expect("node key must be base64");
-
-        assert_eq!(decoded.len(), 32);
-        assert!(!format!("{key:?}").contains(key.expose()));
-    }
 }

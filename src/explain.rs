@@ -23,11 +23,8 @@ use crate::{
 
 /// The schema version of the JSON report. Bump on any shape change.
 ///
-/// Version 3 followed the configuration reset: one override channel collapsed
-/// the two operator sources into `operator-pinned`, and the report gained the
-/// node's role, the listener set, and the routing summary — the questions an
-/// operator actually asks that the policy table alone could not answer.
-pub const EXPLAIN_SCHEMA_VERSION: u32 = 3;
+/// Version 4 dropped the routing summary: every request connects directly.
+pub const EXPLAIN_SCHEMA_VERSION: u32 = 4;
 
 /// One complete `runtime explain` report.
 #[derive(Clone, Debug, Serialize)]
@@ -39,9 +36,6 @@ pub struct ExplainReport {
     pub role: &'static str,
     /// The sockets this configuration would bind.
     pub listeners: Vec<ExplainListener>,
-    /// Where traffic goes, when this node routes at all.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing: Option<ExplainRouting>,
     /// The detected machine view the derivation budgeted against.
     pub machine: ExplainMachine,
     /// The configured `runtime.profile`.
@@ -70,42 +64,6 @@ pub struct ExplainListener {
     pub addresses: Vec<String>,
     /// Whether startup requires every listed address to bind.
     pub requires_every_address: bool,
-}
-
-/// Where traffic goes, summarised.
-///
-/// The rule lists themselves are not repeated here: they are in the
-/// configuration the operator just wrote, and `--route` answers the question
-/// they would read them to answer.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExplainRouting {
-    /// The outbound selected when no rule matches.
-    pub default_outbound: String,
-    /// How names are resolved while rules are evaluated.
-    pub strategy: &'static str,
-    /// Number of global rules.
-    pub rules: usize,
-    /// Named policies and how many users select each.
-    pub policies: Vec<ExplainPolicy>,
-    /// Every outbound name a rule may name, built-ins included.
-    pub outbounds: Vec<String>,
-    /// Whether any rule names a `geoip:` or `geosite:` condition.
-    pub uses_geo_assets: bool,
-}
-
-/// One named routing policy and its usage.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExplainPolicy {
-    /// The policy name.
-    pub name: String,
-    /// The outbound selected when none of its rules match.
-    pub default_outbound: String,
-    /// Number of rules.
-    pub rules: usize,
-    /// How many users select this policy.
-    pub users: usize,
 }
 
 /// The machine view reported by `runtime explain`.
@@ -215,7 +173,6 @@ pub fn explain_config(node: &NodeConfig, machine: &MachineReport) -> ExplainRepo
                 requires_every_address: listener.family().requires_every_family(),
             })
             .collect(),
-        routing: node.as_entry().map(explain_routing),
         machine: ExplainMachine {
             logical_cpus: machine.available_cpus,
             effective_cpus: machine.effective_cpus(),
@@ -243,39 +200,6 @@ pub fn explain_config(node: &NodeConfig, machine: &MachineReport) -> ExplainRepo
         },
         advisories: advisories(&fields),
         fields,
-    }
-}
-
-/// Summarises where traffic goes, without repeating the rules themselves.
-fn explain_routing(entry: &crate::config::EntryConfig) -> ExplainRouting {
-    let routing = &entry.routing;
-    let mut outbounds: Vec<String> = crate::config::node::outbound::BUILTIN_OUTBOUNDS
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    outbounds.extend(entry.outbounds().map(|(name, _)| name.clone()));
-
-    let policies = routing
-        .policies()
-        .map(|(name, policy)| ExplainPolicy {
-            name: name.clone(),
-            default_outbound: policy.default.clone(),
-            rules: policy.rules().len(),
-            users: entry
-                .users
-                .iter()
-                .filter(|user| user.policy.as_deref() == Some(name.as_str()))
-                .count(),
-        })
-        .collect();
-
-    ExplainRouting {
-        default_outbound: routing.default.clone(),
-        strategy: routing.strategy().as_str(),
-        rules: routing.rules().len(),
-        policies,
-        outbounds,
-        uses_geo_assets: entry.needs_geo_assets(),
     }
 }
 
@@ -316,7 +240,7 @@ impl fmt::Display for ExplainReport {
     /// Renders the decisions, not the objects.
     ///
     /// The human summary answers what an operator asks: which sockets open,
-    /// where traffic goes, what posture this machine resolved to, and which
+    /// what posture this machine resolved to, and which
     /// numbers *they* pinned. The complete field table — every derived value
     /// with its multiplier, floor, and cap — is `--json`, because a wall of
     /// twenty-five numbers buries the four lines that matter.
@@ -336,34 +260,6 @@ impl fmt::Display for ExplainReport {
                 listener.addresses.join(", "),
                 listener.ip
             )?;
-        }
-
-        if let Some(routing) = &self.routing {
-            writeln!(formatter, "routing:")?;
-            writeln!(
-                formatter,
-                "  default: {} ({} rule{}, strategy {})",
-                routing.default_outbound,
-                routing.rules,
-                if routing.rules == 1 { "" } else { "s" },
-                routing.strategy
-            )?;
-            for policy in &routing.policies {
-                writeln!(
-                    formatter,
-                    "  policy {}: default {} ({} rule{}, {} user{})",
-                    policy.name,
-                    policy.default_outbound,
-                    policy.rules,
-                    if policy.rules == 1 { "" } else { "s" },
-                    policy.users,
-                    if policy.users == 1 { "" } else { "s" }
-                )?;
-            }
-            writeln!(formatter, "  outbounds: {}", routing.outbounds.join(", "))?;
-            if routing.uses_geo_assets {
-                writeln!(formatter, "  geo data: required by at least one rule")?;
-            }
         }
 
         writeln!(
@@ -428,166 +324,3 @@ impl fmt::Display for ExplainReport {
 
 #[cfg(test)]
 mod tests;
-
-/// The answer to "which outbound would this destination take?".
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RouteExplanation {
-    /// The destination that was asked about.
-    pub destination: String,
-    /// The identity the answer is for.
-    pub user: String,
-    /// The outbound the router selected.
-    pub outbound: String,
-    /// The rule that selected it, or the policy whose default applied.
-    pub matched: String,
-    /// Whether the match came from a rule or from a default.
-    pub scope: &'static str,
-    /// Set when the answer excludes rules this query could not evaluate.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub caveat: Option<&'static str>,
-}
-
-impl fmt::Display for RouteExplanation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            formatter,
-            "{} for {} -> {} ({}, {})",
-            self.destination, self.user, self.outbound, self.matched, self.scope
-        )?;
-        if let Some(caveat) = self.caveat {
-            writeln!(formatter, "note: {caveat}")?;
-        }
-        Ok(())
-    }
-}
-
-/// A `--route` query failed before an outbound was selected.
-#[derive(Debug)]
-pub enum RouteQueryError {
-    /// The node does not route: a landing sends everything to one egress.
-    NotAnEntryNode,
-    /// The destination could not be read as `host` or `host:port`.
-    InvalidDestination,
-    /// Routing did not compile, which `check` would already have rejected.
-    Compile(crate::server::routing::RoutingCompileError),
-}
-
-impl fmt::Display for RouteQueryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotAnEntryNode => formatter.write_str(
-                "only an entry node routes; a landing node sends every transfer to its egress",
-            ),
-            Self::InvalidDestination => {
-                formatter.write_str("destination must be a host or host:port")
-            }
-            Self::Compile(source) => source.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for RouteQueryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Compile(source) => Some(source),
-            Self::NotAnEntryNode | Self::InvalidDestination => None,
-        }
-    }
-}
-
-/// Answers which outbound one destination would take.
-///
-/// This is offline like the rest of `explain`, which bounds what it can say:
-/// geo conditions are evaluated against an empty asset set, because loading
-/// them would mean a download. When the configuration has any, the answer
-/// carries a caveat rather than quietly reporting a route that a running
-/// server would not choose.
-///
-/// # Errors
-///
-/// Returns an error when the node does not route, the destination cannot be
-/// parsed, or routing does not compile.
-pub fn explain_route(
-    node: &crate::config::NodeConfig,
-    destination: &str,
-) -> Result<RouteExplanation, RouteQueryError> {
-    use crate::{
-        assets::EmptyAssetMatcher,
-        protocol::vless::{Address, Destination, UserId},
-        server::routing::{RouteContext, RoutingTable},
-    };
-    use std::sync::Arc;
-
-    let entry = node.as_entry().ok_or(RouteQueryError::NotAnEntryNode)?;
-    let (host, port) = split_destination(destination).ok_or(RouteQueryError::InvalidDestination)?;
-    let address = host.parse::<std::net::IpAddr>().map_or_else(
-        |_| Address::Domain(host.to_ascii_lowercase()),
-        |address| match address {
-            std::net::IpAddr::V4(v4) => Address::Ipv4(v4),
-            std::net::IpAddr::V6(v6) => Address::Ipv6(v6),
-        },
-    );
-    let destination_value = Destination::new(address, port);
-
-    let table = RoutingTable::compile(
-        &entry.routing,
-        &entry.users,
-        Arc::new(EmptyAssetMatcher),
-        crate::runtime::ResourceGovernor::new(
-            &crate::runtime::policy::ResourceGovernorPolicy::default(),
-        ),
-    )
-    .map_err(RouteQueryError::Compile)?;
-
-    // The first user is the answer's subject; a per-user answer needs the
-    // identity, and every identity routes the same way unless it names a
-    // policy, which the report already lists.
-    let user = entry.users.first().ok_or(RouteQueryError::NotAnEntryNode)?;
-    let uuid = uuid::Uuid::parse_str(&user.id).map_err(|_| RouteQueryError::InvalidDestination)?;
-    let context = RouteContext {
-        user_id: UserId::new(*uuid.as_bytes()),
-        inbound_tag: "entry",
-        destination: &destination_value,
-        resolved_ips: &[],
-    };
-    let decision = table
-        .select(&context)
-        .map_err(|_| RouteQueryError::NotAnEntryNode)?;
-
-    Ok(RouteExplanation {
-        destination: destination.to_owned(),
-        user: user
-            .label
-            .clone()
-            .unwrap_or_else(|| format!("users[0] {}", &user.id[..8])),
-        outbound: decision.outbound().to_owned(),
-        matched: decision.rule_name().to_owned(),
-        scope: decision.scope().as_str(),
-        caveat: entry.needs_geo_assets().then_some(
-            "geo conditions were not evaluated: `explain` is offline, so a rule naming \
-             geoip: or geosite: was treated as not matching. Use `doctor` to load the data.",
-        ),
-    })
-}
-
-/// Splits `host` or `host:port`, defaulting to 443.
-fn split_destination(value: &str) -> Option<(&str, u16)> {
-    if value.is_empty() {
-        return None;
-    }
-    if let Some(rest) = value.strip_prefix('[') {
-        // A bracketed IPv6 literal, with or without a port.
-        let (host, tail) = rest.split_once(']')?;
-        let port = match tail {
-            "" => 443,
-            _ => tail.strip_prefix(':')?.parse().ok()?,
-        };
-        return Some((host, port));
-    }
-    match value.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') => Some((host, port.parse().ok()?)),
-        // A bare IPv6 literal has colons but no port.
-        _ => Some((value, 443)),
-    }
-}

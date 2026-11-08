@@ -45,18 +45,12 @@ impl<V> AdaptiveUserMap<V> {
         }
     }
 
+
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Sorted(entries) => entries.len(),
             Self::Hashed(entries) => entries.len(),
-        }
-    }
-
-    /// Visits every stored value once (repeat users share one policy value).
-    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(&V)) {
-        match self {
-            Self::Sorted(entries) => entries.iter().for_each(|(_, value)| visit(value)),
-            Self::Hashed(entries) => entries.values().for_each(visit),
         }
     }
 }

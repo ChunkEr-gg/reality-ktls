@@ -13,8 +13,8 @@ use crate::protocol::{
 };
 
 use crate::server::{
-    direct::InvalidTransition, handoff::HandoffLineError, outbound::OutboundConnectError,
-    routing::RouteResolutionError, xudp::XudpSessionError,
+    connector::DestinationConnectError, direct::InvalidTransition,
+    outbound::OutboundConnectError, xudp::XudpSessionError,
 };
 
 /// A Vision data session failed after REALITY authentication.
@@ -25,7 +25,7 @@ pub enum VisionSessionError {
     RequestTooLarge { limit: usize },
     Decode(DecodeError),
     Validate(RequestValidationError),
-    Route(RouteResolutionError),
+    Resolve(DestinationConnectError),
     Outbound(OutboundConnectError),
     Tls(TlsApplicationIoError),
     VisionDecode(VisionDecodeError),
@@ -33,7 +33,6 @@ pub enum VisionSessionError {
     DestinationTruncatedTlsRecord,
     DirectTransition(InvalidTransition),
     Handoff(io::Error),
-    HandoffLine(HandoffLineError),
     Relay(io::Error),
     Io(io::Error),
     Xudp(XudpSessionError),
@@ -49,7 +48,7 @@ impl fmt::Display for VisionSessionError {
             }
             Self::Decode(source) => source.fmt(formatter),
             Self::Validate(source) => source.fmt(formatter),
-            Self::Route(source) => source.fmt(formatter),
+            Self::Resolve(source) => source.fmt(formatter),
             Self::Outbound(source) => source.fmt(formatter),
             Self::Tls(source) => source.fmt(formatter),
             Self::VisionDecode(source) => source.fmt(formatter),
@@ -59,7 +58,6 @@ impl fmt::Display for VisionSessionError {
             }
             Self::DirectTransition(source) => source.fmt(formatter),
             Self::Handoff(_) => formatter.write_str("Vision Direct socket recovery failed"),
-            Self::HandoffLine(source) => source.fmt(formatter),
             Self::Relay(_) => formatter.write_str("unified raw relay failed"),
             Self::Io(_) => formatter.write_str("Vision relay socket I/O failed"),
             Self::Xudp(source) => source.fmt(formatter),
@@ -72,14 +70,13 @@ impl Error for VisionSessionError {
         match self {
             Self::Decode(source) => Some(source),
             Self::Validate(source) => Some(source),
-            Self::Route(source) => Some(source),
+            Self::Resolve(source) => Some(source),
             Self::Outbound(source) => Some(source),
             Self::Tls(source) => Some(source),
             Self::VisionDecode(source) => Some(source),
             Self::VisionEncode(source) => Some(source),
             Self::DirectTransition(source) => Some(source),
             Self::Handoff(source) | Self::Relay(source) | Self::Io(source) => Some(source),
-            Self::HandoffLine(source) => Some(source),
             Self::Xudp(source) => Some(source),
             Self::Timeout
             | Self::AllocationFailed

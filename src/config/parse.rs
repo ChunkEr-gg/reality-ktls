@@ -28,7 +28,7 @@ use serde::Deserialize;
 
 use super::{
     diagnostic::Diagnostic,
-    node::{ClientConfig, EntryConfig, LandingConfig, NodeConfig, Role},
+    node::{EntryConfig, NodeConfig, Role},
 };
 
 /// Largest accepted configuration file.
@@ -136,15 +136,8 @@ pub fn parse_bytes(path: &Path, bytes: &[u8]) -> Result<NodeConfig, ParseError> 
     };
 
     match role {
-        Some(Role::Entry) => deserialize::<EntryConfig>(path, &text, bytes)
+        Role::Entry => deserialize::<EntryConfig>(path, &text, bytes)
             .map(|entry| NodeConfig::Entry(Box::new(entry))),
-        Some(Role::Landing) => deserialize::<LandingConfig>(path, &text, bytes)
-            .map(|landing| NodeConfig::Landing(Box::new(landing))),
-        Some(Role::Client) => deserialize::<ClientConfig>(path, &text, bytes)
-            .map(|client| NodeConfig::Client(Box::new(client))),
-        None => deserialize::<super::landing_v18::LandingV18>(path, &text, bytes)?
-            .into_node()
-            .map_err(|message| decode_failure(path, &text, "", serde::de::Error::custom(message))),
     }
 }
 
@@ -153,27 +146,12 @@ pub fn parse_bytes(path: &Path, bytes: &[u8]) -> Result<NodeConfig, ParseError> 
 /// Unknown fields are deliberately tolerated here: this pass only chooses which
 /// strict type the second pass uses, and rejecting an unknown field before the
 /// role is known would report it against the wrong shape.
-fn role_of(bytes: &[u8]) -> Result<Option<Role>, serde_json::Error> {
+fn role_of(bytes: &[u8]) -> Result<Role, serde_json::Error> {
     #[derive(Deserialize)]
     struct RoleOnly {
-        #[serde(default, deserialize_with = "present_role")]
-        role: Option<Role>,
-        #[serde(default, deserialize_with = "present_inbounds")]
-        inbounds: bool,
+        role: Role,
     }
-
-    // An explicitly null/invalid role never falls back to the v1.8 reader.
-    fn present_role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Role>, D::Error> {
-        Role::deserialize(d).map(Some)
-    }
-    fn present_inbounds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-        serde::de::IgnoredAny::deserialize(d).map(|_| true)
-    }
-    let peek = serde_json::from_slice::<RoleOnly>(bytes)?;
-    if peek.role.is_none() && !peek.inbounds {
-        return Err(serde::de::Error::missing_field("role"));
-    }
-    Ok(peek.role)
+    serde_json::from_slice::<RoleOnly>(bytes).map(|peek| peek.role)
 }
 
 /// Deserializes the whole document into one role's type, tracking field paths.
@@ -295,12 +273,6 @@ mod tests {
       "routing": { "default": "direct" }
     }"#;
 
-    const LANDING: &str = r#"{
-      "role": "landing",
-      "listeners": [{ "port": 7443 }],
-      "landing": { "protocol": "handoff", "psk": "k", "privateKey": "p" }
-    }"#;
-
     fn parse(json: &str) -> Result<crate::config::node::NodeConfig, ParseError> {
         parse_bytes(Path::new("config.json"), json.as_bytes())
     }
@@ -310,12 +282,8 @@ mod tests {
     }
 
     #[test]
-    fn both_roles_dispatch_to_their_own_shape() {
+    fn the_entry_role_dispatches_to_its_shape() {
         assert_eq!(parse(ENTRY).expect("entry must parse").role(), Role::Entry);
-        assert_eq!(
-            parse(LANDING).expect("landing must parse").role(),
-            Role::Landing
-        );
     }
 
     #[test]
@@ -333,20 +301,20 @@ mod tests {
         let rendered = rendered_error(r#"{"role":"line","listeners":[]}"#);
 
         assert!(rendered.contains("entry"), "{rendered}");
-        assert!(rendered.contains("landing"), "{rendered}");
     }
 
     #[test]
     fn an_unknown_field_is_reported_against_the_role_that_was_selected() {
         let rendered = rendered_error(
-            r#"{"role":"landing","listeners":[{"port":7443}],
-                "landing":{"protocol":"nxr","psk":"k"},
-                "reality":{"cover":"a:443","privateKey":"k"}}"#,
+            r#"{"role":"entry","listeners":[{"port":443}],
+                "reality":{"cover":"a:443","privateKey":"k"},
+                "users":[{"id":"u","shortIds":["ab"]}],
+                "landing":{"protocol":"nxr","psk":"k"}}"#,
         );
 
         assert!(
-            rendered.contains("reality"),
-            "a landing has no REALITY identity: {rendered}"
+            rendered.contains("landing"),
+            "an entry has no landing section: {rendered}"
         );
         assert!(rendered.contains("unknown field"), "{rendered}");
     }
@@ -362,24 +330,6 @@ mod tests {
         assert!(
             rendered.contains("config.json:"),
             "the diagnostic must locate the failure: {rendered}"
-        );
-    }
-
-    #[test]
-    fn a_repeated_outbound_name_is_rejected() {
-        let rendered = rendered_error(
-            r#"{"role":"entry","listeners":[{"port":443}],
-                "reality":{"cover":"a:443","privateKey":"k"},
-                "users":[{"id":"u","shortIds":["ab"]}],
-                "outbounds":{
-                  "landing-1":{"type":"nxr","address":"10.0.0.2","port":7443,"psk":"a"},
-                  "landing-1":{"type":"nxr","address":"10.0.0.3","port":7443,"psk":"b"}},
-                "routing":{"default":"landing-1"}}"#,
-        );
-
-        assert!(
-            rendered.contains("landing-1"),
-            "the ambiguous name must be reported: {rendered}"
         );
     }
 

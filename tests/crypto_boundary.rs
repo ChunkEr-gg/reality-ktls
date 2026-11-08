@@ -52,8 +52,6 @@ const PROVIDERS: &[(&str, &[&str])] = &[
     // here, which is the point of keeping the entry rather than deleting it.
     ("aws_lc_rs", &[]),
     // The default TLS 1.3 record AEAD, behind the `ring-aead` feature.
-    // `ring` is also reached through `ureq -> rustls`, so removing this use
-    // would not remove the crate.
     (
         "ring",
         &[
@@ -63,8 +61,8 @@ const PROVIDERS: &[(&str, &[&str])] = &[
     ),
     // The RustCrypto AEADs. `record.rs` is the `--no-default-features`
     // provider and the equivalence oracle; `auth.rs` (AES-256-GCM, REALITY
-    // session id) and `handoff/transfer.rs` (ChaCha20-Poly1305) use them
-    // unconditionally and are not behind the feature switch.
+    // session id) uses it unconditionally and is not behind the feature
+    // switch.
     (
         "aes_gcm",
         &[
@@ -78,10 +76,6 @@ const PROVIDERS: &[(&str, &[&str])] = &[
     (
         "chacha20poly1305",
         &[
-            "src/protocol/handoff/transfer.rs",
-            "src/protocol/handoff/tests.rs",
-            // ADR 0069: native Handoff UDP channel packet AEAD.
-            "src/protocol/handoff/udp/wire.rs",
             "src/protocol/reality/tls13/record.rs",
             "src/protocol/reality/tls13/record/tests.rs",
         ],
@@ -101,12 +95,6 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         &[
             "crates/rr-crypto/src/x25519/aarch64.rs",
             "crates/rr-crypto/src/x25519/x86_64.rs",
-            "src/protocol/handoff/transfer.rs",
-            // ADR 0069: handoff-udp HKDF/HMAC digest (key schedule, OPEN admission tag).
-            "src/protocol/handoff/udp/wire.rs",
-            "src/protocol/nxr/keys.rs",
-            // ADR 0060 Option A: NXR UDP open/session MAC digests.
-            "src/protocol/nxr_udp/keys.rs",
             "src/protocol/reality/auth.rs",
             "src/protocol/reality/auth/tests.rs",
             "src/protocol/reality/client_hello.rs",
@@ -120,11 +108,6 @@ const PROVIDERS: &[(&str, &[&str])] = &[
     (
         "hmac",
         &[
-            // ADR 0069: handoff-udp OPEN admission tag (PSK-keyed, before DH).
-            "src/protocol/handoff/udp/wire.rs",
-            "src/protocol/nxr/keys.rs",
-            // ADR 0060 Option A: NXR UDP open HMAC + frame session MAC.
-            "src/protocol/nxr_udp/keys.rs",
             "src/protocol/reality/client_verify.rs",
             "src/protocol/reality/tls13/keys.rs",
             "src/protocol/reality/tls13/messages.rs",
@@ -133,9 +116,6 @@ const PROVIDERS: &[(&str, &[&str])] = &[
     (
         "hkdf",
         &[
-            "src/protocol/handoff/transfer.rs",
-            // ADR 0069: handoff-udp key schedule and admission subkey.
-            "src/protocol/handoff/udp/wire.rs",
             "src/protocol/reality/auth.rs",
             "src/protocol/reality/auth/tests.rs",
             "src/protocol/reality/tls13/keys.rs",
@@ -161,7 +141,6 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         &[
             "src/crypto/keygen.rs",
             "src/crypto/x25519.rs",
-            "src/protocol/handoff/tests.rs",
             "src/protocol/reality/auth/tests.rs",
             "src/protocol/reality/client_handshake/tests.rs",
             "src/protocol/reality/client_offer.rs",
@@ -187,8 +166,6 @@ const PROVIDERS: &[(&str, &[&str])] = &[
             "src/protocol/reality/client_handshake.rs",
             "src/protocol/reality/client_verify.rs",
             "src/protocol/reality/tls13/handshake.rs",
-            // ADR 0060 Option A: NXR UDP MAC verify (test helpers + ct_eq).
-            "src/protocol/nxr_udp/keys.rs",
         ],
     ),
 ];
@@ -235,8 +212,8 @@ fn the_normal_dependency_graph_excludes_retired_and_research_providers() {
 
 /// Files permitted to reach the operating-system entropy source directly.
 ///
-/// `crypto::entropy` is the single cryptographic source. The other two are
-/// exceptions with stated reasons, and each is expected to disappear or stay
+/// `crypto::entropy` is the single cryptographic source. The other is an
+/// exception with a stated reason, and each is expected to disappear or stay
 /// forever on its own merits rather than by neglect. C3c removed the third:
 /// `protocol/handoff` drew through `getrandom::SysRng` only because
 /// `x25519_dalek::EphemeralSecret::random_from_rng` demanded an RNG object;
@@ -246,10 +223,6 @@ const ENTROPY_SITES: &[(&str, &str)] = &[
     (
         "src/crypto/entropy.rs",
         "the owner: every cryptographic draw in the program goes through it",
-    ),
-    (
-        "src/assets/mod.rs",
-        "not cryptographic: a uniqueness suffix for an atomic asset-cache write",
     ),
     (
         "src/runtime/adaptive.rs",

@@ -1,1 +1,0 @@
-bench run setup-rate: every concurrency must be a positive integer

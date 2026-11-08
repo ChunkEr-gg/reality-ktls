@@ -32,7 +32,7 @@ pub enum AdmissionResource {
     Connections,
     /// Concurrent unauthenticated handshakes.
     Handshakes,
-    /// Accepted Handoff/NXR sockets that have sent no protocol bytes.
+    /// Accepted sockets that have sent no protocol bytes (unused by this build).
     PreAuthIdleConnections,
     /// Concurrent cover fallbacks.
     Fallbacks,
@@ -130,7 +130,7 @@ pub enum LogEvent {
         generation: u64,
         /// All live admitted connections, including bounded pre-auth idle sockets.
         admitted_connections: u64,
-        /// Occupied REALITY, Handoff and NXR replay entries after expiry maintenance.
+        /// Occupied REALITY replay entries after expiry maintenance.
         replay_entries: u64,
         /// Held process descriptor permits, including pre-creation reservations.
         fd_units_in_use: u64,
@@ -254,36 +254,6 @@ pub enum LogEvent {
         /// Recent bounded burst demand retained by the controller.
         recent_burst: String,
     },
-    /// One endpoint-secret-free downstream warm-pool summary at generation retirement.
-    TransportPoolSummary {
-        /// Closed transport class: `handoff`, `nxr`, or `socks5`.
-        transport: &'static str,
-        generation: u64,
-        pool_ready: u32,
-        pool_connecting: u32,
-        pool_in_use: u64,
-        pool_checkout_total: u64,
-        pool_checkout_hit: u64,
-        pool_checkout_miss: u64,
-        pool_cold_fallback: u64,
-        pool_connect_failure: u64,
-        /// Dial failures classified without endpoint or error-message labels.
-        pool_connect_timeout: u64,
-        pool_connect_resource: u64,
-        pool_connect_policy: u64,
-        pool_connect_io: u64,
-        /// Current speculative-dial failure streak and remaining backoff.
-        pool_failure_streak: u32,
-        pool_backoff_remaining_ms: u64,
-        pool_stale_discard: u64,
-        pool_refill: u64,
-        pool_target_ready: u32,
-        pool_growth: u64,
-        pool_shrink: u64,
-        arrival_rate_ewma: String,
-        connect_latency_ewma_ms: String,
-        recent_burst: String,
-    },
     /// One bounded cover-profile summary emitted when its generation retires.
     CoverProfileSummary {
         /// Immutable runtime generation that owned the cache and collector.
@@ -335,40 +305,6 @@ pub enum LogEvent {
     ConfigurationRejected {
         /// Stable JSON path; never a value from the configuration.
         field: String,
-    },
-    /// A native Handoff UDP channel session ended on LANDING (ADR 0069).
-    ///
-    /// Debug evidence only: counts and the discovered packet size, never
-    /// destinations, payload, or key material.
-    HandoffUdpSessionEnded {
-        /// Bound LINE peer of the session.
-        peer: SocketAddr,
-        /// Why the session ended.
-        reason: HandoffUdpEndReason,
-        /// Datagrams LANDING forwarded to destinations.
-        uplink_datagrams: u64,
-        /// Datagrams LANDING returned to LINE.
-        downlink_datagrams: u64,
-        /// LANDING→LINE packetization limit at the end.
-        plpmtu: usize,
-        /// Downlink datagrams sent as fragments.
-        fragmented_datagrams: u64,
-    },
-    /// A Handoff landing listener was published with a key-rotation window
-    /// still open: retired keys remain accepted.
-    ///
-    /// Emitted once per listener per published generation (startup and every
-    /// reload), never per connection. A lingering retired key silently voids
-    /// the forward-secrecy bound promised by the threat model, so the open
-    /// window must stay visible until the retired keys are dropped. Counts
-    /// only — never key material.
-    HandoffRotationWindowOpen {
-        /// Validated inbound tag.
-        tag: String,
-        /// Retired pre-shared keys still accepted.
-        previous_pre_shared_keys: usize,
-        /// Retired static private keys still accepted.
-        previous_private_keys: usize,
     },
     /// One stable capability line per relay backend, emitted once at startup.
     ///
@@ -579,13 +515,6 @@ pub enum LogEvent {
         uplink_handoff_delay_us: u64,
         /// Microseconds from the downlink boundary to its raw relay start.
         downlink_handoff_delay_us: u64,
-        /// Server application-record sequence exported to LANDING.
-        ///
-        /// Present only for a distributed Handoff session. This non-secret
-        /// counter lets operators prove whether a cover-shaped fake ticket
-        /// consumed sequence zero without exposing keys or packet contents.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        handoff_server_sequence: Option<u64>,
         /// The raw-relay pipe capacity was downgraded by kernel pipe-page
         /// limits (skipped when false, so normal connections stay quiet).
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -606,21 +535,18 @@ impl LogEvent {
             | Self::RuntimePlanReport { .. }
             | Self::MachineReport { .. }
             | Self::CoverPoolSummary { .. }
-            | Self::TransportPoolSummary { .. }
             | Self::CoverProfileSummary { .. } => LogLevel::Info,
             Self::ResourceOwnership { .. }
             | Self::GenerationRetired { .. }
             | Self::ConnectionTaskOwnership { .. }
             | Self::ConnectionAccepted { .. }
             | Self::ConnectionClosed { .. }
-            | Self::HandoffUdpSessionEnded { .. }
             | Self::CoverFlightSelected { .. }
             | Self::ConnectionCompleted { .. } => LogLevel::Debug,
             Self::ConnectionRejected { .. }
             | Self::AdmissionLimited { .. }
             | Self::ConfigurationRejected { .. }
             | Self::ListenerFamilyUnavailable { .. }
-            | Self::HandoffRotationWindowOpen { .. }
             | Self::DescriptorPressureChanged { .. }
             | Self::ResourcePressureChanged { .. }
             | Self::MemorySamplerChanged { .. }
@@ -629,18 +555,6 @@ impl LogEvent {
             Self::AdaptiveCeilingChanged { .. } => LogLevel::Info,
         }
     }
-}
-
-/// Why a native Handoff UDP session ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HandoffUdpEndReason {
-    /// LINE sent an authenticated CLOSE.
-    Close,
-    /// No authenticated traffic for the idle bound.
-    Idle,
-    /// The landing listener shut down.
-    Shutdown,
 }
 
 #[derive(Serialize)]

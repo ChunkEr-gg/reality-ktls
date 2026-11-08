@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use serde::Serialize;
 
 use super::{snapshot::ConnectionHandler, store::RuntimeStore};
-use crate::server::{outbound::WarmOutboundKind, warm_pool::WarmPoolSnapshot};
+use crate::server::warm_pool::WarmPoolSnapshot;
 
 /// A cloneable observer that never owns the server's runtime lifetime.
 ///
@@ -45,20 +45,12 @@ impl TransportTelemetry {
         };
         // RuntimeSnapshot::compile creates one handler shared by every bound
         // address. Count its cover pool once, including dual-stack listeners.
-        if let Some(connection) = current.connections.values().next()
-            && let ConnectionHandler::Public { reality, .. } = &connection.handler
-            && let Some(pool) = reality.cover_pool_snapshot()
-        {
-            result.cover.add(pool);
+        if let Some(connection) = current.connections.values().next() {
+            let ConnectionHandler::Public { reality, .. } = &connection.handler;
+            if let Some(pool) = reality.cover_pool_snapshot() {
+                result.cover.add(pool);
+            }
         }
-        current.outbounds.visit_warm_pool_snapshots(|snapshot| {
-            let totals = match snapshot.transport {
-                WarmOutboundKind::Handoff => &mut result.handoff,
-                WarmOutboundKind::Nxr => &mut result.nxr,
-                WarmOutboundKind::Socks5 => &mut result.socks5,
-            };
-            totals.add(snapshot.pool);
-        });
         Some(result)
     }
 }
@@ -75,12 +67,6 @@ pub struct TransportTelemetrySnapshot {
     pub generation: u64,
     /// The shared REALITY cover pool, counted once across listeners.
     pub cover: TransportPoolTotals,
-    /// Aggregate Handoff outbound pools.
-    pub handoff: TransportPoolTotals,
-    /// Aggregate NXR outbound pools.
-    pub nxr: TransportPoolTotals,
-    /// Aggregate SOCKS5 outbound pools.
-    pub socks5: TransportPoolTotals,
 }
 
 /// Saturating integer aggregates; absent transport classes contain zeros.
@@ -160,13 +146,9 @@ mod tests {
         let initial = observer.snapshot().expect("runtime exists");
         assert_eq!(initial.generation, 0);
         assert_eq!(initial.cover.pools, 1);
-        assert_eq!(
-            initial.handoff.pools + initial.nxr.pools + initial.socks5.pools,
-            0
-        );
         server
             .runtime
-            .publish(fixture::with_extra_rule(8443, "private-rule-name").into_node())
+            .publish(fixture::entry_config(8443).into_node())
             .expect("hot reload must publish");
         assert_eq!(observer.snapshot().expect("new generation").generation, 1);
         assert_eq!(initial.generation, 0, "returned values do not mutate");
@@ -196,8 +178,8 @@ mod tests {
         assert_eq!(snapshot.cover.pools, 1);
         let json = serde_json::to_value(snapshot).expect("integer snapshot serializes");
         let object = json.as_object().expect("object");
-        assert_eq!(object.len(), 5);
-        for field in ["generation", "cover", "handoff", "nxr", "socks5"] {
+        assert_eq!(object.len(), 2);
+        for field in ["generation", "cover"] {
             assert!(object.contains_key(field));
         }
         let encoded = json.to_string();
@@ -220,9 +202,7 @@ mod tests {
             .expect("fixture must compile");
         let current = server.runtime.load();
         let connection = current.connections.values().next().expect("one handler");
-        let ConnectionHandler::Public { reality, .. } = &connection.handler else {
-            panic!("entry fixture must be public");
-        };
+        let ConnectionHandler::Public { reality, .. } = &connection.handler;
         let mut pool = reality.cover_pool_snapshot().expect("cover pool exists");
         pool.checkout_total = u64::MAX;
         pool.backoff_remaining_ms = 100;
@@ -241,32 +221,5 @@ mod tests {
             std::hint::black_box(observer.snapshot());
         });
         assert_eq!(allocation.count_total, 0);
-    }
-
-    #[test]
-    fn hashed_outbound_projection_is_fixed_size_and_allocation_free() {
-        let config = crate::config::node::fixture::validated(
-            &crate::config::node::fixture::entry_without_routing(
-                r#""listeners":[{"port":8443,"ip":"ipv4Only","ipv4":"127.0.0.1"}],
-                "outbounds":{
-                    "private-a":{"type":"socks5","address":"127.0.0.1","port":9001,"warmTcp":true},
-                    "private-b":{"type":"socks5","address":"127.0.0.1","port":9002,"warmTcp":true},
-                    "private-c":{"type":"socks5","address":"127.0.0.1","port":9003,"warmTcp":true}},
-                "routing":{"default":"direct"}"#,
-            ),
-        );
-        let server = ProductionServer::from_config(config).expect("fixture must compile");
-        let observer = server.telemetry();
-        let first = observer.snapshot().expect("runtime exists");
-        assert_eq!(first.socks5.pools, 3);
-        assert_eq!(first.cover.pools, 1);
-        assert_eq!(first.socks5.ready + first.socks5.connecting, 0);
-        let allocations = allocation_counter::measure(|| {
-            assert_eq!(observer.snapshot(), Some(first));
-        });
-        assert_eq!(allocations.count_total, 0);
-        let json = serde_json::to_string(&first).expect("snapshot serializes");
-        assert!(!json.contains("private-"));
-        assert!(!json.contains("127.0.0.1"));
     }
 }

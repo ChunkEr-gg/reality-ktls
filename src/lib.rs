@@ -10,16 +10,13 @@
 /// This exists because performance evidence is only trustworthy if a measured
 /// binary can state which source produced it. Without the stamp, a benchmark
 /// harness pointed at a stale executable attributes its numbers to whatever the
-/// repository happens to have checked out — the exact mislabelling that
-/// AGENTS.md §16's exact-binary-identity requirement exists to prevent.
+/// repository happens to have checked out.
 pub const BUILD_COMMIT: &str = match option_env!("RUST_REALITY_GIT_COMMIT") {
     Some(commit) => commit,
     None => "unknown",
 };
 
-pub mod assets;
 pub mod cli;
-pub mod client;
 pub mod config;
 pub mod crypto;
 pub mod explain;

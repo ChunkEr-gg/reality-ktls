@@ -8,14 +8,11 @@
 //! hold old permits.
 
 use std::{
-    collections::HashMap,
-    net::SocketAddr,
     path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use arc_swap::ArcSwap;
@@ -24,7 +21,7 @@ use crate::{
     config::{NodeConfig, load},
     logging::LogEvent,
     network::NetworkEnvironment,
-    protocol::{handoff::HandoffReplayCache, reality::ReplayCache},
+    protocol::reality::ReplayCache,
     runtime::{DirectBarrier, PressureGauge, ResourceGovernor, policy::EffectivePolicy},
     transport::{FdBudget, tcp_relay::TcpRelay},
 };
@@ -33,20 +30,12 @@ use super::{
     error::RuntimeUpdateError, event::emit, reload::ensure_hot_compatible, resources::MemoryWatch,
     snapshot::RuntimeSnapshot,
 };
-use crate::server::{nxr::NxrReplayCache, warm_pool::WarmPoolAuthority};
-
-/// Process-lifetime bounded replay caches for internal landing listeners,
-/// retained across immutable runtime generations.
-pub(super) struct ListenerReplays {
-    pub(super) nxr: HashMap<SocketAddr, NxrReplayCache>,
-    pub(super) handoff: HashMap<SocketAddr, HandoffReplayCache>,
-}
+use crate::server::warm_pool::WarmPoolAuthority;
 
 pub(super) struct RuntimeStore {
     pub(super) current: ArcSwap<RuntimeSnapshot>,
     pub(super) policy: EffectivePolicy,
     pub(super) replay: ReplayCache,
-    pub(super) listener_replays: ListenerReplays,
     pub(super) tcp_relay: TcpRelay,
     pub(super) fd_budget: FdBudget,
     pub(super) authorities: ProcessAuthorities,
@@ -58,7 +47,7 @@ pub(super) struct RuntimeStore {
 
 /// Admission authorities built once at startup and shared by every generation.
 ///
-/// Reload swaps routing and protocol snapshots only — these ceilings and
+/// Reload swaps protocol snapshots only — these ceilings and
 /// rate gates must never multiply while old sessions hold old permits.
 pub(super) struct ProcessAuthorities {
     pub(super) governor: ResourceGovernor,
@@ -72,24 +61,12 @@ impl RuntimeStore {
         self.current.load_full()
     }
 
-    pub(super) fn reload_interval(&self) -> Duration {
-        let node = self.load();
-        let interval = node
-            .node
-            .as_entry()
-            .and_then(|entry| entry.assets.as_ref())
-            .map_or(
-                crate::config::node::assets::DEFAULT_RELOAD_INTERVAL_SECONDS,
-                crate::config::node::assets::AssetsConfig::reload_interval_seconds,
-            );
-        Duration::from_secs(interval)
-    }
-
     pub(super) fn reload_path(&self, path: &Path) -> Result<u64, RuntimeUpdateError> {
         let config = load(path)?;
         self.publish(config.into_node())
     }
 
+    #[cfg(test)]
     pub(super) fn refresh(&self) -> Result<u64, RuntimeUpdateError> {
         let node = self.load().node.clone();
         self.publish(node)
@@ -112,9 +89,7 @@ impl RuntimeStore {
             &self.policy,
             generation,
             self.replay.clone(),
-            &self.listener_replays,
             self.tcp_relay.clone(),
-            &self.pressure,
             &self.authorities,
         )?;
         self.current.store(Arc::new(candidate));

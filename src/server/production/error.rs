@@ -13,38 +13,26 @@ use std::{error::Error, fmt, io, net::SocketAddr};
 use tokio::task::JoinError;
 
 use crate::{
-    assets::AssetLoadError, config::LoadError, logging::LogWriteError, runtime::FdBudgetError,
+    config::LoadError, logging::LogWriteError, runtime::FdBudgetError,
     transport::tcp_relay::TcpRelayConfigError,
 };
 
-use crate::server::{
-    dns::DnsResolverConfigError, handoff::HandoffLandingConfigError, nxr::NxrLandingConfigError,
-    reality::RealityAcceptorConfigError, routing::RoutingCompileError,
-};
+use crate::server::{dns::DnsResolverConfigError, reality::RealityAcceptorConfigError};
 
 /// One last-good runtime update failed before publication.
 #[derive(Debug)]
 pub enum RuntimeUpdateError {
     Load(LoadError),
     Log(LogWriteError),
-    Assets(AssetLoadError),
-    Routing(RoutingCompileError),
     Reality(RealityAcceptorConfigError),
-    Nxr(NxrLandingConfigError),
-    Handoff(HandoffLandingConfigError),
     DuplicateListener(SocketAddr),
-    MissingNxrReplay(SocketAddr),
-    MissingHandoffReplay(SocketAddr),
     ListenerTopologyChanged,
     NetworkDialPolicyChanged,
     DnsPolicyChanged,
-    ReplayPolicyChanged,
     ResourceModeChanged,
     Relay(TcpRelayConfigError),
     GenerationExhausted,
     Unavailable,
-    /// ProductionServer only serves entry and landing roles; client uses the dedicated runtime.
-    UnsupportedRole(&'static str),
 }
 
 impl fmt::Display for RuntimeUpdateError {
@@ -52,24 +40,8 @@ impl fmt::Display for RuntimeUpdateError {
         match self {
             Self::Load(source) => source.fmt(formatter),
             Self::Log(source) => source.fmt(formatter),
-            Self::Assets(source) => source.fmt(formatter),
-            Self::Routing(source) => source.fmt(formatter),
             Self::Reality(source) => source.fmt(formatter),
-            Self::Nxr(source) => source.fmt(formatter),
-            Self::Handoff(source) => source.fmt(formatter),
             Self::DuplicateListener(address) => write!(formatter, "duplicate listener {address}"),
-            Self::MissingNxrReplay(address) => {
-                write!(
-                    formatter,
-                    "NXR replay cache is missing for listener {address}"
-                )
-            }
-            Self::MissingHandoffReplay(address) => {
-                write!(
-                    formatter,
-                    "Handoff replay cache is missing for listener {address}"
-                )
-            }
             Self::ListenerTopologyChanged => {
                 formatter.write_str("listener addresses require a process restart")
             }
@@ -79,19 +51,12 @@ impl fmt::Display for RuntimeUpdateError {
             Self::DnsPolicyChanged => {
                 formatter.write_str("DNS resolver policy requires a process restart")
             }
-            Self::ReplayPolicyChanged => {
-                formatter.write_str("landing replay retention requires a process restart")
-            }
             Self::ResourceModeChanged => formatter.write_str(
                 "runtime profile, tuning, or resource-mode changes require a process restart",
             ),
             Self::Relay(source) => source.fmt(formatter),
             Self::GenerationExhausted => formatter.write_str("runtime generation exhausted"),
             Self::Unavailable => formatter.write_str("runtime update is unavailable"),
-            Self::UnsupportedRole(role) => write!(
-                formatter,
-                "role `{role}` is served by the client runtime, not ProductionServer"
-            ),
         }
     }
 }
@@ -101,23 +66,15 @@ impl Error for RuntimeUpdateError {
         match self {
             Self::Load(source) => Some(source),
             Self::Log(source) => Some(source),
-            Self::Assets(source) => Some(source),
-            Self::Routing(source) => Some(source),
             Self::Reality(source) => Some(source),
-            Self::Nxr(source) => Some(source),
-            Self::Handoff(source) => Some(source),
             Self::Relay(source) => Some(source),
             Self::DuplicateListener(_)
-            | Self::MissingNxrReplay(_)
-            | Self::MissingHandoffReplay(_)
             | Self::ListenerTopologyChanged
             | Self::NetworkDialPolicyChanged
             | Self::DnsPolicyChanged
-            | Self::ReplayPolicyChanged
             | Self::ResourceModeChanged
             | Self::GenerationExhausted
-            | Self::Unavailable
-            | Self::UnsupportedRole(_) => None,
+            | Self::Unavailable => None,
         }
     }
 }
@@ -134,33 +91,9 @@ impl From<LogWriteError> for RuntimeUpdateError {
     }
 }
 
-impl From<AssetLoadError> for RuntimeUpdateError {
-    fn from(source: AssetLoadError) -> Self {
-        Self::Assets(source)
-    }
-}
-
-impl From<RoutingCompileError> for RuntimeUpdateError {
-    fn from(source: RoutingCompileError) -> Self {
-        Self::Routing(source)
-    }
-}
-
 impl From<RealityAcceptorConfigError> for RuntimeUpdateError {
     fn from(source: RealityAcceptorConfigError) -> Self {
         Self::Reality(source)
-    }
-}
-
-impl From<NxrLandingConfigError> for RuntimeUpdateError {
-    fn from(source: NxrLandingConfigError) -> Self {
-        Self::Nxr(source)
-    }
-}
-
-impl From<HandoffLandingConfigError> for RuntimeUpdateError {
-    fn from(source: HandoffLandingConfigError) -> Self {
-        Self::Handoff(source)
     }
 }
 

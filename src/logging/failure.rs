@@ -6,33 +6,12 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureStage {
-    /// A public node selected and connected an outbound.
+    /// A public node connected the requested destination.
     OutboundConnect,
-    /// LINE connected or wrote its authenticated Handoff transfer.
-    HandoffTransfer,
-    /// LINE waited for the first resumed TLS downlink byte.
-    HandoffFirstDownlink,
-    /// LINE relayed a transferred session's ciphertext.
-    HandoffRelay,
-    /// LANDING accepted a socket but had not yet authenticated the peer.
-    ///
-    /// Covers pre-auth idle admission, pressure reclaim, descriptor budget at
-    /// the LANDING listener, and the pre-auth idle wait timeout. Quiet warm
-    /// peer-close / generation retirement stay unprojected (`detail` is
-    /// `None`) because they are ordinary lifecycle, not rejections.
-    LandingPreAuth,
-    /// LANDING authenticated a Handoff/NXR transfer (protocol, replay, clock,
-    /// allocation, or auth-body read) before destination dial.
-    LandingAuthenticate,
-    /// LANDING connected the authenticated destination.
-    LandingDestination,
-    /// LANDING connected its explicitly configured egress.
-    LandingEgress,
     /// An authenticated session relayed application data.
     SessionRelay,
-    /// LINE authorized, opened, or relayed an XUDP (Vision UDP) association:
-    /// Direct UDP egress, the NXR UDP carrier, or the native Handoff UDP
-    /// channel toward LANDING (ADR 0069).
+    /// An XUDP (Vision UDP) association was authorized, opened, or relayed
+    /// over direct UDP egress.
     XudpRelay,
 }
 
@@ -72,8 +51,6 @@ pub enum FailureCause {
     Clock,
     /// Entropy generation failed.
     Entropy,
-    /// The silent Handoff protocol supplied no valid first downlink.
-    LandingRejected,
     /// An internal ownership invariant failed.
     Internal,
 }

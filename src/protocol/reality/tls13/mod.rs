@@ -17,7 +17,6 @@ mod server_hello;
 mod target_read;
 
 pub(crate) use application_io::VectoredRead;
-pub(crate) use application_io::application_halves;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use application_io::fuzz_key_update_fragments;
@@ -46,7 +45,6 @@ pub use messages::{
     CertificateIdentity, HandshakeMessageError, certificate_message, encrypted_extensions,
     finished_message,
 };
-pub(crate) use record::RECORD_SLOT_WIRE_CAPACITY;
 pub use record::{
     ContentType, ExportedRecordState, MAX_PLAINTEXT_LEN, OpenedRecord, Tls13RecordError,
     Tls13RecordLayer,

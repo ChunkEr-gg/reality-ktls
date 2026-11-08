@@ -370,10 +370,6 @@ impl TrafficSecret {
         self.0.algorithm
     }
 
-    pub(crate) const fn zeroed(algorithm: HashAlgorithm) -> Self {
-        Self(Secret::zeroed(algorithm))
-    }
-
     /// Derives the next traffic secret as specified by RFC 8446 section 7.2.
     ///
     /// This is `HKDF-Expand-Label(secret, "traffic upd", "", Hash.length)`;

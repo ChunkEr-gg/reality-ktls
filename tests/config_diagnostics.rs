@@ -123,8 +123,8 @@ fn check_renders_the_shared_diagnostic_on_stderr() {
     );
 }
 
-/// The bounded landing exception does not accept a previous-release entry.
-/// It must fail immediately at the unsupported protocol, never partially load.
+/// A previous-release (role-less, `inbounds`-shaped) configuration must fail
+/// immediately with a targeted error, never partially load.
 #[test]
 fn a_previous_release_entry_fails_with_a_targeted_error() {
     let path = workspace(
@@ -176,8 +176,8 @@ fn a_previous_release_entry_fails_with_a_targeted_error() {
     );
     let stderr = String::from_utf8(output.stderr).expect("diagnostics must be UTF-8");
     assert!(
-        stderr.contains("`inbounds[0].protocol`") && stderr.contains("handoff"),
-        "the operator learns the bounded landing exception's protocol: {stderr}"
+        stderr.contains("role") || stderr.contains("inbounds"),
+        "the operator learns which field decides the shape: {stderr}"
     );
 }
 
@@ -209,17 +209,13 @@ fn check_reports_removed_fields_by_name() {
 
 #[test]
 fn check_never_contacts_anything() {
-    // A cover target that cannot resolve and an asset URL that cannot be
-    // reached: `check` is offline, so neither is touched and the file is valid.
+    // A cover target that cannot resolve: `check` is offline, so it is never
+    // touched and the file is valid.
     let path = workspace(
         "offline",
         &VALID.replace(
             r#""cover": "www.example.com:443""#,
             r#""cover": "unreachable.invalid:443", "serverNames": ["unreachable.invalid"]"#,
-        )
-        .replace(
-            r#"  "routing": { "default": "direct" }"#,
-            "  \"routing\": { \"default\": \"direct\" },\n  \"assets\": { \"geoip\": \"https://unreachable.invalid/geoip.dat\" }",
         ),
     );
 
@@ -230,22 +226,4 @@ fn check_never_contacts_anything() {
         "check must not resolve or fetch anything: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-fn unsupported_line_fingerprint_has_precise_secret_safe_diagnostics() {
-    let json = r#"{"role":"client","listeners":[{"port":10808,"ipv4":"127.0.0.1"}],"lines":[{"address":"127.0.0.1","port":443,"id":"11111111-1111-4111-8111-111111111111","publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","shortId":"0102030405060708","serverName":"browser-capture.test","fingerprint":"safari"}]}"#;
-    let path = workspace("unsupported-browser", json);
-    let output = check(&path);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("lines[0].fingerprint"), "{stderr}");
-    assert!(
-        stderr.contains("chrome") && stderr.contains("firefox"),
-        "{stderr}"
-    );
-    assert!(stderr.contains(":1:") && stderr.contains('^'), "{stderr}");
-    assert!(!stderr.contains("11111111-1111-4111-8111-111111111111"));
-    assert!(!stderr.contains("0102030405060708"));
 }

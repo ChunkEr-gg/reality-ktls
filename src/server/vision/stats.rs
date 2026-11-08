@@ -19,7 +19,6 @@ pub struct VisionRelayStats {
     pub(super) downlink_backend: Option<RelayBackend>,
     pub(super) uplink_handoff_delay_us: u64,
     pub(super) downlink_handoff_delay_us: u64,
-    pub(super) handoff_server_sequence: Option<u64>,
     pub(super) pipe_capacity_downgraded: bool,
 }
 
@@ -88,13 +87,6 @@ impl VisionRelayStats {
     #[must_use]
     pub const fn downlink_handoff_delay_us(self) -> u64 {
         self.downlink_handoff_delay_us
-    }
-
-    /// Returns the server record sequence exported to LANDING, when this
-    /// session used the distributed Handoff path.
-    #[must_use]
-    pub const fn handoff_server_sequence(self) -> Option<u64> {
-        self.handoff_server_sequence
     }
 
     /// Returns whether a raw-relay backend was granted less pipe capacity
@@ -178,7 +170,6 @@ pub(super) fn session_stats(uplink: DirectionStats, downlink: DirectionStats) ->
         downlink_backend: downlink.backend.or(pair_backend),
         uplink_handoff_delay_us: uplink.handoff_delay_us,
         downlink_handoff_delay_us: downlink.handoff_delay_us,
-        handoff_server_sequence: None,
         pipe_capacity_downgraded: handed_off.and_then(RelayOutcome::pipe_downgrade).is_some()
             || uplink.pipe_downgrade
             || downlink.pipe_downgrade,

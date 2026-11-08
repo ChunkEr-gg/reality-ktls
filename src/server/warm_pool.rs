@@ -1,9 +1,8 @@
 //! Bounded adaptive pools of TCP-established, protocol-unprivileged sockets.
 //!
 //! The pool owns only the TCP setup phase. It never authenticates a protocol,
-//! sends preparation bytes, or returns a checked-out socket. Handoff, NXR,
-//! SOCKS5, and REALITY cover code retain explicit protocol transitions after
-//! checkout.
+//! sends preparation bytes, or returns a checked-out socket. The REALITY
+//! cover path, its only user, retains the protocol transition after checkout.
 
 use std::{
     collections::hash_map::DefaultHasher,

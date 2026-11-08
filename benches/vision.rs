@@ -1,25 +1,15 @@
-use std::sync::Arc;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use rr_session::{Direction, DirectionState, RawRelayTransition};
-use rust_reality::{
-    config::node::{
-        routing::{DomainStrategy, RoutePolicy, RouteRule, RoutingConfig},
-        user::UserConfig,
-    },
-    protocol::vless::{Address, Destination, UserId, VisionCommand, VisionDecoder, VisionEncoder},
-    server::routing::{EmptyAssetMatcher, RouteContext, RoutingTable},
-};
+use rust_reality::protocol::vless::{UserId, VisionCommand, VisionDecoder, VisionEncoder};
 
 const USER: UserId = UserId::new([0x11; 16]);
-const USER_UUID: &str = "11111111-1111-1111-1111-111111111111";
 
 fn vision_benchmarks(criterion: &mut Criterion) {
     session_transition_benchmarks(criterion);
     decode_benchmarks(criterion);
     raw_decode_benchmarks(criterion);
     encode_benchmarks(criterion);
-    routing_benchmarks(criterion);
 }
 
 fn session_transition_benchmarks(criterion: &mut Criterion) {
@@ -136,25 +126,6 @@ fn raw_decoder() -> VisionDecoder {
     decoder
 }
 
-fn routing_benchmarks(criterion: &mut Criterion) {
-    let table = routing_table();
-    let destination = Destination::new(Address::Domain("api.example.com".to_owned()), 443);
-    let context = RouteContext {
-        user_id: USER,
-        inbound_tag: "public-reality",
-        destination: &destination,
-        resolved_ips: &[],
-    };
-    criterion.bench_function("routing/user_first_match", |bencher| {
-        bencher.iter(|| {
-            let decision = table
-                .select(std::hint::black_box(&context))
-                .expect("benchmark route must select");
-            std::hint::black_box(decision);
-        });
-    });
-}
-
 fn unpadded_frame(payload: &[u8], command: VisionCommand) -> Vec<u8> {
     let mut wire = USER.as_bytes().to_vec();
     wire.push(command as u8);
@@ -166,47 +137,6 @@ fn unpadded_frame(payload: &[u8], command: VisionCommand) -> Vec<u8> {
     wire.extend_from_slice(&[0, 0]);
     wire.extend_from_slice(payload);
     wire
-}
-
-fn routing_table() -> RoutingTable {
-    let private_rule = RouteRule {
-        name: Some("private".to_owned()),
-        outbound: "block".to_owned(),
-        ip: Some(vec!["10.0.0.0/8".to_owned()]),
-        ..RouteRule::default()
-    };
-    let domain_rule = RouteRule {
-        name: Some("api".to_owned()),
-        outbound: "direct".to_owned(),
-        domain: Some(vec!["domain:example.com".to_owned()]),
-        port: Some(vec!["443".to_owned()]),
-        ..RouteRule::default()
-    };
-    RoutingTable::compile(
-        &RoutingConfig {
-            default: "direct".to_owned(),
-            strategy: Some(DomainStrategy::AsIs),
-            rules: Some(vec![private_rule]),
-            policies: Some(std::collections::BTreeMap::from([(
-                "primary".to_owned(),
-                RoutePolicy {
-                    default: "direct".to_owned(),
-                    rules: Some(vec![domain_rule]),
-                },
-            )])),
-        },
-        &[UserConfig {
-            id: USER_UUID.to_owned(),
-            short_ids: vec!["0123456789abcdef".to_owned()],
-            label: None,
-            policy: Some("primary".to_owned()),
-        }],
-        Arc::new(EmptyAssetMatcher),
-        rust_reality::runtime::ResourceGovernor::new(
-            &rust_reality::runtime::policy::ResourceGovernorPolicy::default(),
-        ),
-    )
-    .expect("benchmark routing must compile")
 }
 
 criterion_group!(benches, vision_benchmarks);

@@ -6,9 +6,7 @@
 //! the process does, so they are derived and only the family preference
 //! remains configurable.
 //!
-//! This policy governs destinations this process resolves and dials itself.
-//! Destinations delegated to a SOCKS5, NXR, or Handoff peer keep their original
-//! address and are that peer's concern.
+//! This policy governs every destination this process resolves and dials.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

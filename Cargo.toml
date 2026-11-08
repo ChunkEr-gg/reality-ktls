@@ -1,9 +1,5 @@
 [workspace]
 members = [".", "crates/rr-crypto", "crates/rr-linux", "crates/rr-session"]
-# `tools/` is an independent workspace holding repository tooling. Excluding it
-# keeps development-only dependencies out of the production dependency graph,
-# release artifacts and supply-chain policy.
-exclude = ["tools"]
 resolver = "3"
 
 [package]
@@ -57,7 +53,6 @@ serde_path_to_error = { version = "0.1.20", default-features = false }
 sha2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }
 tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 uuid = { version = "1.24.0", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.0", default-features = false, features = ["alloc", "derive"] }
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["tokio"] }
@@ -92,13 +87,12 @@ unimplemented = "deny"
 # RustCrypto aes-gcm/chacha20poly1305 backends instead. Protocol behavior is
 # identical under both providers (see the cross-provider equivalence tests
 # in src/protocol/reality/tls13/record.rs); the RustCrypto crates remain
-# mandatory dependencies for REALITY authentication, Handoff, the fallback
+# mandatory dependencies for REALITY authentication, the fallback
 # TLS providers, and the equivalence tests.
 default = ["ring-aead"]
 ring-aead = ["dep:ring"]
-# Exposes #[doc(hidden)] fuzz entry points for internal parsers (currently
-# the handoff continuation blob decoder). Enabled only by the separate
-# fuzz/ workspace; never part of a production build.
+# Exposes #[doc(hidden)] fuzz entry points for internal parsers. Enabled only
+# by the separate fuzz/ workspace; never part of a production build.
 fuzzing = []
 
 [dev-dependencies]
@@ -114,24 +108,11 @@ allocation-counter = "0.8.1"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 ring = { version = "0.17.14", default-features = false }
 tokio = { version = "1.53.3", default-features = false, features = ["test-util", "rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
-# Test-only genuine HTTP/3 over SOCKS5 UDP ASSOCIATE (PR Q2). Never linked into
-# the production binary; `cargo tree -e normal` must not show these.
-quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
-rcgen = "0.13.2"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-bytes = "1"
-http = "1"
-futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 
 [[bench]]
 name = "vless_decode"
 harness = false
 
-[[bench]]
-name = "nxr_request"
-harness = false
 
 [[bench]]
 name = "vision"
@@ -143,10 +124,6 @@ harness = false
 
 [[bench]]
 name = "identity_lookup"
-harness = false
-
-[[bench]]
-name = "replay_expiry"
 harness = false
 
 [[bench]]
@@ -165,9 +142,6 @@ harness = false
 name = "dual_stack"
 harness = false
 
-[[bench]]
-name = "routing"
-harness = false
 
 [[bench]]
 name = "crypto_providers"

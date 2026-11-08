@@ -74,15 +74,9 @@ pub(super) async fn run_resource_monitor(
     }
 }
 
-/// Purges expired entries from the process replay cache and every listener cache.
+/// Purges expired entries from the process REALITY replay cache.
 fn purge_expired_replays(runtime: &RuntimeStore) {
     runtime.replay.purge_expired();
-    for replay in runtime.listener_replays.handoff.values() {
-        replay.purge_expired();
-    }
-    for replay in runtime.listener_replays.nxr.values() {
-        replay.purge_expired();
-    }
 }
 
 /// Samples memory pressure and publishes FD/memory pressure transitions.
@@ -198,47 +192,18 @@ struct ReplayOwnershipTotals {
     entries: u64,
 }
 
-/// Sums process and per-listener replay capacity, expiry, and live entries.
+/// The process replay capacity and expiry. Live REALITY entries are already
+/// counted by the admission governor, so no extra entries are added here.
 fn replay_ownership_totals(
-    runtime: &RuntimeStore,
+    _runtime: &RuntimeStore,
     governor: &crate::runtime::policy::ResourceGovernorPolicy,
 ) -> ReplayOwnershipTotals {
-    let mut capacity = u64::from(governor.max_replay_entries);
-    let mut expiry_ms = governor
-        .replay_retention_ms
-        .max(governor.handshake_timeout_ms);
-    for (cache_capacity, retention) in runtime
-        .listener_replays
-        .handoff
-        .values()
-        .map(|cache| cache.retention_policy())
-        .chain(
-            runtime
-                .listener_replays
-                .nxr
-                .values()
-                .map(|cache| cache.retention_policy()),
-        )
-    {
-        capacity = capacity.saturating_add(cache_capacity as u64);
-        expiry_ms = expiry_ms.max(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX));
-    }
-    let entries = runtime
-        .listener_replays
-        .handoff
-        .values()
-        .map(|cache| cache.entry_count() as u64)
-        .sum::<u64>()
-        + runtime
-            .listener_replays
-            .nxr
-            .values()
-            .map(|cache| cache.entry_count() as u64)
-            .sum::<u64>();
     ReplayOwnershipTotals {
-        capacity,
-        expiry_ms,
-        entries,
+        capacity: u64::from(governor.max_replay_entries),
+        expiry_ms: governor
+            .replay_retention_ms
+            .max(governor.handshake_timeout_ms),
+        entries: 0,
     }
 }
 
@@ -363,55 +328,6 @@ mod tests {
         config::node::fixture,
         server::production::{ProductionServer, fixture::unused_loopback_port},
     };
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn idle_landing_replay_entries_are_reclaimed_without_another_admission() {
-        use crate::{protocol::handoff::HandoffReplayCache, server::nxr::NxrReplayCache};
-        use std::sync::Arc;
-        use tokio::sync::watch;
-        for memory_enabled in [false, true] {
-            let config = crate::server::production::fixture::entry_config(unused_loopback_port());
-            let mut server = ProductionServer::from_config(config).unwrap();
-            let handoff = HandoffReplayCache::new(8, Duration::from_nanos(1)).unwrap();
-            let nxr = NxrReplayCache::new(8, Duration::from_nanos(1)).unwrap();
-            handoff.reserve([1; 16]).unwrap();
-            nxr.reserve([2; 16]).unwrap();
-            assert_eq!(handoff.entry_count(), 1);
-            assert_eq!(nxr.entry_count(), 1);
-            let runtime = Arc::get_mut(&mut server.runtime).unwrap();
-            let address = "127.0.0.1:1".parse().unwrap();
-            runtime
-                .listener_replays
-                .handoff
-                .insert(address, handoff.clone());
-            runtime.listener_replays.nxr.insert(address, nxr.clone());
-            let memory = super::MemoryWatch {
-                sampler: crate::runtime::machine::MachineReport::conservative().memory_sampler(),
-                plan: crate::runtime::machine::MemoryPlan::derive(1_073_741_824).unwrap(),
-            };
-            let (stop, shutdown) = watch::channel(false);
-            let task = tokio::spawn(super::run_resource_monitor(
-                server.runtime.clone(),
-                memory_enabled.then_some(memory),
-                shutdown,
-            ));
-            tokio::task::yield_now().await;
-            time::advance(Duration::from_secs(2)).await;
-            tokio::task::yield_now().await;
-            stop.send(true).unwrap();
-            task.await.unwrap();
-            assert_eq!(
-                handoff.entry_count(),
-                0,
-                "idle Handoff expiry must release occupancy"
-            );
-            assert_eq!(
-                nxr.entry_count(),
-                0,
-                "idle NXR expiry must release occupancy"
-            );
-        }
-    }
 
     #[test]
     fn the_adaptive_controller_is_built_only_in_adaptive_mode() {

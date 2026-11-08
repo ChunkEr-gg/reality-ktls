@@ -1,38 +1,31 @@
-//! Adversarial XUDP lifecycle and routing qualification (FINAL MISSION Q3).
+//! Adversarial XUDP lifecycle qualification.
 //!
 //! Process-level gates (library APIs used by Vision XUDP):
-//! - Destination rewrite security: Direct→Block rejects; NXR/Handoff authorize
-//!   as distinct capabilities (never Direct); zero datagrams reach a forbidden
-//!   destination when authorization is withheld.
+//! - Destination rewrite security: zero datagrams reach a destination whose
+//!   rewrite was not authorized.
 //! - GlobalID ownership / process-wide capacity / no cross-user claim.
 //! - Incomplete-frame progress (Truncated ⇒ wait for more bytes, no busy-spin).
 //! - Payload boundaries at stock `XUDP_MAX_PAYLOAD_LEN`.
 //! - Association cancellation (close→expire→purge) and recovery.
 //! - Controlled malformed input and resource pressure.
-//! - Cross-outbound Keep rewrite fence (Direct landward never accepts NXR/Handoff).
-//! - NXR landward frame replay / bad MAC / sequence rejection (ADR 0060 §8).
 //! - Reload-style association retirement does not widen authority mid-life.
 //! - Fail-detection demos for the new gates (would RED if gates were removed).
 //!
-//! Rust Client→Xray Server remains non-gate (ADR 0059 / AGENTS §6).
+//! The routing-class, NXR, and Handoff gates of the upstream file went with
+//! those features (see `STRIPPED.md`).
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
-use rust_reality::protocol::nxr_udp::{
-    DIR_LINE_TO_LANDING, FRAME_TYPE_DATAGRAM, NxrUdpError, NxrUdpSeq, NxrUdpSessionKey,
-    decode_frame, encode_frame,
-};
 use rust_reality::protocol::vless::{
     Address, Destination, XUDP_MAX_PAYLOAD_LEN, XudpCodecError, XudpSessionStatus,
     decode_xudp_packet, encode_xudp_packet,
 };
 use rust_reality::server::xudp::{
-    XUDP_ASSOCIATION_IDLE, XUDP_MAX_ASSOCIATIONS, XudpDirectAssociation, XudpEgressCapability,
-    XudpGlobalMap, XudpOutboundUnsupported, XudpRouteClass, XudpSessionError,
-    authorize_xudp_egress, drain_xudp_frames, require_direct_xudp_landward,
+    XUDP_ASSOCIATION_IDLE, XUDP_MAX_ASSOCIATIONS, XudpDirectAssociation, XudpGlobalMap,
+    XudpSessionError, drain_xudp_frames,
 };
 use tokio::net::UdpSocket;
 
@@ -124,18 +117,8 @@ async fn downlink_peer_cannot_replace_the_authorized_uplink_destination() {
     association.close(Instant::now());
 }
 
-/// Simulate Vision authorize + Direct landward gate (PR1 / ADR 0060).
-fn authorize_or_reject(
-    class: XudpRouteClass,
-    dest: &Destination,
-) -> Result<(XudpEgressCapability, Destination), XudpSessionError> {
-    let capability = authorize_xudp_egress(class).map_err(XudpSessionError::Outbound)?;
-    require_direct_xudp_landward(capability).map_err(XudpSessionError::Outbound)?;
-    Ok((capability, dest.clone()))
-}
-
 #[tokio::test]
-async fn rewrite_direct_to_block_rejects_and_sends_zero_datagrams() {
+async fn unauthorized_rewrite_sends_zero_datagrams() {
     let allowed = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
@@ -162,10 +145,8 @@ async fn rewrite_direct_to_block_rejects_and_sends_zero_datagrams() {
 
     // Opening New to Direct is fine.
     let open = packet_new(&allowed_dest, b"open-ok", Some([1; 8]));
-    let (cap, auth) = authorize_or_reject(XudpRouteClass::Direct, &allowed_dest).unwrap();
-    assert_eq!(cap, XudpEgressCapability::Direct);
     assoc
-        .handle_uplink_packet(&open, Some(&auth), Instant::now())
+        .handle_uplink_packet(&open, Some(&allowed_dest), Instant::now())
         .await
         .unwrap();
     let mut buf = [0u8; 64];
@@ -175,16 +156,9 @@ async fn rewrite_direct_to_block_rejects_and_sends_zero_datagrams() {
         .unwrap();
     assert_eq!(&buf[..n], b"open-ok");
 
-    // Keep rewrite that routes to Block must fail closed BEFORE any send.
+    // A Keep rewrite the caller did not authorize must fail closed BEFORE any
+    // send: the association refuses a rewrite destination without auth.
     let rewrite = packet_keep_rewrite(&forbidden_dest, b"BLOCKED-PAYLOAD");
-    let reject = authorize_or_reject(XudpRouteClass::Block, &forbidden_dest)
-        .expect_err("Block rewrite must reject");
-    assert!(matches!(
-        reject,
-        XudpSessionError::Outbound(XudpOutboundUnsupported::Block)
-    ));
-    // Caller must NOT supply authorized_destination after reject — association
-    // also fails closed if a rewrite destination is present without auth.
     let err = assoc
         .handle_uplink_packet(&rewrite, None, Instant::now())
         .await
@@ -193,7 +167,7 @@ async fn rewrite_direct_to_block_rejects_and_sends_zero_datagrams() {
     assert_eq!(
         assoc.uplink_datagrams(),
         1,
-        "only the Direct open may count"
+        "only the authorized open may count"
     );
 
     let mut stray = [0u8; 64];
@@ -205,29 +179,7 @@ async fn rewrite_direct_to_block_rejects_and_sends_zero_datagrams() {
         Ok(Err(e)) => panic!("forbidden dest recv error: {e}"),
     }
     assoc.close(Instant::now());
-    eprintln!("rewrite_direct_to_block_rejects_and_sends_zero_datagrams PASS");
-}
-
-#[tokio::test]
-async fn rewrite_nxr_and_handoff_authorize_distinct_not_direct() {
-    for (class, expected) in [
-        (XudpRouteClass::Nxr, XudpEgressCapability::Nxr),
-        (XudpRouteClass::Handoff, XudpEgressCapability::Handoff),
-    ] {
-        let capability = authorize_xudp_egress(class).expect("NXR/Handoff must authorize");
-        assert_eq!(capability, expected);
-        assert_ne!(capability, XudpEgressCapability::Direct);
-        // Direct landward path still fails closed (no silent Direct sockets).
-        let err = require_direct_xudp_landward(capability).expect_err("landward Direct denied");
-        assert!(matches!(
-            err,
-            XudpOutboundUnsupported::Nxr | XudpOutboundUnsupported::Handoff
-        ));
-        let session_err = authorize_or_reject(class, &dest_ip([10, 0, 0, 9], 9))
-            .expect_err("PR1 Direct landward session path must reject NXR/Handoff");
-        assert!(matches!(session_err, XudpSessionError::Outbound(_)));
-    }
-    eprintln!("rewrite_nxr_and_handoff_authorize_distinct_not_direct PASS");
+    eprintln!("unauthorized_rewrite_sends_zero_datagrams PASS");
 }
 
 #[test]
@@ -386,42 +338,6 @@ async fn dropped_association_releases_global_id_without_explicit_close() {
 }
 
 #[tokio::test]
-async fn failed_nxr_open_releases_global_id() {
-    use rust_reality::{
-        runtime::policy::DirectBarrierPolicy,
-        server::{outbound::OutboundRegistry, xudp::XudpNxrAssociation},
-        transport::FdBudget,
-    };
-
-    let outbounds = OutboundRegistry::new(
-        &Default::default(),
-        &DirectBarrierPolicy::default(),
-        Duration::from_secs(1),
-        FdBudget::new(64),
-    );
-    let globals = XudpGlobalMap::new();
-    let dest = dest_ip([127, 0, 0, 1], 9);
-    assert!(
-        XudpNxrAssociation::open(
-            &outbounds,
-            "missing",
-            &dest,
-            [0x92; 16],
-            Some([0x92; 8]),
-            &globals,
-            Instant::now(),
-        )
-        .await
-        .is_err()
-    );
-    globals.purge(Instant::now() + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1));
-    assert!(
-        globals.is_empty(),
-        "failed open must release its GlobalID reservation"
-    );
-}
-
-#[tokio::test]
 async fn closing_one_same_owner_association_keeps_the_other_global_id_live() {
     let globals = XudpGlobalMap::new();
     let dest = dest_ip([127, 0, 0, 1], 9);
@@ -521,51 +437,6 @@ async fn fail_detection_demo_unauthorized_rewrite_gate() {
 }
 
 #[test]
-fn fail_detection_demo_route_class_gate() {
-    assert_eq!(
-        authorize_xudp_egress(XudpRouteClass::Direct).unwrap(),
-        XudpEgressCapability::Direct,
-        "GATE: Direct must authorize as Direct"
-    );
-    assert!(
-        authorize_xudp_egress(XudpRouteClass::Direct)
-            .and_then(require_direct_xudp_landward)
-            .is_ok(),
-        "GATE: Direct landward must remain eligible"
-    );
-    assert_eq!(
-        authorize_xudp_egress(XudpRouteClass::Nxr).unwrap(),
-        XudpEgressCapability::Nxr,
-        "GATE: NXR must authorize as Nxr (not Direct)"
-    );
-    assert_eq!(
-        authorize_xudp_egress(XudpRouteClass::Handoff).unwrap(),
-        XudpEgressCapability::Handoff,
-        "GATE: Handoff must authorize as Handoff (not Direct)"
-    );
-    for class in [XudpRouteClass::Block, XudpRouteClass::Unsupported] {
-        assert!(
-            authorize_xudp_egress(class).is_err(),
-            "GATE: {class:?} must fail closed at authorization"
-        );
-    }
-    for class in [
-        XudpRouteClass::Block,
-        XudpRouteClass::Nxr,
-        XudpRouteClass::Handoff,
-        XudpRouteClass::Unsupported,
-    ] {
-        assert!(
-            authorize_xudp_egress(class)
-                .and_then(require_direct_xudp_landward)
-                .is_err(),
-            "GATE: {class:?} must not open Direct landward (no silent Direct fallback)"
-        );
-    }
-    eprintln!("fail_detection_demo_route_class_gate PASS");
-}
-
-#[test]
 fn keep_without_rewrite_preserves_status() {
     let dest = dest_ip([8, 8, 8, 8], 53);
     let mut wire = Vec::new();
@@ -611,134 +482,9 @@ async fn association_resource_recovery_after_repeated_fault_cycles() {
     eprintln!("association_resource_recovery_after_repeated_fault_cycles PASS (cycles={cycles})");
 }
 
-/// PR7: NXR and Handoff remain distinct egress capabilities across a Keep
-/// rewrite authorization fence — never collapse to Direct (no silent fallback).
-#[test]
-fn fault_matrix_nxr_handoff_never_silent_direct_fallback() {
-    for class in [XudpRouteClass::Nxr, XudpRouteClass::Handoff] {
-        let cap = authorize_xudp_egress(class).expect("authorized topology");
-        assert_ne!(
-            cap,
-            XudpEgressCapability::Direct,
-            "{class:?} must not authorize as Direct"
-        );
-        assert!(
-            authorize_xudp_egress(class)
-                .and_then(require_direct_xudp_landward)
-                .is_err(),
-            "{class:?} must fail Direct landward (no silent Direct fallback)"
-        );
-        assert!(
-            matches!(
-                require_direct_xudp_landward(cap),
-                Err(XudpOutboundUnsupported::Nxr | XudpOutboundUnsupported::Handoff)
-            ),
-            "{class:?} Direct landward gate must reject capability {cap:?}"
-        );
-    }
-    // Block / Unsupported stay fail-closed at authorization.
-    for class in [XudpRouteClass::Block, XudpRouteClass::Unsupported] {
-        assert!(authorize_xudp_egress(class).is_err());
-    }
-    eprintln!("fault_matrix_nxr_handoff_never_silent_direct_fallback PASS");
-}
-
-/// PR7: a Keep rewrite authorized as NXR/Handoff must never be landed by the
-/// Direct association path (cross-outbound fence). Prior Direct allow does not
-/// inherit into a different egress class.
-#[tokio::test]
-async fn rewrite_cross_outbound_direct_landward_rejects_nxr_handoff() {
-    let echo = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let dest = dest_ip([127, 0, 0, 1], echo.local_addr().unwrap().port());
-    let globals = XudpGlobalMap::new();
-    let mut assoc = XudpDirectAssociation::open(
-        &dest,
-        Some([0xC0; 8]),
-        [0xC0; 16],
-        &globals,
-        Instant::now(),
-        None,
-    )
-    .await
-    .unwrap();
-    let open = packet_new(&dest, b"direct-open", Some([0xC0; 8]));
-    let (cap, auth) = authorize_or_reject(XudpRouteClass::Direct, &dest).unwrap();
-    assert_eq!(cap, XudpEgressCapability::Direct);
-    assoc
-        .handle_uplink_packet(&open, Some(&auth), Instant::now())
-        .await
-        .unwrap();
-
-    let alt = dest_ip([127, 0, 0, 1], echo.local_addr().unwrap().port());
-    let rewrite = packet_keep_rewrite(&alt, b"cross-outbound");
-    for class in [XudpRouteClass::Nxr, XudpRouteClass::Handoff] {
-        let capability = authorize_xudp_egress(class).unwrap();
-        assert!(
-            require_direct_xudp_landward(capability).is_err(),
-            "{class:?} must fail Direct landward on Keep rewrite"
-        );
-        // Vision must withhold authorized_destination when landward gate fails.
-        let err = assoc
-            .handle_uplink_packet(&rewrite, None, Instant::now())
-            .await
-            .expect_err("cross-outbound Keep without Direct auth must fail");
-        assert!(
-            matches!(err, XudpSessionError::UnauthorizedRewrite),
-            "{class:?}: expected UnauthorizedRewrite, got {err}"
-        );
-    }
-    assert_eq!(
-        assoc.uplink_datagrams(),
-        1,
-        "only the initial Direct New may have egressed"
-    );
-    assoc.close(Instant::now());
-    eprintln!("rewrite_cross_outbound_direct_landward_rejects_nxr_handoff PASS");
-}
-
-/// PR7: NXR landward MAC / sequence replay fail closed (ADR 0060 answer 8).
-#[test]
-fn nxr_udp_frame_replay_and_bad_mac_fail_closed() {
-    let session = NxrUdpSessionKey::derive(
-        &rust_reality::protocol::nxr::NxrKey::new([0x42; 32]),
-        b"pr7-adversarial-open-prefix",
-    );
-    let mut wire = Vec::new();
-    encode_frame(
-        &session,
-        DIR_LINE_TO_LANDING,
-        FRAME_TYPE_DATAGRAM,
-        0,
-        None,
-        b"once",
-        &mut wire,
-    )
-    .unwrap();
-    decode_frame(&wire, &session, DIR_LINE_TO_LANDING).unwrap();
-
-    // Bad MAC
-    let mut bad = wire.clone();
-    let last = bad.len() - 1;
-    bad[last] ^= 0xff;
-    assert_eq!(
-        decode_frame(&bad, &session, DIR_LINE_TO_LANDING),
-        Err(NxrUdpError::Authentication)
-    );
-
-    // Sequence replay / reorder
-    let mut inbound = NxrUdpSeq::new();
-    inbound.accept_in(0).unwrap();
-    assert_eq!(inbound.accept_in(0), Err(NxrUdpError::Sequence));
-    assert_eq!(inbound.accept_in(2), Err(NxrUdpError::Sequence));
-    inbound.accept_in(1).unwrap();
-    eprintln!("nxr_udp_frame_replay_and_bad_mac_fail_closed PASS");
-}
-
 /// PR7: reload-style retirement — after close+purge the same GlobalID may be
-/// reclaimed, but an in-flight Direct association never widens to NXR/Handoff
-/// mid-life (ADR 0060 answer 10).
+/// reclaimed, but an in-flight association never accepts an unauthorized
+/// rewrite mid-life.
 #[tokio::test]
 async fn reload_retirement_does_not_widen_in_flight_authority() {
     let echo = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -758,10 +504,8 @@ async fn reload_retirement_does_not_widen_in_flight_authority() {
         .await
         .unwrap();
 
-    // Mid-life "reload" temptation: authorize NXR for a Keep rewrite — Direct
-    // landward must still reject (authority does not widen in-flight).
-    let nxr_cap = authorize_xudp_egress(XudpRouteClass::Nxr).unwrap();
-    assert!(require_direct_xudp_landward(nxr_cap).is_err());
+    // Mid-life "reload" temptation: an unauthorized Keep rewrite must still be
+    // rejected (authority does not widen in-flight).
     let rewrite = packet_keep_rewrite(&dest, b"widen");
     let err = assoc
         .handle_uplink_packet(&rewrite, None, Instant::now())

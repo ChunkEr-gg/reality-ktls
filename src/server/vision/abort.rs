@@ -94,36 +94,6 @@ fn arm_abort(socket: &impl AbortableSocket) {
     let _ignored = rr_linux::socket::abort_linger(socket.abort_fd());
 }
 
-/// Resets one socket with `SO_LINGER {on,0}` unless it is disarmed.
-///
-/// Used where abort authority covers a single socket, or two sockets whose
-/// lifetimes differ — one guard each, both dropping before either closes.
-pub(super) struct SocketAbortGuard<'socket, S: AbortableSocket> {
-    socket: &'socket S,
-    disarmed: bool,
-}
-
-impl<'socket, S: AbortableSocket> SocketAbortGuard<'socket, S> {
-    pub(super) const fn new(socket: &'socket S) -> Self {
-        Self {
-            socket,
-            disarmed: false,
-        }
-    }
-
-    pub(super) const fn disarm(&mut self) {
-        self.disarmed = true;
-    }
-}
-
-impl<S: AbortableSocket> Drop for SocketAbortGuard<'_, S> {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            arm_abort(self.socket);
-        }
-    }
-}
-
 /// Resets both sockets of one relay direction unless it is disarmed —
 /// cancellation via `try_join`, shutdown abort, or any error path. An aborted
 /// transfer must be distinguishable from graceful completion: the peer

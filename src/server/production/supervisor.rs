@@ -2,9 +2,8 @@
 //!
 //! The bind loop runs before any connection is served, so a host missing an
 //! address family fails at startup rather than half-serving. Once bound, this
-//! is a single `select!` over the four things that can happen to a running
-//! server: a signal, a listener dying, a reload request, and a scheduled
-//! asset refresh. Exactly one update runs at a time — a second SIGHUP while
+//! is a single `select!` over the three things that can happen to a running
+//! server: a signal, a listener dying, and a reload request. Exactly one update runs at a time — a second SIGHUP while
 //! one is in flight is dropped, not queued, because the newest configuration
 //! is the one the operator meant either way.
 
@@ -13,14 +12,13 @@ use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
-    time::{self, Instant, Sleep},
+    
 };
 
 use crate::{
     config::node::listener::ListenFamily,
     logging::{LogEvent, Logger},
     network::{AddressFamily, DialTuning},
-    server::handoff::udp::{LandingUdpStats, bind_landing_udp, run_landing_udp},
     transport::tcp::TcpAcceptor,
 };
 
@@ -33,8 +31,6 @@ use super::{
     monitor::{
         adaptive_controller, run_adaptive_controller, run_network_refresh, run_resource_monitor,
     },
-    snapshot::ConnectionHandler,
-    store::RuntimeStore,
 };
 
 /// Binds every listener, spawns every task, and supervises them until the
@@ -56,7 +52,7 @@ where
     let bound = bind_listeners(&server.listeners, &initial.logger).await?;
 
     // Listener binding is complete, so this immutable generation may begin
-    // speculative cover and fixed-peer dialing without delaying availability.
+    // speculative cover dialing without delaying availability.
     initial.activate_warm_pools();
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut listener_tasks = JoinSet::new();
@@ -81,21 +77,6 @@ where
             Arc::clone(&server.runtime),
             shutdown_receiver.clone(),
         ));
-        if let ConnectionHandler::Handoff(handler) = &state.handler {
-            // ADR 0069: the native UDP channel for XUDP binds beside every
-            // Handoff landing address, on the same port number by default.
-            let udp_address =
-                SocketAddr::new(local_address.ip(), handler.udp_port(local_address.port()));
-            spawn_landing_udp(
-                &mut listener_tasks,
-                &server.runtime,
-                &initial.logger,
-                format!("{}/udp", state.tag),
-                address,
-                udp_address,
-                &shutdown_receiver,
-            )?;
-        }
     }
     let monitor_task = tokio::spawn(run_resource_monitor(
         Arc::clone(&server.runtime),
@@ -128,8 +109,6 @@ where
     drop(initial);
 
     tokio::pin!(shutdown);
-    let refresh_deadline = Instant::now() + server.runtime.reload_interval();
-    let mut refresh = Box::pin(time::sleep_until(refresh_deadline));
     let mut update_tasks = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -155,14 +134,6 @@ where
                         emit_rejected(&server.runtime, "configuration", None);
                     }
                 }
-                reset_refresh(&mut refresh, server.runtime.reload_interval());
-            }
-            () = &mut refresh, if managed_updates => {
-                if update_tasks.is_empty() {
-                    let runtime = Arc::clone(&server.runtime);
-                    update_tasks.spawn_blocking(move || ("assets", runtime.refresh()));
-                }
-                reset_refresh(&mut refresh, server.runtime.reload_interval());
             }
             completed = update_tasks.join_next(), if !update_tasks.is_empty() => {
                 match completed {
@@ -174,7 +145,6 @@ where
                     }
                     Some(Err(_)) | None => emit_rejected(&server.runtime, "configuration", None),
                 }
-                reset_refresh(&mut refresh, server.runtime.reload_interval());
             }
         }
     };
@@ -255,48 +225,6 @@ async fn bind_listeners(
     Ok(bound)
 }
 
-/// Binds and spawns the ADR 0069 native UDP channel beside one Handoff
-/// landing address.
-fn spawn_landing_udp(
-    listener_tasks: &mut JoinSet<Result<(), io::Error>>,
-    runtime: &Arc<RuntimeStore>,
-    logger: &Logger,
-    udp_tag: String,
-    address: SocketAddr,
-    udp_address: SocketAddr,
-    shutdown: &watch::Receiver<bool>,
-) -> Result<(), ProductionServerError> {
-    let socket = bind_landing_udp(udp_address).map_err(|source| ProductionServerError::Bind {
-        address: udp_address,
-        source,
-    })?;
-    let udp_local = socket.local_addr().unwrap_or(udp_address);
-    emit(
-        logger,
-        &LogEvent::ListenerStarted {
-            tag: udp_tag,
-            address: udp_local,
-        },
-    );
-    let policy_source = Arc::clone(runtime);
-    let policy = move || {
-        let snapshot = policy_source.load();
-        match &snapshot.connections.get(&address)?.handler {
-            ConnectionHandler::Handoff(handler) => Some(handler.udp_policy()),
-            _ => None,
-        }
-    };
-    let fd_budget = runtime.fd_budget.clone();
-    let stats = Arc::new(LandingUdpStats::default());
-    let shutdown = shutdown.clone();
-    let logger = logger.clone();
-    listener_tasks.spawn(async move {
-        run_landing_udp(socket, policy, fd_budget, stats, logger, shutdown).await;
-        Ok(())
-    });
-    Ok(())
-}
-
 /// Waits for every listener task after shutdown was signalled. A listener
 /// failure is reported only when the supervision loop itself ended cleanly.
 async fn drain_listener_tasks(
@@ -347,37 +275,12 @@ pub(super) async fn shutdown_signal() -> Result<(), io::Error> {
     }
 }
 
-fn reset_refresh(refresh: &mut std::pin::Pin<Box<Sleep>>, interval: Duration) {
-    refresh.as_mut().reset(Instant::now() + interval);
-}
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
-
-    use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-    use tokio::{
-        io::{AsyncReadExt as _, AsyncWriteExt as _},
-        net::TcpListener,
-        sync::oneshot,
-    };
-
-    use crate::{
-        config::{
-            SecretString,
-            node::fixture,
-            node::outbound::{NxrOutboundConfig, OutboundConfig},
-        },
-        protocol::vless::{Address, Destination},
-        runtime::policy::DirectBarrierPolicy,
-        server::{
-            outbound::{OutboundConnectOutcome, OutboundRegistry},
-            production::{
-                ProductionServer,
-                fixture::{entry_config, unused_loopback_port},
-            },
-        },
-        transport::FdBudget,
+    use crate::server::production::{
+        ProductionServer,
+        fixture::{entry_config, unused_loopback_port},
     };
 
     #[tokio::test(flavor = "current_thread")]
@@ -389,93 +292,5 @@ mod tests {
             .run_until(async { Ok(()) })
             .await
             .expect("injected shutdown must stop every listener");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_landing_node_serves_an_authenticated_nxr_session() {
-        // Entry and landing are separate nodes now, so this drives a landing
-        // the way a line node would: one authenticated NXR connection from an
-        // outbound registry to a landing server.
-        let landing_port = unused_loopback_port();
-        let key_bytes = [0x5a; 32];
-        let encoded_key = BASE64_URL_SAFE_NO_PAD.encode(key_bytes);
-        let config = fixture::validated(&format!(
-            r#"{{
-  "role": "landing",
-  "listeners": [{{ "port": {landing_port}, "ip": "ipv4Only", "ipv4": "127.0.0.1" }}],
-  "landing": {{ "protocol": "nxr", "psk": "{encoded_key}",
-                "authenticationTimeoutMs": 1000, "connectTimeoutMs": 1000 }}
-}}"#
-        ));
-        let server = ProductionServer::from_config(config).expect("landing must compile");
-        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("target must bind");
-        let destination = Destination::new(
-            Address::Ipv4(Ipv4Addr::LOCALHOST),
-            target
-                .local_addr()
-                .expect("target address must exist")
-                .port(),
-        );
-        let registry = OutboundRegistry::new(
-            &BTreeMap::from([(
-                "landing".to_owned(),
-                OutboundConfig::Nxr(NxrOutboundConfig {
-                    address: Ipv4Addr::LOCALHOST.to_string(),
-                    port: landing_port,
-                    psk: SecretString::new(encoded_key),
-                    warm_tcp: Some(false),
-                }),
-            )]),
-            &DirectBarrierPolicy::default(),
-            Duration::from_secs(1),
-            FdBudget::new(4_096),
-        );
-        let (shutdown_sender, shutdown_receiver) = oneshot::channel();
-        let server_task = tokio::spawn(server.run_until(async move {
-            let _ = shutdown_receiver.await;
-            Ok(())
-        }));
-
-        // Bounded, so a real failure surfaces as an error instead of a hang.
-        let mut last_error = None;
-        let mut connected = None;
-        for _ in 0..200 {
-            match registry.connect("landing", &destination).await {
-                Ok(OutboundConnectOutcome::Connected(connection)) => {
-                    connected = Some(connection);
-                    break;
-                }
-                Ok(other) => panic!("the NXR outbound must connect, got {other:?}"),
-                Err(error) => {
-                    last_error = Some(error);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }
-        let connected =
-            connected.unwrap_or_else(|| panic!("the landing never accepted: {last_error:?}"));
-        let (mut accepted, _) = target.accept().await.expect("landing must dial the target");
-
-        let (mut stream, _permit) = connected.into_parts();
-        stream
-            .write_all(b"ping")
-            .await
-            .expect("uplink must reach the target");
-        let mut received = [0_u8; 4];
-        accepted
-            .read_exact(&mut received)
-            .await
-            .expect("the target must observe the uplink");
-        assert_eq!(&received, b"ping");
-
-        // Close the session before asking the server to stop: graceful
-        // shutdown waits for live relays, and an open one would hold it for
-        // the full thirty-second window.
-        drop(stream);
-        drop(accepted);
-        let _ = shutdown_sender.send(());
-        let _ = server_task.await;
     }
 }

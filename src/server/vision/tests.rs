@@ -16,7 +16,6 @@ use super::{
     VisionSessionError, is_benign_teardown, length_u64, run_directional,
 };
 use crate::{
-    config::node::{routing::RoutingConfig, user::UserConfig},
     protocol::{
         reality::tls13::{
             CipherSuite, ContentType, EstablishedTls, Tls13RecordLayer, TlsApplicationIo,
@@ -29,53 +28,14 @@ use crate::{
     },
     server::{
         direct::{DirectHandoff, Direction},
-        outbound::OutboundRegistry,
+        outbound::DirectOutbound,
         reality::RealityEstablished,
-        routing::{EmptyAssetMatcher, RoutingTable},
     },
     transport::{FdBudget, RelayBackend, TcpRelay, TcpRelayConfig},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const USER: UserId = UserId::new([0x33; 16]);
-
-#[tokio::test(flavor = "current_thread")]
-async fn successful_handoff_reunite_preserves_graceful_carrier_close() {
-    let (client, _client_peer) = tcp_pair().await;
-    let (landing, mut landing_peer) = tcp_pair().await;
-    let (reader, writer) = client.into_split();
-    let _client = super::handoff_resume::reunite_handoff_client(reader, writer, &landing)
-        .expect("matching client halves must reunite");
-    drop(landing);
-    let mut byte = [0_u8; 1];
-    let read = timeout(TEST_TIMEOUT, landing_peer.read(&mut byte))
-        .await
-        .expect("carrier close must be observable")
-        .expect("successful reunification must not arm an abortive carrier close");
-    assert_eq!(read, 0, "healthy carrier teardown must deliver FIN");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn failed_handoff_reunite_still_aborts_carrier() {
-    let (first, _first_peer) = tcp_pair().await;
-    let (second, _second_peer) = tcp_pair().await;
-    let (landing, mut landing_peer) = tcp_pair().await;
-    let (reader, _first_writer) = first.into_split();
-    let (_second_reader, writer) = second.into_split();
-    let error = super::handoff_resume::reunite_handoff_client(reader, writer, &landing)
-        .expect_err("unrelated client halves must fail closed");
-    assert!(matches!(
-        error,
-        VisionSessionError::HandoffLine(crate::server::handoff::HandoffLineError::Reunite)
-    ));
-    drop(landing);
-    let mut byte = [0_u8; 1];
-    let error = timeout(TEST_TIMEOUT, landing_peer.read(&mut byte))
-        .await
-        .expect("carrier abort must be observable")
-        .expect_err("failed reunification must reset the carrier");
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
-}
 
 #[tokio::test(flavor = "current_thread")]
 async fn resumed_framed_session_survives_both_asymmetries_and_sparse_alternation() {
@@ -89,7 +49,7 @@ async fn resumed_framed_session_survives_both_asymmetries_and_sparse_alternation
     encoder
         .encode(b"request", VisionCommand::Continue, false, &mut initial)
         .expect("initial frame");
-    let session = super::run_resumed_session(
+    let session = run_resumed_session(
         reader,
         writer,
         destination,
@@ -1415,7 +1375,7 @@ async fn short_resumed_response_precedes_origin_fin_with_or_without_uplink_fin()
         encoder
             .encode(b"request", VisionCommand::Continue, false, &mut initial)
             .expect("request");
-        let session = super::run_resumed_session(
+        let session = run_resumed_session(
             reader,
             writer,
             destination,
@@ -1746,31 +1706,6 @@ fn direct_handler(governor: &ResourceGovernorPolicy) -> VisionHandler {
         max_concurrent: 8,
         max_per_second: 8,
     };
-    let outbounds = OutboundRegistry::new(
-        &std::collections::BTreeMap::new(),
-        &barrier,
-        Duration::from_millis(governor.connect_timeout_ms),
-        crate::transport::FdBudget::new(4_096),
-    );
-    let routing = RoutingTable::compile(
-        &RoutingConfig {
-            default: "direct".to_owned(),
-            strategy: None,
-            rules: None,
-            policies: None,
-        },
-        &[UserConfig {
-            id: "33333333-3333-3333-3333-333333333333".to_owned(),
-            short_ids: vec!["0123456789abcdef".to_owned()],
-            label: None,
-            policy: None,
-        }],
-        Arc::new(EmptyAssetMatcher),
-        crate::runtime::ResourceGovernor::new(
-            &crate::runtime::policy::ResourceGovernorPolicy::default(),
-        ),
-    )
-    .expect("test routing must compile");
     let relay = crate::transport::TcpRelay::new(
         crate::transport::TcpRelayConfig {
             buffer_bytes: 32 * 1024,
@@ -1783,88 +1718,43 @@ fn direct_handler(governor: &ResourceGovernorPolicy) -> VisionHandler {
         crate::transport::FdBudget::new(4_096),
     )
     .expect("test relay policy must compile");
-    VisionHandler::new(outbounds, routing, relay, governor)
-}
-
-fn handler_with_block_cidr(governor: &ResourceGovernorPolicy, blocked_cidr: &str) -> VisionHandler {
-    let barrier = DirectBarrierPolicy {
-        max_concurrent: 8,
-        max_per_second: 8,
-    };
-    let outbounds = OutboundRegistry::new(
-        &std::collections::BTreeMap::new(),
-        &barrier,
+    let outbound = DirectOutbound::new(
+        crate::runtime::DirectBarrier::new(&barrier),
         Duration::from_millis(governor.connect_timeout_ms),
         crate::transport::FdBudget::new(4_096),
+        &crate::config::node::network::NetworkConfig::default(),
+        crate::network::NetworkEnvironment::detect(),
     );
-    let routing = RoutingTable::compile(
-        &RoutingConfig {
-            default: "direct".to_owned(),
-            strategy: None,
-            rules: Some(vec![crate::config::node::routing::RouteRule {
-                name: Some("xudp-keep-block".to_owned()),
-                outbound: "block".to_owned(),
-                ip: Some(vec![blocked_cidr.to_owned()]),
-                ..crate::config::node::routing::RouteRule::default()
-            }]),
-            policies: None,
-        },
-        &[UserConfig {
-            id: "33333333-3333-3333-3333-333333333333".to_owned(),
-            short_ids: vec!["0123456789abcdef".to_owned()],
-            label: None,
-            policy: None,
-        }],
-        Arc::new(EmptyAssetMatcher),
-        crate::runtime::ResourceGovernor::new(
-            &crate::runtime::policy::ResourceGovernorPolicy::default(),
-        ),
-    )
-    .expect("test routing must compile");
-    let relay = crate::transport::TcpRelay::new(
-        crate::transport::TcpRelayConfig {
-            buffer_bytes: 32 * 1024,
-            max_pooled_buffers: 8,
-            max_splice_relays: 0,
-            splice: false,
-            pipe_pool: true,
-            max_pooled_pipes: 8,
-        },
-        crate::transport::FdBudget::new(4_096),
-    )
-    .expect("test relay policy must compile");
-    VisionHandler::new(outbounds, routing, relay, governor)
+    VisionHandler::new(outbound, relay, governor)
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn xudp_keep_rewrite_direct_then_block_fails_closed() {
-    use crate::protocol::vless::{Address, Destination};
-    use crate::server::xudp::{XudpEgressCapability, XudpOutboundUnsupported};
-
-    let governor = ResourceGovernorPolicy::default();
-    // Block 10.0.0.0/8; default remains Direct.
-    let handler = handler_with_block_cidr(&governor, "10.0.0.0/8");
-    let green = Destination::new(Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1)), 9);
-    let red = Destination::new(Address::Ipv4(Ipv4Addr::new(10, 1, 2, 3)), 9);
-
-    let (capability, authorized, tag) = handler
-        .authorize_xudp_destination(USER, "public-reality", &green)
-        .await
-        .expect("Direct destination must remain GREEN");
-    assert_eq!(capability, XudpEgressCapability::Direct);
-    assert_eq!(authorized.port(), 9);
-    assert_eq!(tag, "direct");
-
-    let err = handler
-        .authorize_xudp_destination(USER, "public-reality", &red)
-        .await
-        .expect_err("Keep rewrite to Block must fail closed (RED)");
-    match err {
-        VisionSessionError::Xudp(crate::server::xudp::XudpSessionError::Outbound(
-            XudpOutboundUnsupported::Block,
-        )) => {}
-        other => panic!("expected Block outbound rejection, got {other}"),
-    }
+/// Runs the production relay over an already connected destination, with the
+/// whole `request` treated as decrypted read-ahead.
+async fn run_resumed_session(
+    reader: crate::protocol::reality::tls13::TlsApplicationReader<
+        tokio::net::tcp::OwnedReadHalf,
+    >,
+    writer: crate::protocol::reality::tls13::TlsApplicationWriter<
+        tokio::net::tcp::OwnedWriteHalf,
+    >,
+    destination: TcpStream,
+    user: UserId,
+    request: Vec<u8>,
+    relay: &TcpRelay,
+    timeout: Duration,
+) -> Result<super::VisionRelayStats, VisionSessionError> {
+    let prefetched = 0..request.len();
+    super::relay_connected(
+        reader,
+        writer,
+        destination,
+        user,
+        request,
+        prefetched,
+        relay,
+        timeout,
+    )
+    .await
 }
 
 /// Reproduces the abort-authority lifetime question from #195.
@@ -2422,7 +2312,7 @@ async fn open_framed(initial: &[u8], seed: u8) -> LiveSession {
         .encode(initial, VisionCommand::Continue, false, &mut request)
         .expect("initial frame");
     let task = tokio::spawn(async move {
-        super::run_resumed_session(
+        run_resumed_session(
             reader,
             writer,
             destination,
@@ -2784,9 +2674,8 @@ async fn pending_write_stalls_at_120s() -> io::Result<()> {
 }
 
 #[test]
-fn landward_xudp_egress_prefers_ipv4_while_direct_keeps_routable_resolver_order() {
+fn xudp_egress_keeps_routable_resolver_order() {
     use super::xudp_session::preferred_udp_egress_ip;
-    use crate::server::xudp::XudpEgressCapability;
     use std::net::{IpAddr, Ipv6Addr};
 
     let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -2794,36 +2683,14 @@ fn landward_xudp_egress_prefers_ipv4_while_direct_keeps_routable_resolver_order(
     let answer = [v6, v4];
     let dual_stack = |_: IpAddr| true;
     let ipv4_only = |ip: IpAddr| ip.is_ipv4();
-    // Dual-stack LINE: Direct keeps the resolver order.
-    assert_eq!(
-        preferred_udp_egress_ip(XudpEgressCapability::Direct, &answer, dual_stack),
-        Some(v6)
-    );
-    // Field bug (v2.4.0): an AAAA-first answer on a LINE without an IPv6
-    // route must not select the unroutable family.
-    assert_eq!(
-        preferred_udp_egress_ip(XudpEgressCapability::Direct, &answer, ipv4_only),
-        Some(v4)
-    );
+    // Dual-stack: keep the resolver order.
+    assert_eq!(preferred_udp_egress_ip(&answer, dual_stack), Some(v6));
+    // An AAAA-first answer without an IPv6 route must not select the
+    // unroutable family.
+    assert_eq!(preferred_udp_egress_ip(&answer, ipv4_only), Some(v4));
     // Single-family answers are used as-is (the send drops if unroutable).
-    assert_eq!(
-        preferred_udp_egress_ip(XudpEgressCapability::Direct, &[v6], ipv4_only),
-        Some(v6)
-    );
+    assert_eq!(preferred_udp_egress_ip(&[v6], ipv4_only), Some(v6));
     // Nothing routable: keep resolver order rather than invent an address.
-    assert_eq!(
-        preferred_udp_egress_ip(XudpEgressCapability::Direct, &answer, |_| false),
-        Some(v6)
-    );
-    for capability in [XudpEgressCapability::Nxr, XudpEgressCapability::Handoff] {
-        assert_eq!(
-            preferred_udp_egress_ip(capability, &answer, dual_stack),
-            Some(v4)
-        );
-        assert_eq!(
-            preferred_udp_egress_ip(capability, &[v6], dual_stack),
-            Some(v6)
-        );
-        assert_eq!(preferred_udp_egress_ip(capability, &[], dual_stack), None);
-    }
+    assert_eq!(preferred_udp_egress_ip(&answer, |_| false), Some(v6));
+    assert_eq!(preferred_udp_egress_ip(&[], dual_stack), None);
 }
