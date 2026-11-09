@@ -285,3 +285,116 @@ changed, so this difference is still present.
 
 1. **Vision downlink padding** still follows upstream rust-reality, not Xray-core (section 5). It interoperates, but the traffic shape differs from Xray-core servers.
 2. **VPS check.** Run `tests/e2e/setup.sh` and `tests/e2e/run.sh` on the VPS, with `modprobe tls`, to confirm kernel TLS on its kernel.
+
+## 8. Audit fixes
+
+Two outside audits were checked against the code: first a performance review,
+then a security review (SEC-01 to SEC-14). Each claim was read against the
+source before anything was changed. A finding was fixed when it was real and
+the fix took about 20 lines or fewer. Every change is marked `reality-ktls:`
+in the source; [STRIPPED.md](STRIPPED.md) lists the upstream behaviour it
+changes.
+
+### The one serious bug: kTLS drained bytes
+
+Both audits found it (SEC-01). When a client's first request arrived in the
+same read as its TLS Finished, rustls had already decrypted it. The vendored
+`KtlsStream::into_raw` then handed the splice relay all of those bytes again,
+including the VLESS header that had already been parsed. So the destination
+received the 16-byte user UUID, and the start of the payload twice.
+`poll_read` could also drop bytes that had not been read yet. Both are fixed,
+with unit tests in `ktls_stream.rs`.
+
+The new e2e check sends a large first write through each listener to a TCP
+echo server. Under kTLS (UML 6.8), the binary from before the fix
+(`1fff1473`) fails it:
+
+```
+FAIL ktls 3000-byte first write: 533 extra bytes before the payload
+FAIL ktls-short-unknown-uuid: rej="rejection":"malformed_request"
+FAIL ktls-short-incomplete: rej="rejection":"malformed_request"
+RESULT: 3 failure(s)
+```
+
+In an earlier run the same binary failed at 12000 bytes instead; it depends on
+whether the data lands in the same read as Finished. The two probe failures
+are the old early close: no rejection was logged at all, and the
+`malformed_request` shown is the previous HTTPS probe's line. With rustls
+only (no kTLS) the old binary passed the echo check, which is why the
+original e2e runs missed the bug.
+
+### Security audit
+
+| Finding | Verdict | Action |
+|---|---|---|
+| SEC-01 kTLS drain repeats the request header | True | Fixed (above) |
+| SEC-02 ktls probe oracles | Half true. A request that stalls or ends early was closed after 5 s instead of reaching the fallback. The Reverse-command claim is false: the user check runs before the command branch. | The UUID is checked as soon as its 16 bytes are in, and an incomplete request goes to the fallback. Two e2e checks added. |
+| SEC-03 descriptors not accounted | Partly true. UDP/XUDP sockets were not charged, and the ktls listener took no handshake admission. "Unbounded" is overstated: there is one association per authenticated connection. The splice pipe and fallback socket were already fixed in the performance pass. | UDP sockets are charged to the descriptor budget; the ktls handshake takes handshake admission. |
+| SEC-04 writes that never time out | True for the UDP/XUDP select loops on the ktls listener. The relays already end on idle, and the initial writes go into fresh socket buffers. | The downlink write is bounded by the idle time. The absolute fallback deadline was not added: the fallback web server enforces its own timeouts. |
+| SEC-05 kTLS control records | True in the vendored stream; the splice reader already handled them correctly. A spin is not possible: `EAGAIN` ends in a tokio `WouldBlock`. The drain is bounded by rustls's buffer. | A truncated alert, any non-close_notify alert other than user_canceled, and any post-handshake handshake message are errors. |
+| SEC-06 replay | True. A prober that hung up after the server flight freed the ClientHello for replay, and retention did not follow `maxTimeDiffMs`. | The entry is committed before the flight; retention is at least 2 × maxTimeDiffMs + 2 s. With `maxTimeDiffMs: 0` nothing bounds a replay. |
+| SEC-07 XUDP | True: an oversize datagram ended the session; an empty record restarted the idle and opening timers; `network.ip` was skipped for UDP. | All three fixed. |
+| SEC-08 FIN before RST on cancellation | Plausible, in upstream relay code | Not fixed: a correct fix touches three relay files (> 20 lines) |
+| SEC-09 config redaction | True for key names written with an escape; output goes only to the operator's terminal | Fixed, with a golden test that fails without the fix. The abort on a syntax error was left as is: that config does not load anyway. |
+| SEC-10 non-constant-time compares | The Vision UUID compare runs after REALITY authentication; `is_zero` was already branch-free | Both hardened anyway (`subtle`, `black_box`) |
+| SEC-11 IPv6 filter, DNS timeout | True | Ranges added (with tests); the shared lookup gets the full timeout |
+| SEC-12 emergency descriptor, pressure, floors | The first two are true | First two fixed; the adaptive-floor claim was not verified and not changed |
+| SEC-13 reload can switch listener type | True | The listener type is part of the reload topology |
+| SEC-14 log file mode | True | New log files are 0600; the unit sets `UMask=0077` |
+
+### Performance audit
+
+- **Fixed:**
+  - the kTLS drain bug;
+  - one atomic for relay activity in place of a lock-and-clock;
+  - a static cipher-suite name;
+  - log rotation re-scans the directory only when the total limit may be exceeded;
+  - DNS: eviction without a clone per entry, IP literals skip the cache, and a cache hit drops the lock before filtering;
+  - the accept loop keeps a descriptor permit across a select turn;
+  - a snapshot guard instead of an `Arc` clone per connection;
+  - XUDP frames encoded in place;
+  - the ceiling's unused semaphore removed;
+  - replay: the extra locked duplicate check runs only when admission is refused;
+  - TCP_NODELAY and keepalive set once on the listener;
+  - a warm-pool miss counted under the lock it holds;
+  - the cover-flight evidence dropped unless debug logging is on;
+  - Vision XUDP validated without decoding the request twice;
+  - ktls splice pipes and fallback sockets charged to the budgets;
+  - the TLS 1.3 early `derived` secret computed once per hash;
+  - the ClientHello profile class computed once.
+- **False or deliberate:**
+  - the claimed `Mutex<TrafficState>` does not exist;
+  - P1-9's reasoning runs backwards;
+  - the linear user scan is deliberately constant-time.
+- **Not done:**
+  - **More than 20 lines, or needs `unsafe`, which the root crate denies:**
+    - encoder rewrite;
+    - ring buffer;
+    - heap timer nodes;
+    - XUDP decode allocations;
+    - a pipe pool;
+    - P2-1.
+  - **Inherent to the design:**
+    - the AAD copy;
+    - the 64 KiB uplink buffer;
+    - P2-6.
+  - **No measurable effect:** the cache-hit allocation and the ALPN string.
+
+A/B timing on the host showed no regression. The 1 GiB download through
+REALITY took 1.12 s and 1.07 s with the new binary, against 1.12 s and 1.52 s
+with the old one. A single earlier run of 12.4 s did not repeat.
+
+### Verification of this change
+
+```
+cargo test --workspace --no-fail-fast   passed 944, failed 13, ignored 9
+cargo clippy --workspace --all-targets  exit 0, no warnings
+cargo deny check                        advisories ok, bans ok, licenses ok, sources ok
+tests/e2e/run.sh (host, rustls)         27 checks, RESULT: 0 failure(s)
+tests/e2e/run.sh (UML 6.8, kTLS)        RESULT: 0 failure(s), TlsTxSw/TlsRxSw 3 -> 24, 5 tcp sessions via splice
+tests/e2e/run.sh (UML 6.8, --no-ktls)   RESULT: 0 failure(s)
+```
+
+The 13 failures are the same IPv6 binds as before ("os error 97"). The extra
+passing tests are the drain tests, the new address ranges, and the
+escaped-key redaction test.

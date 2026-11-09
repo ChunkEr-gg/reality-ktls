@@ -180,6 +180,10 @@ impl RealityEstablished {
     }
 
     /// Removes non-secret cover evidence for a debug log event.
+    pub(crate) fn discard_cover_flight(&mut self) {
+        self.cover_flight = None;
+    }
+
     pub(crate) fn take_cover_flight_evidence(&mut self) -> Option<CoverFlightEvidence> {
         let selected = self.cover_flight.take()?;
         let (layout, wire_lens, nst_wire_len) = match selected.plan.shape {
@@ -534,6 +538,9 @@ impl RealityAcceptor {
             plan: record_shape,
             retained_prefix: target_prefix,
         } = prepared;
+        // reality-ktls: an authenticated ClientHello is spent once the server
+        // flight is shown, whether or not the handshake completes.
+        replay.commit().map_err(RealityAcceptError::Replay)?;
         write_server_flight(&mut stream, &flight, handshake_deadline).await?;
         let established = read_client_finished(
             &mut stream,
@@ -542,9 +549,6 @@ impl RealityAcceptor {
         )
         .await
         .map_err(RealityAcceptError::ClientFinished)?;
-        replay
-            .commit_after_client_finished()
-            .map_err(RealityAcceptError::Replay)?;
         if let Some(profiles) = &self.profiles {
             profiles.nominate(&hello);
         }

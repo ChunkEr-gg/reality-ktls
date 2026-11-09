@@ -288,9 +288,35 @@ pub fn encode_xudp_packet(
             length: payload.len(),
         })?;
 
-    // Failure-atomic: stage into a scratch buffer and append only on success so
-    // a MetaTooLarge / address error cannot leave a partial frame in `output`.
-    let mut staged = Vec::with_capacity(2 + XUDP_MAX_META_LEN + 2 + payload.len());
+    // Failure-atomic: write in place and truncate back on error so a
+    // MetaTooLarge / address error cannot leave a partial frame in `output`.
+    let start = output.len();
+    let result = append_xudp_frame(
+        destination,
+        payload,
+        payload_len,
+        new_association,
+        global_id,
+        rewrite_destination,
+        output,
+    );
+    if result.is_err() {
+        output.truncate(start);
+    }
+    result
+}
+
+fn append_xudp_frame(
+    destination: &Destination,
+    payload: &[u8],
+    payload_len: u16,
+    new_association: bool,
+    global_id: Option<XudpGlobalId>,
+    rewrite_destination: bool,
+    staged: &mut Vec<u8>,
+) -> Result<(), XudpCodecError> {
+    let start = staged.len();
+    staged.reserve(2 + XUDP_MAX_META_LEN + 2 + payload.len());
     staged.extend_from_slice(&[0, 0]); // metaLen placeholder
     staged.extend_from_slice(&0_u16.to_be_bytes()); // session id 0
 
@@ -298,7 +324,7 @@ pub fn encode_xudp_packet(
         staged.push(XudpSessionStatus::New as u8);
         staged.push(XudpOption::DATA.as_byte());
         staged.push(XudpNetwork::Udp as u8);
-        write_port_then_address(&mut staged, destination)?;
+        write_port_then_address(staged, destination)?;
         if let Some(id) = global_id {
             staged.extend_from_slice(&id);
         }
@@ -307,19 +333,18 @@ pub fn encode_xudp_packet(
         staged.push(XudpOption::DATA.as_byte());
         if rewrite_destination {
             staged.push(XudpNetwork::Udp as u8);
-            write_port_then_address(&mut staged, destination)?;
+            write_port_then_address(staged, destination)?;
         }
     }
 
-    let meta_len = staged.len() - 2;
+    let meta_len = staged.len() - start - 2;
     if meta_len > XUDP_MAX_META_LEN {
         return Err(XudpCodecError::MetaTooLarge { length: meta_len });
     }
     let meta_len_u16 = u16::try_from(meta_len).expect("meta_len fits u16 after bound check");
-    staged[0..2].copy_from_slice(&meta_len_u16.to_be_bytes());
+    staged[start..start + 2].copy_from_slice(&meta_len_u16.to_be_bytes());
     staged.extend_from_slice(&payload_len.to_be_bytes());
     staged.extend_from_slice(payload);
-    output.extend_from_slice(&staged);
     Ok(())
 }
 

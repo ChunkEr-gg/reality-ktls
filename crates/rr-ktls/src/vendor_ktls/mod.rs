@@ -78,7 +78,8 @@ pub async fn config_ktls_server(
 async fn drain(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
     let mut drained = Vec::new();
     loop {
-        drained.reserve(16 * 1024);
+        // vless-ktls: no up-front 16 KiB reservation; usually nothing is
+        // buffered, and read_buf grows the Vec when something is.
         let n = match stream.read_buf(&mut drained).await {
             Ok(n) => n,
             // CorkStream's empty read at a record boundary looks like EOF to

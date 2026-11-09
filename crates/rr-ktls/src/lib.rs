@@ -38,7 +38,7 @@ pub struct Established {
     /// `ktls`, `rustls`, or `rustls-fallback`.
     pub mode: &'static str,
     /// The negotiated cipher suite.
-    pub suite: String,
+    pub suite: &'static str,
     /// The negotiated ALPN protocol, or `none`.
     pub alpn: String,
     /// Why kTLS was not used, for `rustls-fallback`.
@@ -108,6 +108,6 @@ fn alpn_name(p: Option<&[u8]>) -> String {
     p.map_or_else(|| "none".into(), |p| String::from_utf8_lossy(p).into_owned())
 }
 
-fn suite_name(s: Option<rustls::SupportedCipherSuite>) -> String {
-    s.map_or_else(|| "none".into(), |s| format!("{:?}", s.suite()))
+fn suite_name(s: Option<rustls::SupportedCipherSuite>) -> &'static str {
+    s.map_or("none", |s| s.suite().as_str().unwrap_or("unknown"))
 }

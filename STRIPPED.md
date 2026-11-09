@@ -163,8 +163,44 @@ Upstream behaviour that changed:
   `DestinationConnector::new` (used for operator-configured targets: the
   cover and a `ktls` fallback) does not.
 - Test fixtures that dial loopback set `blockPrivate: false`.
-- `crypto_boundary` lists `src/server/ktls.rs` (for `subtle`) and the
-  `rr-ktls` files that name `ring`.
+- `crypto_boundary` lists `src/server/ktls.rs` and
+  `src/protocol/vless/validate.rs` (for `subtle`) and the `rr-ktls` files
+  that name `ring`.
+
+## Changed after the strip: audit fixes
+
+Two outside audits of the code were checked line by line; the accepted fixes
+are listed in REPORT.md section 8. The upstream rust-reality behaviour they
+change, each marked `reality-ktls:` in the source:
+
+- The REALITY replay entry is committed before the server flight is written,
+  not after ClientFinished, so a prober that hangs up cannot reuse a captured
+  ClientHello. Retention is at least twice `reality.maxTimeDiffMs` plus 2 s.
+- `network.blockPrivate` also blocks IPv4-translated (`::ffff:0:0/96`) and
+  Teredo addresses that embed a private IPv4 address, `64:ff9b:1::/48`,
+  `2001:2::/48`, `2001:db8::/32` and `3fff::/20`.
+- `network.ip` (`ipv4Only` / `ipv6Only`) applies to UDP and XUDP egress, as
+  it did to TCP.
+- A shared DNS lookup runs for the resolver's full timeout, not the first
+  caller's remaining budget.
+- XUDP drops a downlink datagram too large to frame instead of ending the
+  session; XUDP sockets are charged to the descriptor budget; the Vision XUDP
+  idle timer is no longer restarted by every record, and its opening phase has
+  one deadline.
+- The Vision request's UUID check is constant-time.
+- SIGHUP refuses a reload that changes a bound port's listener type.
+- New log files are created with mode 0600; the unit sets `UMask=0077`.
+- Without a memory sampler, descriptor pressure is still published; a failed
+  re-open of the emergency descriptor is retried at the next pressure event.
+- Smaller changes with no visible effect: the connection ceiling no longer
+  keeps a semaphore beside its counter, a ClientHello caches its profile
+  class, the TLS 1.3 `derived` early secret is computed once per hash, the
+  warm pool counts a miss under the lock it already holds, the cover-flight
+  evidence is dropped unless debug logging is on, the listener socket carries
+  TCP_NODELAY and keepalive so accepted sockets inherit them, and log
+  rotation re-scans the directory only when the total limit may be exceeded.
+- The config diagnostic scanner keeps the characters after an escape in a
+  key name, so an escaped `privateKey` is still redacted.
 
 ## Renamed
 

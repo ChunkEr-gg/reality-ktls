@@ -10,9 +10,8 @@ use tokio::{io::AsyncRead, time::Instant};
 use crate::protocol::{
     reality::tls13::{MAX_PLAINTEXT_LEN, TlsApplicationReader},
     vless::{
-        Command, DecodeError, Destination, RequestValidationError, UserId,
-        authorize_authenticated_vision_xudp, decode_request, decode_request_ref,
-        validate_authenticated_vision_fields,
+        Command, DecodeError, Destination, RequestValidationError, UserId, decode_request_ref,
+        validate_authenticated_vision_fields, validate_authenticated_vision_xudp_fields,
     },
 };
 
@@ -84,10 +83,14 @@ where
                         });
                     }
                     Command::Mux => {
-                        // Re-parse owned header for the shared XUDP authorizer.
-                        let owned = decode_request(&buffer).map_err(VisionSessionError::Decode)?;
-                        authorize_authenticated_vision_xudp(owned.header(), authenticated_user_id)
-                            .map_err(VisionSessionError::Validate)?;
+                        validate_authenticated_vision_xudp_fields(
+                            user_id,
+                            decoded.addons(),
+                            command,
+                            decoded.destination().is_some(),
+                            authenticated_user_id,
+                        )
+                        .map_err(VisionSessionError::Validate)?;
                         return Ok(AcceptedVisionRequest::Xudp {
                             user_id,
                             prefetched,

@@ -89,6 +89,7 @@ impl RuntimeSnapshot {
                         listener,
                         outbound,
                         std::time::Duration::from_millis(policy.governor.handshake_timeout_ms),
+                        authorities.governor.clone(),
                     )
                     .map_err(RuntimeUpdateError::Ktls)?;
                     Arc::new(ConnectionRuntime {

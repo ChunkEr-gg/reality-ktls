@@ -98,7 +98,13 @@ pub(super) async fn run_listener(
     let ownership_logging = runtime.load().logger.debug_enabled();
     let mut ownership_tick = time::interval(Duration::from_secs(1));
     ownership_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    // A permit still unused when another select branch wins is kept for the
+    // next iteration instead of being released and acquired again.
+    let mut held: Option<FdPermit> = None;
     loop {
+        if runtime.pressure.state() == ResourcePressure::Critical {
+            held = None;
+        }
         // At critical resource pressure, pause before touching the listener.
         // The wait uses `Notify`, never a poll loop. Completed tasks are
         // still reaped, and shutdown remains prompt. Established connections
@@ -112,18 +118,22 @@ pub(super) async fn run_listener(
         // Acquire the inbound descriptor permit before touching the listener.
         // When capacity is exhausted this waits on a `Notify` rather than
         // spinning, and it remains cancellable so shutdown is still prompt.
-        let fd_permit = tokio::select! {
-            biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
+        let fd_permit = if let Some(permit) = held.take() {
+            permit
+        } else {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            permit = fd_budget.acquire(UNITS_INBOUND_SOCKET) => permit,
-            completed = connections.join_next(), if !connections.is_empty() => {
-                consume_connection_result(completed);
-                continue;
+                permit = fd_budget.acquire(UNITS_INBOUND_SOCKET) => permit,
+                completed = connections.join_next(), if !connections.is_empty() => {
+                    consume_connection_result(completed);
+                    continue;
+                }
             }
         };
 
@@ -136,7 +146,7 @@ pub(super) async fn run_listener(
                     address,
                     tracked_tasks: connections.len(),
                 });
-                drop(fd_permit);
+                held = Some(fd_permit);
             }
             changed = shutdown.changed() => {
                 drop(fd_permit);
@@ -198,7 +208,7 @@ pub(super) async fn run_listener(
                 }
             }
             completed = connections.join_next(), if !connections.is_empty() => {
-                drop(fd_permit);
+                held = Some(fd_permit);
                 consume_connection_result(completed);
             }
         }
@@ -317,7 +327,7 @@ fn admit_accepted_connection(
     peer: SocketAddr,
     fd_permit: FdPermit,
 ) {
-    let snapshot = runtime.load();
+    let snapshot = runtime.guard();
     let Some(state) = snapshot.connections.get(&address).cloned() else {
         // A reload cannot remove a listener, so this is unreachable in practice;
         // dropping the stream is still the correct conservative response.
@@ -382,6 +392,9 @@ async fn recover_from_descriptor_pressure(
     reserve: &mut EmergencyDescriptor,
 ) {
     if !reserve.release() {
+        // reality-ktls: an earlier reacquire failed. Retry it now, or the
+        // reserve would stay gone for the rest of the process.
+        let _unused = reserve.reacquire();
         return;
     }
     // A single non-blocking attempt. Waiting here would stall the listener for

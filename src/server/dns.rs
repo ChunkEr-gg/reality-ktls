@@ -602,13 +602,14 @@ impl DnsResolver {
         class: QueryClass,
     ) -> Result<Arc<[IpAddr]>, DnsError> {
         self.inner.metrics.bump(&self.inner.metrics.requests);
+        // An IP literal needs no normalized (allocated) cache key.
+        if let Ok(ip) = name.trim_end_matches('.').parse::<IpAddr>() {
+            return filter_family(&Arc::from([ip]), family);
+        }
         let key = CacheKey {
             class,
             name: normalize_name(name)?,
         };
-        if let Ok(ip) = key.name.parse::<IpAddr>() {
-            return filter_family(&Arc::from([ip]), family);
-        }
         let effective = budget.min(self.inner.timeout);
         if effective.is_zero() {
             self.inner.metrics.bump(&self.inner.metrics.timeouts);
@@ -621,7 +622,10 @@ impl DnsResolver {
                 match slots.get(&key) {
                     Some(Slot::Positive { ips, expires }) if *expires > now => {
                         self.inner.metrics.bump(&self.inner.metrics.cache_hits);
-                        return filter_family(ips, family);
+                        // Filter after releasing the cache lock.
+                        let ips = Arc::clone(ips);
+                        drop(slots);
+                        return filter_family(&ips, family);
                     }
                     Some(Slot::Negative { nxdomain, expires }) if *expires > now => {
                         self.inner.metrics.bump(&self.inner.metrics.negative_hits);
@@ -665,7 +669,10 @@ impl DnsResolver {
                             sender.clone(),
                             permit,
                             class,
-                            effective,
+                            // reality-ktls: the flight serves every waiter, so
+                            // it gets the full timeout, not the first caller's
+                            // remaining budget; each waiter still stops at its own.
+                            self.inner.timeout,
                         );
                         sender.subscribe()
                     }
@@ -840,9 +847,9 @@ fn evict_pressure(inner: &ResolverInner, slots: &mut HashMap<CacheKey, Slot>, no
     if slots.len() >= inner.bounds.max_entries {
         let victim = slots
             .iter()
-            .filter_map(|(key, slot)| Some((key.clone(), slot.expires_at()?)))
+            .filter_map(|(key, slot)| Some((key, slot.expires_at()?)))
             .min_by_key(|(_, expires)| *expires)
-            .map(|(key, _)| key);
+            .map(|(key, _)| key.clone());
         if let Some(victim) = victim {
             slots.remove(&victim);
             inner.metrics.bump(&inner.metrics.evictions);

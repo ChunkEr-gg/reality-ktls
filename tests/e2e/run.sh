@@ -48,7 +48,7 @@ xray_client() { # name socks-port outbound-json [env...]
 C() { curl -sS --max-time 900 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
 
 # --- ports must be free: a leftover server from an earlier run would answer --
-for port in 18080 18443 18444 18445 18453 18455 18463 18465 18473 18475 $(seq 11080 11090); do
+for port in 18080 18081 18443 18444 18445 18453 18455 18463 18465 18473 18475 $(seq 11080 11090); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use; stop the old process first"; exit 2; fi
 done
 
@@ -56,10 +56,11 @@ done
 nginx -c "$W/nginx.conf"
 (cd www && exec python3 -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) & PIDS+=($!)
 python3 -I "$HERE/udp.py" server 15353 > udp-server.log 2>&1 & PIDS+=($!)
+python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 & PIDS+=($!)
 server_json 18443 18445 0 > server.json
 modprobe tls 2>/dev/null
 "$BIN" run -c server.json $ARGS > server.log 2>&1 & SERVER_PID=$!; PIDS+=($SERVER_PID)
-wait_port 18080; wait_port 18443; wait_port 18445; wait_port 18444
+wait_port 18080; wait_port 18081; wait_port 18443; wait_port 18445; wait_port 18444
 echo "server: $("$BIN" --version 2>/dev/null | head -1)  xray: $("$XRAY" version | head -1)"
 grep -E '"event":"(listener_started|ktls_listener_ready|ktls_listener_warning)"' server.log | sed 's/^/  log: /'
 echo "tls_stat before: $(tls_stat)"
@@ -72,6 +73,16 @@ want=$(cat www/small.txt)
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   [ "$(C $p http://127.0.0.1:18080/small.txt)" = "$want" ] && pass "$n small file (IPv4 address)" || fail "$n small file (IPv4)"
   [ "$(C $p http://localhost:18080/small.txt)" = "$want" ] && pass "$n small file (domain address)" || fail "$n small file (domain)"
+done
+
+# --- 1b. a first write larger than the VLESS header read (533 bytes) ---------
+# On the ktls port with kernel TLS this exercises the bytes rustls had already
+# decrypted when the session moved into the kernel.
+for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
+  for size in 3000 12000; do
+    r=$(python3 -I "$HERE/tcp_echo.py" check $p 18081 $size 2>&1)
+    [ "$r" = ok ] && pass "$n ${size}-byte first write echoed intact" || fail "$n ${size}-byte first write: $r"
+  done
 done
 
 # --- 2. 1 GiB download sha256 ------------------------------------------------
@@ -143,6 +154,20 @@ ktls_negative ktls-wrong-uuid 11086 "$(ktls_out k 18445 22222222-2222-4222-8222-
 ktls_negative ktls-vision-flow 11087 "$(ktls_out k 18445 $KUUID xtls-rprx-vision)"
 body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve test.vless.local:18445:127.0.0.1 https://test.vless.local:18445/small.txt)
 [ "$body" = "$(cat www/small.txt)" ] && pass "plain HTTPS to the ktls port is served by the fallback web server" || fail "ktls https probe: '$body'"
+# Short probes that look like the start of a VLESS request: an unknown UUID is
+# refused as soon as its 16 bytes are in, and a request cut short goes to the
+# fallback instead of being closed by the server.
+short_probe() { # name bytes-as-python-expr expected-rejection
+  python3 -c '
+import socket, ssl, sys, time
+c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+s = c.wrap_socket(socket.create_connection(("127.0.0.1", 18445)), server_hostname="test.vless.local")
+s.sendall(eval(sys.argv[1])); time.sleep(0.3); s.unwrap(); time.sleep(0.5)' "$2" 2>/dev/null
+  local rej; rej=$(grep '"ktls_session_completed"' server.log | grep -o '"rejection":"[a-z_]*"' | tail -1)
+  [ "$rej" = "\"rejection\":\"$3\"" ] && pass "$1: forwarded to fallback ($rej)" || fail "$1: rej=$rej"
+}
+short_probe ktls-short-unknown-uuid 'b"\x00" + bytes(range(16))' unknown_user
+short_probe ktls-short-incomplete 'b"\x00\x01\x02"' incomplete_request
 
 # --- 6. UDP via SOCKS UDP ASSOCIATE -------------------------------------------
 # Xray carries UDP to ports other than 53/443 as XUDP (Mux) unless

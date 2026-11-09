@@ -28,6 +28,11 @@ pub struct DirectOutbound {
 }
 
 impl DirectOutbound {
+    /// The descriptor budget outbound sockets are charged against.
+    pub(crate) fn fd_budget(&self) -> &FdBudget {
+        &self.fd_budget
+    }
+
     /// Binds the process-lifetime dial barrier and network state.
     ///
     /// The barrier is process-lifetime: reload generations reuse the same

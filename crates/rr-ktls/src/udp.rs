@@ -110,8 +110,14 @@ where
                 };
                 out.clear();
                 encode(&dgram[..n], &mut out).expect("datagram fits in a frame");
-                client.write_all(&out).await?;
-                client.flush().await?;
+                // reality-ktls: a client that stops reading must not park
+                // this loop past the idle timer.
+                tokio::time::timeout(idle, async {
+                    client.write_all(&out).await?;
+                    client.flush().await
+                })
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
                 stats.down_packets += 1;
                 stats.down_bytes += n as u64;
                 timer.as_mut().reset(tokio::time::Instant::now() + idle);

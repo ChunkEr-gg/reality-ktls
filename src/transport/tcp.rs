@@ -281,8 +281,23 @@ impl TcpAcceptor {
             SocketAddr::V6(address) => TcpListener::from_std(std::net::TcpListener::from(
                 rr_linux::socket::bind_tcp_listener_v6only(address).map_err(io::Error::from)?,
             ))?,
-            SocketAddr::V4(_) => TcpListener::bind(address).await?,
+            SocketAddr::V4(address) => TcpListener::from_std(std::net::TcpListener::from(
+                rr_linux::socket::bind_tcp_listener_v4(address).map_err(io::Error::from)?,
+            ))?,
         };
+        // Accepted sockets inherit these options on Linux, so accepting a
+        // connection needs no further setsockopt (see `configure_accepted`).
+        #[cfg(target_os = "linux")]
+        {
+            rr_linux::socket::set_nodelay(&listener).map_err(io::Error::from)?;
+            rr_linux::socket::set_keepalive(
+                &listener,
+                KEEPALIVE_IDLE,
+                KEEPALIVE_INTERVAL,
+                KEEPALIVE_COUNT,
+            )
+            .map_err(io::Error::from)?;
+        }
         #[cfg(not(target_os = "linux"))]
         let listener = TcpListener::bind(address).await?;
 
@@ -337,6 +352,14 @@ impl TcpAcceptor {
     /// Returns the raw OS error. The failure affects only this connection: the
     /// caller closes the stream, releases its permit, and keeps accepting.
     pub fn configure_accepted(stream: &TcpStream) -> io::Result<()> {
+        // reality-ktls: on Linux the options are set once on the listener in
+        // `bind` and inherited by every accepted socket.
+        #[cfg(target_os = "linux")]
+        {
+            let _ = stream;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
         Self::configure_stream(stream)
     }
 

@@ -313,7 +313,7 @@ pub enum LogEvent {
         /// `ktls`, `rustls`, or `rustls-fallback`.
         mode: &'static str,
         /// Negotiated cipher suite.
-        suite: String,
+        suite: &'static str,
         /// Negotiated ALPN protocol.
         alpn: String,
         /// `tcp`, `udp`, `xudp`, or `fallback`.
@@ -768,6 +768,9 @@ struct RotatingFile {
     max_bytes: u64,
     max_files: u16,
     max_total_bytes: u64,
+    /// Size of the rotated files as of the last prune, so a write that keeps
+    /// the total within budget does not stat every rotation.
+    rotated_bytes: u64,
 }
 
 impl RotatingFile {
@@ -786,6 +789,7 @@ impl RotatingFile {
             max_bytes: config.max_bytes(),
             max_files: config.max_files(),
             max_total_bytes: config.max_total_bytes(),
+            rotated_bytes: 0,
         };
         state.remove_out_of_range_rotations()?;
         if state.bytes >= state.max_bytes {
@@ -808,7 +812,10 @@ impl RotatingFile {
             .ok_or(LogWriteError::Unavailable)?
             .write_all(encoded)?;
         self.bytes = self.bytes.saturating_add(encoded_len);
-        self.prune_total()
+        if self.bytes.saturating_add(self.rotated_bytes) > self.max_total_bytes {
+            self.prune_total()?;
+        }
+        Ok(())
     }
 
     fn rotate(&mut self) -> Result<(), LogWriteError> {
@@ -840,7 +847,7 @@ impl RotatingFile {
         Ok(())
     }
 
-    fn prune_total(&self) -> Result<(), LogWriteError> {
+    fn prune_total(&mut self) -> Result<(), LogWriteError> {
         let mut rotations = Vec::new();
         let mut total = self.bytes;
         for index in 1..self.max_files {
@@ -861,12 +868,18 @@ impl RotatingFile {
             remove_file_if_present(&path)?;
             total = total.saturating_sub(bytes);
         }
+        self.rotated_bytes = total.saturating_sub(self.bytes);
         Ok(())
     }
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    // reality-ktls: logs hold client addresses; new files are owner-only.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 fn rotated_path(path: &Path, index: u16) -> PathBuf {

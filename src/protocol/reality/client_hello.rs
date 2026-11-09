@@ -6,7 +6,12 @@
 //! ClientHello class used for cover-profile matching. Pure parsing; socket
 //! reads live in `read`.
 
-use std::{error::Error, fmt, ops::Range, sync::Arc};
+use std::{
+    error::Error,
+    fmt,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 use crate::crypto::{EphemeralP256Key, EphemeralX25519Key};
 use ml_kem::{
@@ -216,6 +221,9 @@ pub struct ClientHello {
     cipher_suites: Vec<u16>,
     offers_tls13: bool,
     offers_psk: bool,
+    /// Memoized [`Self::normalized_profile_class`]: one handshake asks for it
+    /// several times (lookup, materialize, nominate).
+    profile_class: OnceLock<Result<NormalizedClientHelloClass, ClientHelloClassError>>,
 }
 
 impl ClientHello {
@@ -289,6 +297,7 @@ impl ClientHello {
             cipher_suites,
             offers_tls13: state.offers_tls13,
             offers_psk: state.offers_psk,
+            profile_class: OnceLock::new(),
         })
     }
 
@@ -471,7 +480,9 @@ impl ClientHello {
     pub fn normalized_profile_class(
         &self,
     ) -> Result<NormalizedClientHelloClass, ClientHelloClassError> {
-        classify_profile_message(&self.raw_message)
+        *self
+            .profile_class
+            .get_or_init(|| classify_profile_message(&self.raw_message))
     }
 
     /// Produces a secret-free template only after the caller has completed the

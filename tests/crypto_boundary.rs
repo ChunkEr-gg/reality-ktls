@@ -164,13 +164,15 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         ],
     ),
     // Constant-time comparison: server ClientFinished and client certificate
-    // binding / Finished checks, and the ktls listener's VLESS user lookup.
+    // binding / Finished checks, the ktls listener's VLESS user lookup, and
+    // the Vision request's UUID check against the authenticated user.
     (
         "subtle",
         &[
             "src/protocol/reality/client_handshake.rs",
             "src/protocol/reality/client_verify.rs",
             "src/protocol/reality/tls13/handshake.rs",
+            "src/protocol/vless/validate.rs",
             "src/server/ktls.rs",
         ],
     ),

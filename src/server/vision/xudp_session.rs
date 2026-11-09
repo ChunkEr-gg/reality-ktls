@@ -16,8 +16,8 @@ use crate::protocol::vless::{
     UserId, VERSION, VisionCommand, VisionDecoder, VisionEncoder, VisionMode, VisionPayload,
 };
 use crate::server::xudp::{
-    XUDP_ASSOCIATION_IDLE, XudpDirectAssociation, XudpSessionError, drain_xudp_frames,
-    process_xudp_global_map,
+    XUDP_ASSOCIATION_IDLE, XUDP_FD_UNITS, XUDP_RECV_BUF, XudpDirectAssociation,
+    XudpSessionError, drain_xudp_frames, process_xudp_global_map,
 };
 
 use super::VisionHandler;
@@ -124,12 +124,18 @@ impl VisionHandler {
             drain_xudp_frames(&mut vision_plaintext).map_err(VisionSessionError::Xudp)?;
 
         let mut association = None::<XudpDirectAssociation<'_>>;
+        // reality-ktls: an association opens up to two UDP sockets (IPv4 and
+        // IPv6); they are charged to the descriptor budget for its lifetime.
+        let mut _udp_permit = None;
         let globals = process_xudp_global_map();
         let mut uplink_bytes = 0_u64;
         let mut downlink_bytes = 0_u64;
 
         // A later packet of the opening batch may still be refused; release an
         // already-opened association then.
+        // reality-ktls: one deadline for the whole opening phase; a per-read
+        // timeout let empty records keep it open forever.
+        let opening_deadline = tokio::time::Instant::now() + self.request_timeout;
         let opening: Result<(), VisionSessionError> = async {
             loop {
                 for packet in packets.drain(..) {
@@ -168,6 +174,12 @@ impl VisionHandler {
                             encoder.commit(&preamble);
                             response_sent = true;
                         }
+                        _udp_permit = Some(
+                            self.relay
+                                .fd_budget()
+                                .try_acquire(2 * XUDP_FD_UNITS)
+                                .ok_or(VisionSessionError::Xudp(XudpSessionError::FdBudgetExhausted))?,
+                        );
                         let now = std::time::Instant::now();
                         let assoc = XudpDirectAssociation::open(
                             &bind_dest,
@@ -197,7 +209,9 @@ impl VisionHandler {
                 }
 
                 let record = client_reader
-                    .read_application(self.request_timeout)
+                    .read_application(
+                        opening_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
                     .await
                     .map_err(VisionSessionError::Tls)?;
                 if record.is_empty() {
@@ -228,13 +242,17 @@ impl VisionHandler {
         }
 
         let mut assoc = association.expect("opened above");
-        let mut udp_buf = vec![0_u8; 64 * 1024];
+        let mut udp_buf = vec![0_u8; XUDP_RECV_BUF];
         let mut downlink_frame = Vec::new();
         let mut vision_frame = Vec::new();
         let idle = XUDP_ASSOCIATION_IDLE;
 
         // Every exit, including a refused later destination, releases the
         // association.
+        // reality-ktls: one idle timer for the whole session. Re-created on
+        // each turn of the loop, any record (even an empty one) restarted it.
+        let expired = activity.expired(idle);
+        tokio::pin!(expired);
         let outcome: Result<(), VisionSessionError> = async {
         loop {
             tokio::select! {
@@ -293,7 +311,7 @@ impl VisionHandler {
                         downlink_bytes.saturating_add(downlink_frame.len() as u64);
                     activity.progress();
                 }
-                () = activity.expired(idle) => {
+                () = &mut expired => {
                     break;
                 }
             }

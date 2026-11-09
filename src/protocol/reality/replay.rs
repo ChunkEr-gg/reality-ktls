@@ -127,7 +127,7 @@ struct ReplayCacheInner {
 /// Bounded, sharded two-phase replay cache for authenticated REALITY handshakes.
 ///
 /// [`ReplayReservation`] removes its pending entry on every drop path. A replay
-/// becomes persistent only through [`ReplayReservation::commit_after_client_finished`].
+/// becomes persistent only through [`ReplayReservation::commit`].
 #[derive(Clone)]
 pub struct ReplayCache {
     inner: Arc<ReplayCacheInner>,
@@ -191,16 +191,20 @@ impl ReplayCache {
             .checked_add(self.inner.pending_ttl)
             .ok_or(ReplayError::Unavailable)?;
         let shard_index = shard_index(key);
-        {
-            let mut shard = lock_recover(&self.inner.shards[shard_index]);
-            purge_replay_shard(&mut shard, now);
-            if shard.entries.contains_key(&key) {
-                return Err(ReplayError::Duplicate);
-            }
-        }
+        // reality-ktls: the shard is locked once on the common path; a
+        // duplicate briefly holding a permit is harmless. Only when capacity
+        // is exhausted is the duplicate checked first, so a replay is still
+        // reported as a duplicate rather than as a capacity failure.
         let permit = match self.inner.governor.try_acquire(AdmissionKind::ReplayEntry) {
             Ok(permit) => permit,
             Err(_) => {
+                {
+                    let mut shard = lock_recover(&self.inner.shards[shard_index]);
+                    purge_replay_shard(&mut shard, now);
+                    if shard.entries.contains_key(&key) {
+                        return Err(ReplayError::Duplicate);
+                    }
+                }
                 // Expired entries own their global permits. Reclaim all shards once
                 // before reporting capacity, without ever adding a waiter queue.
                 self.purge_expired_at(now);
@@ -303,7 +307,9 @@ pub struct ReplayReservation {
 }
 
 impl ReplayReservation {
-    /// Commits the replay entry after the TLS 1.3 ClientFinished was verified.
+    /// Commits the replay entry. The acceptor commits before it writes the
+    /// server flight (reality-ktls: upstream waited for ClientFinished, so a
+    /// prober that hung up after the flight freed the ClientHello for replay).
     ///
     /// This method deliberately consumes the reservation so it cannot be committed
     /// twice or reused by a later handshake state.
@@ -312,7 +318,7 @@ impl ReplayReservation {
     ///
     /// Returns an error if the pending entry expired, was replaced, or its new
     /// monotonic retention deadline cannot be represented.
-    pub fn commit_after_client_finished(mut self) -> Result<(), ReplayError> {
+    pub fn commit(mut self) -> Result<(), ReplayError> {
         self.commit_at(Instant::now())
     }
 

@@ -153,6 +153,12 @@ impl DestinationConnector {
     ) -> Result<Vec<IpAddr>, DestinationConnectError> {
         let deadline = self.deadline()?;
         let addresses = self.destination_addresses(destination, &[], deadline).await?;
+        // reality-ktls: apply `network.ip` (ipv4Only/ipv6Only) here too, as a
+        // TCP connect does; UDP egress used to skip it.
+        let addresses = self.planner.plan(&addresses);
+        if addresses.is_empty() {
+            return Err(DestinationConnectError::NoAddressesForPolicy);
+        }
         Ok(addresses.into_iter().map(|address| address.ip()).collect())
     }
 

@@ -61,7 +61,13 @@ where
 
     /// Return the drained data + the original I/O
     pub fn into_raw(self) -> (Option<Vec<u8>>, IO) {
-        (self.drained.map(|(_, drained)| drained), self.inner)
+        // vless-ktls: upstream returned the whole buffer, including bytes
+        // poll_read had already handed out.
+        let rest = self.drained.map(|(index, mut drained)| {
+            drained.drain(..index);
+            drained
+        });
+        (rest, self.inner)
     }
 
     /// Returns a reference to the original I/O
@@ -88,6 +94,7 @@ enum TlsAlertLevel {
 #[repr(u8)]
 enum TlsAlertDescription {
     CloseNotify = 0,
+    UserCanceled = 90,
     #[num_enum(catch_all)]
     Other(u8),
 }
@@ -113,12 +120,14 @@ where
         let mut this = self.project();
 
         if let Some((drain_index, drained)) = this.drained.as_mut() {
-            let drained = &drained[*drain_index..];
-            let len = std::cmp::min(buf.remaining(), drained.len());
+            let rest = &drained[*drain_index..];
+            let len = std::cmp::min(buf.remaining(), rest.len());
 
-            buf.put_slice(&drained[..len]);
+            buf.put_slice(&rest[..len]);
 
             *drain_index += len;
+            // vless-ktls: upstream compared against the remaining length and
+            // dropped unread bytes after a partial read.
             if *drain_index >= drained.len() {
                 *this.drained = None;
             }
@@ -191,21 +200,11 @@ where
                             [] => {
                                 return Err(bad("kTLS: empty alert record")).into();
                             }
-                            &[level] => {
-                                // https://github.com/facebookincubator/fizz/blob/fff6d9d49d3c554ab66b58822d1e1fe93e8d80f2/fizz/experimental/ktls/AsyncKTLSSocket.cpp#L144
-                                //
-                                // Since all alerts (even warning-level alerts)
-                                // signal the abort of a TLS session, we do not
-                                // need to worry about additional application
-                                // data.
-                                //
-                                // If we only have half the alert (because the
-                                // user passed a buffer of size 1), just assume
-                                // it's a close_notify
-                                (
-                                    TlsAlertLevel::from_primitive(level),
-                                    TlsAlertDescription::CloseNotify,
-                                )
+                            // reality-ktls: upstream treated a 1-byte read (a
+                            // caller buffer of one byte) as close_notify, which
+                            // could turn a fatal alert into a clean EOF.
+                            &[_] => {
+                                return Err(bad("kTLS: truncated alert record")).into();
                             }
                             &[level, description] => (
                                 TlsAlertLevel::from_primitive(level),
@@ -232,16 +231,26 @@ where
                                 ))
                                 .into();
                             }
-                            _ => {
-                                // we got something we probably can't handle
+                            // reality-ktls: user_canceled is followed by
+                            // close_notify; read on. RFC 8446 6.2: every other
+                            // alert is an error whatever its level, where
+                            // upstream returned a zero-byte read (a false EOF).
+                            (_, TlsAlertDescription::UserCanceled) => {}
+                            (_, description) => {
+                                *this.read_closed = true;
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    format!("peer sent TLS alert {description:?}"),
+                                ))
+                                .into();
                             }
                         }
-                        return task::Poll::Ready(Ok(()));
                     }
                     TlsGetRecordType::Handshake => {
-                        // TODO: this is where we receive TLS 1.3 resumption tickets,
-                        // should those be stored anywhere? I'm not even sure what
-                        // format they have at this point
+                        // reality-ktls: a client sends no post-handshake message
+                        // but KeyUpdate, which kTLS cannot follow here; upstream
+                        // ignored it and failed on the next record instead.
+                        return Err(bad("kTLS: post-handshake message from the client")).into();
                     }
                     TlsGetRecordType::ApplicationData => {
                         return Err(bad("kTLS: application data on the control-record path"))
@@ -317,5 +326,55 @@ where
 {
     fn as_raw_fd(&self) -> std::os::unix::prelude::RawFd {
         self.inner.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KtlsStream;
+    use tokio::io::AsyncReadExt;
+
+    async fn socket() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+
+    fn data() -> Vec<u8> {
+        (0..1000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn partial_reads_keep_every_drained_byte() {
+        let (client, _server) = socket().await;
+        let mut stream = KtlsStream::new(client, Some(data()));
+        let mut first = vec![0; 500];
+        stream.read_exact(&mut first).await.unwrap();
+        let mut second = vec![0; 100];
+        assert_eq!(stream.read(&mut second).await.unwrap(), 100);
+        assert_eq!(second, data()[500..600]);
+        let (rest, _) = stream.into_raw();
+        assert_eq!(rest.unwrap(), data()[600..]);
+    }
+
+    #[tokio::test]
+    async fn into_raw_returns_only_unread_bytes() {
+        let (client, _server) = socket().await;
+        let mut stream = KtlsStream::new(client, Some(data()));
+        let mut head = vec![0; 533];
+        stream.read_exact(&mut head).await.unwrap();
+        let (rest, _) = stream.into_raw();
+        assert_eq!(rest.unwrap(), data()[533..]);
+    }
+
+    #[tokio::test]
+    async fn into_raw_after_full_read_is_empty() {
+        let (client, _server) = socket().await;
+        let mut stream = KtlsStream::new(client, Some(data()));
+        let mut all = vec![0; 1000];
+        stream.read_exact(&mut all).await.unwrap();
+        assert!(stream.into_raw().0.is_none());
     }
 }

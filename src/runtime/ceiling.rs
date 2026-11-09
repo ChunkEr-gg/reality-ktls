@@ -1,12 +1,10 @@
-//! Soft-ceiling semaphore: a tokio semaphore sized to a hard bound, gated by an
+//! Soft-ceiling permit pool: a CAS-guarded in-flight counter gated by an
 //! atomically adjustable ceiling (design v1.6.0 §3.3).
 //!
-//! Tokio's [`Semaphore`] supports `add_permits` but no shrink, so pool sizes
-//! used to be fixed at construction. [`CeilingSemaphore`] keeps the hard bound
-//! in the semaphore and enforces a controller-adjustable soft ceiling with a
-//! CAS-guarded in-flight counter: two extra atomic operations on the acquire
-//! hot path, no locks, and no wait queue, preserving the fail-fast admission
-//! contract. Lowering the ceiling takes effect on subsequent acquires only;
+//! The ceiling is clamped to the hard bound, so the counter alone enforces
+//! both: no locks, no wait queue, preserving the fail-fast admission
+//! contract. (reality-ktls: upstream also held a tokio `Semaphore` sized to
+//! the hard bound, which the counter made redundant.) Lowering the ceiling takes effect on subsequent acquires only;
 //! permits already held are never revoked.
 
 use std::sync::{
@@ -14,17 +12,12 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-
 /// A fail-fast bounded pool whose soft ceiling can be raised or lowered at
 /// runtime without revoking permits that are already held.
 #[derive(Clone)]
 pub(crate) struct CeilingSemaphore {
-    /// Hard-bound permit pool, sized at construction and never resized.
-    permits: Arc<Semaphore>,
     /// Currently held permits, CAS-guarded against the soft ceiling. All
-    /// orderings are `Relaxed`: the counter is pure accounting and the
-    /// semaphore itself synchronizes the permits it hands out.
+    /// orderings are `Relaxed`: a permit guards a count, not shared data.
     in_flight: Arc<AtomicU64>,
     /// Soft ceiling written by the adaptive controller; never above the hard bound.
     ceiling: Arc<AtomicU64>,
@@ -34,7 +27,6 @@ pub(crate) struct CeilingSemaphore {
 
 /// An RAII permit that returns capacity to the soft-ceiling accounting on drop.
 pub(crate) struct CeilingPermit {
-    _permit: OwnedSemaphorePermit,
     in_flight: Arc<AtomicU64>,
 }
 
@@ -50,9 +42,6 @@ impl CeilingSemaphore {
     pub(crate) fn new(hard_bound: u32) -> Self {
         let hard_bound = u64::from(hard_bound);
         Self {
-            permits: Arc::new(Semaphore::new(
-                usize::try_from(hard_bound).unwrap_or(usize::MAX),
-            )),
             in_flight: Arc::new(AtomicU64::new(0)),
             ceiling: Arc::new(AtomicU64::new(hard_bound)),
             hard_bound,
@@ -99,19 +88,9 @@ impl CeilingSemaphore {
                 Err(actual) => observed = actual,
             }
         }
-        match Arc::clone(&self.permits).try_acquire_owned() {
-            Ok(permit) => Some(CeilingPermit {
-                _permit: permit,
-                in_flight: Arc::clone(&self.in_flight),
-            }),
-            Err(_) => {
-                // Unreachable while the ceiling stays clamped to the hard
-                // bound (in_flight <= ceiling <= hard bound implies a permit
-                // is available); roll the accounting back defensively.
-                self.in_flight.fetch_sub(1, Ordering::Relaxed);
-                None
-            }
-        }
+        Some(CeilingPermit {
+            in_flight: Arc::clone(&self.in_flight),
+        })
     }
 }
 

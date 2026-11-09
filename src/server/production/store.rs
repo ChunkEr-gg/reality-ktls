@@ -61,6 +61,11 @@ impl RuntimeStore {
         self.current.load_full()
     }
 
+    /// Borrows the current snapshot without an `Arc` clone, for short reads.
+    pub(super) fn guard(&self) -> arc_swap::Guard<Arc<RuntimeSnapshot>> {
+        self.current.load()
+    }
+
     pub(super) fn reload_path(&self, path: &Path) -> Result<u64, RuntimeUpdateError> {
         let config = load(path)?;
         self.publish(config.into_node())

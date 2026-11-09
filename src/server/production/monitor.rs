@@ -62,6 +62,11 @@ pub(super) async fn run_resource_monitor(
         purge_expired_replays(&runtime);
         emit_ownership(&runtime);
         let Some(watch) = watch.as_ref() else {
+            // reality-ktls: with no memory sampler, still publish descriptor
+            // pressure; the listener's critical-pressure path depends on it.
+            runtime
+                .pressure
+                .set(ResourcePressure::from(runtime.fd_budget.pressure()));
             continue;
         };
         sample_and_publish_pressure(

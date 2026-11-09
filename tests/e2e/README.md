@@ -14,7 +14,7 @@ They are not part of `cargo test`.
 - An Xray-core binary, given as `XRAY`. Download it from the Xray-core
   releases and check it against the release `.dgst`.
 - `nginx`, `curl`, `openssl`, `python3`, `faketime` and `bc`.
-- Free loopback TCP ports 11080–11090, 18080, 18443–18475 and UDP 15353.
+- Free loopback TCP ports 11080–11090, 18080, 18081, 18443–18475 and UDP 15353.
 
 On Debian or Ubuntu:
 
@@ -44,14 +44,18 @@ exit code is N.
 ## What it checks
 
 1. A small file through each listener, by IPv4 address and by domain.
-2. A large download through each listener, compared by sha256.
+2. A first write of 3000 and 12000 bytes through each listener is echoed back
+   intact by a TCP echo server, so no byte of the stream start is lost or
+   repeated. Then a large download through each listener, compared by sha256.
 3. A plain TLS probe of the REALITY port is served by the cover site, with the
    cover's certificate.
 4. REALITY with a wrong shortId, a wrong public key or a stale timestamp is
    handed to the cover. A wrong UUID is refused inside the tunnel. Two controls
    show that the clock skew alone and the time window alone are accepted.
 5. On the `ktls` port, a wrong UUID, a Vision client and a plain HTTPS request
-   all reach the fallback web server.
+   all reach the fallback web server. So do two short probes: 17 bytes that
+   start like a request with an unknown UUID, and a request cut off after
+   3 bytes.
 6. UDP through SOCKS UDP ASSOCIATE: XUDP on both listeners, and plain VLESS UDP
    on the `ktls` listener.
 
@@ -62,6 +66,7 @@ With kernel TLS, `run.sh` prints `/proc/net/tls_stat` before and after. The
 ## Helpers
 
 - `udp.py`: the UDP responder and SOCKS5 UDP client used by check 6.
+- `tcp_echo.py`: the TCP echo server and SOCKS5 client used by check 2.
 - `tls_records.py`: rebuilds TCP streams from a capture and lists TLS record
   types and sizes in wire order. It was used for the handshake comparison with
   Xray-core described in `REPORT.md`.

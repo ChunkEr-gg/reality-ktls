@@ -2,49 +2,48 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub const RELAY_BUF: usize = 64 * 1024;
 
-/// Last time any byte moved on a connection, in ms since `start`.
+/// Whether any byte moved on a connection since the idle timer last looked.
+///
+/// vless-ktls: `touch` runs on every read and write, so it is a single
+/// relaxed store; reading the clock there cost more than the flag. The idle
+/// timer samples the flag instead, every eighth of the timeout.
 pub struct Activity {
-    start: Instant,
-    last_ms: AtomicU64,
+    active: AtomicBool,
 }
 
 impl Activity {
     #[expect(clippy::new_without_default, reason = "an activity clock starts at construction; a Default would hide that")]
     pub fn new() -> Self {
         Activity {
-            start: Instant::now(),
-            last_ms: AtomicU64::new(0),
+            active: AtomicBool::new(false),
         }
     }
 
     #[inline]
     pub fn touch(&self) {
-        let ms = self.start.elapsed().as_millis() as u64;
-        self.last_ms.store(ms, Ordering::Relaxed);
+        self.active.store(true, Ordering::Relaxed);
     }
 
-    fn idle_for(&self) -> Duration {
-        let now = self.start.elapsed().as_millis() as u64;
-        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
-    }
-
-    /// Resolves once nothing has moved for `timeout`.
+    /// Resolves once nothing has moved for `timeout`: between `timeout` and
+    /// `timeout * 9 / 8` after the last byte.
     pub async fn idle(&self, timeout: Duration) {
-        loop {
-            let idle = self.idle_for();
-            if idle >= timeout {
-                return;
+        let tick = (timeout / 8).max(Duration::from_millis(1));
+        let mut quiet = Duration::ZERO;
+        while quiet < timeout {
+            tokio::time::sleep(tick).await;
+            if self.active.swap(false, Ordering::Relaxed) {
+                quiet = Duration::ZERO;
+            } else {
+                quiet += tick;
             }
-            tokio::time::sleep(timeout - idle).await;
         }
     }
 }

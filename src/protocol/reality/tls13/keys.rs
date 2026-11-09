@@ -4,7 +4,7 @@
 //! Finished verify-data helpers used by the dedicated REALITY state machine.
 //! Secrets are zeroized on drop.
 
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, sync::OnceLock};
 
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
@@ -156,6 +156,26 @@ impl HashAlgorithm {
                 .expand_multi_info(&info, output)
                 .map_err(|_| Tls13KeyScheduleError::InvalidLength),
         }
+    }
+
+    /// `Derive-Secret(HKDF-Extract(0, 0), "derived", "")`: without a PSK the
+    /// early secret is a public constant, so it is computed once per hash.
+    fn derived_early(self) -> Result<Secret, Tls13KeyScheduleError> {
+        static CACHE: [OnceLock<[u8; MAX_HASH_BYTES]>; 2] = [OnceLock::new(), OnceLock::new()];
+        let slot = &CACHE[usize::from(self == Self::Sha384)];
+        let bytes = if let Some(bytes) = slot.get() {
+            *bytes
+        } else {
+            let zeros = [0_u8; MAX_HASH_BYTES];
+            let zero = &zeros[..self.output_len()];
+            let early = self.extract(zero, zero);
+            let derived = self.derive_secret(&early, b"derived", &self.digest(&[]))?;
+            *slot.get_or_init(|| derived.bytes)
+        };
+        Ok(Secret {
+            algorithm: self,
+            bytes,
+        })
     }
 
     fn derive_secret(
@@ -550,9 +570,8 @@ impl Tls13KeySchedule {
         let zero = zeros
             .get(..hash.output_len())
             .ok_or(Tls13KeyScheduleError::InvalidLength)?;
-        let early = hash.extract(zero, zero);
         let empty_hash = hash.digest(&[]);
-        let derived_early = hash.derive_secret(&early, b"derived", &empty_hash)?;
+        let derived_early = hash.derived_early()?;
         let handshake = hash.extract(derived_early.as_bytes(), shared_secret);
         let client_handshake = TrafficSecret(hash.derive_secret(
             &handshake,
