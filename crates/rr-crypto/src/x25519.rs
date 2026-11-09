@@ -260,9 +260,11 @@ fn agree(secret: &[u8; KEY_LEN], peer_public_key: &[u8; KEY_LEN]) -> Option<Shar
 fn is_zero(bytes: &[u8; KEY_LEN]) -> bool {
     let mut accumulator = 0_u8;
     for byte in bytes {
-        accumulator |= *byte;
+        // reality-ktls: black_box keeps the optimiser from turning the
+        // accumulation into an early exit.
+        accumulator |= core::hint::black_box(*byte);
     }
-    accumulator == 0
+    core::hint::black_box(accumulator) == 0
 }
 
 /// Name of the assembly variant this machine dispatches to.

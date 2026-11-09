@@ -14,7 +14,10 @@
 use std::{collections::HashMap, net::SocketAddr};
 
 use crate::{
-    config::{NodeConfig, node::listener::ListenFamily},
+    config::{
+        NodeConfig,
+        node::listener::{ListenFamily, ListenerKind},
+    },
     runtime::{machine::MachineReport, policy::resolve_resource_mode},
 };
 
@@ -81,6 +84,8 @@ enum ListenerRole {
 struct ListenerTopology {
     protocol: ListenerRole,
     mode: ListenFamily,
+    // reality-ktls: a bound port cannot switch between reality and ktls.
+    kind: ListenerKind,
 }
 
 fn listener_topology(node: &NodeConfig) -> HashMap<SocketAddr, ListenerTopology> {
@@ -93,6 +98,7 @@ fn listener_topology(node: &NodeConfig) -> HashMap<SocketAddr, ListenerTopology>
             let topology = ListenerTopology {
                 protocol,
                 mode: listener.family(),
+                kind: listener.kind(),
             };
             listener
                 .bind_addresses()

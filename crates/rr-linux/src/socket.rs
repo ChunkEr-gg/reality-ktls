@@ -10,7 +10,10 @@
 //! Every entry point takes a borrowed descriptor or returns an owned one:
 //! nothing here accepts or hands out a bare descriptor number.
 
-use core::{net::SocketAddrV6, time::Duration};
+use core::{
+    net::{SocketAddrV4, SocketAddrV6},
+    time::Duration,
+};
 
 use rustix::{
     fd::{AsFd, OwnedFd},
@@ -70,6 +73,35 @@ pub fn bind_tcp_listener_v6only(address: SocketAddrV6) -> Result<OwnedFd, Errno>
     rustix::net::bind(&socket, &address)?;
     rustix::net::listen(&socket, LISTEN_BACKLOG)?;
     Ok(socket)
+}
+
+/// The IPv4 counterpart of [`bind_tcp_listener_v6only`], with the same
+/// backlog (reality-ktls: the IPv4 listener used Tokio's fixed 1024).
+///
+/// # Errors
+///
+/// Returns the kernel error from `socket`, `setsockopt`, `bind`, or `listen`.
+pub fn bind_tcp_listener_v4(address: SocketAddrV4) -> Result<OwnedFd, Errno> {
+    let socket = rustix::net::socket_with(
+        AddressFamily::INET,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        Some(ipproto::TCP),
+    )?;
+    sockopt::set_socket_reuseaddr(&socket, true)?;
+    rustix::net::bind(&socket, &address)?;
+    rustix::net::listen(&socket, LISTEN_BACKLOG)?;
+    Ok(socket)
+}
+
+/// Enables `TCP_NODELAY`.
+///
+/// # Errors
+///
+/// Returns the kernel error from `setsockopt(TCP_NODELAY)`.
+#[inline]
+pub fn set_nodelay(fd: impl AsFd) -> Result<(), Errno> {
+    sockopt::set_tcp_nodelay(fd.as_fd(), true)
 }
 
 /// Reports `IPV6_V6ONLY` for a socket (test and diagnostic use).

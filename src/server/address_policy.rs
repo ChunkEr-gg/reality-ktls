@@ -54,9 +54,30 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
             return true;
         }
     }
+    // reality-ktls: ::ffff:0:a.b.c.d (IPv4-translated) and Teredo
+    // (2001::/32, client IPv4 stored inverted in the last 32 bits).
+    let embedded = match s {
+        [0, 0, 0, 0, 0xffff, 0, ..] => Some([s[6], s[7]]),
+        [0x2001, 0, ..] => Some([!s[6], !s[7]]),
+        _ => None,
+    };
+    if let Some([hi, lo]) = embedded
+        && is_blocked_v4(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            hi as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ))
+    {
+        return true;
+    }
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
+        || (s[0], s[1], s[2]) == (0x64, 0xff9b, 1) // 64:ff9b:1::/48 local-use NAT64
+        || (s[0], s[1], s[2]) == (0x2001, 2, 0) // 2001:2::/48 benchmarking
+        || (s[0], s[1]) == (0x2001, 0xdb8) // 2001:db8::/32 documentation
+        || (s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 documentation
         || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
         || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local (deprecated)
@@ -97,6 +118,12 @@ mod tests {
             "::127.0.0.1",
             "64:ff9b::a00:1",
             "2002:c0a8:101::1",
+            "::ffff:0:7f00:1",
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe", // Teredo, client 10.0.0.1
+            "64:ff9b:1::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "3fff::1",
         ] {
             assert!(b(s), "{s} should be blocked");
         }

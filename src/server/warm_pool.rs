@@ -454,8 +454,9 @@ impl AdaptiveTcpPool {
             let mut state = lock(&self.inner.state);
             state.arrivals_window = state.arrivals_window.saturating_add(1);
             state.last_demand = now;
+            state.misses_window = state.misses_window.saturating_add(1);
             drop(state);
-            self.record_miss();
+            self.note_miss();
             return None;
         }
 
@@ -467,6 +468,10 @@ impl AdaptiveTcpPool {
                     state.last_demand = now;
                 }
                 let candidate = state.ready.pop();
+                if candidate.is_none() {
+                    // Counted under this lock; `note_miss` below takes none.
+                    state.misses_window = state.misses_window.saturating_add(1);
+                }
                 let ready_after = saturating_u32(state.ready.len());
                 self.inner
                     .metrics
@@ -475,7 +480,8 @@ impl AdaptiveTcpPool {
                 (candidate, ready_after, state.target_ready)
             };
             let Some(candidate) = candidate else {
-                break;
+                self.note_miss();
+                return None;
             };
             if now.duration_since(candidate.idle_since) > self.inner.policy.idle_timeout
                 || now.duration_since(candidate.connected_at) > self.inner.policy.max_lifetime
@@ -557,13 +563,19 @@ impl AdaptiveTcpPool {
     }
 
     fn record_miss(&self) {
+        let mut state = lock(&self.inner.state);
+        state.misses_window = state.misses_window.saturating_add(1);
+        drop(state);
+        self.note_miss();
+    }
+
+    /// The lock-free half of a miss, for callers that counted it under the
+    /// state lock they already held.
+    fn note_miss(&self) {
         self.inner
             .metrics
             .checkout_miss
             .fetch_add(1, Ordering::Relaxed);
-        let mut state = lock(&self.inner.state);
-        state.misses_window = state.misses_window.saturating_add(1);
-        drop(state);
         self.inner.notify.notify_one();
     }
 }

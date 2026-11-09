@@ -49,14 +49,16 @@ use crate::{
     config::node::listener::ListenerConfig,
     io_activity::SESSION_IDLE_WINDOW,
     protocol::vless::{Addons, Command, DecodeError, Destination, UserId, decode_request_ref},
+    runtime::{AdmissionDenied, AdmissionKind, ResourceGovernor},
     server::{
         connector::{DestinationConnectError, DestinationConnector},
         outbound::{DirectOutbound, OutboundConnectError},
         xudp::{
-            XUDP_ASSOCIATION_IDLE, XudpDirectAssociation, XudpSessionError, drain_xudp_frames,
-            process_xudp_global_map,
+            XUDP_ASSOCIATION_IDLE, XUDP_FD_UNITS, XUDP_RECV_BUF, XudpDirectAssociation,
+            XudpSessionError, drain_xudp_frames, process_xudp_global_map,
         },
     },
+    transport::{UNITS_OUTBOUND_SOCKET, UNITS_SPLICE_DIRECTION},
 };
 
 /// Largest VLESS request header (version, UUID, addons, command, address).
@@ -131,6 +133,7 @@ pub struct KtlsHandler {
     handshake_timeout: Duration,
     idle_timeout: Duration,
     alpn: Vec<String>,
+    governor: ResourceGovernor,
 }
 
 impl fmt::Debug for KtlsHandler {
@@ -154,6 +157,7 @@ impl KtlsHandler {
         listener: &ListenerConfig,
         outbound: DirectOutbound,
         handshake_timeout: Duration,
+        governor: ResourceGovernor,
     ) -> Result<Self, KtlsConfigError> {
         let cert = listener.cert.as_deref().ok_or(KtlsConfigError::Missing("cert"))?;
         let key = listener.key.as_deref().ok_or(KtlsConfigError::Missing("key"))?;
@@ -182,6 +186,7 @@ impl KtlsHandler {
             handshake_timeout,
             idle_timeout: SESSION_IDLE_WINDOW,
             alpn,
+            governor,
         })
     }
 
@@ -227,6 +232,12 @@ impl KtlsHandler {
     /// Returns the handshake, request, outbound or relay failure. A rejected
     /// request that was forwarded to the fallback is not an error.
     pub async fn handle(&self, tcp: TcpStream) -> Result<KtlsSessionReport, KtlsSessionError> {
+        // reality-ktls: the TLS handshake and request read share the REALITY
+        // handshake pool, released once the request is decided.
+        let handshake_permit = self
+            .governor
+            .try_acquire(AdmissionKind::Handshake)
+            .map_err(KtlsSessionError::Admission)?;
         let (mut client, established) = tokio::time::timeout(
             self.handshake_timeout,
             rr_ktls::accept(&self.acceptor, self.support, tcp),
@@ -252,13 +263,19 @@ impl KtlsHandler {
                 Err(DecodeError::UnexpectedEnd { .. }) if buffer.len() < MAX_REQUEST_HEADER_SIZE => {}
                 Err(_) => break Err(Rejection::Malformed),
             }
+            // reality-ktls: refuse an unknown UUID as soon as its 16 bytes are
+            // in, and hand a request that stalls or ends early to the fallback,
+            // so a short probe sees the web server rather than a timed close.
+            if let Some(id) = buffer.get(1..17).and_then(|id| <[u8; 16]>::try_from(id).ok())
+                && !self.is_user(UserId::new(id))
+            {
+                break Err(Rejection::UnknownUser);
+            }
             buffer.reserve(MAX_REQUEST_HEADER_SIZE);
-            let read = tokio::time::timeout_at(deadline, client.read_buf(&mut buffer))
-                .await
-                .map_err(|_| KtlsSessionError::RequestTimeout)?
-                .map_err(KtlsSessionError::Io)?;
-            if read == 0 {
-                return Err(KtlsSessionError::Io(io::ErrorKind::UnexpectedEof.into()));
+            match tokio::time::timeout_at(deadline, client.read_buf(&mut buffer)).await {
+                Ok(Ok(0)) | Err(_) => break Err(Rejection::Incomplete),
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(KtlsSessionError::Io(error)),
             }
         };
 
@@ -267,6 +284,7 @@ impl KtlsHandler {
             Ok(request) if !request.flow_none => Err(Rejection::Flow),
             other => other,
         };
+        drop(handshake_permit);
         let request = match request {
             Ok(request) => request,
             Err(rejection) => {
@@ -337,8 +355,16 @@ impl KtlsHandler {
         }
         let end = match client {
             ServerStream::Ktls(stream) => {
-                report.relay = "splice";
-                rr_ktls::splice::copy(stream, upstream, self.idle_timeout, Strategy::Down).await
+                // The splice pipe holds two descriptors for the whole relay.
+                // Without budget for them, relay in userspace instead.
+                if let Some(_pipe) = self.outbound.fd_budget().try_acquire(UNITS_SPLICE_DIRECTION) {
+                    report.relay = "splice";
+                    rr_ktls::splice::copy(stream, upstream, self.idle_timeout, Strategy::Down).await
+                } else {
+                    report.relay = "copy";
+                    let client = ServerStream::Ktls(stream);
+                    rr_ktls::relay::copy(client, upstream, self.idle_timeout).await
+                }
             }
             client => {
                 report.relay = "copy";
@@ -377,6 +403,12 @@ impl KtlsHandler {
         } else {
             (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
         };
+        // reality-ktls: the UDP socket is charged to the descriptor budget.
+        let _udp_permit = self
+            .outbound
+            .fd_budget()
+            .try_acquire(XUDP_FD_UNITS)
+            .ok_or(KtlsSessionError::Xudp(XudpSessionError::FdBudgetExhausted))?;
         let socket = UdpSocket::bind(bind).await.map_err(KtlsSessionError::Io)?;
         socket.connect(address).await.map_err(KtlsSessionError::Io)?;
         client.write_all(&RESPONSE).await.map_err(KtlsSessionError::Io)?;
@@ -399,6 +431,13 @@ impl KtlsHandler {
     ) -> Result<(), KtlsSessionError> {
         let globals = process_xudp_global_map();
         let mut association = None::<XudpDirectAssociation<'_>>;
+        // reality-ktls: up to two UDP sockets (IPv4 and IPv6), charged to the
+        // descriptor budget for the whole session.
+        let _udp_permit = self
+            .outbound
+            .fd_budget()
+            .try_acquire(2 * XUDP_FD_UNITS)
+            .ok_or(KtlsSessionError::Xudp(XudpSessionError::FdBudgetExhausted))?;
         let mut read_buffer = vec![0_u8; 64 * 1024];
         let deadline = Instant::now() + self.handshake_timeout;
 
@@ -464,7 +503,7 @@ impl KtlsHandler {
             XudpSessionError::MissingNewDestination,
         ))?;
 
-        let mut datagram = vec![0_u8; 64 * 1024];
+        let mut datagram = vec![0_u8; XUDP_RECV_BUF];
         let mut frame = Vec::new();
         let idle = tokio::time::sleep(XUDP_ASSOCIATION_IDLE);
         tokio::pin!(idle);
@@ -489,8 +528,15 @@ impl KtlsHandler {
                     }
                     received = open.recv_downlink_frame(&mut datagram, &mut frame, std::time::Instant::now()) => {
                         let payload = received.map_err(KtlsSessionError::Xudp)?;
-                        client.write_all(&frame).await.map_err(KtlsSessionError::Io)?;
-                        client.flush().await.map_err(KtlsSessionError::Io)?;
+                        // reality-ktls: a client that stops reading must not
+                        // park this loop past the idle timer.
+                        tokio::time::timeout(XUDP_ASSOCIATION_IDLE, async {
+                            client.write_all(&frame).await?;
+                            client.flush().await
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                        .map_err(KtlsSessionError::Io)?;
                         report.downlink_bytes = report.downlink_bytes.saturating_add(payload as u64);
                         idle.as_mut().reset(Instant::now() + XUDP_ASSOCIATION_IDLE);
                     }
@@ -531,7 +577,13 @@ impl KtlsHandler {
         let mut report = KtlsSessionReport::new(established);
         report.command = "fallback";
         report.rejection = Some(rejection.as_str());
-        let Some(fallback) = &self.fallback else {
+        // Fallback connections share the REALITY cover's admission pool, and
+        // the outbound socket is charged to the descriptor budget.
+        let admitted = self.governor.try_acquire(AdmissionKind::Fallback).ok();
+        let descriptor = self.outbound.fd_budget().try_acquire(UNITS_OUTBOUND_SOCKET);
+        let (Some(fallback), Some(_admission), Some(_descriptor)) =
+            (&self.fallback, admitted, descriptor)
+        else {
             let _ = client.shutdown().await;
             return Ok(report);
         };
@@ -591,6 +643,7 @@ enum Rejection {
     Malformed,
     UnknownUser,
     Flow,
+    Incomplete,
 }
 
 impl Rejection {
@@ -599,6 +652,7 @@ impl Rejection {
             Self::Malformed => "malformed_request",
             Self::UnknownUser => "unknown_user",
             Self::Flow => "unsupported_flow",
+            Self::Incomplete => "incomplete_request",
         }
     }
 }
@@ -609,7 +663,7 @@ pub struct KtlsSessionReport {
     /// `ktls`, `rustls`, or `rustls-fallback`.
     pub mode: &'static str,
     /// The negotiated cipher suite.
-    pub suite: String,
+    pub suite: &'static str,
     /// The negotiated ALPN protocol.
     pub alpn: String,
     /// Why kTLS was not used, if it was not.
@@ -645,6 +699,8 @@ impl KtlsSessionReport {
 /// Why a ktls session failed.
 #[derive(Debug)]
 pub enum KtlsSessionError {
+    /// The handshake admission pool is full.
+    Admission(AdmissionDenied),
     /// The TLS handshake did not finish in time.
     HandshakeTimeout,
     /// The TLS handshake (or the move into the kernel) failed.
@@ -672,6 +728,7 @@ pub enum KtlsSessionError {
 impl fmt::Display for KtlsSessionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Admission(denied) => write!(formatter, "handshake admission denied: {denied}"),
             Self::HandshakeTimeout => formatter.write_str("TLS handshake timed out"),
             Self::Handshake(error) => write!(formatter, "TLS handshake failed: {error}"),
             Self::RequestTimeout => formatter.write_str("VLESS request timed out"),
@@ -694,7 +751,8 @@ impl Error for KtlsSessionError {
             Self::Outbound(error) => Some(error),
             Self::Resolve(error) | Self::Fallback(error) => Some(error),
             Self::Xudp(error) => Some(error),
-            Self::HandshakeTimeout
+            Self::Admission(_)
+            | Self::HandshakeTimeout
             | Self::RequestTimeout
             | Self::MissingDestination
             | Self::UnsupportedCommand => None,

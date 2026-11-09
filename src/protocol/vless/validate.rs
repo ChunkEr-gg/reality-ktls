@@ -73,23 +73,43 @@ pub fn authorize_authenticated_vision_xudp(
     request: &RequestHeader,
     authenticated_user_id: UserId,
 ) -> Result<(), RequestValidationError> {
-    if request.user_id() != authenticated_user_id {
+    validate_authenticated_vision_xudp_fields(
+        request.user_id(),
+        request.addons(),
+        request.command(),
+        request.destination().is_some(),
+        authenticated_user_id,
+    )
+}
+
+/// [`authorize_authenticated_vision_xudp`] on borrowed request fields, so a
+/// caller holding a zero-copy decode need not decode the header again.
+pub(crate) fn validate_authenticated_vision_xudp_fields(
+    request_user_id: UserId,
+    addons: &[u8],
+    command: Command,
+    has_destination: bool,
+    authenticated_user_id: UserId,
+) -> Result<(), RequestValidationError> {
+    // reality-ktls: constant-time, like the ktls listener's user check.
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(
+        request_user_id.as_bytes().as_slice(),
+        authenticated_user_id.as_bytes().as_slice(),
+    )) {
         return Err(RequestValidationError::ShortIdOwnerMismatch);
     }
 
-    let addons = Addons::parse(request.addons()).map_err(RequestValidationError::Addons)?;
+    let addons = Addons::parse(addons).map_err(RequestValidationError::Addons)?;
     if addons.flow() != Some(VISION_FLOW) {
         return Err(RequestValidationError::VisionFlowRequired);
     }
 
-    if request.command() != Command::Mux {
-        return Err(RequestValidationError::UnsupportedCommand(
-            request.command(),
-        ));
+    if command != Command::Mux {
+        return Err(RequestValidationError::UnsupportedCommand(command));
     }
 
     // Mux/XUDP has no VLESS-header destination (decoder leaves it None).
-    if request.destination().is_some() {
+    if has_destination {
         return Err(RequestValidationError::UnexpectedMuxDestination);
     }
     Ok(())
@@ -125,7 +145,11 @@ pub(crate) fn validate_authenticated_vision_fields(
     has_destination: bool,
     authenticated_user_id: UserId,
 ) -> Result<(), RequestValidationError> {
-    if request_user_id != authenticated_user_id {
+    // reality-ktls: constant-time, like the ktls listener's user check.
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(
+        request_user_id.as_bytes().as_slice(),
+        authenticated_user_id.as_bytes().as_slice(),
+    )) {
         return Err(RequestValidationError::ShortIdOwnerMismatch);
     }
 

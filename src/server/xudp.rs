@@ -29,6 +29,10 @@ pub const XUDP_ASSOCIATION_IDLE: Duration = Duration::from_secs(60);
 /// Maximum UDP payload accepted from an XUDP frame (matches codec bound).
 pub const XUDP_MAX_DATAGRAM: usize = crate::protocol::vless::XUDP_MAX_PAYLOAD_LEN;
 
+/// Receive buffer for downlink datagrams: one byte over the XUDP bound, so a
+/// datagram too large to frame is seen (truncated) and dropped.
+pub const XUDP_RECV_BUF: usize = XUDP_MAX_DATAGRAM + 1;
+
 /// One FD-budget unit charged per Direct UDP socket.
 pub const XUDP_FD_UNITS: u32 = 1;
 
@@ -457,9 +461,16 @@ impl<'a> XudpDirectAssociation<'a> {
         output: &mut Vec<u8>,
         now: Instant,
     ) -> Result<usize, XudpSessionError> {
-        let (n, from) = recv_either(self.v4.as_ref(), self.v6.as_ref(), buf)
-            .await
-            .map_err(XudpSessionError::Io)?;
+        let (n, from) = loop {
+            let (n, from) = recv_either(self.v4.as_ref(), self.v6.as_ref(), buf)
+                .await
+                .map_err(XudpSessionError::Io)?;
+            // A datagram XUDP cannot carry is dropped, as UDP would drop it;
+            // it must not end the whole session.
+            if n <= XUDP_MAX_DATAGRAM {
+                break (n, from);
+            }
+        };
         // Preserve peer address in the Keep frame so multi-address sessions work.
         let dest = Destination::from(from);
         output.clear();

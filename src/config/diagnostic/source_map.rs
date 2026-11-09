@@ -394,6 +394,12 @@ impl Scanner<'_> {
                 _ => {
                     // Multi-byte UTF-8 never contains ASCII specials; skip one char.
                     let ch = self.text.get(self.pos..)?.chars().next()?;
+                    // reality-ktls: after an escape `decoded` is being built
+                    // by hand; dropping the plain characters made a key such
+                    // as "private\u004bey" miss the secret-name check.
+                    if !decoded.is_empty() {
+                        decoded.push(ch);
+                    }
                     self.pos += ch.len_utf8();
                 }
             }

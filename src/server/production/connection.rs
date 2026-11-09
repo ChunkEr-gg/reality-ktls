@@ -42,9 +42,12 @@ pub(super) async fn run_connection(
             ConnectionHandler::Public { reality, vision } => {
                 match reality.accept(stream, peer).await? {
                     RealityAcceptOutcome::Established(mut established) => {
-                        if logger.debug_enabled()
-                            && let Some(evidence) = established.take_cover_flight_evidence()
-                        {
+                        // Without debug logging nothing reports the retained
+                        // cover prefix (up to tens of KiB): free it now, not
+                        // when the session ends.
+                        if !logger.debug_enabled() {
+                            established.discard_cover_flight();
+                        } else if let Some(evidence) = established.take_cover_flight_evidence() {
                             let digest = Sha256::digest(&evidence.retained_prefix);
                             let mut retained_prefix_sha256 = String::with_capacity(64);
                             for byte in digest {
@@ -166,9 +169,10 @@ impl ConnectionRunError {
             Self::Vision(VisionSessionError::Outbound(OutboundConnectError::Admission(denied))) => {
                 Some(*denied)
             }
-            Self::Ktls(KtlsSessionError::Outbound(OutboundConnectError::Admission(denied))) => {
-                Some(*denied)
-            }
+            Self::Ktls(
+                KtlsSessionError::Outbound(OutboundConnectError::Admission(denied))
+                | KtlsSessionError::Admission(denied),
+            ) => Some(*denied),
             _ => None,
         }
     }
@@ -233,6 +237,7 @@ fn vision_rejection_reason(error: &VisionSessionError) -> RejectionReason {
 
 fn ktls_rejection_reason(error: &KtlsSessionError) -> RejectionReason {
     match error {
+        KtlsSessionError::Admission(_) => RejectionReason::ResourceLimit,
         KtlsSessionError::HandshakeTimeout | KtlsSessionError::RequestTimeout => {
             RejectionReason::Timeout
         }

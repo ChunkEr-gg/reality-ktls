@@ -232,6 +232,17 @@ fn golden_secret_values_are_redacted_in_every_excerpt() {
 }
 
 #[test]
+fn golden_escaped_secret_key_names_are_redacted() {
+    let secret = "ERERERERERERERERERERERERERERERERERERERERERE";
+    let rendered = render_error(&entry_with(
+        r#"    "privateKey": "ERERERERERERERERERERERERERERERERERERERERERE""#,
+        r#"    "private\u004bey": "ERERERERERERERERERERERERERERERERERERERERERE", "nope": 1"#,
+    ));
+
+    assert!(!rendered.contains(secret), "escaped key name leaked: {rendered}");
+}
+
+#[test]
 fn golden_short_ids_are_redacted() {
     let rendered = render_error(&entry_with(
         r#""shortIds": ["0123456789abcdef"]"#,

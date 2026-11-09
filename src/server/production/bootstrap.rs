@@ -115,7 +115,22 @@ pub(super) fn build(
         DnsResolver::from_config(&node.dns(), authorities.governor.clone())
             .map_err(ProductionServerError::Dns)?,
     );
-    let replay = ReplayCache::new(authorities.governor.clone(), &policy.governor);
+    // reality-ktls: keep a replay entry for as long as its ClientHello can pass
+    // the timestamp check (twice the allowed skew, plus a second lost to the
+    // whole-second timestamp). With the check disabled (0) nothing bounds it.
+    let mut replay_policy = policy.governor.clone();
+    let NodeConfig::Entry(entry) = &node;
+    if let Some(window) = entry
+        .reality
+        .as_ref()
+        .map(|r| r.max_time_diff_ms())
+        .filter(|&w| w != 0)
+    {
+        replay_policy.replay_retention_ms = replay_policy
+            .replay_retention_ms
+            .max(window.saturating_mul(2).saturating_add(2_000));
+    }
+    let replay = ReplayCache::new(authorities.governor.clone(), &replay_policy);
     let startup = derive_fd_budget(&node, &policy, resource_mode, machine)
         .map_err(ProductionServerError::DescriptorBudget)?;
     let tcp_relay = TcpRelay::new(

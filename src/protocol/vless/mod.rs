@@ -28,7 +28,9 @@ pub use response::{
     ResponseEncodeError, ResponseWriteError, encode_response_header, write_response_header,
 };
 pub use types::{Address, Command, Destination, RequestHeader, UserId, VERSION};
-pub(crate) use validate::validate_authenticated_vision_fields;
+pub(crate) use validate::{
+    validate_authenticated_vision_fields, validate_authenticated_vision_xudp_fields,
+};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn fuzz_validate_short_id_owner(
