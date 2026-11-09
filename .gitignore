@@ -1,12 +1,11 @@
 # Rust build output
 #
-# Unanchored so it also covers the independent tooling workspace at
-# tools/target, which a root-anchored `/target` would miss.
+# Unanchored so it also covers the fuzz workspace's fuzz/target.
 target/
 /dist/
 
 # Local runtime configuration
-/config.toml
+/config.json
 /.env
 
 # Secrets
@@ -20,17 +19,10 @@ target/
 *.pcapng
 
 # Temporary test output
-/test-output/
-/scripts/__pycache__/
 /fuzz/artifacts/
 /fuzz/corpus/
 /fuzz/coverage/
-/benchmarks/reality-ktls-matrix.*/
-/benchmarks/deployment.*/
-/benchmarks/soak.*/
-/benchmarks/.asset-cache/
-/fuzz/target/
-/artifacts/
+/benchmarks/
 
 # Editor files
 __pycache__/
@@ -38,11 +30,8 @@ __pycache__/
 *.swo
 /.idea/
 /.vscode/
-/benchmarks/profile-validation/
-/benchmarks/profile-validation.*/
 
-# Transient diagnostic run output (bench pressure default)
-/diagnostics/
+# End-to-end harness fixtures and logs
 /tests/e2e/work/
 
 # Differential harness output

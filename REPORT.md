@@ -63,7 +63,7 @@ client-role test fails, but the strip deletes that role.
 
 **Not usable / not used.**
 - `undead-undead/rustls-reality`: not used.
-- No Xray-core source was copied. Every gap was filled from rust-reality or vless-ktls, so the tree has no MPL-2.0 files.
+- No Xray-core source was copied. Every gap was filled from rust-reality or vless-ktls, so the tree has no MPL-2.0 files. The later Vision framing change reimplements Xray-core's behaviour without copying code; [PORTING.md](PORTING.md) names the reference.
 - The request to attach `XTLS/Xray-core` as a repository was denied by the session's policy. Xray-core was used only as a released binary.
 
 
@@ -79,7 +79,10 @@ The history is upstream rust-reality's up to `16b3a79c`, followed by:
 | `ad823372` | Document the two-listener build: README, NOTICE, unit file, report |
 | `1f3f6a7e` | Rename the derivative to reality-ktls |
 | `261cba9b` | Add the end-to-end harness with a real Xray client under tests/e2e |
-| (last) | This report, updated after the rename |
+| `1fff1473` | This report, updated after the rename |
+| `78a19e2d` | Apply verified fixes from the performance and security audits (section 8; merged as `f15d27ab`) |
+| `41829246` | Align the REALITY Vision server framing with Xray-core (section 5, [PORTING.md](PORTING.md)) |
+| (last) | Clean-up: stale references to the deleted `tools/`, `.gitignore`, `fuzz/Cargo.lock`, docs |
 
 [STRIPPED.md](STRIPPED.md) lists what was removed and every upstream
 behaviour that changed, including the rename.
@@ -97,7 +100,7 @@ After the fix, the same check passes (section 4).
 
 ## 3. Build, unit tests, lint, supply chain
 
-Re-run after the rename:
+Re-run after the rename. Section 8 has the numbers after the later changes.
 
 ```
 cargo build --release --locked         40.8 s, binary 5,064,480 bytes, "reality-ktls 0.1.0"
@@ -396,3 +399,17 @@ tests/e2e/run.sh (UML 6.8, --no-ktls)   RESULT: 0 failure(s)
 The 13 failures are the same IPv6 binds as before ("os error 97"). The extra
 passing tests are the drain tests, the new address ranges, and the
 escaped-key redaction test.
+
+Re-run after the Vision framing commit `41829246`, with the same checks:
+
+```
+cargo test --workspace --no-fail-fast   passed 959, failed 13, ignored 9
+cargo clippy --workspace --all-targets  exit 0
+cargo deny check                        advisories ok, bans ok, licenses ok, sources ok
+tests/e2e/run.sh (host, rustls)         27 checks, RESULT: 0 failure(s)
+tests/e2e/run.sh (UML 6.8, kTLS)        RESULT: 0 failure(s), TlsTxSw 3 -> 24, 5 tcp sessions via splice
+tests/e2e/run.sh (UML 6.8, --no-ktls)   RESULT: 0 failure(s)
+```
+
+The 15 extra passing tests are the Vision framing tests in
+`src/server/vision/tests.rs`.

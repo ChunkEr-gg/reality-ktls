@@ -202,6 +202,25 @@ change, each marked `reality-ktls:` in the source:
 - The config diagnostic scanner keeps the characters after an escape in a
   key name, so an escaped `privateKey` is still redacted.
 
+## Changed after the strip: Vision framing
+
+Commit `41829246` rewrote the REALITY listener's Vision downlink to follow
+Xray-core v26.10.31's behaviour ([PORTING.md](PORTING.md); no code copied).
+Against upstream rust-reality:
+
+- The VLESS response header (`00 00`) is no longer sent on its own; it goes
+  out with the first Vision frame. A destination that closes without writing
+  gets no response header.
+- Destination reads use 8 KiB buffers (`src/server/vision/destination.rs`)
+  and are reshaped before framing (`framing.rs`).
+- One traffic state is shared by the uplink and downlink
+  (`src/server/vision/traffic.rs`), so the uplink's ClientHello is seen before
+  the downlink inspects the ServerHello.
+- `src/server/vision/nested.rs` is removed; the fuzz entry
+  `fuzz_nested_tls_header_prefix` is still exported.
+- `tests/differential` holds the harness used to compare the server with
+  Xray-core.
+
 ## Renamed
 
 The package, binary and library crate are renamed from `rust-reality` /

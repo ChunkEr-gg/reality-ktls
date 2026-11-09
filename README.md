@@ -14,8 +14,10 @@ no outbound chaining and no client mode.
 This tree is a strip-down of
 [jacek4yang/rust-reality](https://github.com/jacek4yang/rust-reality) at
 `16b3a79c` ([STRIPPED.md](STRIPPED.md) lists what was removed and added),
-with the `ktls` listener ported from vless-ktls. The REALITY, Vision and XUDP
-code is upstream's.
+with the `ktls` listener ported from vless-ktls. The REALITY and XUDP code is
+upstream's. The Vision server framing was later rewritten to follow Xray-core's
+behaviour; [PORTING.md](PORTING.md) names the reference, and no Xray-core code
+was copied.
 
 ```text
 Xray / v2rayN / v2rayNG / Hiddify
@@ -254,6 +256,9 @@ cargo clippy --all-targets
 In a sandbox without IPv6, 13 socket tests fail with `os error 97`. Nothing
 else should fail.
 
+[`tests/e2e`](tests/e2e/README.md) runs both listeners against real Xray
+clients, including kernel TLS when the `tls` module is loaded.
+
 ## Acknowledgements
 
 - [rust-reality](https://github.com/jacek4yang/rust-reality), the source of
@@ -262,7 +267,8 @@ else should fail.
   `crates/rr-ktls/src/vendor_ktls` with the local changes marked, and
   [rustls](https://github.com/rustls/rustls).
 - [Xray-core](https://github.com/XTLS/Xray-core), for the protocols and the
-  reference client and server used in testing. No Xray-core source is
+  reference client and server used in testing. The Vision server framing
+  follows its behaviour ([PORTING.md](PORTING.md)). No Xray-core source is
   included.
 
 ## License

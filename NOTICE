@@ -10,8 +10,9 @@ rust-reality
   16b3a79c213398f774bdf7231b16da42e52a3b45
   Copyright (c) 2026 rust-reality contributors
   Licensed under MIT OR Apache-2.0.
-  Everything outside crates/rr-ktls, src/server/ktls.rs and
-  src/server/address_policy.rs is derived from it. STRIPPED.md lists the
+  Everything outside crates/rr-ktls, src/server/ktls.rs,
+  src/server/address_policy.rs, src/server/vision/destination.rs and
+  src/server/vision/traffic.rs is derived from it. STRIPPED.md lists the
   changes.
 
 ktls
@@ -27,7 +28,8 @@ vless-ktls
   author as this tree, and is distributed under the same terms.
 
 No Xray-core (MPL-2.0) source code is included. Xray-core was used only as a
-reference and as the client and server in interoperability testing.
+reference and as the client and server in interoperability testing. The Vision
+server framing reimplements its behaviour; PORTING.md names the reference.
 
 Third-party dependencies listed in Cargo.lock keep their own licenses;
 deny.toml restricts them to a permissive allow-list.

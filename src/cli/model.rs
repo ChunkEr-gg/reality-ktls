@@ -263,9 +263,8 @@ mod tests {
             concat!("reality-ktls ", env!("CARGO_PKG_VERSION"))
         );
 
-        // The second line is what the measurement harness reads to attribute a
-        // benchmark to an exact source commit; `tools/rr-dev/src/bench/
-        // identity.rs` parses precisely this shape.
+        // The second line ties a binary (and any benchmark run with it) to an
+        // exact source commit, so its shape is fixed.
         let commit = lines.next().unwrap().strip_prefix("commit: ").unwrap();
         assert_eq!(commit, crate::BUILD_COMMIT);
         assert!(lines.next().is_none(), "no third line: {rendered:?}");
