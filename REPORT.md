@@ -1,4 +1,4 @@
-# Report: two-listener rust-reality
+# Report: reality-ktls
 
 This tree is [jacek4yang/rust-reality](https://github.com/jacek4yang/rust-reality)
 at `16b3a79c213398f774bdf7231b16da42e52a3b45`, stripped to a single REALITY +
@@ -66,21 +66,27 @@ client-role test fails, but the strip deletes that role.
 - No Xray-core source was copied. Every gap was filled from rust-reality or vless-ktls, so the tree has no MPL-2.0 files.
 - The request to attach `XTLS/Xray-core` as a repository was denied by the session's policy. Xray-core was used only as a released binary.
 
-## 2. Commits (branch `strip`)
 
-| Commit | Summary | Size |
-|---|---|---|
-| `6468a18e` | Strip rust-reality to a single REALITY+Vision entry node | 5554 files, +773 / −1,302,506 (mostly vendored data and removed crates) |
-| `22463849` | Add a `ktls` listener type beside the REALITY listener | 41 files, +3706 / −101 |
-| `59e077d7` | ktls: a hang-up ends a fallback session without a warning | 1 file, +38 / −7 |
-| (this commit) | README, NOTICE, systemd unit, STRIPPED.md, this report | docs only |
+## 2. Commits (branch `main` of ChunkEr-gg/reality-ktls)
+
+The history is upstream rust-reality's up to `16b3a79c`, followed by:
+
+| Commit | Summary |
+|---|---|
+| `6468a18e` | Strip rust-reality to a single REALITY+Vision entry node (5554 files, +773 / −1,302,506, mostly vendored data and removed crates) |
+| `22463849` | Add a `ktls` listener type beside the REALITY listener (41 files, +3706 / −101) |
+| `59e077d7` | ktls: a hang-up ends a fallback session without a warning |
+| `ad823372` | Document the two-listener build: README, NOTICE, unit file, report |
+| `1f3f6a7e` | Rename the derivative to reality-ktls |
+| `261cba9b` | Add the end-to-end harness with a real Xray client under tests/e2e |
+| (last) | This report, updated after the rename |
 
 [STRIPPED.md](STRIPPED.md) lists what was removed and every upstream
-behaviour that changed.
+behaviour that changed, including the rename.
 
-`59e077d7` fixes a bug the UML run found. Under kTLS, a wrong-UUID client
+`59e077d7` fixes a bug the first kernel-TLS run found. A wrong-UUID client
 that hung up during the fallback relay produced a warn-level EPIPE, and the
-rejection reason was lost. Output from the first UML run (`rk.out`):
+rejection reason was lost:
 
 ```
 FAIL ktls-wrong-uuid: got 'curl: (52) Empty reply from server' rej=
@@ -91,10 +97,12 @@ After the fix, the same check passes (section 4).
 
 ## 3. Build, unit tests, lint, supply chain
 
+Re-run after the rename:
+
 ```
-cargo build --release --locked        65.6 s, binary 5,064,480 bytes
+cargo build --release --locked         40.8 s, binary 5,064,480 bytes, "reality-ktls 0.1.0"
 cargo test --workspace --no-fail-fast  total passed 940, failed 13, ignored 9
-cargo clippy --all-targets             clean
+cargo clippy --all-targets --locked    0 warnings, 0 errors
 cargo deny check                       advisories ok, bans ok, licenses ok, sources ok
 cargo audit                            exit 0 (1422 advisories, 261 crates)
 ```
@@ -108,14 +116,34 @@ ported vless-ktls tests now live in `crates/rr-ktls` (relay, UDP) and
 **cargo deny warnings.** It warns about duplicate `getrandom`, `syn` and
 `thiserror`. `thiserror` 1 comes only from the vendored `ktls`.
 
-## 4. End-to-end
+## 4. End-to-end (`tests/e2e`)
 
-**Harness.** The local harness (not in the repo) runs one server process
-with both listeners:
+**Harness.** [`tests/e2e`](tests/e2e/README.md) runs one server process with
+both listeners:
 - `reality` on 18443, with a local nginx cover `cover.test` on 18444.
 - `ktls` on 18445, with its own certificate and a fallback on 127.0.0.1:18080.
 
-It drives Xray 26.10.31 clients with uTLS chrome.
+It drives Xray 26.10.31 clients with uTLS chrome. All runs below use the
+in-repo scripts and the renamed binary, starting from a fresh work directory.
+
+**A harness bug found while moving it into the repo.** `faketime` starts the
+server as a child process, so the old cleanup left the two clock-skewed
+servers running after each run. On the next run they still held their ports:
+the new skewed servers could not bind, and the old ones answered. The first
+in-repo run showed it:
+
+```
+curl: (56) Recv failure: Connection reset by peer
+FAIL control skew/no-window
+RESULT: 1 failure(s)
+```
+
+The server log said `error: failed to bind listener 127.0.0.1:18463`. The
+cleanup now stops child processes too, and `run.sh` refuses to start while
+any of its ports is in use. After the final run below, no server, client or
+helper process was left. Earlier host results in this session may have come
+partly from such leftovers. The runs below are clean, and the VM runs always
+start in a fresh guest.
 
 **Host run** (release binary, userspace TLS because the host has no `tls` ULP):
 
@@ -124,8 +152,8 @@ PASS reality small file (IPv4 address)
 PASS reality small file (domain address)
 PASS ktls small file (IPv4 address)
 PASS ktls small file (domain address)
-PASS reality 1024 MiB sha256 623030cb0d496ac0a637f334b07ef0eb7063b06fdeef1437c50fe55e3d1103ea (1.089408882s)
-PASS ktls 1024 MiB sha256 623030cb0d496ac0a637f334b07ef0eb7063b06fdeef1437c50fe55e3d1103ea (1.203354731s)
+PASS reality 1024 MiB sha256 08f73741711a29b6c4ed99be55717a8a93e83dd4b43e49c8de32fd540a5e8752 (1.108047305s)
+PASS ktls 1024 MiB sha256 08f73741711a29b6c4ed99be55717a8a93e83dd4b43e49c8de32fd540a5e8752 (1.166156391s)
 PASS curl --resolve to the REALITY port shows the cover: COVER-SITE-OK
 PASS TLS probe gets the cover certificate (subject=CN = cover.test)
 PASS wrong-shortid: refused; client was handed the cover certificate (xray: x509: certificate signed by unknown authority)
@@ -144,22 +172,21 @@ PASS server log shows ktls xudp sessions
 RESULT: 0 failure(s)
 ```
 
-The debug build gives the same 21 PASS lines with `RESULT: 0 failure(s)`.
-
 How to read the checks:
 - **Stale timestamp.** The server clock is skewed +10 min with `faketime`, because Go ignores `LD_PRELOAD`. The two controls show that the skew alone, and the window alone, are each accepted.
 - **"Handed the cover certificate".** When REALITY authentication fails, Xray 26 falls back to WebPKI verification of the certificate it received and rejects the cover's.
 - **UDP.** It goes through Xray's socks inbound with UDP ASSOCIATE.
 
-**UML run, kernel TLS** (`rk2.out`; 256 MiB file, because the guest has 3 GB RAM and 1 CPU):
+**VM run, kernel TLS** (User-Mode Linux 6.8.12, `tls` ULP present; 256 MiB
+download because the guest has 3 GB RAM and 1 CPU; all 21 checks run, only
+the lines that differ from the host run are shown):
 
 ```
-tls_stat before: ... TlsTxSw=3 TlsRxSw=3 ...
-PASS reality 256 MiB sha256 c392cfd218a0c0d232ecfbd446245c873fec71b9ad603d445e67e49d4cf7e754 (6.495247104s)
-PASS ktls 256 MiB sha256 c392cfd218a0c0d232ecfbd446245c873fec71b9ad603d445e67e49d4cf7e754 (6.053228544s)
-tls_stat after downloads: ... TlsTxSw=6 TlsRxSw=6 ...
-... (the same 21 checks, all PASS)
-tls_stat end: ... TlsTxSw=20 TlsRxSw=20 ... TlsDecryptError=0
+tls_stat before: TlsCurrTxSw=0 TlsCurrRxSw=0 TlsCurrTxDevice=0 TlsCurrRxDevice=0 TlsTxSw=3 TlsRxSw=3 TlsTxDevice=0 TlsRxDevice=0 TlsDecryptError=0 TlsRxDeviceResync=0 TlsDecryptRetry=0 TlsRxNoPadViolation=0 
+PASS reality 256 MiB sha256 dedf0d32013f761b7cb97766dc4ef7e8e05826344338086ae745b6ed2e257237 (6.506749952s)
+PASS ktls 256 MiB sha256 dedf0d32013f761b7cb97766dc4ef7e8e05826344338086ae745b6ed2e257237 (6.371961344s)
+tls_stat after downloads: TlsCurrTxSw=0 TlsCurrRxSw=0 TlsCurrTxDevice=0 TlsCurrRxDevice=0 TlsTxSw=6 TlsRxSw=6 TlsTxDevice=0 TlsRxDevice=0 TlsDecryptError=0 TlsRxDeviceResync=0 TlsDecryptRetry=0 TlsRxNoPadViolation=0 
+tls_stat end: TlsCurrTxSw=0 TlsCurrRxSw=0 TlsCurrTxDevice=0 TlsCurrRxDevice=0 TlsTxSw=20 TlsRxSw=20 TlsTxDevice=0 TlsRxDevice=0 TlsDecryptError=0 TlsRxDeviceResync=0 TlsDecryptRetry=0 TlsRxNoPadViolation=0 
 ktls sessions by command/mode:
     ('ktls', 'fallback', 'copy', 'malformed_request') 1
     ('ktls', 'fallback', 'copy', 'unknown_user') 1
@@ -177,11 +204,26 @@ How the `tls_stat` counters move:
 
 Every ktls session ran in mode `ktls`, and TCP was relayed with `splice`.
 
-**UML run, `--no-ktls`** (`rk.out`, second half): all checks PASS and
-`RESULT: 0 failure(s)`. Every session is `('rustls', ..., 'copy', ...)`.
-During the downloads `tls_stat` stays at 20 → 20, so no kernel TLS was used.
-The rise to 29 at the end is the startup probes of the three extra REALITY
-servers (3 × 3).
+**VM run, `--no-ktls`** (same guest, same 21 checks):
+
+```
+tls_stat before: TlsCurrTxSw=0 TlsCurrRxSw=0 TlsCurrTxDevice=0 TlsCurrRxDevice=0 TlsTxSw=20 TlsRxSw=20 TlsTxDevice=0 TlsRxDevice=0 TlsDecryptError=0 TlsRxDeviceResync=0 TlsDecryptRetry=0 TlsRxNoPadViolation=0 
+PASS reality 256 MiB sha256 dedf0d32013f761b7cb97766dc4ef7e8e05826344338086ae745b6ed2e257237 (7.203821568s)
+PASS ktls 256 MiB sha256 dedf0d32013f761b7cb97766dc4ef7e8e05826344338086ae745b6ed2e257237 (7.295770624s)
+tls_stat after downloads: TlsCurrTxSw=0 TlsCurrRxSw=0 TlsCurrTxDevice=0 TlsCurrRxDevice=0 TlsTxSw=20 TlsRxSw=20 TlsTxDevice=0 TlsRxDevice=0 TlsDecryptError=0 TlsRxDeviceResync=0 TlsDecryptRetry=0 TlsRxNoPadViolation=0 
+tls_stat end: TlsCurrTxSw=0 TlsCurrRxSw=0 TlsCurrTxDevice=0 TlsCurrRxDevice=0 TlsTxSw=29 TlsRxSw=29 TlsTxDevice=0 TlsRxDevice=0 TlsDecryptError=0 TlsRxDeviceResync=0 TlsDecryptRetry=0 TlsRxNoPadViolation=0 
+    ('rustls', 'fallback', 'copy', 'malformed_request') 1
+    ('rustls', 'fallback', 'copy', 'unknown_user') 1
+    ('rustls', 'fallback', 'copy', 'unsupported_flow') 1
+    ('rustls', 'tcp', 'copy', '') 3
+    ('rustls', 'udp', '', '') 1
+    ('rustls', 'xudp', '', '') 1
+RESULT: 0 failure(s)
+```
+
+Every session is `rustls` / `copy`. During the downloads `tls_stat` stays at
+20 → 20, so no kernel TLS was used. The rise to 29 at the end is the startup
+probes of the three extra REALITY servers (3 × 3).
 
 **Defaults checked by hand.**
 - `check` rejects two listeners on one port.
@@ -199,35 +241,37 @@ servers (3 × 3).
 `[cover-flight]` stands for `S>C HS(2):122  CCS:1  App:36  App:439  App:9x  App:53`.
 
 ```
-stream 0 rust-reality C>S HS(1):1715  [cover-flight]  [cfin]  C>S App:1178  S>C App:957  S>C App:1338  S>C App:1078  S>C App:1076  S>C App:439  S>C App:95  S>C App:69  C>S App:1238  C>S App:1384  C>S App:58  S>C App:282  S>C App:282  S>C App:66  S>C App:163 ...
+stream 0 reality-ktls C>S HS(1):1715  [cover-flight]  [cfin]  C>S App:1178  S>C App:957  S>C App:1338  S>C App:1078  S>C App:1076  S>C App:439  S>C App:95  S>C App:69  C>S App:1238  C>S App:1384  C>S App:58  S>C App:282  S>C App:282  S>C App:66  S>C App:163 ...
 stream 1 xray-core    C>S HS(1):1779  [cover-flight]  [cfin]  C>S App:1203  C>S App:287  S>C App:1077  C>S App:1338  C>S App:1042  C>S App:58  S>C App:1177  S>C App:163 ...
-stream 2 rust-reality C>S HS(1):1715  [cover-flight]  [cfin]  C>S App:1203  C>S App:60  S>C App:1428  S>C App:1321  S>C App:931  S>C App:1139  S>C App:439  S>C App:97  S>C App:69 ...
+stream 2 reality-ktls C>S HS(1):1715  [cover-flight]  [cfin]  C>S App:1203  C>S App:60  S>C App:1428  S>C App:1321  S>C App:931  S>C App:1139  S>C App:439  S>C App:97  S>C App:69 ...
 stream 3 xray-core    C>S HS(1):1747  [cover-flight]  [cfin]  C>S App:1203  C>S App:108  S>C App:1077  C>S App:1086  C>S App:1320  C>S App:58  S>C App:1144  S>C App:282 ...
 ```
 
-(The ClientHello size varies per connection because uTLS chrome uses GREASE
+(The capture was taken before the rename, under the old binary name; the
+labels here use the new one. The ClientHello size varies per connection because uTLS chrome uses GREASE
 and extension shuffling.)
 
 **Handshake: identical.** For an authenticated client, both servers send
 exactly the cover's server flight:
 - ServerHello 122, CCS 1, then encrypted records 36 / 439 / 95–97 / 53.
-- The first server-to-client TCP segment is 778 (or 776) bytes for rust-reality, Xray-core and nginx alike.
+- The first server-to-client TCP segment is 778 (or 776) bytes for reality-ktls, Xray-core and nginx alike.
 
 For unauthenticated probes (curl), both servers relay the cover's records
 exactly as nginx sends them directly, including NewSessionTicket 282 / 282.
 
-**After the handshake: a Vision padding divergence.** It interoperates, but
+**After the handshake: a Vision padding difference (not changed).** It interoperates, but
 the traffic shape differs.
-- **rust-reality** (upstream code, `src/server/vision/relay_downlink.rs`) sends the VLESS response header straight away as its own long-padded record. It then pads each inner TLS record as a separate outer record, about four records of 0.9–1.4 KB, before switching to direct copy (raw 439 / 95 …). With inner plain HTTP, it adds a constant 238-byte record.
+- **reality-ktls** (upstream rust-reality code, `src/server/vision/relay_downlink.rs`) sends the VLESS response header straight away as its own long-padded record. It then pads each inner TLS record as a separate outer record, about four records of 0.9–1.4 KB, before switching to direct copy (raw 439 / 95 …). With inner plain HTTP, it adds a constant 238-byte record.
 - **Xray-core** merges the response header with the first downlink read into one record: about 1077–1203 bytes with inner HTTPS, and 276–450 with inner HTTP (short padding).
 
 A classifier that knows Xray-core's downlink shape could tell the two apart.
-I left the upstream behaviour unchanged. Whether to align it is listed under
-open decisions.
+The server still uses upstream rust-reality's downlink framing. Work to match
+Xray-core's framing was started in this session and stopped before any code
+changed, so this difference is still present.
 
 **Other observations.**
 - Xray's client never puts a UDP datagram of 8000 bytes or more into an XUDP stream; its cap is 7526 bytes. Neither server sees one, so the e2e XUDP checks stop at 7000 bytes. Plain VLESS UDP on the ktls listener carries 8000 bytes.
-- nginx logged `[crit] ... unexpected ccs message` during the differential. These lines come from Xray-core's own startup probes of the cover, not from rust-reality.
+- nginx logged `[crit] ... unexpected ccs message` during the differential. These lines come from Xray-core's own startup probes of the cover, not from reality-ktls.
 
 ## 6. Not tested
 
@@ -237,7 +281,7 @@ open decisions.
 - kTLS on the production kernel. It was tested only in a UML 6.8.12 guest.
 - Long-running behaviour (hours, many users, memory over time).
 
-## 7. Open decisions
+## 7. Open items
 
-1. Vision downlink padding: keep upstream's shape, or merge the header with the first read as Xray-core does.
-2. Repository location, binary/package name (currently `rust-reality`), and whether the e2e harness belongs in the repository (currently kept outside it).
+1. **Vision downlink padding** still follows upstream rust-reality, not Xray-core (section 5). It interoperates, but the traffic shape differs from Xray-core servers.
+2. **VPS check.** Run `tests/e2e/setup.sh` and `tests/e2e/run.sh` on the VPS, with `modprobe tls`, to confirm kernel TLS on its kernel.
