@@ -11,9 +11,10 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+use super::traffic::{TrafficState, is_complete_record_set, reshape};
 use super::{
-    BoundaryBytes, NestedTlsDetector, PaddingDecision, SessionContext, VisionHandler,
-    VisionSessionError, is_benign_teardown, length_u64, run_directional,
+    BoundaryBytes, SessionContext, VisionHandler, VisionSessionError, is_benign_teardown,
+    length_u64, run_directional,
 };
 use crate::{
     protocol::{
@@ -250,7 +251,11 @@ async fn relays_non_tls_vision_session_inside_reality_records() {
         b"ping"
     );
     assert_eq!(response, b"pong");
-    assert_eq!(mode, VisionMode::Raw);
+    // Xray keeps non-TLS padding active until the shared filter budget is
+    // nearly spent (`NumberOfPacketToFilter <= 1`), and the uplink request
+    // already consumed one of its eight slots, so a one-buffer response stays
+    // framed and the session ends on EOF rather than on an End command.
+    assert_eq!(mode, VisionMode::Framed);
     assert_eq!(stats.uplink_bytes(), 4);
     assert_eq!(stats.downlink_bytes(), 4);
     assert!(!stats.uplink_direct());
@@ -283,68 +288,90 @@ async fn switches_both_directions_only_after_authenticated_direct_boundaries() {
     );
     let nested_server_hello = record(22, &server_hello(0x1301, true));
     let nested_application = record(23, b"encrypted-handshake");
+    // Xray only switches to direct copy when one destination read is a whole
+    // set of application-data records, so the handshake and the application
+    // record must arrive in separate reads. Keep both sides in lockstep.
+    let handshake_delivered = Arc::new(tokio::sync::Notify::new());
+    let direct_delivered = Arc::new(tokio::sync::Notify::new());
+    let handshake_length = nested_server_hello.len();
 
     let exchange = async {
         let handle = handler.handle(established);
-        let client_io = async {
-            let mut request_record = Vec::new();
-            client_write_records
-                .seal_into(
-                    ContentType::ApplicationData,
-                    &request,
-                    0,
-                    &mut request_record,
-                )
-                .map_err(io::Error::other)?;
-            client.write_all(&request_record).await?;
-            client.write_all(b"up-raw").await?;
-            client.shutdown().await?;
+        let client_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let mut request_record = Vec::new();
+                client_write_records
+                    .seal_into(
+                        ContentType::ApplicationData,
+                        &request,
+                        0,
+                        &mut request_record,
+                    )
+                    .map_err(io::Error::other)?;
+                client.write_all(&request_record).await?;
+                client.write_all(b"up-raw").await?;
+                client.shutdown().await?;
 
-            let mut decoder = VisionDecoder::new(USER);
-            let mut decoded = Vec::new();
-            let mut framed_response = Vec::new();
-            let mut response_header = true;
-            while decoder.mode() != VisionMode::Direct {
-                let mut outer_record = read_tls_record(&mut client, TEST_TIMEOUT)
-                    .await
-                    .map_err(io::Error::other)?
-                    .into_wire();
-                let opened = client_read_records
-                    .open_in_place(&mut outer_record)
-                    .map_err(io::Error::other)?;
-                if opened.content_type() != ContentType::ApplicationData {
-                    return Err(io::Error::other("expected outer application record"));
-                }
-                let plaintext = opened.plaintext();
-                let vision = if response_header {
-                    response_header = false;
-                    if plaintext.get(..2) != Some([VERSION, 0].as_slice()) {
-                        return Err(io::Error::other("invalid VLESS response header"));
+                let mut decoder = VisionDecoder::new(USER);
+                let mut decoded = Vec::new();
+                let mut framed_response = Vec::new();
+                let mut response_header = true;
+                let mut handshake_signalled = false;
+                while decoder.mode() != VisionMode::Direct {
+                    let mut outer_record = read_tls_record(&mut client, TEST_TIMEOUT)
+                        .await
+                        .map_err(io::Error::other)?
+                        .into_wire();
+                    let opened = client_read_records
+                        .open_in_place(&mut outer_record)
+                        .map_err(io::Error::other)?;
+                    if opened.content_type() != ContentType::ApplicationData {
+                        return Err(io::Error::other("expected outer application record"));
                     }
-                    &plaintext[2..]
-                } else {
-                    plaintext
-                };
-                let _ = decoder
-                    .decode(vision, &mut decoded)
-                    .map_err(io::Error::other)?;
-                framed_response.extend_from_slice(&decoded);
+                    let plaintext = opened.plaintext();
+                    let vision = if response_header {
+                        response_header = false;
+                        if plaintext.get(..2) != Some([VERSION, 0].as_slice()) {
+                            return Err(io::Error::other("invalid VLESS response header"));
+                        }
+                        &plaintext[2..]
+                    } else {
+                        plaintext
+                    };
+                    let _ = decoder
+                        .decode(vision, &mut decoded)
+                        .map_err(io::Error::other)?;
+                    framed_response.extend_from_slice(&decoded);
+                    if !handshake_signalled && framed_response.len() >= handshake_length {
+                        handshake_signalled = true;
+                        handshake_delivered.notify_one();
+                    }
+                }
+                direct_delivered.notify_one();
+                let mut raw_response = Vec::new();
+                client.read_to_end(&mut raw_response).await?;
+                Ok::<_, io::Error>((framed_response, raw_response))
             }
-            let mut raw_response = Vec::new();
-            client.read_to_end(&mut raw_response).await?;
-            Ok::<_, io::Error>((framed_response, raw_response))
         };
         let server_hello = nested_server_hello.clone();
         let application = nested_application.clone();
-        let destination_io = async move {
-            let (mut destination, _) = destination_listener.accept().await?;
-            let mut request = Vec::new();
-            destination.read_to_end(&mut request).await?;
-            destination.write_all(&server_hello).await?;
-            destination.write_all(&application).await?;
-            destination.write_all(b"down-raw").await?;
-            destination.shutdown().await?;
-            Ok::<_, io::Error>(request)
+        let destination_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let (mut destination, _) = destination_listener.accept().await?;
+                let mut request = Vec::new();
+                destination.read_to_end(&mut request).await?;
+                destination.write_all(&server_hello).await?;
+                handshake_delivered.notified().await;
+                destination.write_all(&application).await?;
+                direct_delivered.notified().await;
+                destination.write_all(b"down-raw").await?;
+                destination.shutdown().await?;
+                Ok::<_, io::Error>(request)
+            }
         };
         tokio::join!(handle, client_io, destination_io)
     };
@@ -591,97 +618,123 @@ async fn bilateral_direct_handoff_transfers_large_payloads_byte_exactly() {
         .collect();
 
     let expected_down = downlink_raw.clone();
+    // Xray only switches to direct copy when one destination read is a whole
+    // set of application-data records, so handshake and application data must
+    // arrive in separate reads.
+    let handshake_delivered = Arc::new(tokio::sync::Notify::new());
+    let direct_delivered = Arc::new(tokio::sync::Notify::new());
+    let handshake_length = nested_server_hello.len();
     let exchange = async {
         let handle = handler.handle(established);
         let raw = uplink_raw.clone();
-        let client_io = async {
-            let mut request_record = Vec::new();
-            client_write_records
-                .seal_into(
-                    ContentType::ApplicationData,
-                    &request,
-                    0,
-                    &mut request_record,
-                )
-                .map_err(io::Error::other)?;
-            client.write_all(&request_record).await?;
-
-            let mut decoder = VisionDecoder::new(USER);
-            let mut decoded = Vec::new();
-            let mut framed = Vec::new();
-            let mut response_header = true;
-            while decoder.mode() != VisionMode::Direct {
-                let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
-                    .await
-                    .map_err(io::Error::other)?
-                    .into_wire();
-                let opened = client_read_records
-                    .open_in_place(&mut record)
+        let client_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let mut request_record = Vec::new();
+                client_write_records
+                    .seal_into(
+                        ContentType::ApplicationData,
+                        &request,
+                        0,
+                        &mut request_record,
+                    )
                     .map_err(io::Error::other)?;
-                let plaintext = opened.plaintext();
-                let vision = if response_header {
-                    response_header = false;
-                    &plaintext[2..]
-                } else {
-                    plaintext
+                client.write_all(&request_record).await?;
+
+                let mut decoder = VisionDecoder::new(USER);
+                let mut decoded = Vec::new();
+                let mut framed = Vec::new();
+                let mut response_header = true;
+                let mut handshake_signalled = false;
+                while decoder.mode() != VisionMode::Direct {
+                    let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
+                        .await
+                        .map_err(io::Error::other)?
+                        .into_wire();
+                    let opened = client_read_records
+                        .open_in_place(&mut record)
+                        .map_err(io::Error::other)?;
+                    let plaintext = opened.plaintext();
+                    let vision = if response_header {
+                        response_header = false;
+                        &plaintext[2..]
+                    } else {
+                        plaintext
+                    };
+                    let _ = decoder
+                        .decode(vision, &mut decoded)
+                        .map_err(io::Error::other)?;
+                    framed.extend_from_slice(&decoded);
+                    if !handshake_signalled && framed.len() >= handshake_length {
+                        handshake_signalled = true;
+                        // Queue the uplink boundary flight before the destination
+                        // sends its application record, so the downlink finds the
+                        // peer pairable inside its two-yield window.
+                        let mut direct_frame = Vec::new();
+                        uplink_encoder
+                            .encode(b"", VisionCommand::Direct, false, &mut direct_frame)
+                            .map_err(io::Error::other)?;
+                        let mut direct_record = Vec::new();
+                        client_write_records
+                            .seal_into(
+                                ContentType::ApplicationData,
+                                &direct_frame,
+                                0,
+                                &mut direct_record,
+                            )
+                            .map_err(io::Error::other)?;
+                        client.write_all(&direct_record).await?;
+                        handshake_delivered.notify_one();
+                    }
+                }
+                // The downlink boundary frame is on the wire; let the destination
+                // stream its raw phase.
+                direct_delivered.notify_one();
+
+                let (mut reader, mut writer) = client.into_split();
+                let send = async move {
+                    writer.write_all(&raw).await?;
+                    writer.shutdown().await?;
+                    Ok::<_, io::Error>(())
                 };
-                let _ = decoder
-                    .decode(vision, &mut decoded)
-                    .map_err(io::Error::other)?;
-                framed.extend_from_slice(&decoded);
+                let receive = async move {
+                    let mut received = Vec::new();
+                    reader.read_to_end(&mut received).await?;
+                    Ok::<_, io::Error>(received)
+                };
+                let (sent, received) = tokio::join!(send, receive);
+                sent?;
+                Ok::<_, io::Error>((framed, received?))
             }
-
-            let mut direct_frame = Vec::new();
-            uplink_encoder
-                .encode(b"", VisionCommand::Direct, false, &mut direct_frame)
-                .map_err(io::Error::other)?;
-            let mut direct_record = Vec::new();
-            client_write_records
-                .seal_into(
-                    ContentType::ApplicationData,
-                    &direct_frame,
-                    0,
-                    &mut direct_record,
-                )
-                .map_err(io::Error::other)?;
-            client.write_all(&direct_record).await?;
-
-            let (mut reader, mut writer) = client.into_split();
-            let send = async move {
-                writer.write_all(&raw).await?;
-                writer.shutdown().await?;
-                Ok::<_, io::Error>(())
-            };
-            let receive = async move {
-                let mut received = Vec::new();
-                reader.read_to_end(&mut received).await?;
-                Ok::<_, io::Error>(received)
-            };
-            let (sent, received) = tokio::join!(send, receive);
-            sent?;
-            Ok::<_, io::Error>((framed, received?))
         };
         let server_hello_record = nested_server_hello.clone();
         let application_record = nested_application.clone();
         let down = downlink_raw.clone();
-        let destination_io = async move {
-            let (destination, _) = destination_listener.accept().await?;
-            let (mut reader, mut writer) = destination.into_split();
-            let send = async move {
-                writer.write_all(&server_hello_record).await?;
-                writer.write_all(&application_record).await?;
-                writer.write_all(&down).await?;
-                writer.shutdown().await?;
-                Ok::<_, io::Error>(())
-            };
-            let receive = async move {
-                let mut received = Vec::new();
-                reader.read_to_end(&mut received).await?;
-                Ok::<_, io::Error>(received)
-            };
-            let (sent, received) = tokio::join!(send, receive);
-            sent?;
-            received
+        let destination_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let (destination, _) = destination_listener.accept().await?;
+                let (mut reader, mut writer) = destination.into_split();
+                let send = async move {
+                    writer.write_all(&server_hello_record).await?;
+                    handshake_delivered.notified().await;
+                    writer.write_all(&application_record).await?;
+                    direct_delivered.notified().await;
+                    writer.write_all(&down).await?;
+                    writer.shutdown().await?;
+                    Ok::<_, io::Error>(())
+                };
+                let receive = async move {
+                    let mut received = Vec::new();
+                    reader.read_to_end(&mut received).await?;
+                    Ok::<_, io::Error>(received)
+                };
+                let (sent, received) = tokio::join!(send, receive);
+                sent?;
+                received
+            }
         };
         tokio::join!(handle, client_io, destination_io)
     };
@@ -759,75 +812,97 @@ async fn one_way_direct_downlink_relays_independently() {
         vision_request_with_command(destination_address.port(), b"up-ping", VisionCommand::End);
     let nested_server_hello = record(22, &server_hello(0x1301, true));
     let nested_application = record(23, b"encrypted-handshake");
+    // Xray only switches to direct copy when one destination read is a whole
+    // set of application-data records, so handshake and application data must
+    // arrive in separate reads.
+    let handshake_delivered = Arc::new(tokio::sync::Notify::new());
+    let direct_delivered = Arc::new(tokio::sync::Notify::new());
+    let handshake_length = nested_server_hello.len();
 
     let exchange = async {
         let handle = handler.handle(established);
-        let client_io = async {
-            let mut request_record = Vec::new();
-            client_write_records
-                .seal_into(
-                    ContentType::ApplicationData,
-                    &request,
-                    0,
-                    &mut request_record,
-                )
-                .map_err(io::Error::other)?;
-            client.write_all(&request_record).await?;
-            let mut more_record = Vec::new();
-            client_write_records
-                .seal_into(
-                    ContentType::ApplicationData,
-                    b"up-more",
-                    0,
-                    &mut more_record,
-                )
-                .map_err(io::Error::other)?;
-            client.write_all(&more_record).await?;
-            let mut close_record = Vec::new();
-            client_write_records
-                .seal_into(ContentType::Alert, &[1, 0], 0, &mut close_record)
-                .map_err(io::Error::other)?;
-            client.write_all(&close_record).await?;
+        let client_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let mut request_record = Vec::new();
+                client_write_records
+                    .seal_into(
+                        ContentType::ApplicationData,
+                        &request,
+                        0,
+                        &mut request_record,
+                    )
+                    .map_err(io::Error::other)?;
+                client.write_all(&request_record).await?;
+                let mut more_record = Vec::new();
+                client_write_records
+                    .seal_into(
+                        ContentType::ApplicationData,
+                        b"up-more",
+                        0,
+                        &mut more_record,
+                    )
+                    .map_err(io::Error::other)?;
+                client.write_all(&more_record).await?;
+                let mut close_record = Vec::new();
+                client_write_records
+                    .seal_into(ContentType::Alert, &[1, 0], 0, &mut close_record)
+                    .map_err(io::Error::other)?;
+                client.write_all(&close_record).await?;
 
-            let mut decoder = VisionDecoder::new(USER);
-            let mut decoded = Vec::new();
-            let mut framed = Vec::new();
-            let mut response_header = true;
-            while decoder.mode() != VisionMode::Direct {
-                let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
-                    .await
-                    .map_err(io::Error::other)?
-                    .into_wire();
-                let opened = client_read_records
-                    .open_in_place(&mut record)
-                    .map_err(io::Error::other)?;
-                let plaintext = opened.plaintext();
-                let vision = if response_header {
-                    response_header = false;
-                    &plaintext[2..]
-                } else {
-                    plaintext
-                };
-                let _ = decoder
-                    .decode(vision, &mut decoded)
-                    .map_err(io::Error::other)?;
-                framed.extend_from_slice(&decoded);
+                let mut decoder = VisionDecoder::new(USER);
+                let mut decoded = Vec::new();
+                let mut framed = Vec::new();
+                let mut response_header = true;
+                let mut handshake_signalled = false;
+                while decoder.mode() != VisionMode::Direct {
+                    let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
+                        .await
+                        .map_err(io::Error::other)?
+                        .into_wire();
+                    let opened = client_read_records
+                        .open_in_place(&mut record)
+                        .map_err(io::Error::other)?;
+                    let plaintext = opened.plaintext();
+                    let vision = if response_header {
+                        response_header = false;
+                        &plaintext[2..]
+                    } else {
+                        plaintext
+                    };
+                    let _ = decoder
+                        .decode(vision, &mut decoded)
+                        .map_err(io::Error::other)?;
+                    framed.extend_from_slice(&decoded);
+                    if !handshake_signalled && framed.len() >= handshake_length {
+                        handshake_signalled = true;
+                        handshake_delivered.notify_one();
+                    }
+                }
+                direct_delivered.notify_one();
+                let mut raw_response = Vec::new();
+                client.read_to_end(&mut raw_response).await?;
+                Ok::<_, io::Error>((framed, raw_response))
             }
-            let mut raw_response = Vec::new();
-            client.read_to_end(&mut raw_response).await?;
-            Ok::<_, io::Error>((framed, raw_response))
         };
         let server_hello_record = nested_server_hello.clone();
         let application_record = nested_application.clone();
-        let destination_io = async move {
-            let (mut destination, _) = destination_listener.accept().await?;
-            destination.write_all(&server_hello_record).await?;
-            destination.write_all(&application_record).await?;
-            destination.write_all(b"down-raw").await?;
-            destination.shutdown().await?;
-            let mut received = Vec::new();
-            destination.read_to_end(&mut received).await?;
-            Ok::<_, io::Error>(received)
+        let destination_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let (mut destination, _) = destination_listener.accept().await?;
+                destination.write_all(&server_hello_record).await?;
+                handshake_delivered.notified().await;
+                destination.write_all(&application_record).await?;
+                direct_delivered.notified().await;
+                destination.write_all(b"down-raw").await?;
+                destination.shutdown().await?;
+                let mut received = Vec::new();
+                destination.read_to_end(&mut received).await?;
+                Ok::<_, io::Error>(received)
+            }
         };
         tokio::join!(handle, client_io, destination_io)
     };
@@ -874,7 +949,7 @@ async fn one_way_direct_downlink_relays_independently() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn packs_multiple_vision_frames_into_one_outer_record() {
+async fn writes_one_vision_frame_per_outer_record() {
     let destination_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("destination must bind");
@@ -899,74 +974,104 @@ async fn packs_multiple_vision_frames_into_one_outer_record() {
     // maximum-sized outer record.
     let nested_certificate = record(22, &[0x5a_u8; 16_384]);
     let nested_application = record(23, b"encrypted-handshake");
+    // Xray only switches to direct copy when one destination read is a whole
+    // set of application-data records, so handshake and application data must
+    // arrive in separate reads.
+    let handshake_delivered = Arc::new(tokio::sync::Notify::new());
+    let direct_delivered = Arc::new(tokio::sync::Notify::new());
+    let handshake_length = nested_server_hello.len() + nested_certificate.len();
 
     let exchange = async {
         let handle = handler.handle(established);
-        let client_io = async {
-            let mut request_record = Vec::new();
-            client_write_records
-                .seal_into(
-                    ContentType::ApplicationData,
-                    &request,
-                    0,
-                    &mut request_record,
-                )
-                .map_err(io::Error::other)?;
-            client.write_all(&request_record).await?;
-            let mut close_record = Vec::new();
-            client_write_records
-                .seal_into(ContentType::Alert, &[1, 0], 0, &mut close_record)
-                .map_err(io::Error::other)?;
-            client.write_all(&close_record).await?;
+        let client_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let mut request_record = Vec::new();
+                client_write_records
+                    .seal_into(
+                        ContentType::ApplicationData,
+                        &request,
+                        0,
+                        &mut request_record,
+                    )
+                    .map_err(io::Error::other)?;
+                client.write_all(&request_record).await?;
+                let mut close_record = Vec::new();
+                client_write_records
+                    .seal_into(ContentType::Alert, &[1, 0], 0, &mut close_record)
+                    .map_err(io::Error::other)?;
+                client.write_all(&close_record).await?;
 
-            let mut decoder = VisionDecoder::new(USER);
-            let mut decoded = Vec::new();
-            let mut framed = Vec::new();
-            let mut outer_records = 0_usize;
-            let mut saw_packed_record = false;
-            let mut response_header = true;
-            while decoder.mode() != VisionMode::Direct {
-                let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
-                    .await
-                    .map_err(io::Error::other)?
-                    .into_wire();
-                let opened = client_read_records
-                    .open_in_place(&mut record)
-                    .map_err(io::Error::other)?;
-                if opened.content_type() != ContentType::ApplicationData {
-                    return Err(io::Error::other("expected outer application record"));
+                let mut decoder = VisionDecoder::new(USER);
+                let mut decoded = Vec::new();
+                let mut framed = Vec::new();
+                let mut outer_records = 0_usize;
+                let mut saw_packed_record = false;
+                let mut response_header = true;
+                let mut largest_frame = 0_usize;
+                let mut handshake_signalled = false;
+                while decoder.mode() != VisionMode::Direct {
+                    let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
+                        .await
+                        .map_err(io::Error::other)?
+                        .into_wire();
+                    let opened = client_read_records
+                        .open_in_place(&mut record)
+                        .map_err(io::Error::other)?;
+                    if opened.content_type() != ContentType::ApplicationData {
+                        return Err(io::Error::other("expected outer application record"));
+                    }
+                    let plaintext = opened.plaintext();
+                    outer_records += 1;
+                    let vision = if response_header {
+                        response_header = false;
+                        &plaintext[2..]
+                    } else {
+                        plaintext
+                    };
+                    saw_packed_record |= vision.len() > VISION_FRAME_SIZE;
+                    largest_frame = largest_frame.max(vision.len());
+                    let _ = decoder
+                        .decode(vision, &mut decoded)
+                        .map_err(io::Error::other)?;
+                    framed.extend_from_slice(&decoded);
+                    if !handshake_signalled && framed.len() >= handshake_length {
+                        handshake_signalled = true;
+                        handshake_delivered.notify_one();
+                    }
                 }
-                let plaintext = opened.plaintext();
-                outer_records += 1;
-                saw_packed_record |= plaintext.len() > VISION_FRAME_SIZE;
-                let vision = if response_header {
-                    response_header = false;
-                    &plaintext[2..]
-                } else {
-                    plaintext
-                };
-                let _ = decoder
-                    .decode(vision, &mut decoded)
-                    .map_err(io::Error::other)?;
-                framed.extend_from_slice(&decoded);
+                direct_delivered.notify_one();
+                let mut raw_response = Vec::new();
+                client.read_to_end(&mut raw_response).await?;
+                Ok::<_, io::Error>((
+                    framed,
+                    raw_response,
+                    outer_records,
+                    saw_packed_record,
+                    largest_frame,
+                ))
             }
-            let mut raw_response = Vec::new();
-            client.read_to_end(&mut raw_response).await?;
-            Ok::<_, io::Error>((framed, raw_response, outer_records, saw_packed_record))
         };
         let server_hello_record = nested_server_hello.clone();
         let certificate_record = nested_certificate.clone();
         let application_record = nested_application.clone();
-        let destination_io = async move {
-            let (mut destination, _) = destination_listener.accept().await?;
-            destination.write_all(&server_hello_record).await?;
-            destination.write_all(&certificate_record).await?;
-            destination.write_all(&application_record).await?;
-            destination.write_all(b"down-raw").await?;
-            destination.shutdown().await?;
-            let mut received = Vec::new();
-            destination.read_to_end(&mut received).await?;
-            Ok::<_, io::Error>(received)
+        let destination_io = {
+            let handshake_delivered = Arc::clone(&handshake_delivered);
+            let direct_delivered = Arc::clone(&direct_delivered);
+            async move {
+                let (mut destination, _) = destination_listener.accept().await?;
+                destination.write_all(&server_hello_record).await?;
+                destination.write_all(&certificate_record).await?;
+                handshake_delivered.notified().await;
+                destination.write_all(&application_record).await?;
+                direct_delivered.notified().await;
+                destination.write_all(b"down-raw").await?;
+                destination.shutdown().await?;
+                let mut received = Vec::new();
+                destination.read_to_end(&mut received).await?;
+                Ok::<_, io::Error>(received)
+            }
         };
         tokio::join!(handle, client_io, destination_io)
     };
@@ -974,7 +1079,7 @@ async fn packs_multiple_vision_frames_into_one_outer_record() {
         .await
         .expect("packed Vision exchange must not time out");
     let stats = stats.expect("packed Vision handler must succeed");
-    let (framed, raw_response, outer_records, saw_packed_record) =
+    let (framed, raw_response, outer_records, saw_packed_record, largest_frame) =
         client_result.expect("client I/O must succeed");
     let mut expected_framed = nested_server_hello;
     expected_framed.extend_from_slice(&nested_certificate);
@@ -989,13 +1094,19 @@ async fn packs_multiple_vision_frames_into_one_outer_record() {
         "frames packed into shared outer records must decode byte-exactly"
     );
     assert_eq!(raw_response, b"down-raw");
-    // Preamble, ServerHello frame, two records for the three certificate
-    // frames, and the Direct frame: five records where unpacked framing
-    // needed six.
-    assert_eq!(outer_records, 5, "full frames must share outer records");
+    // Xray writes one padded buffer per write, and Go's TLS layer seals one
+    // record per write, so no outer record ever carries two Vision frames.
     assert!(
-        saw_packed_record,
-        "one outer record must carry more than one Vision frame"
+        !saw_packed_record,
+        "each outer record must carry exactly one Vision frame"
+    );
+    assert!(
+        largest_frame <= VISION_FRAME_SIZE,
+        "a frame must fit Xray's 8 KiB frame size, saw {largest_frame}"
+    );
+    assert!(
+        outer_records >= 4,
+        "every destination read must produce at least one record, saw {outer_records}"
     );
     assert!(stats.downlink_direct());
     assert_eq!(
@@ -1110,7 +1221,7 @@ async fn uplink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn downlink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
+async fn a_burst_that_is_not_a_complete_record_set_stays_framed() {
     let destination_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("destination must bind");
@@ -1156,7 +1267,7 @@ async fn downlink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
             let mut decoded = Vec::new();
             let mut framed = Vec::new();
             let mut response_header = true;
-            while decoder.mode() != VisionMode::Direct {
+            loop {
                 let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
                     .await
                     .map_err(io::Error::other)?
@@ -1164,29 +1275,33 @@ async fn downlink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
                 let opened = client_read_records
                     .open_in_place(&mut record)
                     .map_err(io::Error::other)?;
-                let plaintext = opened.plaintext();
-                let vision = if response_header {
-                    response_header = false;
-                    &plaintext[2..]
-                } else {
-                    plaintext
-                };
-                let _ = decoder
-                    .decode(vision, &mut decoded)
-                    .map_err(io::Error::other)?;
-                framed.extend_from_slice(&decoded);
+                match opened.content_type() {
+                    ContentType::ApplicationData => {
+                        let plaintext = opened.plaintext();
+                        let vision = if response_header {
+                            response_header = false;
+                            &plaintext[2..]
+                        } else {
+                            plaintext
+                        };
+                        let _ = decoder
+                            .decode(vision, &mut decoded)
+                            .map_err(io::Error::other)?;
+                        framed.extend_from_slice(&decoded);
+                    }
+                    ContentType::Alert if opened.plaintext() == [1, 0] => break,
+                    _ => return Err(io::Error::other("unexpected outer TLS content")),
+                }
             }
-            let mut raw_response = Vec::new();
-            client.read_to_end(&mut raw_response).await?;
-            Ok::<_, io::Error>((framed, raw_response))
+            Ok::<_, io::Error>((framed, decoder.mode()))
         };
         let server_hello_record = nested_server_hello.clone();
         let application_record = nested_application.clone();
         let destination_io = async move {
             let (mut destination, _) = destination_listener.accept().await?;
-            // One burst: the classification flight, the boundary record, and
-            // the post-boundary raw bytes land in the nested reader's buffer
-            // together, so the Direct drain must forward them in order.
+            // One burst: the handshake flight and the application record land
+            // in the same read buffer, so the buffer is not a whole set of
+            // application-data records and Xray never switches to direct copy.
             let mut burst = server_hello_record;
             burst.extend_from_slice(&application_record);
             burst.extend_from_slice(b"down-raw-pipelined");
@@ -1202,28 +1317,29 @@ async fn downlink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
         .await
         .expect("pipelined downlink exchange must not time out");
     let stats = stats.expect("pipelined downlink handler must succeed");
-    let (framed, raw_response) = client_result.expect("client I/O must succeed");
+    let (framed, mode) = client_result.expect("client I/O must succeed");
     let mut expected_framed = nested_server_hello;
     expected_framed.extend_from_slice(&nested_application);
+    expected_framed.extend_from_slice(b"down-raw-pipelined");
 
     assert_eq!(
         destination_result.expect("destination I/O must succeed"),
         b"up-ping"
     );
-    assert_eq!(framed, expected_framed);
     assert_eq!(
-        raw_response, b"down-raw-pipelined",
-        "the drained pending bytes must reach the client after the framed records, in order"
-    );
-    assert!(stats.downlink_direct());
-    assert_eq!(
-        stats.downlink_bytes(),
-        length_u64(expected_framed.len() + b"down-raw-pipelined".len())
+        framed, expected_framed,
+        "every byte of a non-complete burst must still arrive in order"
     );
     assert_eq!(
-        stats.downlink_direct_at_bytes(),
-        length_u64(expected_framed.len())
+        mode,
+        VisionMode::Framed,
+        "Xray keeps padding when one read is not a whole set of application-data records"
     );
+    assert!(
+        !stats.downlink_direct(),
+        "a burst with trailing non-record bytes is not a Direct boundary"
+    );
+    assert_eq!(stats.downlink_bytes(), length_u64(expected_framed.len()));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1346,19 +1462,16 @@ async fn short_non_tls_response_progresses_without_origin_eof() {
     ] {
         let (mut origin, server) = tcp_pair().await;
         let (read_half, _write_half) = server.into_split();
-        let mut reader = super::NestedRecordReader::new(read_half);
+        let mut reader = super::DestinationReader::new(read_half);
         reader
             .idle
             .set_activity(Arc::new(crate::io_activity::SessionActivity::default()));
         origin.write_all(response).await.expect("origin response");
-        let observed = timeout(TEST_TIMEOUT, reader.next(TEST_TIMEOUT))
+        let observed = timeout(TEST_TIMEOUT, reader.next_chunk(TEST_TIMEOUT))
             .await
             .expect("response must progress while origin stays open")
-            .expect("classification succeeds");
-        match observed {
-            super::NestedRead::Unframed(bytes) => assert_eq!(bytes, response),
-            _ => panic!("plain response must be forwarded as unframed"),
-        }
+            .expect("a chunk must be available");
+        assert_eq!(observed, Some(response));
     }
 }
 
@@ -1452,42 +1565,207 @@ async fn short_resumed_response_precedes_origin_fin_with_or_without_uplink_fin()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn plausible_tls_prefix_survives_a_pending_read() {
+async fn the_response_header_shares_the_first_vision_record() {
+    let (mut client, inbound) = tcp_pair().await;
+    let (destination, mut target) = tcp_pair().await;
+    let (tls, mut client_write, mut client_read) = tls_states();
+    let (reader, writer) = TlsApplicationIo::new(inbound, tls).into_owned_split();
+    let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(4_096)).expect("relay");
+    let mut encoder = VisionEncoder::with_padding_seed(USER, &[0x5a; 44]);
+    let mut initial = Vec::new();
+    encoder
+        .encode(b"request", VisionCommand::Continue, false, &mut initial)
+        .expect("request");
+    let session = run_resumed_session(
+        reader,
+        writer,
+        destination,
+        USER,
+        initial,
+        &relay,
+        TEST_TIMEOUT,
+    );
+    let traffic = async {
+        let mut request = [0; 7];
+        target.read_exact(&mut request).await?;
+        target.write_all(b"pong").await?;
+
+        let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
+            .await
+            .map_err(io::Error::other)?
+            .into_wire();
+        let opened = client_read
+            .open_in_place(&mut record)
+            .map_err(io::Error::other)?;
+        assert_eq!(opened.content_type(), ContentType::ApplicationData);
+        let plaintext = opened.plaintext();
+        assert_eq!(
+            plaintext.get(..2),
+            Some(&[VERSION, 0][..]),
+            "the VLESS response header must lead the first record"
+        );
+        let mut decoder = VisionDecoder::new(USER);
+        let mut decoded = Vec::new();
+        decoder
+            .decode(&plaintext[2..], &mut decoded)
+            .map_err(io::Error::other)?;
+        assert_eq!(
+            decoded, b"pong",
+            "the header and the first frame must share one record"
+        );
+
+        target.shutdown().await?;
+        let mut close_record = Vec::new();
+        client_write
+            .seal_into(ContentType::Alert, &[1, 0], 0, &mut close_record)
+            .map_err(io::Error::other)?;
+        client.write_all(&close_record).await?;
+        Ok::<_, io::Error>(())
+    };
+    let (stats, traffic) = timeout(TEST_TIMEOUT, async { tokio::join!(session, traffic) })
+        .await
+        .expect("bounded response");
+    traffic.expect("header must share the first frame");
+    let stats = stats.expect("healthy session");
+    assert_eq!(stats.downlink_bytes(), 4);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn first_vision_frame_exceeding_slow_start_cap_splits_at_1186_bytes() {
+    let (mut client, inbound) = tcp_pair().await;
+    let (tls, _client_write, mut client_read) = tls_states();
+    let (_reader, mut writer) = TlsApplicationIo::new(inbound, tls).into_owned_split();
+    let mut encoder = VisionEncoder::with_padding_seed(USER, &[0xff; 44]);
+    let content = [0x42_u8; 1_200];
+    let response_header = [VERSION, 0];
+    let mut records_sent = 0_usize;
+
+    super::framing::write_vision_frame(
+        &mut writer,
+        &mut encoder,
+        &content,
+        VisionCommand::Continue,
+        true,
+        Some(&response_header),
+        &mut records_sent,
+        TEST_TIMEOUT,
+    )
+    .await
+    .expect("split Vision frame must write");
+    assert_eq!(records_sent, 2);
+
+    let mut first_record = read_tls_record(&mut client, TEST_TIMEOUT)
+        .await
+        .expect("first outer record")
+        .into_wire();
+    let first_opened = client_read
+        .open_in_place(&mut first_record)
+        .expect("first outer record must open");
+    assert_eq!(
+        first_opened.plaintext().len(),
+        1_186,
+        "first outer record must cap at Xray's 1186-byte slow-start payload"
+    );
+    assert_eq!(first_opened.plaintext().get(..2), Some(&response_header[..]));
+
+    let mut second_record = read_tls_record(&mut client, TEST_TIMEOUT)
+        .await
+        .expect("second outer record")
+        .into_wire();
+    let second_opened = client_read
+        .open_in_place(&mut second_record)
+        .expect("second outer record must open");
+
+    let mut decoder = VisionDecoder::new(USER);
+    let mut decoded = Vec::new();
+    decoder
+        .decode_append(&first_opened.plaintext()[2..], &mut decoded)
+        .expect("first fragment must decode");
+    decoder
+        .decode_append(second_opened.plaintext(), &mut decoded)
+        .expect("second fragment must decode");
+    assert_eq!(decoded, content);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_silent_destination_flushes_no_response_header() {
+    let (mut client, inbound) = tcp_pair().await;
+    let (destination, mut target) = tcp_pair().await;
+    let (tls, mut client_write, mut client_read) = tls_states();
+    let (reader, writer) = TlsApplicationIo::new(inbound, tls).into_owned_split();
+    let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(4_096)).expect("relay");
+    let mut encoder = VisionEncoder::with_padding_seed(USER, &[0x5a; 44]);
+    let mut initial = Vec::new();
+    encoder
+        .encode(b"request", VisionCommand::Continue, false, &mut initial)
+        .expect("request");
+    let session = run_resumed_session(
+        reader,
+        writer,
+        destination,
+        USER,
+        initial,
+        &relay,
+        TEST_TIMEOUT,
+    );
+    let traffic = async {
+        let mut request = [0; 7];
+        target.read_exact(&mut request).await?;
+        // A destination that refuses service: close without sending a byte.
+        target.shutdown().await?;
+
+        let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
+            .await
+            .map_err(io::Error::other)?
+            .into_wire();
+        let opened = client_read
+            .open_in_place(&mut record)
+            .map_err(io::Error::other)?;
+        assert_eq!(
+            opened.content_type(),
+            ContentType::Alert,
+            "Xray's VisionWriter has no Close, so a silent destination flushes no header"
+        );
+
+        let mut close_record = Vec::new();
+        client_write
+            .seal_into(ContentType::Alert, &[1, 0], 0, &mut close_record)
+            .map_err(io::Error::other)?;
+        client.write_all(&close_record).await?;
+        Ok::<_, io::Error>(())
+    };
+    let (stats, traffic) = timeout(TEST_TIMEOUT, async { tokio::join!(session, traffic) })
+        .await
+        .expect("bounded response");
+    traffic.expect("silent destination must not flush a header");
+    let stats = stats.expect("healthy session");
+    assert_eq!(stats.downlink_bytes(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn destination_reader_delivers_fragments_instead_of_waiting_for_records() {
     let (mut origin, server) = tcp_pair().await;
     let (read_half, _write_half) = server.into_split();
-    let mut reader = super::NestedRecordReader::new(read_half);
+    let mut reader = super::DestinationReader::new(read_half);
     reader
         .idle
         .set_activity(Arc::new(crate::io_activity::SessionActivity::default()));
     let hello = record(22, &server_hello(0x1301, true));
     for byte in &hello[..4] {
         origin.write_all(&[*byte]).await.expect("fragment");
-        assert!(
-            timeout(Duration::from_millis(10), reader.next(TEST_TIMEOUT))
-                .await
-                .is_err(),
-            "a plausible incomplete header must not be downgraded"
-        );
-    }
-    origin
-        .write_all(&hello[4..])
-        .await
-        .expect("remaining record");
-    match reader
-        .next(TEST_TIMEOUT)
-        .await
-        .expect("complete TLS record")
-    {
-        super::NestedRead::Record(bytes) => assert_eq!(bytes, hello),
-        _ => panic!("fragmentation must preserve TLS classification"),
+        let observed = timeout(TEST_TIMEOUT, reader.next_chunk(TEST_TIMEOUT))
+            .await
+            .expect("a fragment must be delivered without waiting for a record")
+            .expect("fragment bytes");
+        assert_eq!(observed, Some(&[*byte][..]));
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn nested_reader_classifies_fragmented_records_and_clean_eof() {
+async fn destination_reader_delivers_bytes_and_reports_clean_eof() {
     let (mut client, server) = tcp_pair().await;
     let (destination, _) = server.into_split();
-    let mut reader = super::NestedRecordReader::new(destination);
+    let mut reader = super::DestinationReader::new(destination);
     let hello = record(22, &server_hello(0x1301, true));
 
     client
@@ -1498,27 +1776,32 @@ async fn nested_reader_classifies_fragmented_records_and_clean_eof() {
         .write_all(&hello[3..])
         .await
         .expect("fragment must be written");
-    match reader
-        .next(TEST_TIMEOUT)
-        .await
-        .expect("record must classify")
-    {
-        super::NestedRead::Record(bytes) => assert_eq!(bytes, hello.as_slice()),
-        _ => panic!("fragmented record must classify as a record"),
+    let mut received = Vec::new();
+    while received.len() < hello.len() {
+        let chunk = reader
+            .next_chunk(TEST_TIMEOUT)
+            .await
+            .expect("read must succeed")
+            .expect("bytes must be available");
+        received.extend_from_slice(chunk);
     }
+    assert_eq!(received, hello);
 
     client.shutdown().await.expect("client must half-close");
-    assert!(matches!(
-        reader.next(TEST_TIMEOUT).await.expect("EOF must classify"),
-        super::NestedRead::Eof
-    ));
+    assert!(
+        reader
+            .next_chunk(TEST_TIMEOUT)
+            .await
+            .expect("EOF must succeed")
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn nested_reader_reports_truncated_records_and_partial_headers() {
+async fn destination_reader_forwards_truncated_records_without_error() {
     let (mut client, server) = tcp_pair().await;
     let (destination, _) = server.into_split();
-    let mut reader = super::NestedRecordReader::new(destination);
+    let mut reader = super::DestinationReader::new(destination);
     let mut truncated = vec![23, 0x03, 0x03, 0, 100];
     truncated.extend_from_slice(&[0x5a; 10]);
     client
@@ -1526,109 +1809,102 @@ async fn nested_reader_reports_truncated_records_and_partial_headers() {
         .await
         .expect("truncated record must be written");
     client.shutdown().await.expect("client must half-close");
-    assert!(matches!(
-        reader.next(TEST_TIMEOUT).await,
-        Err(super::VisionSessionError::DestinationTruncatedTlsRecord)
-    ));
 
-    let (mut client, server) = tcp_pair().await;
-    let (destination, _) = server.into_split();
-    let mut reader = super::NestedRecordReader::new(destination);
-    client
-        .write_all(&[0x16, 0x03, 0x01])
+    let mut received = Vec::new();
+    while let Some(chunk) = reader
+        .next_chunk(TEST_TIMEOUT)
         .await
-        .expect("partial header must be written");
-    client.shutdown().await.expect("client must half-close");
-    match reader.next(TEST_TIMEOUT).await.expect("partial header") {
-        super::NestedRead::Unframed(bytes) => assert_eq!(bytes, &[0x16, 0x03, 0x01]),
-        _ => panic!("a partial header at EOF must classify as unframed bytes"),
+        .expect("a truncated record is ordinary bytes, not an error")
+    {
+        received.extend_from_slice(chunk);
     }
+    assert_eq!(received, truncated);
 }
 
 #[test]
-fn recognizes_tls13_server_hello_then_direct_application_record() {
-    let server_hello = server_hello(0x1301, true);
-    assert!(super::nested::is_tls13_server_hello(&server_hello));
-    let mut detector = NestedTlsDetector::new();
-    let handshake_record = record(22, &server_hello);
-    let application_record = record(23, b"encrypted handshake");
+fn a_tls13_server_hello_permits_the_direct_transition() {
+    let mut state = TrafficState::new();
+    state.observe(&record(22, &server_hello(0x1301, true)));
 
-    assert_eq!(
-        detector.observe(&handshake_record),
-        PaddingDecision::Continue
-    );
-    assert_eq!(
-        detector.observe(&application_record),
-        PaddingDecision::Direct
-    );
+    assert!(state.is_tls());
+    assert!(state.tls12_or_above());
+    assert!(state.enable_xtls());
+    assert_eq!(state.packet_filter_remaining(), 0);
 }
 
 #[test]
-fn rejects_ccm8_and_tls12_for_direct_transition() {
-    let mut ccm8 = NestedTlsDetector::new();
-    assert_eq!(
-        ccm8.observe(&record(22, &server_hello(0x1305, true))),
-        PaddingDecision::End
-    );
-    let mut tls12 = NestedTlsDetector::new();
-    assert_eq!(
-        tls12.observe(&record(22, &server_hello(0x1301, false))),
-        PaddingDecision::End
-    );
+fn ccm8_and_tls12_stop_at_end_instead_of_direct() {
+    let mut ccm8 = TrafficState::new();
+    ccm8.observe(&record(22, &server_hello(0x1305, true)));
+    assert!(ccm8.tls12_or_above());
+    assert!(!ccm8.enable_xtls());
+
+    let mut tls12 = TrafficState::new();
+    tls12.observe(&record(22, &server_hello(0x1301, false)));
+    assert!(tls12.tls12_or_above());
+    assert!(!tls12.enable_xtls());
 }
 
 #[test]
-fn assembles_fragmented_server_hello_across_records() {
-    let hello = server_hello(0x1301, true);
-    let split = 30;
-    let mut detector = NestedTlsDetector::new();
+fn the_filter_scans_a_server_hello_split_across_reads() {
+    let wire = record(22, &server_hello(0x1301, true));
+    let mut state = TrafficState::new();
+    assert!(wire.len() > 90, "the hello must span two reads");
 
-    assert_eq!(
-        detector.observe(&record(22, &hello[..split])),
-        PaddingDecision::Continue
+    state.observe(&wire[..90]);
+    assert!(state.is_tls());
+    assert!(state.tls12_or_above());
+    assert!(
+        !state.enable_xtls(),
+        "supported_versions is past the first read"
     );
-    assert_eq!(
-        detector.observe(&record(22, &hello[split..])),
-        PaddingDecision::Continue
-    );
-    assert_eq!(
-        detector.observe(&record(23, b"ciphertext")),
-        PaddingDecision::Direct
-    );
+
+    state.observe(&wire[90..]);
+    assert!(state.enable_xtls());
+    assert_eq!(state.packet_filter_remaining(), 0);
 }
 
 #[test]
-fn assembles_fragmented_handshake_header_across_records() {
-    let hello = server_hello(0x1301, true);
-    let mut detector = NestedTlsDetector::new();
+fn completeness_and_reshape_follow_xray_buffer_rules() {
+    let one = record(23, b"hello");
+    assert!(is_complete_record_set(&one));
+    assert!(!is_complete_record_set(&one[..one.len() - 1]));
+    assert!(!is_complete_record_set(&record(22, b"handshake")));
 
-    assert_eq!(
-        detector.observe(&record(22, &hello[..2])),
-        PaddingDecision::Continue
-    );
-    assert_eq!(
-        detector.observe(&record(22, &hello[2..])),
-        PaddingDecision::Continue
-    );
-    assert_eq!(
-        detector.observe(&record(23, b"ciphertext")),
-        PaddingDecision::Direct
-    );
+    let small = vec![0x17; 100];
+    assert_eq!(reshape(&small), (0..100, None));
+
+    let large = vec![0x00; 8192];
+    assert_eq!(reshape(&large), (0..4096, Some(4096..8192)));
 }
 
+/// Builds a ServerHello shaped like a real TLS 1.3 one.
+///
+/// A real server echoes a 32-byte session id and carries a key_share, which is
+/// what puts the cipher suite past Xray's 79-byte parse guard; a shorter
+/// synthetic hello would never enable the direct-copy transition.
 fn server_hello(cipher_suite: u16, tls13: bool) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(&[0x11; 32]);
-    body.push(0);
+    body.push(32);
+    body.extend_from_slice(&[0x22; 32]);
     body.extend_from_slice(&cipher_suite.to_be_bytes());
     body.push(0);
+    let mut extensions = Vec::new();
+    // key_share first, so supported_versions lands past the first read in the
+    // fragmented-hello test.
+    extensions.extend_from_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    extensions.extend_from_slice(&[0x33; 32]);
     if tls13 {
-        body.extend_from_slice(&[0, 6, 0, 43, 0, 2, 0x03, 0x04]);
-    } else {
-        body.extend_from_slice(&[0, 0]);
+        extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
     }
-    let mut message = vec![2, 0, 0, u8::try_from(body.len()).unwrap_or(u8::MAX)];
+    let length = u16::try_from(extensions.len()).unwrap_or(u16::MAX);
+    body.extend_from_slice(&length.to_be_bytes());
+    body.extend_from_slice(&extensions);
+    let mut message = vec![2, 0, 0, 0];
+    let handshake_length = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    message[1..4].copy_from_slice(&handshake_length.to_be_bytes()[1..]);
     message.extend_from_slice(&body);
     message
 }
@@ -1735,12 +2011,8 @@ fn direct_handler(governor: &ResourceGovernorPolicy) -> VisionHandler {
 /// Runs the production relay over an already connected destination, with the
 /// whole `request` treated as decrypted read-ahead.
 async fn run_resumed_session(
-    reader: crate::protocol::reality::tls13::TlsApplicationReader<
-        tokio::net::tcp::OwnedReadHalf,
-    >,
-    writer: crate::protocol::reality::tls13::TlsApplicationWriter<
-        tokio::net::tcp::OwnedWriteHalf,
-    >,
+    reader: crate::protocol::reality::tls13::TlsApplicationReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: crate::protocol::reality::tls13::TlsApplicationWriter<tokio::net::tcp::OwnedWriteHalf>,
     destination: TcpStream,
     user: UserId,
     request: Vec<u8>,
@@ -1983,7 +2255,7 @@ async fn a_downlink_abort_resets_the_client_while_the_uplink_is_cancelled() {
         .local_addr()
         .expect("destination address must exist");
     let (mut client, server) = tcp_pair().await;
-    let (established_tls, mut client_write_records, mut client_read_records) = tls_states();
+    let (established_tls, mut client_write_records, _client_read_records) = tls_states();
     let established =
         RealityEstablished::from_test_parts(TlsApplicationIo::new(server, established_tls), USER);
     let governor = ResourceGovernorPolicy {
@@ -2012,17 +2284,9 @@ async fn a_downlink_abort_resets_the_client_while_the_uplink_is_cancelled() {
             // on a read for the whole test, so cancelling it is what the
             // downlink failure below has to do.
 
-            // Consume the downlink preamble so the assertion below observes
-            // the end of the transport, not the response.
-            let mut record = read_tls_record(&mut client, TEST_TIMEOUT)
-                .await
-                .map_err(io::Error::other)?
-                .into_wire();
-            let opened = client_read_records
-                .open_in_place(&mut record)
-                .map_err(io::Error::other)?;
-            assert_eq!(opened.content_type(), ContentType::ApplicationData);
-
+            // The destination never sends a byte, and Xray's Vision writer has
+            // no Close, so no record is flushed before the abort: the client
+            // observes the reset while still waiting for one.
             let mut sink = [0_u8; 4_096];
             loop {
                 match client.read(&mut sink).await {

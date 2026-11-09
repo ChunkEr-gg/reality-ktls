@@ -13,7 +13,7 @@ use tokio::net::{
 
 use crate::protocol::reality::tls13::{TlsApplicationReader, TlsApplicationWriter};
 
-use super::nested::NestedRecordReader;
+use super::destination::DestinationReader;
 
 /// A session socket an abort guard can reset while it still borrows it.
 pub(super) trait AbortableSocket {
@@ -70,7 +70,7 @@ impl AbortableSocket for OwnedWriteHalf {
     }
 }
 
-impl AbortableSocket for NestedRecordReader {
+impl AbortableSocket for DestinationReader {
     fn abort_fd(&self) -> BorrowedFd<'_> {
         self.fd()
     }

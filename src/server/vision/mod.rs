@@ -19,11 +19,14 @@ use crate::runtime::policy::EffectivePolicy;
 use crate::runtime::policy::ResourceGovernorPolicy;
 use crate::transport::TcpRelay;
 
-mod nested;
+mod destination;
+mod traffic;
 
+#[cfg(test)]
+pub(crate) use destination::DestinationReader;
 #[cfg(feature = "fuzzing")]
-pub use nested::fuzz_nested_tls_header_prefix;
-pub(crate) use nested::{NestedRead, NestedRecordReader, NestedTlsDetector, PaddingDecision};
+pub use destination::fuzz_nested_tls_header_prefix;
+use traffic::TrafficState;
 
 mod abort;
 
@@ -106,7 +109,11 @@ impl VisionHandler {
 
     /// Binds the direct outbound to bounded session timeouts.
     #[must_use]
-    pub fn new(outbound: DirectOutbound, relay: TcpRelay, governor: &ResourceGovernorPolicy) -> Self {
+    pub fn new(
+        outbound: DirectOutbound,
+        relay: TcpRelay,
+        governor: &ResourceGovernorPolicy,
+    ) -> Self {
         Self {
             outbound,
             relay,
@@ -150,13 +157,7 @@ impl VisionHandler {
         } = request
         {
             return self
-                .handle_xudp(
-                    client_reader,
-                    client_writer,
-                    user_id,
-                    buffer,
-                    prefetched,
-                )
+                .handle_xudp(client_reader, client_writer, user_id, buffer, prefetched)
                 .await;
         }
         self.handle_tcp_session(client_reader, client_writer, request)
@@ -226,6 +227,10 @@ async fn relay_connected(
     // slots, and a version watch; never a queue and never a payload.
     let handoff = DirectHandoff::new();
     let activity = Arc::new(SessionActivity::default());
+    // Xray keeps one `TrafficState` for the whole connection, so the TLS
+    // filter's eight-buffer budget and its `IsTLS` / `EnableXtls` flags are
+    // shared by both directions. The lock is never held across an await.
+    let traffic = Arc::new(std::sync::Mutex::new(TrafficState::new()));
     let context = SessionContext {
         activity: &activity,
         timeout,
@@ -238,6 +243,7 @@ async fn relay_connected(
         user_id,
         buffer,
         prefetched,
+        &traffic,
         &context,
     );
     let downlink = relay_downlink(
@@ -245,6 +251,7 @@ async fn relay_connected(
         client_writer,
         user_id,
         &response_header,
+        &traffic,
         &context,
     );
     let (uplink, downlink) = join_directions(uplink, downlink, &activity).await?;

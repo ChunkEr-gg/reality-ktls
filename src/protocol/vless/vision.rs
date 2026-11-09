@@ -15,6 +15,13 @@ pub const VISION_FRAME_SIZE: usize = 8 * 1024;
 
 const UUID_SIZE: usize = 16;
 const HEADER_SIZE: usize = 5;
+
+/// Bytes Xray reserves on every padded block: the UUID plus the frame header.
+///
+/// The reservation is unconditional, including on frames that no longer carry
+/// the UUID, so a non-first frame is capped 16 bytes lower than its own prefix
+/// would allow. Matching it keeps every padded block within Xray's 8 KiB frame.
+const XRAY_FRAME_OVERHEAD: usize = UUID_SIZE + HEADER_SIZE;
 const DEFAULT_LONG_PADDING_THRESHOLD: usize = 900;
 const DEFAULT_LONG_PADDING_RANGE: u32 = 500;
 const DEFAULT_LONG_PADDING_TARGET: usize = 900;
@@ -412,57 +419,18 @@ impl VisionEncoder {
         self.plan_capped(content_length, command, long_padding, maximum_padding)
     }
 
-    /// Computes a frame that additionally fits within `record_budget` wire bytes.
-    ///
-    /// This is [`VisionEncoder::plan`] with the padding length capped so the
-    /// whole frame fits the remaining budget of one outer TLS record, letting
-    /// the writer pack several complete frames per record. Packing never
-    /// changes the framing itself — every frame stays a complete Xray padding
-    /// block — so a stream decoder observes the identical byte sequence.
-    /// Returns `Ok(None)` when even a zero-padding frame cannot fit the
-    /// budget; the caller then flushes the record and plans again against a
-    /// fresh budget.
-    ///
-    /// # Errors
-    ///
-    /// Rejects oversized content, unrepresentable padding, a finished encoder,
-    /// and entropy failure.
-    pub fn plan_within(
-        &mut self,
-        content_length: usize,
-        command: VisionCommand,
-        long_padding: bool,
-        record_budget: usize,
-    ) -> Result<Option<VisionFramePlan>, VisionEncodeError> {
-        let maximum_padding = self.maximum_frame_padding(content_length)?;
-        let prefix_length = HEADER_SIZE + usize::from(self.first_frame) * UUID_SIZE;
-        let Some(budget_padding) = record_budget
-            .checked_sub(prefix_length)
-            .and_then(|budget| budget.checked_sub(content_length))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.plan_capped(
-            content_length,
-            command,
-            long_padding,
-            maximum_padding.min(budget_padding),
-        )?))
-    }
-
     fn maximum_frame_padding(&self, content_length: usize) -> Result<usize, VisionEncodeError> {
         if self.finished {
             return Err(VisionEncodeError::EncoderFinished);
         }
-        let prefix_length = HEADER_SIZE + usize::from(self.first_frame) * UUID_SIZE;
-        let maximum_content = VISION_FRAME_SIZE - prefix_length;
+        let maximum_content = VISION_FRAME_SIZE - XRAY_FRAME_OVERHEAD;
         if content_length > maximum_content || content_length > usize::from(u16::MAX) {
             return Err(VisionEncodeError::ContentTooLarge {
                 length: content_length,
                 maximum: maximum_content,
             });
         }
-        Ok(VISION_FRAME_SIZE - prefix_length - content_length)
+        Ok(VISION_FRAME_SIZE - XRAY_FRAME_OVERHEAD - content_length)
     }
 
     fn plan_capped(
@@ -678,8 +646,8 @@ impl Error for VisionEncodeError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        HEADER_SIZE, UUID_SIZE, VISION_FRAME_SIZE, VisionCommand, VisionDecodeError, VisionDecoder,
-        VisionEncoder, VisionMode,
+        VISION_FRAME_SIZE, VisionCommand, VisionDecodeError, VisionDecoder, VisionEncoder,
+        VisionMode,
     };
     use crate::protocol::vless::UserId;
 
@@ -870,45 +838,6 @@ mod tests {
             decoder.decode_append(&[0x22], &mut staged),
             Err(VisionDecodeError::DecoderFailed)
         );
-    }
-
-    #[test]
-    fn plan_within_caps_padding_to_the_record_budget() {
-        let mut encoder = VisionEncoder::with_padding_seed(USER, &[0x5a; 44]);
-        let content = VISION_FRAME_SIZE - HEADER_SIZE - UUID_SIZE;
-
-        let first = encoder
-            .plan_within(content, VisionCommand::Continue, false, VISION_FRAME_SIZE)
-            .expect("first frame must plan")
-            .expect("a full frame fits a frame-sized budget");
-        assert_eq!(first.wire_len(), VISION_FRAME_SIZE);
-        encoder.commit(&first);
-
-        let full_chunk = VISION_FRAME_SIZE - HEADER_SIZE;
-        let too_small = encoder
-            .plan_within(full_chunk, VisionCommand::Continue, false, full_chunk)
-            .expect("budget check must not fail");
-        assert_eq!(
-            too_small, None,
-            "a frame must report when it cannot fit the budget"
-        );
-
-        let budget = 2 * VISION_FRAME_SIZE;
-        let first = encoder
-            .plan_within(full_chunk, VisionCommand::Continue, false, budget)
-            .expect("frame must plan")
-            .expect("first packed frame must fit");
-        let second = encoder
-            .plan_within(
-                full_chunk,
-                VisionCommand::End,
-                false,
-                budget - first.wire_len(),
-            )
-            .expect("frame must plan")
-            .expect("second packed frame must fit the remaining budget");
-        assert_eq!(first.padding_len(), 0, "a full chunk has no frame padding");
-        assert!(first.wire_len() + second.wire_len() <= budget);
     }
 
     #[test]

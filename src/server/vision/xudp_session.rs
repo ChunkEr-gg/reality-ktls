@@ -52,16 +52,19 @@ pub(super) fn preferred_udp_egress_ip(
 pub(crate) async fn resolve_xudp_destination(
     connector: &crate::server::connector::DestinationConnector,
     dest: &crate::protocol::vless::Destination,
-) -> Result<crate::protocol::vless::Destination, crate::server::connector::DestinationConnectError> {
+) -> Result<crate::protocol::vless::Destination, crate::server::connector::DestinationConnectError>
+{
     let ips = connector.resolve_destination(dest).await?;
-    let ip = preferred_udp_egress_ip(&ips, crate::server::xudp::udp_route_available).ok_or(
-        crate::server::connector::DestinationConnectError::NoAddressesForPolicy,
-    )?;
+    let ip = preferred_udp_egress_ip(&ips, crate::server::xudp::udp_route_available)
+        .ok_or(crate::server::connector::DestinationConnectError::NoAddressesForPolicy)?;
     let address = match ip {
         IpAddr::V4(v4) => crate::protocol::vless::Address::Ipv4(v4),
         IpAddr::V6(v6) => crate::protocol::vless::Address::Ipv6(v6),
     };
-    Ok(crate::protocol::vless::Destination::new(address, dest.port()))
+    Ok(crate::protocol::vless::Destination::new(
+        address,
+        dest.port(),
+    ))
 }
 
 impl VisionHandler {
@@ -144,9 +147,9 @@ impl VisionHandler {
                         None => None,
                     };
                     if association.is_none() {
-                        let bind_dest = authorized.clone().ok_or(
-                            VisionSessionError::Xudp(XudpSessionError::MissingNewDestination),
-                        )?;
+                        let bind_dest = authorized.clone().ok_or(VisionSessionError::Xudp(
+                            XudpSessionError::MissingNewDestination,
+                        ))?;
                         if !response_sent {
                             let preamble = encoder
                                 .plan(0, VisionCommand::Continue, true)

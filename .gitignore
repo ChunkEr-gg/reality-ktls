@@ -44,3 +44,6 @@ __pycache__/
 # Transient diagnostic run output (bench pressure default)
 /diagnostics/
 /tests/e2e/work/
+
+# Differential harness output
+tests/differential/results/

@@ -13,8 +13,8 @@ use crate::protocol::{
 };
 
 use crate::server::{
-    connector::DestinationConnectError, direct::InvalidTransition,
-    outbound::OutboundConnectError, xudp::XudpSessionError,
+    connector::DestinationConnectError, direct::InvalidTransition, outbound::OutboundConnectError,
+    xudp::XudpSessionError,
 };
 
 /// A Vision data session failed after REALITY authentication.

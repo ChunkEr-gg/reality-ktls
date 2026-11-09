@@ -1,10 +1,15 @@
 //! Vision downlink framed + Direct-transition helpers.
 //!
-//! Internal to [`crate::server::vision`]: owns the downlink Vision-framed loop,
-//! nested TLS observation, and raw Direct handoff entry. Behavior-preserving
-//! modularization only — no wire, crypto, or trust changes.
+//! Internal to [`crate::server::vision`]: owns the downlink Vision-framed loop
+//! and the raw Direct handoff entry. The loop mirrors Xray-core v26.10.31's
+//! `VisionWriter.WriteMultiBuffer`: it works on destination read buffers, not
+//! TLS records, and decides padding and commands from the shared
+//! [`TrafficState`] exactly where the reference does.
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio::{
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -18,11 +23,12 @@ use crate::protocol::{
 use crate::server::direct::{Direction, DirectionState, RawDecision};
 
 use super::abort::{AbortableSocket as _, DirectionAbortGuard};
+use super::destination::DestinationReader;
 use super::error::{VisionSessionError, idle_failure};
-use super::framing::{length_u64, relay_outer_downlink, write_vision_content};
+use super::framing::{length_u64, record_plaintext_cap, relay_outer_downlink, write_vision_frame};
 use super::relay::{SessionContext, decide_raw_relay, run_directional, run_handoff, settle};
 use super::stats::{BoundaryBytes, DirectionStats};
-use super::{NestedRead, NestedRecordReader, NestedTlsDetector, PaddingDecision};
+use super::traffic::{TLS_APPLICATION_DATA_START, TrafficState, is_complete_record_set, reshape};
 
 /// Owns the downlink sockets so the abort guard can only ever borrow live ones.
 ///
@@ -34,16 +40,24 @@ pub(super) async fn relay_downlink(
     mut client: TlsApplicationWriter<OwnedWriteHalf>,
     user_id: UserId,
     response_header: &[u8],
+    traffic: &Mutex<TrafficState>,
     context: &SessionContext<'_>,
 ) -> Result<DirectionStats, VisionSessionError> {
     client.set_activity(Arc::clone(context.activity));
-    let mut nested = NestedRecordReader::new(destination);
+    let mut nested = DestinationReader::new(destination);
     nested.idle.set_activity(Arc::clone(context.activity));
     let step = {
         let mut guard = DirectionAbortGuard::new(&mut client, &mut nested);
         let (client, destination) = guard.parts_mut();
-        let step =
-            relay_downlink_framed(destination, client, user_id, response_header, context).await;
+        let step = relay_downlink_framed(
+            destination,
+            client,
+            user_id,
+            response_header,
+            traffic,
+            context,
+        )
+        .await;
         if step.is_ok() {
             guard.disarm();
         }
@@ -74,102 +88,191 @@ enum DownlinkStep {
 }
 
 async fn relay_downlink_framed(
-    destination: &mut NestedRecordReader,
+    destination: &mut DestinationReader,
     client: &mut TlsApplicationWriter<OwnedWriteHalf>,
     user_id: UserId,
     response_header: &[u8],
+    traffic: &Mutex<TrafficState>,
     context: &SessionContext<'_>,
 ) -> Result<DownlinkStep, VisionSessionError> {
     let SessionContext {
         timeout, handoff, ..
     } = *context;
     let mut encoder = VisionEncoder::new(user_id).map_err(VisionSessionError::VisionEncode)?;
-    // The VLESS response header and the opening Vision frame are assembled once,
-    // directly inside the final AEAD plaintext region.
-    let preamble = encoder
-        .plan(0, VisionCommand::Continue, true)
-        .map_err(VisionSessionError::VisionEncode)?;
-    let preamble_len = response_header
-        .len()
-        .checked_add(preamble.wire_len())
-        .ok_or(VisionSessionError::AllocationFailed)?;
-    client
-        .write_assembled(
-            preamble_len,
-            |destination| {
-                let Some((header, frame)) = destination.split_at_mut_checked(response_header.len())
-                else {
-                    return;
-                };
-                header.copy_from_slice(response_header);
-                encoder.assemble(&preamble, &[], frame);
-            },
-            timeout,
-        )
-        .await
-        .map_err(VisionSessionError::Tls)?;
-    encoder.commit(&preamble);
-
-    let mut detector = NestedTlsDetector::new();
+    // Xray buffers the VLESS response header and flushes it with the first
+    // Vision frame, so the header and that frame share one TLS record. Until
+    // that frame exists nothing is on the wire — and because `VisionWriter` has
+    // no `Close`, a destination that never sends a byte flushes nothing at all.
+    let mut response_header = Some(response_header);
+    let mut padding_active = true;
+    let mut records_sent = 0_usize;
     let mut bytes = 0_u64;
+
     loop {
-        match destination.next(timeout).await? {
-            NestedRead::Eof => {
-                client
-                    .shutdown(timeout)
-                    .await
-                    .map_err(VisionSessionError::Tls)?;
-                settle(handoff, Direction::Downlink, DirectionState::Closed);
-                return Ok(DownlinkStep::Framed(DirectionStats::framed(bytes)));
+        let Some(chunk) = destination.next_chunk(timeout).await? else {
+            client
+                .shutdown(timeout)
+                .await
+                .map_err(VisionSessionError::Tls)?;
+            settle(handoff, Direction::Downlink, DirectionState::Closed);
+            return Ok(DownlinkStep::Framed(DirectionStats::framed(bytes)));
+        };
+        bytes = bytes.saturating_add(length_u64(chunk.len()));
+
+        let (is_tls, tls12_or_above, enable_xtls, filter_remaining) = {
+            let mut state = traffic
+                .lock()
+                .map_err(|_| VisionSessionError::AllocationFailed)?;
+            state.observe(chunk);
+            (
+                state.is_tls(),
+                state.tls12_or_above(),
+                state.enable_xtls(),
+                state.packet_filter_remaining(),
+            )
+        };
+
+        // Xray computes completeness before reshaping and keeps it for every
+        // piece of this buffer.
+        let complete = is_complete_record_set(chunk);
+        let (first, second) = reshape(chunk);
+        let mut pieces: [&[u8]; 2] = [chunk.get(first).unwrap_or_default(), &[]];
+        let piece_count = match second {
+            Some(range) => {
+                pieces[1] = chunk.get(range).unwrap_or_default();
+                2
             }
-            NestedRead::Unframed(content) => {
-                bytes = bytes.saturating_add(length_u64(content.len()));
-                write_vision_content(
+            None => 1,
+        };
+
+        let mut long_padding = is_tls;
+        let mut switch_direct = false;
+        let mut ended_at = None;
+
+        for (index, piece) in pieces.iter().take(piece_count).enumerate() {
+            let last = index + 1 == piece_count;
+
+            if is_tls
+                && piece.len() >= 6
+                && piece.get(..3) == Some(&TLS_APPLICATION_DATA_START)
+                && complete
+            {
+                if enable_xtls {
+                    switch_direct = true;
+                }
+                let command = if last {
+                    if enable_xtls {
+                        VisionCommand::Direct
+                    } else {
+                        VisionCommand::End
+                    }
+                } else {
+                    VisionCommand::Continue
+                };
+                write_vision_frame(
                     client,
                     &mut encoder,
-                    content,
-                    VisionCommand::End,
-                    false,
+                    piece,
+                    command,
+                    true,
+                    response_header.take(),
+                    &mut records_sent,
                     timeout,
                 )
                 .await?;
-                settle(handoff, Direction::Downlink, DirectionState::Outer);
-                bytes =
-                    bytes.saturating_add(relay_outer_downlink(destination, client, timeout).await?);
-                settle(handoff, Direction::Downlink, DirectionState::Closed);
-                return Ok(DownlinkStep::Framed(DirectionStats::framed(bytes)));
+                padding_active = false;
+                long_padding = false;
+                continue;
             }
-            NestedRead::Record(record) => {
-                bytes = bytes.saturating_add(length_u64(record.len()));
-                let decision = detector.observe(record);
-                let command = match decision {
-                    PaddingDecision::Continue => VisionCommand::Continue,
-                    PaddingDecision::End => VisionCommand::End,
-                    PaddingDecision::Direct => VisionCommand::Direct,
-                };
-                write_vision_content(client, &mut encoder, record, command, true, timeout).await?;
 
-                match decision {
-                    PaddingDecision::Continue => {}
-                    PaddingDecision::End => {
-                        settle(handoff, Direction::Downlink, DirectionState::Outer);
-                        bytes = bytes.saturating_add(
-                            relay_outer_downlink(destination, client, timeout).await?,
-                        );
-                        settle(handoff, Direction::Downlink, DirectionState::Closed);
-                        return Ok(DownlinkStep::Framed(DirectionStats::framed(bytes)));
-                    }
-                    PaddingDecision::Direct => {
-                        // The caller owns the sockets and performs the
-                        // transfer; the guard it holds is disarmed on this
-                        // `Ok`, so abort authority passes to the raw relay
-                        // with no window in which nobody owns it.
-                        return Ok(DownlinkStep::Direct { bytes });
-                    }
+            if !tls12_or_above && filter_remaining <= 1 {
+                // For compatibility with earlier vision receivers Xray finishes
+                // padding one packet early, and writes the rest of the buffer
+                // unpadded in the same operation.
+                padding_active = false;
+                write_vision_frame(
+                    client,
+                    &mut encoder,
+                    piece,
+                    VisionCommand::End,
+                    long_padding,
+                    response_header.take(),
+                    &mut records_sent,
+                    timeout,
+                )
+                .await?;
+                ended_at = Some(index + 1);
+                break;
+            }
+
+            let command = if last && !padding_active {
+                if enable_xtls {
+                    VisionCommand::Direct
+                } else {
+                    VisionCommand::End
+                }
+            } else {
+                VisionCommand::Continue
+            };
+            write_vision_frame(
+                client,
+                &mut encoder,
+                piece,
+                command,
+                long_padding,
+                response_header.take(),
+                &mut records_sent,
+                timeout,
+            )
+            .await?;
+        }
+
+        if switch_direct {
+            // The caller owns the sockets and performs the transfer; the guard
+            // it holds is disarmed on this `Ok`, so abort authority passes to
+            // the raw relay with no window in which nobody owns it.
+            return Ok(DownlinkStep::Direct { bytes });
+        }
+
+        if !padding_active {
+            if let Some(ended) = ended_at {
+                for piece in pieces.iter().take(piece_count).skip(ended) {
+                    write_raw(client, piece, &mut records_sent, timeout).await?;
                 }
             }
+            settle(handoff, Direction::Downlink, DirectionState::Outer);
+            bytes = bytes.saturating_add(relay_outer_downlink(destination, client, timeout).await?);
+            settle(handoff, Direction::Downlink, DirectionState::Closed);
+            return Ok(DownlinkStep::Framed(DirectionStats::framed(bytes)));
         }
     }
+}
+
+/// Writes unframed bytes into the next outer TLS record(s).
+async fn write_raw(
+    client: &mut TlsApplicationWriter<OwnedWriteHalf>,
+    content: &[u8],
+    records_sent: &mut usize,
+    timeout: Duration,
+) -> Result<(), VisionSessionError> {
+    let mut cursor = 0;
+    while cursor < content.len() {
+        let chunk_len = (content.len() - cursor).min(record_plaintext_cap(*records_sent));
+        let slice = content
+            .get(cursor..cursor + chunk_len)
+            .ok_or(VisionSessionError::AllocationFailed)?;
+        client
+            .write_assembled(
+                chunk_len,
+                |destination| destination.copy_from_slice(slice),
+                timeout,
+            )
+            .await
+            .map_err(VisionSessionError::Tls)?;
+        *records_sent = records_sent.saturating_add(1);
+        cursor += chunk_len;
+    }
+    Ok(())
 }
 
 /// Relays the raw downlink after an authenticated Direct boundary.
@@ -178,8 +281,8 @@ async fn relay_downlink_framed(
 /// client, so this direction is at its exact raw boundary. Starting the raw
 /// relay only after that final framed write has fully completed is the ordering
 /// Xray commit f926ee4a protects: a splice that raced the frame would
-/// interleave raw bytes with framed ciphertext. The buffered nested reader may
-/// already hold post-boundary raw bytes the destination pipelined after its
+/// interleave raw bytes with framed ciphertext. The buffered destination reader
+/// may already hold post-boundary raw bytes the destination pipelined after its
 /// boundary record; like the uplink drain (the re-derived equivalent of Xray's
 /// input/rawInput handling) those pending bytes are written to the client
 /// first, ahead of every byte any raw relay moves.
@@ -190,7 +293,7 @@ async fn relay_downlink_framed(
 /// relay; otherwise it relays the direction independently. Neither branch ever
 /// waits for the peer.
 async fn finish_downlink_direct(
-    destination: NestedRecordReader,
+    destination: DestinationReader,
     client: TlsApplicationWriter<OwnedWriteHalf>,
     bytes: u64,
     context: &SessionContext<'_>,

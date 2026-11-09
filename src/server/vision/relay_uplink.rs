@@ -4,7 +4,11 @@
 //! staging flush, and raw Direct handoff entry. Behavior-preserving
 //! modularization only — no wire, crypto, or trust changes.
 
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio::{
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -24,6 +28,7 @@ use super::error::{VisionSessionError, idle_failure};
 use super::framing::length_u64;
 use super::relay::{SessionContext, decide_raw_relay, run_directional, run_handoff, settle};
 use super::stats::{BoundaryBytes, DirectionStats};
+use super::traffic::TrafficState;
 
 /// Owns the uplink sockets so the abort guard can only ever borrow live ones.
 ///
@@ -38,6 +43,7 @@ pub(super) async fn relay_uplink(
     user_id: UserId,
     request_buffer: Vec<u8>,
     prefetched: Range<usize>,
+    traffic: &Mutex<TrafficState>,
     context: &SessionContext<'_>,
 ) -> Result<DirectionStats, VisionSessionError> {
     client.set_activity(Arc::clone(context.activity));
@@ -50,6 +56,7 @@ pub(super) async fn relay_uplink(
             user_id,
             request_buffer,
             prefetched,
+            traffic,
             context,
         )
         .await;
@@ -90,6 +97,7 @@ async fn relay_uplink_framed(
     user_id: UserId,
     request_buffer: Vec<u8>,
     prefetched: Range<usize>,
+    traffic: &Mutex<TrafficState>,
     context: &SessionContext<'_>,
 ) -> Result<UplinkStep, VisionSessionError> {
     let SessionContext {
@@ -120,9 +128,11 @@ async fn relay_uplink_framed(
     if let Some(initial) = request_buffer.get(prefetched.clone())
         && !initial.is_empty()
     {
+        let before = stage.len();
         let mode = decoder
             .decode_append(initial, &mut stage)
             .map_err(VisionSessionError::VisionDecode)?;
+        observe_decoded(traffic, &stage[before..])?;
         flush_uplink(&mut stage, destination, &mut idle, timeout, &mut bytes).await?;
         if mode == VisionMode::Direct {
             // The caller owns the sockets and performs the transfer; the guard
@@ -170,6 +180,7 @@ async fn relay_uplink_framed(
                     .map_err(|_| VisionSessionError::AllocationFailed)?;
             }
         }
+        let before = stage.len();
         let (mode, payload) = decoder
             .decode_borrowed_append(record.plaintext(), &mut stage)
             .map_err(VisionSessionError::VisionDecode)?;
@@ -180,6 +191,10 @@ async fn relay_uplink_framed(
             // socket handoff.
             stage.extend_from_slice(content);
         }
+        // Xray's VisionReader feeds the unpadded output to `XtlsFilterTls`, so
+        // an uplink ClientHello marks the connection as TLS before the
+        // downlink sees the ServerHello and shares the same filter budget.
+        observe_decoded(traffic, &stage[before..])?;
         if mode == VisionMode::Direct {
             // The decoded bytes precede every raw byte finish_uplink_direct
             // drains, so the staging buffer is flushed first; see the
@@ -188,6 +203,21 @@ async fn relay_uplink_framed(
             return Ok(UplinkStep::Direct { bytes });
         }
     }
+}
+
+/// Feeds one decoded payload through the connection-wide TLS filter.
+fn observe_decoded(
+    traffic: &Mutex<TrafficState>,
+    decoded: &[u8],
+) -> Result<(), VisionSessionError> {
+    if decoded.is_empty() {
+        return Ok(());
+    }
+    traffic
+        .lock()
+        .map_err(|_| VisionSessionError::AllocationFailed)?
+        .observe(decoded);
+    Ok(())
 }
 
 /// Capacity of the uplink staging buffer after a bulk flow grows it.
