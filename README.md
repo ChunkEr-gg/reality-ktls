@@ -243,6 +243,125 @@ change to `listeners`, `network` or `runtime` is refused by name and the
 running configuration keeps serving. After renewing the certificate, restart
 the service.
 
+## Setting up a VPS
+
+The steps around the unit above that a fresh server needs. The example uses
+Debian or Ubuntu, `vpn.example.com` and the ports from the quick start. Do
+steps 1–4 before `systemctl enable --now`: the service will not start until
+the certificate in its config exists.
+
+**1. Get the binary there.** Either install Rust on the VPS (the version in
+`rust-toolchain.toml`) and build as above, or build on another machine with
+the same CPU architecture and copy the binary over. The binary links to the
+system glibc, so the VPS needs a glibc at least as new as the build machine's
+(`ldd --version`); building on the oldest release you deploy to avoids this.
+
+```bash
+scp target/release/reality-ktls root@vpn.example.com:/usr/local/bin/reality-ktls
+```
+
+**2. Open the firewall.** 443 for REALITY, 8443 for `ktls`, and 80 for
+Let's Encrypt (step 3). With `ufw`, allow SSH first so you do not lock
+yourself out:
+
+```bash
+sudo ufw allow OpenSSH && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 8443/tcp && sudo ufw enable
+```
+
+Also open the same ports in the provider's firewall, if it has one. UDP needs
+no inbound port: clients carry it inside the TCP connection.
+
+**3. Certificate for the `ktls` listener.** Point `vpn.example.com` at the
+server, then get a certificate. `--standalone` answers the challenge on port
+80, so nothing else may listen there:
+
+```bash
+sudo apt install certbot
+```
+
+```bash
+sudo certbot certonly --standalone -d vpn.example.com
+```
+
+certbot keeps the key where only root can read it, and the service runs as
+`reality-ktls`, so copy the files to the paths in the config. A deploy hook
+does that now and after every renewal, then restarts the service (a reload
+does not re-read certificates). Save it as
+`/etc/letsencrypt/renewal-hooks/deploy/reality-ktls`:
+
+```sh
+#!/bin/sh
+set -e
+dir=/etc/reality-ktls/tls
+install -d -m 0750 -g reality-ktls "$dir"
+install -m 0640 -g reality-ktls "$RENEWED_LINEAGE/fullchain.pem" "$dir/fullchain.pem"
+install -m 0640 -g reality-ktls "$RENEWED_LINEAGE/privkey.pem" "$dir/privkey.pem"
+systemctl restart reality-ktls || true
+```
+
+Make it executable and run it once by hand (this needs the
+`reality-ktls` user from the Deployment section):
+
+```bash
+sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/reality-ktls
+```
+
+```bash
+sudo RENEWED_LINEAGE=/etc/letsencrypt/live/vpn.example.com /etc/letsencrypt/renewal-hooks/deploy/reality-ktls
+```
+
+```bash
+sudo certbot renew --dry-run
+```
+
+**4. Fallback web server.** The `ktls` listener forwards everything that is
+not a valid client to `fallback` *after* TLS, so the fallback serves plain
+HTTP on loopback; a browser visiting `https://vpn.example.com:8443` sees its
+pages. Any web server works. With nginx:
+
+```bash
+sudo apt install nginx && sudo rm -f /etc/nginx/sites-enabled/default
+```
+
+```nginx
+# /etc/nginx/conf.d/fallback.conf
+server {
+    listen 127.0.0.1:8080;
+    root /var/www/html;
+}
+```
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Removing the default site keeps nginx off port 80, which certbot needs.
+Put an ordinary-looking site in `/var/www/html`.
+
+**5. Check it.** Run `doctor`, start the service, and read the startup log:
+
+```bash
+sudo -u reality-ktls reality-ktls doctor -c /etc/reality-ktls/config.json
+```
+
+```bash
+journalctl -u reality-ktls -b | grep -E "ktls_listener_(ready|warning)"
+```
+
+`ktls_listener_ready` should show `"kernel_tls":true` and the cipher suites
+the kernel accepted in `kernel_suites`. With `"kernel_tls":false` the `tls`
+module is not loaded, and the listener runs in userspace TLS. To prove the whole path against real Xray clients on this kernel,
+run the end-to-end harness on the VPS
+([tests/e2e/README.md](tests/e2e/README.md)):
+
+```bash
+sudo modprobe tls && BIG_MB=256 tests/e2e/setup.sh
+```
+
+```bash
+XRAY=/path/to/xray tests/e2e/run.sh
+```
+
 ## Development
 
 ```bash
