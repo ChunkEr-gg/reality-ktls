@@ -73,8 +73,9 @@ pub async fn serve(
 
 /// Largest request head the decoy will wait for.
 const MAX_HEAD: usize = 16 * 1024;
-/// Longest method token HTTP allows.
-const MAX_METHOD: usize = 8;
+/// Absurd method length. HTTP sets no limit, so this only rejects nonsense; the
+/// token grammar is what decides. A 9-byte method like PROPPATCH is valid.
+const MAX_METHOD: usize = 32;
 /// Largest request body the decoy will drain.
 const MAX_BODY: usize = 16 * 1024;
 
@@ -91,11 +92,14 @@ fn not_http(buf: &[u8]) -> bool {
     let Some(space) = buf.iter().position(|b| *b == b' ') else {
         return false;
     };
-    space == 0
-        || space > MAX_METHOD
-        || !buf[..space]
-            .iter()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'-')
+    // `space == 0` is an empty method; otherwise the token must be a valid
+    // HTTP method token (tchar), whatever its case or length.
+    space == 0 || space > MAX_METHOD || !buf[..space].iter().all(|b| is_tchar(*b))
+}
+
+/// RFC 9110 token character.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 /// `Content-Length` of an HTTP/1 request head, when present and parseable.
@@ -269,7 +273,9 @@ mod tests {
 
     #[test]
     fn a_conclusive_non_http_prefix_is_rejected() {
-        assert!(not_http(b"garbage "));
+        // A long but well-formed token is a method, not garbage.
+        assert!(!not_http(b"PROPPATCH "));
+        assert!(!not_http(b"garbage "));
         assert!(not_http(b"P@ST /"));
         assert!(not_http(b" leading"));
         // An over-long run with no method terminator is not conclusive here;

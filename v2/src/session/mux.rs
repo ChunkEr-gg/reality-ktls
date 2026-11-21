@@ -1726,6 +1726,46 @@ mod tests {
         );
     }
 
+    /// G2: an opening frame must be rejected by the session budget, and must
+    /// not be charged when it is.
+    #[tokio::test]
+    async fn an_over_budget_opening_frame_is_rejected() {
+        let ctx = test_ctx();
+        let st = empty_state();
+        let over = MAX_SESSION_BACKLOG + 1;
+        st.queued.store(over, Ordering::Relaxed);
+        let (dl_tx, mut dl_rx) = mpsc::channel(8);
+        let (a, p) = v4(9);
+        dispatch(
+            &ctx,
+            &st,
+            &dl_tx,
+            16 * 1024,
+            Frame {
+                id: 5,
+                status: STATUS_NEW,
+                option: OPT_DATA,
+                network: NET_TCP,
+                dest: Some((a, p)),
+                global_id: None,
+                data: vec![1, 2, 3],
+            },
+        )
+        .await;
+        assert!(st.subs.borrow().get(&5).is_none(), "no sub-session may be created");
+        assert_eq!(
+            st.queued.load(Ordering::Relaxed),
+            over,
+            "a rejected opening frame must not be charged"
+        );
+        let Msg::Frame(f) = dl_rx.recv().await.unwrap() else {
+            panic!("expected a frame");
+        };
+        let (reply, _) = parse_frame(&f).unwrap().unwrap();
+        assert_eq!(reply.status, STATUS_END);
+        assert_eq!(reply.option, OPT_ERROR);
+    }
+
     /// A peer whose lease already ended leaves a closed sender behind; its
     /// datagrams must still reach the association's default sink.
     #[tokio::test]
