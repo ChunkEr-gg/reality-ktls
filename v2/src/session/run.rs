@@ -91,12 +91,16 @@ mod tests {
             gap: Duration::from_millis(20),
         };
         let start = tokio::time::Instant::now();
-        let e = read_request(&mut rx, Duration::from_millis(120)).await;
+        // Bounded from outside too: without the deadline this never returns, and
+        // a hanging test is worse than a failing one.
+        let e = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_request(&mut rx, Duration::from_millis(120)),
+        )
+        .await
+        .expect("read_request must return at the overall deadline, not read forever");
         assert!(matches!(e, Err(ReadRequestError::Timeout)));
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "must stop at the overall deadline, not read forever"
-        );
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }
 

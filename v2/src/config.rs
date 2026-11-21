@@ -390,6 +390,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
     #[test]
     fn the_example_config_only_references_the_service_directory() {
         let text = include_str!("../deploy/config.example.toml");
+        let mut seen = 0;
         for line in text.lines() {
             let line = line.trim();
             let Some(rest) = line
@@ -403,7 +404,9 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 path.starts_with("/etc/reality-ktls/"),
                 "example path is outside the unit's chown list: {path}"
             );
+            seen += 1;
         }
+        assert_eq!(seen, 2, "the example must declare both cert and key");
     }
 
     #[test]
