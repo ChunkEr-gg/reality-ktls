@@ -387,26 +387,42 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
     /// The unit runs unprivileged and can only read files under
     /// `/etc/reality-ktls`, so the example must not point anywhere else.
+    /// The shipped example must be valid TOML, and its cert and key must each
+    /// live where the unit can read them.
+    ///
+    /// It is deliberately not deployable as-is: `reality.private_key_file` is
+    /// read during parsing, so a full `parse()` stops on the missing key file
+    /// before it ever reaches the placeholder uuid. It is a template, and this
+    /// test can only pin the parts that do not need a configured host.
     #[test]
-    fn the_example_config_only_references_the_service_directory() {
+    fn the_example_config_is_valid_toml_with_a_cert_and_a_key_in_the_service_directory() {
         let text = include_str!("../deploy/config.example.toml");
-        let mut seen = 0;
+        // A typo is invisible to a line scan, so check the syntax for real.
+        let raw: RawConfig = toml::from_str(text).expect("the shipped example must be valid TOML");
+        assert!(raw.reality.is_some(), "example must configure [reality]");
+        assert!(raw.ktls.is_some(), "example must configure [ktls]");
+
+        // Count cert and key separately: two cert lines are not a cert and a key.
+        let mut cert = 0;
+        let mut key = 0;
         for line in text.lines() {
             let line = line.trim();
-            let Some(rest) = line
-                .strip_prefix("cert = ")
-                .or_else(|| line.strip_prefix("key = "))
-            else {
-                continue;
-            };
-            let path = rest.trim().trim_matches('"');
-            assert!(
-                path.starts_with("/etc/reality-ktls/"),
-                "example path is outside the unit's chown list: {path}"
-            );
-            seen += 1;
+            if let Some(rest) = line.strip_prefix("cert = ") {
+                assert!(
+                    rest.trim().trim_matches('"').starts_with("/etc/reality-ktls/"),
+                    "cert path is outside the unit's chown list: {rest}"
+                );
+                cert += 1;
+            } else if let Some(rest) = line.strip_prefix("key = ") {
+                assert!(
+                    rest.trim().trim_matches('"').starts_with("/etc/reality-ktls/"),
+                    "key path is outside the unit's chown list: {rest}"
+                );
+                key += 1;
+            }
         }
-        assert_eq!(seen, 2, "the example must declare both cert and key");
+        assert_eq!(cert, 1, "exactly one cert path");
+        assert_eq!(key, 1, "exactly one key path");
     }
 
     #[test]
