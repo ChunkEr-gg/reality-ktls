@@ -23,13 +23,24 @@ Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 ```sh
 reality-ktls generate x25519 | uuid | short-id
 reality-ktls check -c /etc/reality-ktls/config.toml
-reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--format xray]
+reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--format xray]
 reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 ```
 
 - **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml).
 - **systemd:** [`deploy/reality-ktls.service`](deploy/reality-ktls.service). The server speaks `sd_notify`, accepts socket activation (`LISTEN_FDS`) and reloads its config on `SIGHUP` without dropping connections. Listen addresses change only on restart.
-- **Short ids:** each user gets one by default, derived from the server key and their UUID. A UUID is accepted only behind its own short id.
+- **Short ids:** each user gets one by default, derived from the server key and their
+  UUID. On the REALITY path a UUID is accepted only behind its own short id; the kTLS
+  path has no short id and authenticates on the UUID alone.
+- **Users are global.** There is one `[[users]]` list, not one per path, so every
+  configured user can be used on *either* path — subject to the short-id rule above on
+  REALITY. Changing a user's short id therefore revokes their REALITY access while their
+  kTLS access, which only needs the UUID, keeps working.
+- **The example placeholder UUID is refused** (`00000000-0000-4000-8000-…`), so a copy of
+  `deploy/config.example.toml` fails `check` until you generate a real one.
+- **kTLS certificates:** `share` does not emit `pinnedPeerCertSha256`, so a link for a
+  self-signed certificate must have that pin added by hand, or the client will reject the
+  certificate.
 
 ## Data plane
 

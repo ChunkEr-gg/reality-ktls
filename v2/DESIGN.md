@@ -53,7 +53,10 @@ without asking the lead.
   `Hash::{Sha256,Sha384}`, `StaticX25519`, `key_exchange(group, client_share) -> (server_share, secret)`,
   `server_share_len(group)`, `aes_256_gcm_open`, group ids `X25519`, `SECP256R1`, `X25519MLKEM768`.
 - `config.rs`: `Config`, `Reality`, `Ktls`, `User { name, uuid, short_id }`, `split_host_port`.
-- `session/io.rs`: `PlainRead::read_chunk`, `PlainWrite::{write_chunk, close}`.
+- `session/io.rs`: `PlainRead::read_chunk`, `PlainWrite::{max_chunk, write_chunk, close}`.
+  `max_chunk` is the largest chunk one `write_chunk` call accepts (Vision is the
+  binding constraint: a chunk is reshaped into frames and any piece over the
+  frame limit aborts the session). Batchers must split at that boundary.
 - `session/ctx.rs`: `Ctx { shared, user, activity }`, `Activity::{touch, idle_expired}`.
 - `server.rs`: `Shared { config, reality, ktls, local: LocalAddrs, xudp: XudpCache }`.
 - `util.rs`: base64, hex, uuid, `random_bytes::<N>()`, `random_below(n)`.
@@ -246,7 +249,9 @@ Metadata len ≤ 512; data ≤ 65535.
 Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
 - New TCP: dial via `net::dial_tcp(host, port, ctx.allow_private(), &ctx.shared.local)`;
   frame data goes to the socket; socket data comes back as `Keep|Data` frames
-  (metadata len 4); on socket EOF send `End`; on uplink `End` close that sub-session.
+  (metadata len 4); on socket EOF send `End`; on uplink `End` close that sub-session
+  by dropping its sender so the task drains what is queued, and **do not answer with
+  an `End` of your own**: the client has already removed that session.
   On dial failure send `End` with option Error.
 - New UDP: get the association from `XudpCache` when a GlobalID is present (key
   `(ctx.user, global_id)`, so the same GlobalID keeps the same local UDP port: full
@@ -256,14 +261,30 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   source (metadata len > 4) so the client knows the sender.
 - `KeepAlive`: no-op (drain any data). Unknown session on Keep: send `End` for it.
   Multiple concurrent session ids (0..=65535) must work. Uplink parsing must never wait
-  on a destination: per-sub-session bounded channels (drop UDP datagrams when full;
-  TCP may apply backpressure to its own sub-session only). All downlink frames go
-  through one `mpsc` to a single writer loop calling `tx.write_chunk` (batch frames
-  that are ready into one chunk, up to about 16 KiB).
-- `XudpCache`: `Mutex<HashMap<(usize, [u8; 8]), Entry>>` with `Arc<DualUdp>`, a lease
-  count, and a last-used time. Entries with 0 leases expire after 300 s and are evicted
-  LRU when at capacity (4096 overall, 64 per user); **idle entries never block new
-  ones**. When every entry is leased, a new association simply isn't cached.
+  on a destination (drop UDP datagrams when the queue is full).
+  Mux.Cool has no per-stream flow control, so "backpressure on one sub-session only" is
+  not implementable: the uplink is shared, and blocking it for one stream blocks them
+  all. The policy instead is to charge every queued frame to its sub-session *and* to
+  the session as a whole, and to shed:
+    - immediately when a session-wide bound is exceeded (bytes or messages), since that
+      is what bounds total memory; and
+    - otherwise only once the sub-session has made no write progress for a grace period,
+      so a slow destination that is still draining is never killed.
+  The message bounds matter as much as the byte bounds: a 9-byte frame costs ~57 bytes of
+  allocator bookkeeping, so a byte-only cap lets one session pin gigabytes.
+  All downlink frames go through one `mpsc` to a single writer loop calling
+  `tx.write_chunk`, batching to `tx.max_chunk()` (splitting a batch at any byte offset is
+  legal: the reader re-buffers across reads).
+- `XudpCache`: `Mutex<HashMap<([u8; 16], [u8; 8]), Entry>>` keyed by the user's **uuid**
+  (not the config index, so a reload that reorders users cannot hand one user's socket
+  to another) plus the GlobalID, holding `Arc<DualUdp>`, a lease count, and a last-used
+  time. The cache is process-wide and survives config reloads. Entries with 0 leases
+  expire after 300 s and are evicted LRU when at capacity (4096 overall, 64 per user);
+  **idle entries never block new ones**. When every entry is leased, a new association
+  simply isn't cached. One `UdpHub` owns each cached socket's receive loop and routes a
+  datagram to the sub-session that last sent to its source, falling back to the
+  association's default sink so a peer may still answer from an address the client never
+  addressed (full cone).
 - `serve_udp`: plain VLESS UDP, `u16 BE length + payload` both ways, one destination.
 - The session ends when uplink EOF is followed by all sub-sessions finishing, or on
   `ctx.activity.idle_expired(ctx.idle_timeout())`, or on any I/O error from rx/tx.
