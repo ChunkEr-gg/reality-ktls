@@ -54,7 +54,7 @@ impl Shared {
             Some(k) => {
                 let mut k = k.clone();
                 k.kernel &= !no_kernel;
-                match KtlsState::new(&k, kernel) {
+                match KtlsState::new(&k) {
                     Ok(s) => Some(s),
                     Err(e) => {
                         // This generation never goes live; don't leave its

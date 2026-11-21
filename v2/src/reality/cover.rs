@@ -214,7 +214,9 @@ impl Covers {
         }
     }
 
-    /// `host:port` of the cover currently believed healthy.
+    /// `host:port` of the cover currently believed healthy. Test-only: the
+    /// accept path goes through `connect()`, which applies failover.
+    #[cfg(test)]
     pub fn current(&self) -> String {
         let i = self.inner.current.load(Ordering::Relaxed);
         self.inner

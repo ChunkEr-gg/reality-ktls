@@ -17,14 +17,10 @@ use crate::tls::record::{DirectionKeys, Version, record_len};
 /// Certificate + rustls config, rebuilt on reload.
 pub struct KtlsState {
     pub server_config: Arc<rustls::ServerConfig>,
-    /// Result of the startup probe: kernel accepts TLS 1.3 AES-GCM/ChaCha keys.
-    pub kernel: bool,
 }
 
 impl KtlsState {
-    /// `kernel_ok` is the generation's single probe result; probing again here
-    /// would create another loopback pair on every reload.
-    pub fn new(cfg: &config::Ktls, kernel_ok: bool) -> Result<Self, String> {
+    pub fn new(cfg: &config::Ktls) -> Result<Self, String> {
         let certs = CertificateDer::pem_file_iter(&cfg.cert)
             .map_err(|e| format!("{}: {e}", cfg.cert.display()))?
             .collect::<Result<Vec<_>, _>>()
@@ -47,8 +43,6 @@ impl KtlsState {
         server_config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(|e| format!("ticketer: {e}"))?;
         Ok(KtlsState {
             server_config: Arc::new(server_config),
-            // One probe per generation, taken in Shared::build.
-            kernel: cfg.kernel && kernel_ok,
         })
     }
 }
@@ -234,7 +228,7 @@ mod tests {
                 proxy_protocol: false,
             },
         };
-        let s = KtlsState::new(&cfg, false).unwrap();
+        let s = KtlsState::new(&cfg).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         s
     }

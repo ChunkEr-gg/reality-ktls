@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,7 +79,6 @@ fn now_ms() -> u64 {
 }
 /// Queued downlink messages for the writer.
 const DOWN_QUEUE: usize = 256;
-const TCP_READ: usize = 16 * 1024;
 
 const XUDP_IDLE_TTL: Duration = Duration::from_secs(300);
 /// Remote addresses one association remembers for reply routing.
@@ -470,6 +469,9 @@ struct TcpSub {
     counters: Counters,
     /// `now_ms()` at the last completed write.
     progress: Arc<AtomicU64>,
+    /// Set when the client sent End, so the task does not answer with an End
+    /// of its own: the sub-session is already finished from its side.
+    client_ended: Arc<AtomicBool>,
 }
 
 enum SubKind {
@@ -710,6 +712,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     session_msgs: Arc::clone(&st.msgs),
                 };
                 let progress = Arc::new(AtomicU64::new(now_ms()));
+                let client_ended = Arc::new(AtomicBool::new(false));
                 if has_data && !f.data.is_empty() {
                     let n = f.data.len();
                     // STATUS_NEW carries payload too: without this check the
@@ -735,6 +738,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     },
                     counters.clone(),
                     Arc::clone(&progress),
+                    Arc::clone(&client_ended),
                     cap,
                     dl_tx.clone(),
                 ));
@@ -744,6 +748,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                         tx: Some(tx),
                         counters,
                         progress,
+                        client_ended,
                     }),
                     handle,
                 }
@@ -835,6 +840,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                 match subs.get_mut(&f.id).map(|s| &mut s.kind) {
                     Some(SubKind::Tcp(t)) => {
                         t.tx = None;
+                        t.client_ended.store(true, Ordering::Relaxed);
                         true
                     }
                     _ => false,
@@ -882,6 +888,7 @@ async fn tcp_task(
     data_rx: QueuedRx,
     counters: Counters,
     progress: Arc<AtomicU64>,
+    client_ended: Arc<AtomicBool>,
     cap: usize,
     dl_tx: mpsc::Sender<Msg>,
 ) {
@@ -932,7 +939,11 @@ async fn tcp_task(
     .await;
     // Anything still queued is released by `QueuedRx`'s drop, which also runs
     // when the sub-session is shed and its task aborted.
-    send_end(&dl_tx, id, if result.is_err() { OPT_ERROR } else { 0 }).await;
+    // The client ended this sub-session: it has no stream to be told about, so
+    // an End here would be a frame for a session it already removed.
+    if !client_ended.load(Ordering::Relaxed) {
+        send_end(&dl_tx, id, if result.is_err() { OPT_ERROR } else { 0 }).await;
+    }
     let _ = dl_tx.send(Msg::Done(id, gen_id)).await;
 }
 
@@ -1554,6 +1565,7 @@ mod tests {
                 session_msgs: Arc::new(AtomicUsize::new(0)),
             },
             progress: Arc::new(AtomicU64::new(progress_ms)),
+            client_ended: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1595,13 +1607,14 @@ mod tests {
             s.read_to_end(&mut buf).await.unwrap();
             buf
         });
-        run_mux(&ctx, |up, mut out| async move {
+        // The client ends the sub-session with its last write still queued.
+        // Nothing is expected back: DESIGN says an uplink End closes the
+        // sub-session, so the *destination* is what proves the drain happened.
+        run_mux(&ctx, |up, _out| async move {
             let (a, p) = v4(port);
-            // New+data and End in one poll: the window the abort used to lose.
             up.send(frame(1, STATUS_NEW, OPT_DATA, Some((NET_TCP, a, p)), &[], Some(b"payload")))
                 .unwrap();
             up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
-            assert_eq!(out.next().await.status, STATUS_END);
         })
         .await;
         assert_eq!(server.await.unwrap(), b"payload");
@@ -1672,6 +1685,7 @@ mod tests {
             tx: Some(tx),
             counters: counters.clone(),
             progress: Arc::new(AtomicU64::new(stalled)),
+            client_ended: Arc::new(AtomicBool::new(false)),
         };
         // The task owns the receiver, as in production, so aborting it has to
         // release whatever never reached the destination.
