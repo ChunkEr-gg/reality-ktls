@@ -222,10 +222,27 @@ mod tests {
             .unwrap()
             .as_ref()
             .to_vec();
-        let (_, x_pub) = generate_x25519();
+        let (x_priv, x_pub) = generate_x25519();
         share.extend_from_slice(&x_pub);
         let (server_share, secret) = key_exchange(X25519MLKEM768, &share).unwrap();
         assert_eq!(server_share.len(), server_share_len(X25519MLKEM768).unwrap());
         assert_eq!(secret.len(), 64);
+
+        // Lengths alone would pass for any 64-byte value, including swapped
+        // halves or a constant ML-KEM half, and the TLS 1.3 key schedule would
+        // then diverge from the client's only after our flight — invisible to
+        // every other test. Check the actual agreement.
+        let split = server_share.len() - 32;
+        let ct = kem::Ciphertext::from(&server_share[..split]);
+        let mlkem = encap.decapsulate(ct).unwrap();
+        assert_eq!(&secret[..32], mlkem.as_ref(), "first half is the ML-KEM secret");
+        let server_x: [u8; 32] = server_share[split..].try_into().unwrap();
+        let mine = StaticX25519::new(&x_priv).unwrap();
+        assert_eq!(
+            &secret[32..],
+            &mine.agree(&server_x).unwrap()[..],
+            "second half is the X25519 agreement"
+        );
+        assert_ne!(server_x, x_pub, "the server must not echo the client's share");
     }
 }

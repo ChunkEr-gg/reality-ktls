@@ -3,7 +3,7 @@
 //! to user mapping, time window, replay cache and per-user rate limit.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config;
@@ -21,7 +21,10 @@ pub struct Authenticator {
     short_ids: Vec<[u8; 8]>,
     max_diff_ms: u64,
     retention: Duration,
-    replay: Mutex<Replay>,
+    /// Shared with the previous generation across a reload: rebuilding the
+    /// authenticator must not reopen the replay window for hellos captured
+    /// before the reload.
+    replay: Arc<Mutex<Replay>>,
     buckets: Mutex<Vec<Bucket>>,
 }
 
@@ -50,10 +53,10 @@ impl Authenticator {
             short_ids: users.iter().map(|u| u.short_id).collect(),
             max_diff_ms: u64::try_from(cfg.max_time_diff.as_millis()).unwrap_or(u64::MAX),
             retention: cfg.replay_retention(),
-            replay: Mutex::new(Replay {
+            replay: Arc::new(Mutex::new(Replay {
                 seen: HashMap::new(),
                 last_purge: now,
-            }),
+            })),
             buckets: Mutex::new(
                 users
                     .iter()
@@ -64,6 +67,12 @@ impl Authenticator {
                     .collect(),
             ),
         })
+    }
+
+    /// Adopts the replay window of the previous generation. Rate-limit buckets
+    /// stay fresh: sharing them would break if the reload changed the user list.
+    pub fn inherit_replay(&mut self, previous: &Authenticator) {
+        self.replay = Arc::clone(&previous.replay);
     }
 
     /// SNI must equal a configured name, or match a `*.suffix` wildcard.

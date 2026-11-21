@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,21 +45,143 @@ const MAX_META: usize = 512;
 const MAX_SUBS: usize = 1024;
 /// Queued uplink items per sub-session.
 const SUB_QUEUE: usize = 64;
+
+/// Bytes one TCP sub-session may have queued for its destination. Past this,
+/// and only once the destination has stopped making progress, that sub-session
+/// is shed so it cannot starve the others. A slow destination that keeps
+/// writing is never shed: that is a legitimate upload.
+const MAX_TCP_BACKLOG: usize = 8 * 1024 * 1024;
+
+/// Messages one TCP sub-session may have queued, enforced immediately. Bounding
+/// bytes alone is not enough: a 9-byte Mux frame costs ~57 bytes of allocator
+/// overhead, so a byte-only cap would let one session pin gigabytes of
+/// bookkeeping. A real upload uses large frames and hits the byte cap first.
+const MAX_TCP_QUEUE: usize = 1024;
+
+/// Bytes every TCP sub-session of one Mux session may have queued together.
+const MAX_SESSION_BACKLOG: usize = 64 * 1024 * 1024;
+
+/// How long a destination may make no write progress before its backlog is
+/// treated as a stall rather than a slow transfer.
+const STALL_GRACE: Duration = Duration::from_secs(60);
+
+/// Milliseconds since the Unix epoch; only used to measure write progress.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 /// Queued downlink messages for the writer.
 const DOWN_QUEUE: usize = 256;
-const BATCH_TARGET: usize = 16 * 1024;
 const TCP_READ: usize = 16 * 1024;
 
 const XUDP_IDLE_TTL: Duration = Duration::from_secs(300);
+/// Remote addresses one association remembers for reply routing.
+const ROUTE_CAP: usize = 1024;
 const XUDP_MAX_TOTAL: usize = 4096;
 const XUDP_MAX_PER_USER: usize = 64;
 
-type CacheKey = (usize, [u8; 8]);
+/// Keyed by the user's uuid, not the config index: the cache now survives a
+/// reload, and a reload may reorder users.
+type CacheKey = ([u8; 16], [u8; 8]);
 
 struct CacheEntry {
     sock: Arc<DualUdp>,
     leases: usize,
     last_used: Instant,
+    hub: Arc<UdpHub>,
+}
+
+/// The one receive loop for a cached socket.
+///
+/// Several Mux sub-sessions can lease the same GlobalID. Without a single owner
+/// of the socket, each lease's `recv_from` would race the others, and a datagram
+/// would be encoded into whichever sub-session won — the wrong one as often as
+/// not. Replies are routed by remote address to the sub-session that last sent
+/// there.
+type Sink = (u16, mpsc::Sender<(SocketAddr, Vec<u8>)>);
+
+struct Routes {
+    by_peer: HashMap<SocketAddr, Sink>,
+    /// Where a datagram from a source the association has not sent to yet goes.
+    /// Without it this would not be full-cone: a peer is allowed to answer from
+    /// an address and port the client never addressed.
+    default: Option<Sink>,
+}
+
+struct UdpHub {
+    routes: Arc<Mutex<Routes>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl UdpHub {
+    fn start(sock: Arc<DualUdp>) -> Arc<Self> {
+        let routes = Arc::new(Mutex::new(Routes {
+            by_peer: HashMap::new(),
+            default: None,
+        }));
+        let hub = Arc::new(UdpHub {
+            routes: Arc::clone(&routes),
+            task: Mutex::new(None),
+        });
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return hub;
+        };
+        // The task holds `routes` and the socket, never the hub itself: a
+        // self-reference would keep the hub alive and its abort unreachable.
+        let task = handle.spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
+                let sink = routes.lock().ok().and_then(|r| {
+                    r.by_peer
+                        .get(&src)
+                        .or(r.default.as_ref())
+                        .map(|(_, tx)| tx.clone())
+                });
+                if let Some(tx) = sink {
+                    // Bounded and non-blocking: one stalled lease must not stall
+                    // the association. UDP may drop.
+                    let _ = tx.try_send((src, buf[..n].to_vec()));
+                }
+            }
+        });
+        if let Ok(mut slot) = hub.task.lock() {
+            *slot = Some(task);
+        }
+        hub
+    }
+
+    /// Points replies from `peer` at sub-session `id`, and makes it the default
+    /// sink for sources the association has not addressed yet.
+    fn route(&self, peer: SocketAddr, id: u16, tx: mpsc::Sender<(SocketAddr, Vec<u8>)>) {
+        if let Ok(mut r) = self.routes.lock() {
+            if r.by_peer.len() >= ROUTE_CAP && !r.by_peer.contains_key(&peer) {
+                // Drop routes whose lease is gone first; only then evict one, so
+                // a busy association keeps the entries that are still live.
+                r.by_peer.retain(|_, (_, t)| !t.is_closed());
+                if r.by_peer.len() >= ROUTE_CAP
+                    && let Some(k) = r.by_peer.keys().next().copied()
+                {
+                    r.by_peer.remove(&k);
+                }
+            }
+            r.by_peer.insert(peer, (id, tx.clone()));
+            r.default = Some((id, tx));
+        }
+    }
+}
+
+impl Drop for UdpHub {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.task.lock() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+    }
 }
 
 /// Process-wide full-cone UDP association cache keyed by (user, GlobalID).
@@ -91,17 +214,28 @@ impl XudpCache {
 
     /// Takes a lease on the association for `key`, creating it if needed.
     /// The bool is whether the socket is cached (and so must be `release`d).
-    fn acquire(&self, key: CacheKey) -> io::Result<(Arc<DualUdp>, bool)> {
+    fn acquire(&self, key: CacheKey) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
         self.acquire_at(key, Instant::now())
     }
 
-    fn acquire_at(&self, key: CacheKey, now: Instant) -> io::Result<(Arc<DualUdp>, bool)> {
+    fn acquire_at(
+        &self,
+        key: CacheKey,
+        now: Instant,
+    ) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
         {
             let mut map = self.map.lock().map_err(|_| io::Error::other("xudp cache poisoned"))?;
-            if let Some(e) = map.get_mut(&key) {
+            let stale = map.get(&key).is_some_and(|e| {
+                e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL
+            });
+            if stale {
+                // Expired: let the GlobalID get a fresh socket rather than
+                // inheriting datagrams still queued on the retired one.
+                map.remove(&key);
+            } else if let Some(e) = map.get_mut(&key) {
                 e.leases += 1;
                 e.last_used = now;
-                return Ok((e.sock.clone(), true));
+                return Ok((e.sock.clone(), Some(Arc::clone(&e.hub))));
             }
         }
         let sock = Arc::new(DualUdp::bind()?);
@@ -110,25 +244,27 @@ impl XudpCache {
             // Lost a race with another session for the same key.
             e.leases += 1;
             e.last_used = now;
-            return Ok((e.sock.clone(), true));
+            return Ok((e.sock.clone(), Some(Arc::clone(&e.hub))));
         }
         map.retain(|_, e| e.leases > 0 || now.saturating_duration_since(e.last_used) < XUDP_IDLE_TTL);
         let user_count = map.keys().filter(|k| k.0 == key.0).count();
         if user_count >= XUDP_MAX_PER_USER && !evict_lru(&mut map, |k| k.0 == key.0) {
-            return Ok((sock, false));
+            return Ok((sock, None));
         }
         if map.len() >= XUDP_MAX_TOTAL && !evict_lru(&mut map, |_| true) {
-            return Ok((sock, false));
+            return Ok((sock, None));
         }
+        let hub = UdpHub::start(Arc::clone(&sock));
         map.insert(
             key,
             CacheEntry {
                 sock: sock.clone(),
                 leases: 1,
                 last_used: now,
+                hub: Arc::clone(&hub),
             },
         );
-        Ok((sock, true))
+        Ok((sock, Some(hub)))
     }
 
     fn release(&self, key: CacheKey) {
@@ -168,6 +304,8 @@ struct Lease {
     sock: Arc<DualUdp>,
     shared: Arc<Shared>,
     key: Option<CacheKey>,
+    /// Present when the socket is shared; replies then arrive through the hub.
+    hub: Option<Arc<UdpHub>>,
 }
 
 impl Drop for Lease {
@@ -315,8 +453,22 @@ enum Msg {
     Wake,
 }
 
+#[derive(Clone)]
+struct TcpSub {
+    /// `None` once the client has sent End: the task then drains what is
+    /// already queued, shuts the socket down and reports Done.
+    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Queued, not yet written, bytes and messages.
+    bytes: Arc<AtomicUsize>,
+    msgs: Arc<AtomicUsize>,
+    /// `now_ms()` at the last completed write.
+    progress: Arc<AtomicU64>,
+}
+
 enum SubKind {
-    Tcp(mpsc::Sender<Vec<u8>>),
+    /// Unbounded so dispatching never blocks the shared uplink; the counters
+    /// bound the queue and shed the sub-session when it is genuinely stuck.
+    Tcp(TcpSub),
     Udp {
         tx: mpsc::Sender<(Address, u16, Vec<u8>)>,
         dest: Option<(Address, u16)>,
@@ -333,6 +485,9 @@ struct State {
     subs: RefCell<HashMap<u16, Sub>>,
     eof: Cell<bool>,
     next_gen: Cell<u64>,
+    /// Bytes queued across every TCP sub-session of this Mux session; shared
+    /// with the tasks so it stays accurate without a lock.
+    queued: Arc<AtomicUsize>,
 }
 
 /// Aborts every sub-session task when the Mux session ends.
@@ -351,14 +506,18 @@ impl Drop for AbortAll {
 /// The VLESS response header is the caller's business; this writes only Mux
 /// frames. The stream is not `close`d here.
 pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &mut W) -> io::Result<()> {
+    // Everything this session writes must fit the writer's chunk budget, or
+    // Vision rejects the frame and the whole Mux session is torn down.
+    let cap = tx.max_chunk().max(1024);
     let st = Rc::new(State {
         subs: RefCell::new(HashMap::new()),
         eof: Cell::new(false),
         next_gen: Cell::new(0),
+        queued: Arc::new(AtomicUsize::new(0)),
     });
     let _guard = AbortAll(st.clone());
     let (dl_tx, dl_rx) = mpsc::channel::<Msg>(DOWN_QUEUE);
-    let up = uplink(ctx, rx, &st, dl_tx);
+    let up = uplink(ctx, rx, &st, cap, dl_tx);
     let down = downlink(ctx, tx, &st, dl_rx);
     tokio::pin!(up, down);
     let idle = ctx.idle_timeout();
@@ -376,13 +535,30 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
 }
 
 async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: mpsc::Receiver<Msg>) -> io::Result<()> {
-    let mut batch: Vec<u8> = Vec::with_capacity(BATCH_TARGET + 1024);
+    let cap = tx.max_chunk().max(1024);
+    let mut batch: Vec<u8> = Vec::with_capacity(cap + 1024);
     loop {
         let Some(first) = dl_rx.recv().await else { return Ok(()) };
         let mut next = Some(first);
         while let Some(m) = next.take() {
             match m {
-                Msg::Frame(f) => batch.extend_from_slice(&f),
+                Msg::Frame(f) => {
+                    // Mux.Cool is a byte stream that `parse_frame` re-buffers
+                    // across reads, so splitting a frame — or a batch — is
+                    // legal. What is not legal is handing the writer a chunk
+                    // larger than it can frame.
+                    let mut rest = &f[..];
+                    while !rest.is_empty() {
+                        if batch.len() == cap {
+                            tx.write_chunk(&batch).await?;
+                            ctx.activity.touch();
+                            batch.clear();
+                        }
+                        let take = (cap - batch.len()).min(rest.len());
+                        batch.extend_from_slice(&rest[..take]);
+                        rest = &rest[take..];
+                    }
+                }
                 Msg::Done(id, g) => {
                     let mut subs = st.subs.borrow_mut();
                     if subs.get(&id).is_some_and(|s| s.gen_id == g) {
@@ -391,7 +567,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
                 }
                 Msg::Wake => {}
             }
-            if batch.len() < BATCH_TARGET {
+            if batch.len() < cap {
                 next = dl_rx.try_recv().ok();
             }
         }
@@ -406,7 +582,13 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
     }
 }
 
-async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Sender<Msg>) -> io::Result<()> {
+async fn uplink<R: PlainRead>(
+    ctx: &Ctx,
+    rx: &mut R,
+    st: &State,
+    cap: usize,
+    dl_tx: mpsc::Sender<Msg>,
+) -> io::Result<()> {
     let mut buf: Vec<u8> = Vec::new();
     let mut start = 0usize;
     loop {
@@ -417,7 +599,7 @@ async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Se
         }
         while let Some((frame, n)) = parse_frame(&buf[start..])? {
             start += n;
-            dispatch(ctx, st, &dl_tx, frame).await;
+            dispatch(ctx, st, &dl_tx, cap, frame).await;
         }
         if start == buf.len() {
             buf.clear();
@@ -438,7 +620,7 @@ async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
     let _ = dl_tx.send(Msg::Frame(f)).await;
 }
 
-async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
+async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, f: Frame) {
     let has_data = f.option & OPT_DATA != 0;
     match f.status {
         STATUS_NEW => {
@@ -453,9 +635,16 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
             let gen_id = st.next_gen.get();
             st.next_gen.set(gen_id + 1);
             let sub = if f.network == NET_TCP {
-                let (tx, rx) = mpsc::channel(SUB_QUEUE);
+                let (tx, rx) = mpsc::unbounded_channel();
+                let bytes = Arc::new(AtomicUsize::new(0));
+                let msgs = Arc::new(AtomicUsize::new(0));
+                let progress = Arc::new(AtomicU64::new(now_ms()));
                 if has_data && !f.data.is_empty() {
-                    let _ = tx.try_send(f.data);
+                    let n = f.data.len();
+                    bytes.fetch_add(n, Ordering::Relaxed);
+                    msgs.fetch_add(1, Ordering::Relaxed);
+                    st.queued.fetch_add(n, Ordering::Relaxed);
+                    let _ = tx.send(f.data);
                 }
                 let handle = tokio::spawn(tcp_task(
                     ctx.shared.clone(),
@@ -464,11 +653,21 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                     gen_id,
                     dest,
                     rx,
+                    Arc::clone(&bytes),
+                    Arc::clone(&msgs),
+                    Arc::clone(&progress),
+                    Arc::clone(&st.queued),
+                    cap,
                     dl_tx.clone(),
                 ));
                 Sub {
                     gen_id,
-                    kind: SubKind::Tcp(tx),
+                    kind: SubKind::Tcp(TcpSub {
+                        tx: Some(tx),
+                        bytes,
+                        msgs,
+                        progress,
+                    }),
                     handle,
                 }
             } else {
@@ -490,6 +689,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                     gen_id,
                     lease,
                     rx,
+                    cap,
                     dl_tx.clone(),
                 ));
                 Sub {
@@ -502,7 +702,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
         }
         STATUS_KEEP => {
             enum Target {
-                Tcp(mpsc::Sender<Vec<u8>>),
+                Tcp(TcpSub),
                 Udp(mpsc::Sender<(Address, u16, Vec<u8>)>, Option<(Address, u16)>),
             }
             let target = match st.subs.borrow().get(&f.id).map(|s| &s.kind) {
@@ -513,9 +713,34 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
             match target {
                 None => send_end(dl_tx, f.id, 0).await,
                 Some(_) if !has_data || f.data.is_empty() => {}
-                // Backpressure on this sub-session's own queue.
                 Some(Target::Tcp(t)) => {
-                    let _ = t.send(f.data).await;
+                    // Half-closed already: the drain owns whatever is queued.
+                    let Some(tx) = t.tx.clone() else { return };
+                    let n = f.data.len();
+                    let queued = t.bytes.fetch_add(n, Ordering::Relaxed) + n;
+                    let msgs = t.msgs.fetch_add(1, Ordering::Relaxed) + 1;
+                    let session = st.queued.fetch_add(n, Ordering::Relaxed) + n;
+                    let stalled = now_ms().saturating_sub(t.progress.load(Ordering::Relaxed))
+                        >= STALL_GRACE.as_millis() as u64;
+                    // The message cap is immediate: it bounds frame overhead,
+                    // not slow transfers. The byte cap waits for a stall so a
+                    // slow-but-progressing upload is never killed.
+                    let shed = msgs > MAX_TCP_QUEUE
+                        || session > MAX_SESSION_BACKLOG
+                        || (queued > MAX_TCP_BACKLOG && stalled);
+                    if shed {
+                        t.bytes.fetch_sub(n, Ordering::Relaxed);
+                        t.msgs.fetch_sub(1, Ordering::Relaxed);
+                        st.queued.fetch_sub(n, Ordering::Relaxed);
+                        if let Some(s) = st.subs.borrow_mut().remove(&f.id) {
+                            s.handle.abort();
+                        }
+                        send_end(dl_tx, f.id, OPT_ERROR).await;
+                    } else if tx.send(f.data).is_err() {
+                        t.bytes.fetch_sub(n, Ordering::Relaxed);
+                        t.msgs.fetch_sub(1, Ordering::Relaxed);
+                        st.queued.fetch_sub(n, Ordering::Relaxed);
+                    }
                 }
                 Some(Target::Udp(t, default)) => {
                     if let Some((a, p)) = f.dest.or(default) {
@@ -526,7 +751,23 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
             }
         }
         STATUS_END => {
-            if let Some(s) = st.subs.borrow_mut().remove(&f.id) {
+            // A TCP sub-session with queued bytes must drain before its socket
+            // is shut: aborting the task here drops the client's final write.
+            // Drop the sender instead; tcp_task drains, shuts down, and reports
+            // Done, which removes the entry.
+            let half_closed = {
+                let mut subs = st.subs.borrow_mut();
+                match subs.get_mut(&f.id).map(|s| &mut s.kind) {
+                    Some(SubKind::Tcp(t)) => {
+                        t.tx = None;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !half_closed
+                && let Some(s) = st.subs.borrow_mut().remove(&f.id)
+            {
                 s.handle.abort();
             }
         }
@@ -538,18 +779,21 @@ fn open_udp(ctx: &Ctx, global_id: Option<[u8; 8]>) -> io::Result<Lease> {
     let shared = ctx.shared.clone();
     match global_id {
         Some(g) => {
-            let key = (ctx.user, g);
-            let (sock, cached) = shared.xudp.acquire(key)?;
+            let key = (ctx.shared.config.users[ctx.user].uuid, g);
+            let (sock, hub) = shared.xudp.acquire(key)?;
+            let key = hub.as_ref().map(|_| key);
             Ok(Lease {
                 sock,
                 shared,
-                key: cached.then_some(key),
+                key,
+                hub,
             })
         }
         None => Ok(Lease {
             sock: Arc::new(DualUdp::bind()?),
             shared,
             key: None,
+            hub: None,
         }),
     }
 }
@@ -560,22 +804,35 @@ async fn tcp_task(
     id: u16,
     gen_id: u64,
     dest: (Address, u16),
-    mut data_rx: mpsc::Receiver<Vec<u8>>,
+    mut data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    bytes: Arc<AtomicUsize>,
+    msgs: Arc<AtomicUsize>,
+    progress: Arc<AtomicU64>,
+    session_queued: Arc<AtomicUsize>,
+    cap: usize,
     dl_tx: mpsc::Sender<Msg>,
 ) {
+    // One frame is 8 bytes of Mux metadata plus payload, and the frame has to
+    // fit one writer chunk or Vision rejects it and kills the session.
+    let payload = cap.saturating_sub(8).max(1);
     let result: io::Result<()> = async {
         let stream = dial_tcp(&dest.0.host(), dest.1, allow_private, &shared.local).await?;
         let (mut r, mut w) = stream.into_split();
         let up = async {
             while let Some(d) = data_rx.recv().await {
+                let n = d.len();
                 w.write_all(&d).await?;
+                bytes.fetch_sub(n, Ordering::Relaxed);
+                msgs.fetch_sub(1, Ordering::Relaxed);
+                session_queued.fetch_sub(n, Ordering::Relaxed);
+                progress.store(now_ms(), Ordering::Relaxed);
             }
             // Channel closed: the sub-session was ended by the client.
             w.shutdown().await
         };
         let down = async {
             loop {
-                let mut f = vec![0u8; 8 + TCP_READ];
+                let mut f = vec![0u8; 8 + payload];
                 let n = r.read(&mut f[8..]).await?;
                 if n == 0 {
                     return Ok(());
@@ -597,6 +854,14 @@ async fn tcp_task(
         }
     }
     .await;
+    // Release the accounting for whatever never reached the destination, so a
+    // failed sub-session cannot leave the session budget permanently inflated.
+    while let Ok(d) = data_rx.try_recv() {
+        let n = d.len();
+        bytes.fetch_sub(n, Ordering::Relaxed);
+        msgs.fetch_sub(1, Ordering::Relaxed);
+        session_queued.fetch_sub(n, Ordering::Relaxed);
+    }
     send_end(&dl_tx, id, if result.is_err() { OPT_ERROR } else { 0 }).await;
     let _ = dl_tx.send(Msg::Done(id, gen_id)).await;
 }
@@ -608,28 +873,61 @@ async fn udp_task(
     gen_id: u64,
     lease: Lease,
     mut data_rx: mpsc::Receiver<(Address, u16, Vec<u8>)>,
+    cap: usize,
     dl_tx: mpsc::Sender<Msg>,
 ) {
     let sock = &lease.sock;
+    let hub = lease.hub.clone();
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
+    // Replies for a shared socket arrive through its hub; a private one is read
+    // here. Reading a shared socket here is what raced other leases.
+    let (reply_tx, mut reply_rx) = mpsc::channel(SUB_QUEUE);
     let up = async {
         while let Some((addr, port, data)) = data_rx.recv().await {
             if let Ok(sa) = resolve_udp(&addr.host(), port, allow_private, &shared.local, prefer).await {
+                if let Some(h) = &hub {
+                    // Replies from this destination belong to this sub-session.
+                    h.route(sa, id, reply_tx.clone());
+                }
                 let _ = sock.send_to(&data, sa).await;
             }
         }
     };
     let down = async {
-        let mut buf = vec![0u8; 65535];
-        loop {
-            let Ok((n, src)) = sock.recv_from(&mut buf).await else {
-                return;
-            };
-            let (a, p) = socket_address(src);
-            let mut f = Vec::with_capacity(n + 32);
-            encode_frame(&mut f, id, STATUS_KEEP, OPT_DATA, Some((&a, p)), Some(&buf[..n]));
-            if dl_tx.send(Msg::Frame(f)).await.is_err() {
-                return;
+        match &hub {
+            Some(_) => {
+                while let Some((src, data)) = reply_rx.recv().await {
+                    let (a, p) = socket_address(src);
+                    let mut f = Vec::with_capacity(data.len() + 32);
+                    encode_frame(&mut f, id, STATUS_KEEP, OPT_DATA, Some((&a, p)), Some(&data));
+                    if f.len() > cap {
+                        // A datagram is indivisible, so one that cannot fit a
+                        // chunk is dropped rather than split. Xray does the same.
+                        crate::log!(3, "mux_udp_reply_dropped", len = f.len(), cap = cap);
+                        continue;
+                    }
+                    if dl_tx.send(Msg::Frame(f)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            None => {
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                        return;
+                    };
+                    let (a, p) = socket_address(src);
+                    let mut f = Vec::with_capacity(n + 32);
+                    encode_frame(&mut f, id, STATUS_KEEP, OPT_DATA, Some((&a, p)), Some(&buf[..n]));
+                    if f.len() > cap {
+                        crate::log!(3, "mux_udp_reply_dropped", len = f.len(), cap = cap);
+                        continue;
+                    }
+                    if dl_tx.send(Msg::Frame(f)).await.is_err() {
+                        return;
+                    }
+                }
             }
         }
     };
@@ -746,7 +1044,8 @@ mod tests {
             reality: None,
             ktls: None,
             local: LocalAddrs::new(),
-            xudp: XudpCache::new(),
+            xudp: Arc::new(XudpCache::new()),
+            kernel: false,
         });
         Ctx {
             shared,
@@ -1075,39 +1374,44 @@ mod tests {
         assert!(ctx.shared.xudp.is_empty());
     }
 
+    fn ukey(user: u8, gid: u8) -> CacheKey {
+        ([user; 16], [gid; 8])
+    }
+
     #[tokio::test]
     async fn cache_evicts_idle_and_never_blocks_new() {
         let cache = XudpCache::new();
         let t0 = Instant::now();
         // Fill one user's quota with idle entries.
         for i in 0..XUDP_MAX_PER_USER {
-            let (_, cached) = cache
-                .acquire_at((0, [i as u8, 0, 0, 0, 0, 0, 0, 0]), t0 + Duration::from_secs(i as u64))
+            let key = ukey(0, i as u8);
+            let (_, hub) = cache
+                .acquire_at(key, t0 + Duration::from_secs(i as u64))
                 .unwrap();
-            assert!(cached);
-            cache.release((0, [i as u8, 0, 0, 0, 0, 0, 0, 0]));
+            assert!(hub.is_some());
+            cache.release(key);
         }
         assert_eq!(cache.len(), XUDP_MAX_PER_USER);
         // A new key evicts an idle one instead of failing.
-        let (_, cached) = cache.acquire_at((0, [200; 8]), t0 + Duration::from_secs(100)).unwrap();
-        assert!(cached);
+        let (_, hub) = cache.acquire_at(ukey(0, 200), t0 + Duration::from_secs(100)).unwrap();
+        assert!(hub.is_some());
         assert_eq!(cache.len(), XUDP_MAX_PER_USER);
         // Another user is unaffected by the first user's quota.
-        let (_, cached) = cache.acquire_at((1, [1; 8]), t0 + Duration::from_secs(100)).unwrap();
-        assert!(cached);
+        let (_, hub) = cache.acquire_at(ukey(1, 1), t0 + Duration::from_secs(100)).unwrap();
+        assert!(hub.is_some());
         // Expired idle entries are purged on the next miss.
-        let (_, cached) = cache.acquire_at((1, [2; 8]), t0 + Duration::from_secs(1000)).unwrap();
-        assert!(cached);
+        let (_, hub) = cache.acquire_at(ukey(1, 2), t0 + Duration::from_secs(1000)).unwrap();
+        assert!(hub.is_some());
         assert_eq!(cache.len(), 3, "only the three leased entries survive");
         // All leased: user 2 fills its quota, then the next one is not cached.
         for i in 0..XUDP_MAX_PER_USER {
-            let (_, cached) = cache
-                .acquire_at((2, [i as u8; 8]), t0 + Duration::from_secs(1001))
+            let (_, hub) = cache
+                .acquire_at(ukey(2, i as u8), t0 + Duration::from_secs(1001))
                 .unwrap();
-            assert!(cached);
+            assert!(hub.is_some());
         }
-        let (_, cached) = cache.acquire_at((2, [250; 8]), t0 + Duration::from_secs(1002)).unwrap();
-        assert!(!cached);
+        let (_, hub) = cache.acquire_at(ukey(2, 250), t0 + Duration::from_secs(1002)).unwrap();
+        assert!(hub.is_none());
     }
 
     #[tokio::test]
@@ -1136,5 +1440,208 @@ mod tests {
         };
         let (r, ()) = tokio::join!(serve_udp(&ctx, &mut rx, &mut tx, v4(port)), script);
         r.unwrap();
+    }
+
+    // ---- regression tests for the ultrareview findings ---------------------
+
+    /// A writer with a small chunk budget, so the split path is exercised.
+    struct CappedTx(UnboundedSender<Vec<u8>>, usize);
+    impl PlainWrite for CappedTx {
+        fn max_chunk(&self) -> usize {
+            self.1
+        }
+        async fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+            assert!(
+                data.len() <= self.1,
+                "write_chunk got {} bytes, cap is {}",
+                data.len(),
+                self.1
+            );
+            self.0.send(data.to_vec()).map_err(|_| io::Error::other("closed"))
+        }
+        async fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn empty_state() -> Rc<State> {
+        Rc::new(State {
+            subs: RefCell::new(HashMap::new()),
+            eof: Cell::new(true),
+            next_gen: Cell::new(0),
+            queued: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn tcp_sub(tx: mpsc::UnboundedSender<Vec<u8>>, progress_ms: u64) -> TcpSub {
+        TcpSub {
+            tx: Some(tx),
+            bytes: Arc::new(AtomicUsize::new(0)),
+            msgs: Arc::new(AtomicUsize::new(0)),
+            progress: Arc::new(AtomicU64::new(progress_ms)),
+        }
+    }
+
+    /// #1: the writer must never hand Vision a chunk it cannot frame, or the
+    /// whole Mux session is aborted with FrameTooLarge.
+    #[tokio::test]
+    async fn downlink_splits_at_the_writer_chunk_cap() {
+        let ctx = test_ctx();
+        let st = empty_state();
+        let cap = 1024;
+        let (dl_tx, dl_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = unbounded_channel();
+        let mut tx = CappedTx(out_tx, cap);
+
+        let payload = vec![7u8; 8 * 1024];
+        let mut f = Vec::new();
+        encode_frame(&mut f, 1, STATUS_KEEP, OPT_DATA, None, Some(&payload));
+        dl_tx.send(Msg::Frame(f)).await.unwrap();
+        drop(dl_tx);
+
+        // CappedTx::write_chunk asserts every chunk fits the cap.
+        downlink(&ctx, &mut tx, &st, dl_rx).await.unwrap();
+        let mut total = 0;
+        while let Ok(c) = out_rx.try_recv() {
+            total += c.len();
+        }
+        assert_eq!(total, 8 * 1024 + 8, "every frame byte must be relayed");
+    }
+
+    /// #3: End must drain the client's queued bytes, not abort the task.
+    #[tokio::test]
+    async fn end_drains_queued_bytes_before_closing() {
+        let ctx = test_ctx();
+        let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = sink.accept().await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+        run_mux(&ctx, |up, mut out| async move {
+            let (a, p) = v4(port);
+            // New+data and End in one poll: the window the abort used to lose.
+            up.send(frame(1, STATUS_NEW, OPT_DATA, Some((NET_TCP, a, p)), &[], Some(b"payload")))
+                .unwrap();
+            up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
+            assert_eq!(out.next().await.status, STATUS_END);
+        })
+        .await;
+        assert_eq!(server.await.unwrap(), b"payload");
+    }
+
+    /// #4: a destination that is still writing must never be shed, however far
+    /// behind it falls.
+    #[tokio::test]
+    async fn a_slow_but_progressing_sub_session_is_not_shed() {
+        let ctx = test_ctx();
+        let st = empty_state();
+        let (tx, _held) = unbounded_channel();
+        let tcp = tcp_sub(tx, now_ms());
+        tcp.bytes.store(MAX_TCP_BACKLOG + 1, Ordering::Relaxed);
+        st.subs.borrow_mut().insert(
+            1,
+            Sub {
+                gen_id: 0,
+                kind: SubKind::Tcp(tcp),
+                handle: tokio::spawn(async {}),
+            },
+        );
+        let (dl_tx, _dl_rx) = mpsc::channel(4);
+        dispatch(
+            &ctx,
+            &st,
+            &dl_tx,
+            16 * 1024,
+            Frame {
+                id: 1,
+                status: STATUS_KEEP,
+                option: OPT_DATA,
+                network: NET_TCP,
+                dest: None,
+                global_id: None,
+                data: vec![1],
+            },
+        )
+        .await;
+        assert!(
+            st.subs.borrow().get(&1).is_some(),
+            "a progressing destination must keep its sub-session"
+        );
+    }
+
+    /// #9: per-message overhead is bounded immediately, so tiny frames cannot
+    /// pin unbounded memory behind a generous byte cap.
+    #[tokio::test]
+    async fn a_stuck_sub_session_is_shed_at_the_message_cap() {
+        let ctx = test_ctx();
+        let st = empty_state();
+        let (tx, _held) = unbounded_channel();
+        st.subs.borrow_mut().insert(
+            1,
+            Sub {
+                gen_id: 0,
+                kind: SubKind::Tcp(tcp_sub(tx, now_ms())),
+                handle: tokio::spawn(async {}),
+            },
+        );
+        let (dl_tx, _dl_rx) = mpsc::channel(MAX_TCP_QUEUE + 64);
+        for _ in 0..=MAX_TCP_QUEUE {
+            dispatch(
+                &ctx,
+                &st,
+                &dl_tx,
+                16 * 1024,
+                Frame {
+                    id: 1,
+                    status: STATUS_KEEP,
+                    option: OPT_DATA,
+                    network: NET_TCP,
+                    dest: None,
+                    global_id: None,
+                    data: vec![1],
+                },
+            )
+            .await;
+        }
+        assert!(st.subs.borrow().get(&1).is_none(), "stuck sub must be shed");
+        assert_eq!(st.queued.load(Ordering::Relaxed), 0, "accounting must unwind");
+    }
+
+    /// #11: the cache is process-wide, so a reload does not split a GlobalID's
+    /// mapping by giving the new generation a different local port.
+    #[tokio::test]
+    async fn the_xudp_cache_survives_a_reload() {
+        let ctx = test_ctx();
+        let first = Arc::new(Shared::build(ctx.shared.config.clone(), true, None).unwrap());
+        let second = Shared::build(ctx.shared.config.clone(), true, Some(&first)).unwrap();
+        assert!(
+            Arc::ptr_eq(&first.xudp, &second.xudp),
+            "a reload must carry the XUDP cache over"
+        );
+    }
+
+    /// #12: a peer may answer from an address the association never sent to.
+    /// Full-cone means that datagram still reaches the client.
+    #[tokio::test]
+    async fn a_peer_answering_from_an_unregistered_address_is_delivered() {
+        let sock = Arc::new(DualUdp::bind().unwrap());
+        let port = sock.sock.local_addr().unwrap().port();
+        let hub = UdpHub::start(Arc::clone(&sock));
+        let (tx, mut rx) = mpsc::channel(4);
+        // Register a different peer, so the sender below is unregistered.
+        hub.route("127.0.0.1:9".parse().unwrap(), 3, tx);
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"hello", SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (src, data) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("an unregistered peer must not be dropped")
+            .unwrap();
+        assert_eq!(data, b"hello");
+        assert_eq!(src.port(), peer.local_addr().unwrap().port());
     }
 }

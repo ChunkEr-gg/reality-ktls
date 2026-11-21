@@ -19,8 +19,10 @@ server_names = ["www.example.com"]
 # nginx-style 404 if none is set).
 [ktls]
 domains = ["vpn.example.org"]
-cert = "/etc/letsencrypt/live/vpn.example.org/fullchain.pem"
-key = "/etc/letsencrypt/live/vpn.example.org/privkey.pem"
+# Copy the certificate here (see reality-ktls.service for the permissions);
+# `check` runs unprivileged and cannot traverse certbot's root-only live/ dir.
+cert = "/etc/reality-ktls/fullchain.pem"
+key = "/etc/reality-ktls/privkey.pem"
 # alpn = ["http/1.1"]          # h2 is offered only when fallback.h2c is set
 # kernel = true                # SOL_TLS offload when the tls module is loaded
 

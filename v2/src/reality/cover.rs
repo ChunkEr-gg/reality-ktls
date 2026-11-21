@@ -172,6 +172,10 @@ pub async fn read_flight(sock: &mut TcpStream, hello: &ClientHello, budget: Dura
 #[derive(Clone)]
 pub struct Covers {
     inner: Arc<Inner>,
+    /// Handle of the background prober. Kept outside `Inner` so a reload can
+    /// abort it: leaving it there would make the spawned task own a handle to
+    /// itself and the loop would never stop dialling the retired cover list.
+    prober: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 struct Inner {
@@ -206,6 +210,7 @@ impl Covers {
                 profiles: Mutex::new(vec![None; covers.len()]),
                 started: AtomicBool::new(false),
             }),
+            prober: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -269,7 +274,7 @@ impl Covers {
             return;
         }
         let this = self.clone();
-        handle.spawn(async move {
+        let task = handle.spawn(async move {
             loop {
                 let mut all_ok = true;
                 for i in 0..this.inner.list.len() {
@@ -288,6 +293,20 @@ impl Covers {
                 tokio::time::sleep(Duration::from_secs(if all_ok { 600 } else { 30 })).await;
             }
         });
+        if let Ok(mut slot) = self.prober.lock() {
+            *slot = Some(task);
+        }
+    }
+
+    /// Stops the background prober, if one is running. Called when a reload
+    /// retires this generation, so the old cover list stops being dialled.
+    pub fn stop_prober(&self) {
+        if let Ok(mut slot) = self.prober.lock() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+        self.inner.started.store(false, Ordering::SeqCst);
     }
 }
 

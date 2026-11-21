@@ -32,6 +32,13 @@ impl RealityState {
         Ok(state)
     }
 
+    /// Carries the replay window over from a previous generation, so a reload
+    /// cannot make an already-seen ClientHello replayable again. Retiring the
+    /// old prober is the caller's job: only once this generation is live.
+    pub fn carry_over(&mut self, previous: &RealityState) {
+        self.auth.inherit_replay(&previous.auth);
+    }
+
     fn build(cfg: &config::Reality, users: &[config::User]) -> Result<Self, String> {
         let reality = cfg;
         let state = RealityState {

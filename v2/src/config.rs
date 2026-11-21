@@ -143,8 +143,18 @@ pub fn load(path: &Path) -> Result<Config, String> {
     parse(&text, path.parent().unwrap_or(Path::new(".")))
 }
 
+/// The uuid that ships in `deploy/config.example.toml`. `parse_uuid` keeps the
+/// version and variant nibbles, so it is not `[0; 16]` and needs its own
+/// comparison.
+const EXAMPLE_UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
+
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
-    let raw: RawConfig = toml::from_str(text).map_err(|e| e.to_string())?;
+    // Keep the location and drop the snippet: the default rendering quotes the
+    // offending source line, and a reload failure is written to the journal.
+    let raw: RawConfig = toml::from_str(text).map_err(|e| match e.span() {
+        Some(span) => format!("config: TOML syntax error at byte {}", span.start),
+        None => format!("config: {}", e.message()),
+    })?;
     let resolve = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
 
     let listen = raw
@@ -220,10 +230,20 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             } else {
                 &["http/1.1"]
             };
-            let alpn = match k.alpn {
-                Some(list) => list.into_iter().map(String::into_bytes).collect(),
+            let alpn: Vec<Vec<u8>> = match k.alpn {
+                Some(list) => list
+                    .into_iter()
+                    .map(String::into_bytes)
+                    // An explicit list can offer h2 with nothing behind it. The
+                    // built-in responder speaks HTTP/1 only, so an h2 client
+                    // would be handed HTTP/1 bytes.
+                    .filter(|a| k.fallback.h2c.is_some() || a.as_slice() != b"h2")
+                    .collect(),
                 None => default_alpn.iter().map(|s| s.as_bytes().to_vec()).collect(),
             };
+            if alpn.is_empty() {
+                return Err("ktls.alpn: every entry was dropped (h2 needs ktls.fallback.h2c)".into());
+            }
             Some(Ktls {
                 domains: k.domains.iter().map(|s| s.to_ascii_lowercase()).collect(),
                 cert: resolve(k.cert),
@@ -248,6 +268,14 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     let mut users = Vec::with_capacity(raw.users.len());
     for u in raw.users {
         let uuid = parse_uuid(&u.uuid).ok_or(format!("user `{}`: bad uuid", u.name))?;
+        if uuid == [0; 16] || uuid == EXAMPLE_UUID {
+            // Refusing both turns a copy-and-deploy with a publicly known
+            // credential into a startup error rather than a silent open proxy.
+            return Err(format!(
+                "user `{}`: uuid is the example placeholder; run `reality-ktls generate uuid`",
+                u.name
+            ));
+        }
         let short_id = match (&u.short_id, &reality) {
             (Some(s), _) => decode_short_id(s).ok_or(format!(
                 "user `{}`: short_id must be 1 to 16 hex digits, even length",
@@ -267,6 +295,19 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             uuid,
             short_id,
         });
+    }
+
+    // A zero here silently disables the server: zero permits parks the accept
+    // loop on the first connection, and a zero timeout aborts every session on
+    // its first poll. Both pass `check` otherwise.
+    if raw.max_connections == Some(0) {
+        return Err("max_connections: must be at least 1".into());
+    }
+    if raw.idle_timeout_secs == Some(0) {
+        return Err("idle_timeout_secs: must be at least 1".into());
+    }
+    if raw.client_hello_timeout_ms == Some(0) {
+        return Err("client_hello_timeout_ms: must be at least 1".into());
     }
 
     Ok(Config {
@@ -334,6 +375,51 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let r = c.reality.as_ref().unwrap();
         assert_eq!(c.users[0].short_id, derive_short_id(&r.private_key, &c.users[0].uuid));
         assert!(r.replay_retention() > r.max_time_diff * 2);
+    }
+
+    #[test]
+    fn the_example_placeholder_uuid_is_refused() {
+        let text = "[ktls]\ndomains=[\"a.example\"]\ncert=\"c.pem\"\nkey=\"k.pem\"\n\
+                    [[users]]\nname=\"a\"\nuuid=\"00000000-0000-4000-8000-000000000000\"\n";
+        let e = parse(text, Path::new("/")).unwrap_err();
+        assert!(e.contains("example placeholder"), "got: {e}");
+    }
+
+    /// The unit runs unprivileged and can only read files under
+    /// `/etc/reality-ktls`, so the example must not point anywhere else.
+    #[test]
+    fn the_example_config_only_references_the_service_directory() {
+        let text = include_str!("../deploy/config.example.toml");
+        for line in text.lines() {
+            let line = line.trim();
+            let Some(rest) = line
+                .strip_prefix("cert = ")
+                .or_else(|| line.strip_prefix("key = "))
+            else {
+                continue;
+            };
+            let path = rest.trim().trim_matches('"');
+            assert!(
+                path.starts_with("/etc/reality-ktls/"),
+                "example path is outside the unit's chown list: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_limits_are_refused() {
+        for (key, value) in [
+            ("max_connections", "0"),
+            ("idle_timeout_secs", "0"),
+            ("client_hello_timeout_ms", "0"),
+        ] {
+            let text = format!(
+                "{key}={value}\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+                 server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+            );
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(e.contains(key), "{key}=0 must be refused, got: {e}");
+        }
     }
 
     #[test]

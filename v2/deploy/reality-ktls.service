@@ -9,7 +9,14 @@ ExecStartPre=/usr/local/bin/reality-ktls check -c /etc/reality-ktls/config.toml
 ExecStart=/usr/local/bin/reality-ktls run -c /etc/reality-ktls/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-DynamicUser=yes
+# A static account, so it can read the private key. A DynamicUser gets a
+# transient uid that cannot open root-owned key material without making that
+# material world-readable. Create it once:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin reality-ktls
+#   chown root:reality-ktls /etc/reality-ktls/{config.toml,x25519.key,privkey.pem}
+#   chmod 640 /etc/reality-ktls/{config.toml,x25519.key,privkey.pem}
+User=reality-ktls
+Group=reality-ktls
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 LimitNOFILE=1048576
@@ -20,7 +27,9 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_NETLINK is required: LocalAddrs calls getifaddrs, which glibc implements
+# over netlink. Without it the own-address block silently never engages.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native

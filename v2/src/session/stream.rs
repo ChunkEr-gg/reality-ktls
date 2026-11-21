@@ -501,6 +501,10 @@ impl<'a> Tx<'a> {
 }
 
 impl PlainWrite for Tx<'_> {
+    fn max_chunk(&self) -> usize {
+        Tx::max_chunk(self)
+    }
+
     async fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
             return Ok(());

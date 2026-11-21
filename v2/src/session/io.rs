@@ -15,6 +15,13 @@ pub trait PlainRead {
 /// Writes application bytes; the implementation encrypts and frames them.
 #[allow(async_fn_in_trait)]
 pub trait PlainWrite {
+    /// Largest chunk one `write_chunk` call may carry. Vision is the binding
+    /// constraint: a chunk is reshaped into frames and any piece above the
+    /// frame limit is rejected, which aborts the session. Callers that
+    /// assemble batches (the Mux writer) must split at this boundary.
+    fn max_chunk(&self) -> usize {
+        16 * 1024
+    }
     /// Writes all of `data`. One call is one "chunk" for Vision's traffic
     /// shaping, so callers should pass whole logical units (one destination
     /// read, one encoded frame batch) rather than byte-sized pieces.

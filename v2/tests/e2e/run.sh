@@ -8,10 +8,16 @@
 #   BIG_MB  size of the large download (default 256)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
+# Resolve a relative BIN against the caller's directory: this harness cd's into
+# its fixture directory below, where a relative path would stop resolving.
+if [ -n "${BIN:-}" ] && [ "${BIN#/}" = "$BIN" ]; then BIN="$(pwd)/$BIN"; fi
 W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover" "$W/nginx-tmp"; cd "$W"
 BIN=${BIN:-$ROOT/target/release/reality-ktls}; ARGS=${ARGS:-}
 XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
 RUUID=11111111-1111-4111-8111-111111111111 KUUID=2b1d4c3e-5f60-4781-92a3-b4c5d6e7f809 SID=0123456789abcdef
+# Added to server.toml only at the reload step, so it proves the reload installed
+# the new generation rather than just logging that it did.
+CUUID=33333333-3333-4333-8333-333333333333
 PORT=18443 COVER_PORT=18444
 
 # --- fixtures -----------------------------------------------------------------
@@ -233,8 +239,20 @@ python3 -I "$HERE/udp.py" client 11088 15353 > udp-ktls-plain.out 2>&1 && sleep 
 grep -q "session_start path=reality.*command=mux" server.log && grep -q "session_start path=ktls.*command=mux" server.log && pass "server log shows mux (XUDP) sessions on both paths" || fail "no mux session in log"
 
 # --- 8. reload keeps serving ---------------------------------------------------------------
+# Add a user the running generation has never seen: a reload that builds but
+# fails to swap the new Shared still logs "reloaded" and still serves alice, so
+# only a new credential can tell the two apart.
+cat >> server.toml <<EOF
+
+[[users]]
+name = "carol"
+uuid = "$CUUID"
+EOF
 kill -HUP "$(pgrep -f "run -c server.toml" | head -1)"; sleep 0.5
 grep -q "reloaded" server.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
+xray_client ktls-carol 11092 "$(ktls_out k $PORT $CUUID '')"
+[ "$(C 11092 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] \
+  && pass "user added by the reload is served" || fail "reload did not install the new generation"
 [ "$(C 11080 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "serving after reload" || fail "after reload"
 
 echo "tls_stat after: $(tls_stat)"

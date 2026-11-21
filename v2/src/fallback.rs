@@ -71,8 +71,58 @@ pub async fn serve(
     }
 }
 
+/// Largest request head the decoy will wait for.
+const MAX_HEAD: usize = 16 * 1024;
+/// Longest method token HTTP allows.
+const MAX_METHOD: usize = 8;
+/// Largest request body the decoy will drain.
+const MAX_BODY: usize = 16 * 1024;
+
 const NOT_FOUND_BODY: &str = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
 const BAD_REQUEST_BODY: &str = "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+
+/// Whether the buffered bytes can no longer become a valid HTTP request line.
+///
+/// A head can arrive split across TLS records, so a short prefix is never
+/// conclusive: `GET ` looks like "not uppercase" if you only test the first four
+/// bytes, yet it starts the most common request. Only a complete, invalid method
+/// token, or an over-long head, settles it.
+fn not_http(buf: &[u8]) -> bool {
+    if buf.len() > MAX_HEAD {
+        return true;
+    }
+    let Some(space) = buf.iter().position(|b| *b == b' ') else {
+        return false;
+    };
+    space == 0
+        || space > MAX_METHOD
+        || !buf[..space]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// `Content-Length` of an HTTP/1 request head, when present and parseable.
+fn content_length(head: &[u8]) -> Option<usize> {
+    // Skip the request line; only header fields are interesting.
+    let mut rest = &head[find(head, b"\r\n").map_or(head.len(), |i| i + 2)..];
+    while !rest.is_empty() {
+        let (line, next) = match find(rest, b"\r\n") {
+            Some(i) => (&rest[..i], &rest[i + 2..]),
+            None => (rest, &rest[rest.len()..]),
+        };
+        if let Some(colon) = find(line, b":") {
+            if line[..colon].eq_ignore_ascii_case(b"content-length") {
+                return std::str::from_utf8(&line[colon + 1..])
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok();
+            }
+        }
+        rest = next;
+    }
+    None
+}
 
 /// HTTP/1.1 only: every request gets nginx's default 404; anything that is
 /// not HTTP gets its 400 and a close.
@@ -89,7 +139,28 @@ async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result
                     .await?;
                 return tx.close().await;
             }
-            let close = line.ends_with(b"HTTP/1.0") || contains_ci(head, b"\r\nconnection: close");
+            // A chunked body cannot be skipped cheaply, so that connection ends
+            // here. A fixed body must be consumed first: otherwise a keep-alive
+            // POST's body would be parsed as the next request.
+            let chunked = contains_ci(head, b"\r\ntransfer-encoding:");
+            let body = if chunked { 0 } else { content_length(head).unwrap_or(0) };
+            // A hostile Content-Length can exceed usize. Wrapping would make
+            // `need` zero, so the same head would be re-parsed forever.
+            let Some(need) = end.checked_add(4).and_then(|n| n.checked_add(body)) else {
+                tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
+                    .await?;
+                return tx.close().await;
+            };
+            if body > MAX_BODY {
+                tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
+                    .await?;
+                return tx.close().await;
+            }
+            if buf.len() < need {
+                // Wait for the rest of the body before treating it as a request.
+                break;
+            }
+            let close = chunked || line.ends_with(b"HTTP/1.0") || contains_ci(head, b"\r\nconnection: close");
             let mut resp = response("404 Not Found", NOT_FOUND_BODY, !close);
             if line.starts_with(b"HEAD ") {
                 let cut = find(&resp, b"\r\n\r\n").map_or(resp.len(), |i| i + 4);
@@ -99,9 +170,9 @@ async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result
             if close {
                 return tx.close().await;
             }
-            buf.drain(..end + 4);
+            buf.drain(..need);
         }
-        if buf.len() > 16 * 1024 || (buf.len() >= 4 && !buf[..4].iter().all(u8::is_ascii_uppercase)) {
+        if not_http(&buf) {
             tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
                 .await?;
             return tx.close().await;
@@ -166,5 +237,37 @@ mod tests {
     fn http_date_known_value() {
         let t = UNIX_EPOCH + Duration::from_secs(784_111_777);
         assert_eq!(http_date(t), "Sun, 06 Nov 1994 08:49:37 GMT");
+    }
+
+    /// A head may arrive across several records; a short prefix is never
+    /// conclusive. `GET ` must not be mistaken for garbage.
+    #[test]
+    fn a_split_request_line_is_not_rejected() {
+        assert!(!not_http(b""));
+        assert!(!not_http(b"G"));
+        assert!(!not_http(b"GET"));
+        assert!(!not_http(b"GET / HTTP/1.1\r\n"));
+        assert!(!not_http(b"POST /x HTTP/1.1\r\nHost: a\r\n"));
+    }
+
+    #[test]
+    fn a_conclusive_non_http_prefix_is_rejected() {
+        assert!(not_http(b"garbage "));
+        assert!(not_http(b"P@ST /"));
+        assert!(not_http(b" leading"));
+        assert!(not_http(&vec![b'X'; MAX_HEAD + 1]));
+    }
+
+    #[test]
+    fn content_length_is_parsed_and_a_hostile_value_is_bounded() {
+        assert_eq!(
+            content_length(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5"),
+            Some(5)
+        );
+        assert_eq!(content_length(b"POST / HTTP/1.1\r\nHost: a"), None);
+        // Parses, but far beyond anything the decoy will wait for; the caller
+        // answers 400 instead of overflowing its wait computation.
+        let huge = content_length(b"POST / HTTP/1.1\r\nContent-Length: 18446744073709551559");
+        assert!(huge.is_some_and(|n| n > MAX_BODY));
     }
 }

@@ -21,20 +21,50 @@ pub struct Shared {
     pub reality: Option<Arc<RealityState>>,
     pub ktls: Option<KtlsState>,
     pub local: LocalAddrs,
-    pub xudp: XudpCache,
+    /// Process-wide, so a reload does not split a XUDP GlobalID's mapping.
+    pub xudp: Arc<XudpCache>,
+    /// Whether SOL_TLS is usable, probed once per generation. Independent of
+    /// the optional `[ktls]` section: a REALITY-only deployment is entitled to
+    /// kernel offload too.
+    pub kernel: bool,
 }
 
 impl Shared {
-    pub fn build(config: Config, no_kernel: bool) -> Result<Self, String> {
+    pub fn build(
+        config: Config,
+        no_kernel: bool,
+        previous: Option<&Shared>,
+    ) -> Result<Self, String> {
+        // `[ktls].kernel = false` is a global disable; `--no-kernel-tls` too.
+        // Anything else may use the kernel, whether or not [ktls] is configured.
+        let kernel = !no_kernel
+            && !config.ktls.as_ref().is_some_and(|k| !k.kernel)
+            && crate::ktls::sol::probe();
         let reality = match &config.reality {
-            Some(r) => Some(Arc::new(RealityState::new(r, &config.users)?)),
+            Some(r) => {
+                let mut state = RealityState::new(r, &config.users)?;
+                if let Some(old) = previous.and_then(|p| p.reality.as_deref()) {
+                    state.carry_over(old);
+                }
+                Some(Arc::new(state))
+            }
             None => None,
         };
         let ktls = match &config.ktls {
             Some(k) => {
                 let mut k = k.clone();
                 k.kernel &= !no_kernel;
-                Some(KtlsState::new(&k)?)
+                match KtlsState::new(&k) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        // This generation never goes live; don't leave its
+                        // cover prober dialling in the background.
+                        if let Some(r) = &reality {
+                            r.covers.stop_prober();
+                        }
+                        return Err(e);
+                    }
+                }
             }
             None => None,
         };
@@ -43,7 +73,10 @@ impl Shared {
             reality,
             ktls,
             local: LocalAddrs::new(),
-            xudp: XudpCache::new(),
+            xudp: previous
+                .map(|p| Arc::clone(&p.xudp))
+                .unwrap_or_else(|| Arc::new(XudpCache::new())),
+            kernel,
         })
     }
 }
@@ -85,14 +118,17 @@ fn route(shared: &Shared, hello: &ClientHello) -> Route {
 
 pub type Current = Arc<RwLock<Arc<Shared>>>;
 
+/// Admission control, rebuilt when a reload changes `max_connections`.
+type Permits = Arc<RwLock<Arc<Semaphore>>>;
+
 pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: bool) -> Result<(), String> {
     crate::util::set_log_level(config.log_level);
     let listeners = net::bind_listeners(&config.listen).map_err(|e| format!("bind {:?}: {e}", config.listen))?;
     let max = config.max_connections;
-    let shared = Arc::new(Shared::build(config, no_kernel)?);
-    log_ready(&shared);
+    let shared = Arc::new(Shared::build(config, no_kernel, None)?);
+    log_ready(&shared, no_kernel);
     let current: Current = Arc::new(RwLock::new(shared));
-    let permits = Arc::new(Semaphore::new(max));
+    let permits: Permits = Arc::new(RwLock::new(Arc::new(Semaphore::new(max))));
     let workers = Arc::new(spawn_workers()?);
 
     for std_listener in listeners {
@@ -134,14 +170,32 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
         tokio::select! {
             _ = hup.recv() => {
                 net::sd_notify("RELOADING=1");
+                let previous = current.read().ok().map(|s| Arc::clone(&s));
                 match crate::config::load(&config_path).and_then(|c| {
                     if c.listen != current.read().map(|s| s.config.listen.clone()).unwrap_or_default() {
                         crate::log!(1, "reload_listen_ignored", note = "listen addresses change only on restart");
                     }
-                    Shared::build(c, no_kernel)
+                    Shared::build(c, no_kernel, previous.as_deref())
                 }) {
                     Ok(new) => {
                         crate::util::set_log_level(new.config.log_level);
+                        // Retire the old generation's prober only now that the
+                        // new one is built: a failed reload must leave the live
+                        // generation still probing its covers.
+                        if let Some(old) = &previous
+                            && let Some(r) = &old.reality
+                        {
+                            r.covers.stop_prober();
+                        }
+                        let previous_max = current.read().ok().map(|s| s.config.max_connections);
+                        if previous_max != Some(new.config.max_connections) {
+                            // Connections already running keep their permit from
+                            // the old semaphore; only new admissions see this one.
+                            if let Ok(mut w) = permits.write() {
+                                *w = Arc::new(Semaphore::new(new.config.max_connections));
+                            }
+                            crate::log!(2, "reload_connections", max = new.config.max_connections);
+                        }
                         if let Ok(mut w) = current.write() {
                             *w = Arc::new(new);
                         }
@@ -160,16 +214,22 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
     Ok(())
 }
 
-fn log_ready(shared: &Shared) {
+fn log_ready(shared: &Shared, no_kernel: bool) {
     crate::log!(
         2,
         "ready",
         reality = shared.reality.is_some(),
         ktls = shared.ktls.is_some(),
-        kernel_tls = shared.ktls.as_ref().is_some_and(|k| k.kernel),
+        kernel_tls = shared.kernel,
         users = shared.config.users.len()
     );
-    if shared.ktls.as_ref().is_some_and(|k| !k.kernel) && shared.config.ktls.as_ref().is_some_and(|k| k.kernel) {
+    if shared.kernel {
+        return;
+    }
+    // Telling the operator to load a module they deliberately skipped is noise.
+    if no_kernel {
+        crate::log!(2, "kernel_tls_disabled", note = "--no-kernel-tls");
+    } else if shared.config.ktls.as_ref().is_some_and(|k| k.kernel) {
         crate::log!(
             1,
             "kernel_tls_unavailable",
@@ -221,14 +281,14 @@ fn spawn_workers() -> Result<Vec<tokio::sync::mpsc::UnboundedSender<Job>>, Strin
 async fn accept_loop(
     listener: TcpListener,
     current: Current,
-    permits: Arc<Semaphore>,
+    permits: Permits,
     workers: Arc<Vec<tokio::sync::mpsc::UnboundedSender<Job>>>,
 ) {
     let mut next = 0_usize;
     loop {
-        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
-            return;
-        };
+        // Accept first. Taking a permit while parked in accept() means every
+        // idle listener permanently holds one, starving the busy listener when
+        // the cap is small.
         let (sock, peer) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
@@ -237,6 +297,13 @@ async fn accept_loop(
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
+        };
+        // Read the live semaphore so a reloaded limit takes effect.
+        let Ok(sem) = permits.read().map(|g| Arc::clone(&g)) else {
+            return;
+        };
+        let Ok(permit) = sem.acquire_owned().await else {
+            return;
         };
         let shared = match current.read() {
             Ok(s) => Arc::clone(&s),
@@ -285,12 +352,13 @@ async fn handle(shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr) {
 /// Anything that is not ours goes to the REALITY cover byte for byte.
 async fn to_cover(shared: &Shared, sock: TcpStream, already_read: &[u8]) {
     let Some(r) = shared.reality.as_ref() else { return };
-    let addr = r.covers.current();
-    let cover = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr.as_str())).await {
-        Ok(Ok(c)) => c,
+    // Use the failover path: dialling `current()` alone leaves unknown-SNI and
+    // non-TLS probes failing for up to a prober round while a healthy cover
+    // sits unused, which is its own detection signal.
+    let cover = match tokio::time::timeout(Duration::from_secs(5), r.covers.connect()).await {
+        Ok(Some(c)) => c,
         _ => return,
     };
-    let _ = cover.set_nodelay(true);
     if stream::write_all(&cover, already_read).await.is_err() {
         return;
     }

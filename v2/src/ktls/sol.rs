@@ -539,8 +539,14 @@ mod tests {
         dst.shutdown().await.unwrap();
         writer.await.unwrap();
         assert_eq!(reader.await.unwrap(), expect);
-        // The pipe went back to the pool, empty.
-        assert!(POOL.with(|p| !p.borrow().is_empty()) || tokio::runtime::Handle::current().metrics().num_workers() > 0);
+        // The pipe went back to the pool. Assert on the pool itself: a
+        // `num_workers() > 0` disjunct is always true under #[tokio::test]
+        // (current_thread reports a constant 1), so it silently disabled the
+        // whole check.
+        assert!(
+            POOL.with(|p| !p.borrow().is_empty()),
+            "a fully drained pipe must be returned to the pool"
+        );
     }
 
     #[tokio::test]

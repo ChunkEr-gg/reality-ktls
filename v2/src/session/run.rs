@@ -39,13 +39,76 @@ fn abort(sock: &TcpStream) {
     net::set_linger_zero(sock);
 }
 
+enum ReadRequestError {
+    Timeout,
+    Bad,
+}
+
+/// Reads the VLESS request under **one** overall deadline.
+///
+/// A per-read timer would let an authenticated client send one byte per window
+/// and hold a `max_connections` permit for `MAX_REQUEST_LEN` x the timeout.
+async fn read_request<R: PlainRead>(
+    rx: &mut R,
+    timeout: Duration,
+) -> Result<(vless::Request, Vec<u8>), ReadRequestError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut head = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout_at(deadline, rx.read_chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            _ => return Err(ReadRequestError::Timeout),
+        };
+        head.extend_from_slice(chunk);
+        match vless::decode_request(&head) {
+            Ok(r) => return Ok((r, head)),
+            Err(DecodeError::Incomplete) if head.len() < vless::MAX_REQUEST_LEN => continue,
+            Err(_) => return Err(ReadRequestError::Bad),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds one byte every `gap`, so a per-read timer would never fire.
+    struct Dribble {
+        one: Vec<u8>,
+        gap: Duration,
+    }
+    impl PlainRead for Dribble {
+        async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
+            tokio::time::sleep(self.gap).await;
+            Ok(Some(&self.one[..]))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_request_read_uses_one_deadline_not_one_per_read() {
+        let mut rx = Dribble {
+            one: vec![0x00],
+            gap: Duration::from_millis(20),
+        };
+        let start = tokio::time::Instant::now();
+        let e = read_request(&mut rx, Duration::from_millis(120)).await;
+        assert!(matches!(e, Err(ReadRequestError::Timeout)));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "must stop at the overall deadline, not read forever"
+        );
+    }
+}
+
 /// REALITY: the client already proved the shared secret, so a request that
 /// takes several records is fine; a bad UUID just closes.
 pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Established) {
     let est_user = est.user;
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
-    let kernel = shared.ktls.as_ref().is_some_and(|k| k.kernel);
+    // Probed once per generation in Shared::build, independent of [ktls], so a
+    // REALITY-only deployment still gets kernel offload.
+    let kernel = shared.kernel;
     let (mut rx, mut tx) = match (
         Rx::new(&client, est.rx, est.leftover, kernel, &traffic, &activity),
         Tx::new(&client, est.tx, kernel, &traffic, &activity),
@@ -56,21 +119,12 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
     // The flow is only known once the request is parsed: until Vision is
     // configured, the kernel must not take over RX.
     rx.hold_kernel();
-    let timeout = shared.config.client_hello_timeout;
-    let mut head = Vec::new();
-    let request = loop {
-        let chunk = match tokio::time::timeout(timeout, rx.read_chunk()).await {
-            Ok(Ok(Some(chunk))) => chunk,
-            _ => return abort(&client),
-        };
-        head.extend_from_slice(chunk);
-        match vless::decode_request(&head) {
-            Ok(r) => break r,
-            Err(DecodeError::Incomplete) if head.len() < vless::MAX_REQUEST_LEN => continue,
-            Err(_) => {
-                crate::log!(2, "rejected", path = "reality", reason = "bad_request");
-                return abort(&client);
-            }
+    let (request, head) = match read_request(&mut rx, shared.config.client_hello_timeout).await {
+        Ok(v) => v,
+        Err(ReadRequestError::Timeout) => return abort(&client),
+        Err(ReadRequestError::Bad) => {
+            crate::log!(2, "rejected", path = "reality", reason = "bad_request");
+            return abort(&client);
         }
     };
     let Some(user) = find_user(&shared, &request.uuid) else {
@@ -118,7 +172,7 @@ pub async fn run_ktls(
 ) {
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
-    let kernel = shared.ktls.as_ref().is_some_and(|k| k.kernel);
+    let kernel = shared.kernel;
     let (mut rx, tx) = match (
         Rx::new(&client, est.rx, Vec::new(), kernel, &traffic, &activity),
         Tx::new(&client, est.tx, kernel, &traffic, &activity),
