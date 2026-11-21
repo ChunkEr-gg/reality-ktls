@@ -88,9 +88,6 @@ const BAD_REQUEST_BODY: &str = "<html>\r\n<head><title>400 Bad Request</title></
 /// bytes, yet it starts the most common request. Only a complete, invalid method
 /// token, or an over-long head, settles it.
 fn not_http(buf: &[u8]) -> bool {
-    if buf.len() > MAX_HEAD {
-        return true;
-    }
     let Some(space) = buf.iter().position(|b| *b == b' ') else {
         return false;
     };
@@ -128,8 +125,19 @@ fn content_length(head: &[u8]) -> Option<usize> {
 /// not HTTP gets its 400 and a close.
 async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result<()> {
     let mut buf = first;
+    // `end` of the head we already answered with 100 Continue, so a split body
+    // does not get the interim status twice.
+    let mut continue_for: Option<usize> = None;
     loop {
+        let mut head_complete = false;
         while let Some(end) = find(&buf, b"\r\n\r\n") {
+            head_complete = true;
+            // The head limit applies to the head; the body has its own.
+            if end + 4 > MAX_HEAD {
+                tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
+                    .await?;
+                return tx.close().await;
+            }
             let head = &buf[..end];
             let line_end = find(head, b"\r\n").unwrap_or(head.len());
             let line = &head[..line_end];
@@ -157,9 +165,16 @@ async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result
                 return tx.close().await;
             }
             if buf.len() < need {
-                // Wait for the rest of the body before treating it as a request.
+                // Whole head is here, body is not. Clients using the HTTP/1.1
+                // expectation mechanism will not send the body until they get a
+                // status, so answer once before waiting.
+                if continue_for != Some(end) && contains_ci(head, b"\r\nexpect: 100-continue") {
+                    tx.write_chunk(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                    continue_for = Some(end);
+                }
                 break;
             }
+            continue_for = None;
             let close = chunked || line.ends_with(b"HTTP/1.0") || contains_ci(head, b"\r\nconnection: close");
             let mut resp = response("404 Not Found", NOT_FOUND_BODY, !close);
             if line.starts_with(b"HEAD ") {
@@ -172,7 +187,10 @@ async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result
             }
             buf.drain(..need);
         }
-        if not_http(&buf) {
+        // Only when no head terminator has been seen: at that point the buffer
+        // holds head bytes alone, so the prefix heuristic and the head limit are
+        // both meaningful. Once the head is complete this would count body bytes.
+        if !head_complete && (buf.len() > MAX_HEAD || not_http(&buf)) {
             tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
                 .await?;
             return tx.close().await;
@@ -255,7 +273,9 @@ mod tests {
         assert!(not_http(b"garbage "));
         assert!(not_http(b"P@ST /"));
         assert!(not_http(b" leading"));
-        assert!(not_http(&vec![b'X'; MAX_HEAD + 1]));
+        // An over-long run with no method terminator is not conclusive here;
+        // `builtin` enforces MAX_HEAD on the buffer instead.
+        assert!(!not_http(&vec![b'X'; MAX_HEAD + 1]));
     }
 
     #[test]

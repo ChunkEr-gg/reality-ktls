@@ -206,11 +206,14 @@ fn share(o: &Opts) -> Result<(), String> {
         .as_ref()
         .zip(o.sni.as_deref())
         .is_some_and(|(k, s)| sni_in(&k.domains, s));
-    let sni_hits_reality = config
-        .reality
-        .as_ref()
-        .zip(o.sni.as_deref())
-        .is_some_and(|(r, s)| sni_in(&r.server_names, s));
+    // ktls wins in `route()`, so a name both namespaces claim can never
+    // authenticate as REALITY and must not be exported as one.
+    let sni_hits_reality = !sni_hits_ktls
+        && config
+            .reality
+            .as_ref()
+            .zip(o.sni.as_deref())
+            .is_some_and(|(r, s)| sni_in(&r.server_names, s));
     if o.sni.is_some() && !sni_hits_ktls && !sni_hits_reality {
         return Err("share: --sni matches neither ktls.domains nor reality.server_names".into());
     }
@@ -255,7 +258,12 @@ fn share(o: &Opts) -> Result<(), String> {
         let sid = util::hex(&user.short_id);
         // A wildcard is not a usable SNI: `name_matches` rejects the bare
         // suffix, so exporting `*.example.com` would produce a dead link.
-        let concrete = r.server_names.iter().find(|s| !s.starts_with("*.")).cloned();
+        let shadowed = |name: &str| config.ktls.as_ref().is_some_and(|k| sni_in(&k.domains, name));
+        let concrete = r
+            .server_names
+            .iter()
+            .find(|s| !s.starts_with("*.") && !shadowed(s))
+            .cloned();
         let sni = if sni_hits_reality { o.sni.clone() } else { concrete };
         match sni {
             Some(sni) => {
@@ -278,6 +286,9 @@ fn share(o: &Opts) -> Result<(), String> {
                 "share: skipping the reality link; reality.server_names are all wildcards (pass --sni)"
             ),
         }
+    }
+    if lines.is_empty() {
+        return Err("share: no usable server name; pass --sni with a concrete name".into());
     }
     for l in lines {
         println!("{l}");

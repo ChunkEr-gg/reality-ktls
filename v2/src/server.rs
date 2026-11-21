@@ -54,7 +54,7 @@ impl Shared {
             Some(k) => {
                 let mut k = k.clone();
                 k.kernel &= !no_kernel;
-                match KtlsState::new(&k) {
+                match KtlsState::new(&k, kernel) {
                     Ok(s) => Some(s),
                     Err(e) => {
                         // This generation never goes live; don't leave its
@@ -355,9 +355,10 @@ async fn to_cover(shared: &Shared, sock: TcpStream, already_read: &[u8]) {
     // Use the failover path: dialling `current()` alone leaves unknown-SNI and
     // non-TLS probes failing for up to a prober round while a healthy cover
     // sits unused, which is its own detection signal.
-    let cover = match tokio::time::timeout(Duration::from_secs(5), r.covers.connect()).await {
-        Ok(Some(c)) => c,
-        _ => return,
+    // No outer deadline: `Covers::connect` already bounds each attempt, and a
+    // total budget lets a slow primary consume it before any backup is tried.
+    let Some(cover) = r.covers.connect().await else {
+        return;
     };
     if stream::write_all(&cover, already_read).await.is_err() {
         return;

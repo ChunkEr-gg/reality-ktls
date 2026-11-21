@@ -52,14 +52,20 @@ const SUB_QUEUE: usize = 64;
 /// writing is never shed: that is a legitimate upload.
 const MAX_TCP_BACKLOG: usize = 8 * 1024 * 1024;
 
-/// Messages one TCP sub-session may have queued, enforced immediately. Bounding
-/// bytes alone is not enough: a 9-byte Mux frame costs ~57 bytes of allocator
-/// overhead, so a byte-only cap would let one session pin gigabytes of
-/// bookkeeping. A real upload uses large frames and hits the byte cap first.
+/// Messages one TCP sub-session may have queued before it is *stalled*. Also
+/// stall-gated: a healthy upload to a bandwidth-limited destination easily
+/// queues more than this, and must not be killed for it.
 const MAX_TCP_QUEUE: usize = 1024;
 
 /// Bytes every TCP sub-session of one Mux session may have queued together.
 const MAX_SESSION_BACKLOG: usize = 64 * 1024 * 1024;
+
+/// Messages every TCP sub-session of one Mux session may have queued together,
+/// enforced immediately. This is the bound that actually caps per-frame
+/// overhead: a 9-byte Mux frame costs ~57 bytes of allocator bookkeeping, so a
+/// byte-only budget would let one session pin gigabytes. It is session-wide so
+/// a single legitimate stream is not punished for its frame size.
+const MAX_SESSION_QUEUE: usize = 32_768;
 
 /// How long a destination may make no write progress before its backlog is
 /// treated as a stall rather than a slow transfer.
@@ -136,9 +142,11 @@ impl UdpHub {
                     return;
                 };
                 let sink = routes.lock().ok().and_then(|r| {
-                    r.by_peer
-                        .get(&src)
-                        .or(r.default.as_ref())
+                    // A lease that already ended leaves a closed sender behind:
+                    // skip it and fall through to the live default, or a peer
+                    // keeps blackholing its datagrams.
+                    let live = r.by_peer.get(&src).filter(|(_, tx)| !tx.is_closed());
+                    live.or_else(|| r.default.as_ref().filter(|(_, tx)| !tx.is_closed()))
                         .map(|(_, tx)| tx.clone())
                 });
                 if let Some(tx) = sink {
@@ -459,8 +467,7 @@ struct TcpSub {
     /// already queued, shuts the socket down and reports Done.
     tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     /// Queued, not yet written, bytes and messages.
-    bytes: Arc<AtomicUsize>,
-    msgs: Arc<AtomicUsize>,
+    counters: Counters,
     /// `now_ms()` at the last completed write.
     progress: Arc<AtomicU64>,
 }
@@ -485,9 +492,68 @@ struct State {
     subs: RefCell<HashMap<u16, Sub>>,
     eof: Cell<bool>,
     next_gen: Cell<u64>,
-    /// Bytes queued across every TCP sub-session of this Mux session; shared
-    /// with the tasks so it stays accurate without a lock.
+    /// Bytes and messages queued across every TCP sub-session of this Mux
+    /// session; shared with the tasks so they stay accurate without a lock.
     queued: Arc<AtomicUsize>,
+    msgs: Arc<AtomicUsize>,
+}
+
+/// The four counters one queued frame is charged against.
+#[derive(Clone)]
+struct Counters {
+    bytes: Arc<AtomicUsize>,
+    msgs: Arc<AtomicUsize>,
+    session_bytes: Arc<AtomicUsize>,
+    session_msgs: Arc<AtomicUsize>,
+}
+
+impl Counters {
+    /// Charges one frame. Every call must pair with exactly one `Charge` drop.
+    fn charge(&self, n: usize) {
+        self.bytes.fetch_add(n, Ordering::Relaxed);
+        self.msgs.fetch_add(1, Ordering::Relaxed);
+        self.session_bytes.fetch_add(n, Ordering::Relaxed);
+        self.session_msgs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Undoes one `charge` without owning it (the shed/rollback paths).
+    fn release(&self, n: usize) {
+        self.bytes.fetch_sub(n, Ordering::Relaxed);
+        self.msgs.fetch_sub(1, Ordering::Relaxed);
+        self.session_bytes.fetch_sub(n, Ordering::Relaxed);
+        self.session_msgs.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Owns the charge for one frame and gives it back on drop.
+///
+/// A trailing cleanup loop is not enough: a destination write that fails has
+/// already removed its frame from the channel, and an aborted sub-session task
+/// never reaches its tail. Drop runs in both cases.
+struct Charge {
+    counters: Counters,
+    n: usize,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.counters.release(self.n);
+    }
+}
+
+/// The sub-session's queue. Draining on drop releases frames the task never
+/// dequeued, which is what an aborted sub-session leaves behind.
+struct QueuedRx {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    counters: Counters,
+}
+
+impl Drop for QueuedRx {
+    fn drop(&mut self) {
+        while let Ok(d) = self.rx.try_recv() {
+            self.counters.release(d.len());
+        }
+    }
 }
 
 /// Aborts every sub-session task when the Mux session ends.
@@ -514,6 +580,7 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
         eof: Cell::new(false),
         next_gen: Cell::new(0),
         queued: Arc::new(AtomicUsize::new(0)),
+        msgs: Arc::new(AtomicUsize::new(0)),
     });
     let _guard = AbortAll(st.clone());
     let (dl_tx, dl_rx) = mpsc::channel::<Msg>(DOWN_QUEUE);
@@ -636,14 +703,15 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
             st.next_gen.set(gen_id + 1);
             let sub = if f.network == NET_TCP {
                 let (tx, rx) = mpsc::unbounded_channel();
-                let bytes = Arc::new(AtomicUsize::new(0));
-                let msgs = Arc::new(AtomicUsize::new(0));
+                let counters = Counters {
+                    bytes: Arc::new(AtomicUsize::new(0)),
+                    msgs: Arc::new(AtomicUsize::new(0)),
+                    session_bytes: Arc::clone(&st.queued),
+                    session_msgs: Arc::clone(&st.msgs),
+                };
                 let progress = Arc::new(AtomicU64::new(now_ms()));
                 if has_data && !f.data.is_empty() {
-                    let n = f.data.len();
-                    bytes.fetch_add(n, Ordering::Relaxed);
-                    msgs.fetch_add(1, Ordering::Relaxed);
-                    st.queued.fetch_add(n, Ordering::Relaxed);
+                    counters.charge(f.data.len());
                     let _ = tx.send(f.data);
                 }
                 let handle = tokio::spawn(tcp_task(
@@ -652,11 +720,12 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     f.id,
                     gen_id,
                     dest,
-                    rx,
-                    Arc::clone(&bytes),
-                    Arc::clone(&msgs),
+                    QueuedRx {
+                        rx,
+                        counters: counters.clone(),
+                    },
+                    counters.clone(),
                     Arc::clone(&progress),
-                    Arc::clone(&st.queued),
                     cap,
                     dl_tx.clone(),
                 ));
@@ -664,8 +733,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     gen_id,
                     kind: SubKind::Tcp(TcpSub {
                         tx: Some(tx),
-                        bytes,
-                        msgs,
+                        counters,
                         progress,
                     }),
                     handle,
@@ -717,29 +785,27 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     // Half-closed already: the drain owns whatever is queued.
                     let Some(tx) = t.tx.clone() else { return };
                     let n = f.data.len();
-                    let queued = t.bytes.fetch_add(n, Ordering::Relaxed) + n;
-                    let msgs = t.msgs.fetch_add(1, Ordering::Relaxed) + 1;
-                    let session = st.queued.fetch_add(n, Ordering::Relaxed) + n;
+                    t.counters.charge(n);
+                    let queued = t.counters.bytes.load(Ordering::Relaxed);
+                    let msgs = t.counters.msgs.load(Ordering::Relaxed);
+                    let session = t.counters.session_bytes.load(Ordering::Relaxed);
+                    let session_msgs = t.counters.session_msgs.load(Ordering::Relaxed);
                     let stalled = now_ms().saturating_sub(t.progress.load(Ordering::Relaxed))
                         >= STALL_GRACE.as_millis() as u64;
-                    // The message cap is immediate: it bounds frame overhead,
-                    // not slow transfers. The byte cap waits for a stall so a
-                    // slow-but-progressing upload is never killed.
-                    let shed = msgs > MAX_TCP_QUEUE
-                        || session > MAX_SESSION_BACKLOG
-                        || (queued > MAX_TCP_BACKLOG && stalled);
+                    // Per sub-session: shed only once it has stalled, so a slow
+                    // but progressing upload is never killed. Session-wide: shed
+                    // immediately, because that is what bounds total memory.
+                    let shed = session > MAX_SESSION_BACKLOG
+                        || session_msgs > MAX_SESSION_QUEUE
+                        || ((queued > MAX_TCP_BACKLOG || msgs > MAX_TCP_QUEUE) && stalled);
                     if shed {
-                        t.bytes.fetch_sub(n, Ordering::Relaxed);
-                        t.msgs.fetch_sub(1, Ordering::Relaxed);
-                        st.queued.fetch_sub(n, Ordering::Relaxed);
+                        t.counters.release(n);
                         if let Some(s) = st.subs.borrow_mut().remove(&f.id) {
                             s.handle.abort();
                         }
                         send_end(dl_tx, f.id, OPT_ERROR).await;
                     } else if tx.send(f.data).is_err() {
-                        t.bytes.fetch_sub(n, Ordering::Relaxed);
-                        t.msgs.fetch_sub(1, Ordering::Relaxed);
-                        st.queued.fetch_sub(n, Ordering::Relaxed);
+                        t.counters.release(n);
                     }
                 }
                 Some(Target::Udp(t, default)) => {
@@ -804,11 +870,9 @@ async fn tcp_task(
     id: u16,
     gen_id: u64,
     dest: (Address, u16),
-    mut data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    bytes: Arc<AtomicUsize>,
-    msgs: Arc<AtomicUsize>,
+    data_rx: QueuedRx,
+    counters: Counters,
     progress: Arc<AtomicU64>,
-    session_queued: Arc<AtomicUsize>,
     cap: usize,
     dl_tx: mpsc::Sender<Msg>,
 ) {
@@ -819,12 +883,15 @@ async fn tcp_task(
         let stream = dial_tcp(&dest.0.host(), dest.1, allow_private, &shared.local).await?;
         let (mut r, mut w) = stream.into_split();
         let up = async {
-            while let Some(d) = data_rx.recv().await {
-                let n = d.len();
+            let mut data_rx = data_rx;
+            while let Some(d) = data_rx.rx.recv().await {
+                // Gives the charge back when this frame is written, when the
+                // write fails, or when the task is aborted mid-write.
+                let _charge = Charge {
+                    counters: counters.clone(),
+                    n: d.len(),
+                };
                 w.write_all(&d).await?;
-                bytes.fetch_sub(n, Ordering::Relaxed);
-                msgs.fetch_sub(1, Ordering::Relaxed);
-                session_queued.fetch_sub(n, Ordering::Relaxed);
                 progress.store(now_ms(), Ordering::Relaxed);
             }
             // Channel closed: the sub-session was ended by the client.
@@ -854,14 +921,8 @@ async fn tcp_task(
         }
     }
     .await;
-    // Release the accounting for whatever never reached the destination, so a
-    // failed sub-session cannot leave the session budget permanently inflated.
-    while let Ok(d) = data_rx.try_recv() {
-        let n = d.len();
-        bytes.fetch_sub(n, Ordering::Relaxed);
-        msgs.fetch_sub(1, Ordering::Relaxed);
-        session_queued.fetch_sub(n, Ordering::Relaxed);
-    }
+    // Anything still queued is released by `QueuedRx`'s drop, which also runs
+    // when the sub-session is shed and its task aborted.
     send_end(&dl_tx, id, if result.is_err() { OPT_ERROR } else { 0 }).await;
     let _ = dl_tx.send(Msg::Done(id, gen_id)).await;
 }
@@ -1470,14 +1531,19 @@ mod tests {
             eof: Cell::new(true),
             next_gen: Cell::new(0),
             queued: Arc::new(AtomicUsize::new(0)),
+            msgs: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     fn tcp_sub(tx: mpsc::UnboundedSender<Vec<u8>>, progress_ms: u64) -> TcpSub {
         TcpSub {
             tx: Some(tx),
-            bytes: Arc::new(AtomicUsize::new(0)),
-            msgs: Arc::new(AtomicUsize::new(0)),
+            counters: Counters {
+                bytes: Arc::new(AtomicUsize::new(0)),
+                msgs: Arc::new(AtomicUsize::new(0)),
+                session_bytes: Arc::new(AtomicUsize::new(0)),
+                session_msgs: Arc::new(AtomicUsize::new(0)),
+            },
             progress: Arc::new(AtomicU64::new(progress_ms)),
         }
     }
@@ -1540,7 +1606,8 @@ mod tests {
         let st = empty_state();
         let (tx, _held) = unbounded_channel();
         let tcp = tcp_sub(tx, now_ms());
-        tcp.bytes.store(MAX_TCP_BACKLOG + 1, Ordering::Relaxed);
+        // Far past the byte cap, but the destination wrote a moment ago.
+        tcp.counters.bytes.store(MAX_TCP_BACKLOG + 1, Ordering::Relaxed);
         st.subs.borrow_mut().insert(
             1,
             Sub {
@@ -1549,42 +1616,58 @@ mod tests {
                 handle: tokio::spawn(async {}),
             },
         );
-        let (dl_tx, _dl_rx) = mpsc::channel(4);
-        dispatch(
-            &ctx,
-            &st,
-            &dl_tx,
-            16 * 1024,
-            Frame {
-                id: 1,
-                status: STATUS_KEEP,
-                option: OPT_DATA,
-                network: NET_TCP,
-                dest: None,
-                global_id: None,
-                data: vec![1],
-            },
-        )
-        .await;
+        let (dl_tx, _dl_rx) = mpsc::channel(8);
+        for _ in 0..=MAX_TCP_QUEUE {
+            dispatch(
+                &ctx,
+                &st,
+                &dl_tx,
+                16 * 1024,
+                Frame {
+                    id: 1,
+                    status: STATUS_KEEP,
+                    option: OPT_DATA,
+                    network: NET_TCP,
+                    dest: None,
+                    global_id: None,
+                    data: vec![1],
+                },
+            )
+            .await;
+        }
         assert!(
             st.subs.borrow().get(&1).is_some(),
-            "a progressing destination must keep its sub-session"
+            "a progressing destination must keep its sub-session, whether it is \
+             over the byte cap or the message cap"
         );
     }
 
     /// #9: per-message overhead is bounded immediately, so tiny frames cannot
     /// pin unbounded memory behind a generous byte cap.
     #[tokio::test]
-    async fn a_stuck_sub_session_is_shed_at_the_message_cap() {
+        async fn a_stalled_sub_session_is_shed_and_its_accounting_unwinds() {
         let ctx = test_ctx();
         let st = empty_state();
-        let (tx, _held) = unbounded_channel();
+        let (tx, rx) = unbounded_channel();
+        // Stalled: no write progress for longer than the grace period.
+        let stalled = now_ms().saturating_sub(STALL_GRACE.as_millis() as u64 + 1_000);
+        let tcp = tcp_sub(tx, stalled);
+        // The task owns the receiver, as in production, so aborting it has to
+        // release whatever never reached the destination.
+        let queued = QueuedRx {
+            rx,
+            counters: tcp.counters.clone(),
+        };
+        let handle = tokio::spawn(async move {
+            let _hold = queued;
+            std::future::pending::<()>().await;
+        });
         st.subs.borrow_mut().insert(
             1,
             Sub {
                 gen_id: 0,
-                kind: SubKind::Tcp(tcp_sub(tx, now_ms())),
-                handle: tokio::spawn(async {}),
+                kind: SubKind::Tcp(tcp),
+                handle,
             },
         );
         let (dl_tx, _dl_rx) = mpsc::channel(MAX_TCP_QUEUE + 64);
@@ -1606,8 +1689,10 @@ mod tests {
             )
             .await;
         }
-        assert!(st.subs.borrow().get(&1).is_none(), "stuck sub must be shed");
-        assert_eq!(st.queued.load(Ordering::Relaxed), 0, "accounting must unwind");
+        tokio::task::yield_now().await;
+        assert!(st.subs.borrow().get(&1).is_none(), "a stalled sub must be shed");
+        assert_eq!(st.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
+        assert_eq!(st.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
     }
 
     /// #11: the cache is process-wide, so a reload does not split a GlobalID's
@@ -1621,6 +1706,32 @@ mod tests {
             Arc::ptr_eq(&first.xudp, &second.xudp),
             "a reload must carry the XUDP cache over"
         );
+    }
+
+    /// A peer whose lease already ended leaves a closed sender behind; its
+    /// datagrams must still reach the association's default sink.
+    #[tokio::test]
+    async fn a_closed_route_falls_back_to_the_default_sink() {
+        let sock = Arc::new(DualUdp::bind().unwrap());
+        let port = sock.sock.local_addr().unwrap().port();
+        let hub = UdpHub::start(Arc::clone(&sock));
+        let (live_tx, mut live_rx) = mpsc::channel(4);
+        let (dead_tx, dead_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        hub.route(peer, 1, dead_tx);
+        // The lease that owned that peer ended, closing its receiver.
+        drop(dead_rx);
+        hub.route("127.0.0.1:10".parse().unwrap(), 2, live_tx);
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(b"after-close", SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (_, data) = tokio::time::timeout(Duration::from_secs(2), live_rx.recv())
+            .await
+            .expect("a closed route must fall back, not blackhole")
+            .unwrap();
+        assert_eq!(data, b"after-close");
     }
 
     /// #12: a peer may answer from an address the association never sent to.
