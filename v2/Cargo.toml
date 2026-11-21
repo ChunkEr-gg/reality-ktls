@@ -18,6 +18,10 @@ serde = { version = "1.0.229", default-features = false, features = ["derive", "
 tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
+[dev-dependencies]
+# Paused clocks, so timeout tests run instantly and exactly.
+tokio = { version = "1.53.3", default-features = false, features = ["test-util"] }
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

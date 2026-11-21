@@ -73,146 +73,393 @@ pub async fn serve(
 
 /// Largest request head the decoy will wait for.
 const MAX_HEAD: usize = 16 * 1024;
-/// Absurd method length. HTTP sets no limit, so this only rejects nonsense; the
-/// token grammar is what decides. A 9-byte method like PROPPATCH is valid.
-const MAX_METHOD: usize = 32;
-/// Largest request body the decoy will drain.
-const MAX_BODY: usize = 16 * 1024;
+/// nginx's default `client_max_body_size`: a larger declared body gets 413.
+const MAX_BODY: u64 = 1024 * 1024;
+/// nginx's `lingering_timeout` and `lingering_time` defaults: after a 413 it
+/// keeps reading, and closes once the client has been quiet this long...
+const LINGER_IDLE: Duration = Duration::from_secs(5);
+/// ...or this long has passed in all.
+const LINGER_MAX: Duration = Duration::from_secs(30);
 
-const NOT_FOUND_BODY: &str = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
-const BAD_REQUEST_BODY: &str = "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
-
-/// Whether the buffered bytes can no longer become a valid HTTP request line.
-///
-/// A head can arrive split across TLS records, so a short prefix is never
-/// conclusive: `GET ` looks like "not uppercase" if you only test the first four
-/// bytes, yet it starts the most common request. Only a complete, invalid method
-/// token, or an over-long head, settles it.
-fn not_http(buf: &[u8]) -> bool {
-    let Some(space) = buf.iter().position(|b| *b == b' ') else {
-        return false;
-    };
-    // `space == 0` is an empty method; otherwise the token must be a valid
-    // HTTP method token (tchar), whatever its case or length.
-    space == 0 || space > MAX_METHOD || !buf[..space].iter().all(|b| is_tchar(*b))
+/// The responses a default nginx with no matching file sends, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    NotFound,
+    BadRequest,
+    NotAllowed,
+    TooLarge,
+    NotImplemented,
+    BadVersion,
 }
 
-/// RFC 9110 token character.
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
-/// `Content-Length` of an HTTP/1 request head, when present and parseable.
-fn content_length(head: &[u8]) -> Option<usize> {
-    // Skip the request line; only header fields are interesting.
-    let mut rest = &head[find(head, b"\r\n").map_or(head.len(), |i| i + 2)..];
-    while !rest.is_empty() {
-        let (line, next) = match find(rest, b"\r\n") {
-            Some(i) => (&rest[..i], &rest[i + 2..]),
-            None => (rest, &rest[rest.len()..]),
-        };
-        if let Some(colon) = find(line, b":") {
-            if line[..colon].eq_ignore_ascii_case(b"content-length") {
-                return std::str::from_utf8(&line[colon + 1..])
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok();
-            }
+impl Status {
+    fn line(self) -> &'static str {
+        match self {
+            Status::NotFound => "404 Not Found",
+            Status::BadRequest => "400 Bad Request",
+            Status::NotAllowed => "405 Not Allowed",
+            Status::TooLarge => "413 Request Entity Too Large",
+            Status::NotImplemented => "501 Not Implemented",
+            Status::BadVersion => "505 HTTP Version Not Supported",
         }
-        rest = next;
     }
-    None
 }
 
-/// HTTP/1.1 only: every request gets nginx's default 404; anything that is
-/// not HTTP gets its 400 and a close.
-async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result<()> {
-    let mut buf = first;
-    // `end` of the head we already answered with 100 Continue, so a split body
-    // does not get the interim status twice.
-    let mut continue_for: Option<usize> = None;
-    loop {
-        while let Some(end) = find(&buf, b"\r\n\r\n") {
-            // The head limit applies to the head; the body has its own.
-            if end + 4 > MAX_HEAD {
-                tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
-                    .await?;
-                return tx.close().await;
-            }
-            let head = &buf[..end];
-            let line_end = find(head, b"\r\n").unwrap_or(head.len());
-            let line = &head[..line_end];
-            let well_formed = line.ends_with(b" HTTP/1.1") || line.ends_with(b" HTTP/1.0");
-            if !well_formed || !line.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
-                tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
-                    .await?;
-                return tx.close().await;
-            }
-            // A chunked body cannot be skipped cheaply, so that connection ends
-            // here. A fixed body must be consumed first: otherwise a keep-alive
-            // POST's body would be parsed as the next request.
-            let chunked = contains_ci(head, b"\r\ntransfer-encoding:");
-            let body = if chunked { 0 } else { content_length(head).unwrap_or(0) };
-            // A hostile Content-Length can exceed usize. Wrapping would make
-            // `need` zero, so the same head would be re-parsed forever.
-            let Some(need) = end.checked_add(4).and_then(|n| n.checked_add(body)) else {
-                tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
-                    .await?;
-                return tx.close().await;
-            };
-            if body > MAX_BODY {
-                tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
-                    .await?;
-                return tx.close().await;
-            }
-            if buf.len() < need {
-                // Whole head is here, body is not. Clients using the HTTP/1.1
-                // expectation mechanism will not send the body until they get a
-                // status, so answer once before waiting.
-                if continue_for != Some(end) && contains_ci(head, b"\r\nexpect: 100-continue") {
-                    tx.write_chunk(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-                    continue_for = Some(end);
-                }
-                break;
-            }
-            continue_for = None;
-            let close = chunked || line.ends_with(b"HTTP/1.0") || contains_ci(head, b"\r\nconnection: close");
-            let mut resp = response("404 Not Found", NOT_FOUND_BODY, !close);
-            if line.starts_with(b"HEAD ") {
-                let cut = find(&resp, b"\r\n\r\n").map_or(resp.len(), |i| i + 4);
-                resp.truncate(cut);
-            }
-            tx.write_chunk(&resp).await?;
-            if close {
-                return tx.close().await;
-            }
-            buf.drain(..need);
+/// nginx's built-in error page, with `server_tokens off`.
+fn page(status: Status) -> String {
+    let s = status.line();
+    format!(
+        "<html>\r\n<head><title>{s}</title></head>\r\n<body>\r\n<center><h1>{s}</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Body {
+    Fixed(u64),
+    Chunked,
+}
+
+/// What to send for one request head, and what to do after.
+#[derive(Debug, PartialEq, Eq)]
+struct Answer {
+    status: Status,
+    /// Bytes of the head, terminator included.
+    len: usize,
+    /// HEAD: the status line and headers only.
+    head_only: bool,
+    keep_alive: bool,
+    /// An HTTP/0.9 request: the page alone, without a status line or headers.
+    http09: bool,
+    body: Body,
+}
+
+impl Answer {
+    /// A malformed request: nginx answers at once and closes.
+    fn reject(status: Status, head_only: bool) -> Self {
+        Answer {
+            status,
+            len: 0,
+            head_only,
+            keep_alive: false,
+            http09: false,
+            body: Body::Fixed(0),
         }
-        // Only when no head terminator is buffered: then the buffer holds head
-        // bytes alone, so the prefix heuristic and the head limit are both
-        // meaningful. Recomputing rather than tracking a flag matters after a
-        // drained request, where a pipelined invalid prefix must still 400.
-        if find(&buf, b"\r\n\r\n").is_none() && (buf.len() > MAX_HEAD || not_http(&buf)) {
-            tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
-                .await?;
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let body = page(self.status);
+        if self.http09 {
+            return body.into_bytes();
+        }
+        let mut out = format!(
+            "HTTP/1.1 {}\r\nServer: nginx\r\nDate: {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+            self.status.line(),
+            http_date(SystemTime::now()),
+            body.len(),
+            if self.keep_alive { "keep-alive" } else { "close" }
+        );
+        if !self.head_only {
+            out.push_str(&body);
+        }
+        out.into_bytes()
+    }
+}
+
+/// Reads one request head the way nginx's parser does: a line at a time, and
+/// deciding as soon as a line is conclusive. `None` means more bytes are needed.
+///
+/// What nginx rejects at once, this rejects at once: a byte outside `[A-Z_-]`
+/// in the method, before any space has arrived; a bad request line; a bad
+/// header line. Waiting for the whole head instead would hold a probe open
+/// where nginx has already answered.
+fn parse_head(buf: &[u8]) -> Option<Answer> {
+    // nginx skips empty lines before a request.
+    let mut i = buf.iter().position(|b| !matches!(b, b'\r' | b'\n'))?;
+    let m0 = i;
+    while i < buf.len() && matches!(buf[i], b'A'..=b'Z' | b'_' | b'-') {
+        i += 1;
+    }
+    if i == buf.len() {
+        return None;
+    }
+    if buf[i] != b' ' || i == m0 {
+        return Some(Answer::reject(Status::BadRequest, false));
+    }
+    let method = &buf[m0..i];
+    let head_only = method == b"HEAD";
+    let bad = || Some(Answer::reject(Status::BadRequest, head_only));
+
+    // The rest of the request line: SP+ target [SP+ version] SP*.
+    let line_end = i + find(&buf[i..], b"\n")?;
+    let line = trim_cr(&buf[i..line_end]);
+    let line = trim_spaces(line);
+    let (target, version) = match line.iter().position(|b| *b == b' ') {
+        Some(sp) => (&line[..sp], trim_spaces(&line[sp..])),
+        None => (line, &line[line.len()..]),
+    };
+    let scheme = target.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    let target_ok = (target.first() == Some(&b'/') || (scheme > 0 && target[scheme..].starts_with(b"://")))
+        && target.iter().all(|b| *b > b' ' && *b != 0x7f);
+    if !target_ok {
+        return bad();
+    }
+    if version.is_empty() {
+        // HTTP/0.9: GET is the only method it has.
+        let status = if method == b"GET" {
+            Status::NotFound
+        } else {
+            Status::BadRequest
+        };
+        return Some(Answer {
+            http09: true,
+            ..Answer::reject(status, false)
+        });
+    }
+    let (major, minor) = match parse_version(version) {
+        Some(v) => v,
+        None => return bad(),
+    };
+    if major == 0 {
+        return bad();
+    }
+    if major > 1 {
+        return Some(Answer::reject(Status::BadVersion, head_only));
+    }
+    let http10 = minor == 0;
+
+    let mut p = line_end + 1;
+    let (mut host, mut close, mut keep) = (false, false, false);
+    let mut length: Option<u64> = None;
+    let mut chunked: Option<bool> = None;
+    loop {
+        let nl = find(&buf[p..], b"\n")?;
+        let field = trim_cr(&buf[p..p + nl]);
+        p += nl + 1;
+        if field.is_empty() {
+            break;
+        }
+        // nginx takes a line without a colon as a name with no value, but a
+        // name holding whitespace (a folded line, too) is an error.
+        let (name, value) = match find(field, b":") {
+            Some(c) => (&field[..c], trim_spaces(&field[c + 1..])),
+            None => (field, &field[field.len()..]),
+        };
+        if name.is_empty() || name.iter().any(|b| matches!(b, b' ' | b'\t' | 0)) || value.contains(&0) {
+            return bad();
+        }
+        if name.eq_ignore_ascii_case(b"host") {
+            if host {
+                return bad();
+            }
+            host = true;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            let n = std::str::from_utf8(value)
+                .ok()
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<u64>().ok());
+            match (length, n) {
+                (None, Some(n)) => length = Some(n),
+                _ => return bad(),
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            chunked = Some(value.eq_ignore_ascii_case(b"chunked"));
+        } else if name.eq_ignore_ascii_case(b"connection") {
+            close |= contains_ci(value, b"close");
+            keep |= contains_ci(value, b"keep-alive");
+        }
+    }
+    if (!http10 && !host) || (length.is_some() && chunked.is_some()) {
+        return bad();
+    }
+    if chunked == Some(false) {
+        return Some(Answer::reject(Status::NotImplemented, head_only));
+    }
+    let body = if chunked == Some(true) {
+        Body::Chunked
+    } else {
+        Body::Fixed(length.unwrap_or(0))
+    };
+    if matches!(body, Body::Fixed(n) if n > MAX_BODY) {
+        return Some(Answer::reject(Status::TooLarge, head_only));
+    }
+    // The static handler serves only these; everything else is 405.
+    let status = if matches!(method, b"GET" | b"HEAD" | b"POST") {
+        Status::NotFound
+    } else {
+        Status::NotAllowed
+    };
+    Some(Answer {
+        status,
+        len: p,
+        head_only,
+        keep_alive: if http10 { keep } else { !close },
+        http09: false,
+        body,
+    })
+}
+
+/// `HTTP/<major>.<minor>`.
+fn parse_version(v: &[u8]) -> Option<(u32, u32)> {
+    let v = std::str::from_utf8(v.strip_prefix(b"HTTP/")?).ok()?;
+    let (major, minor) = v.split_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(major) || !digits(minor) {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn trim_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn trim_spaces(mut s: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = s {
+        s = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = s {
+        s = rest;
+    }
+    s
+}
+
+/// Where a chunked body being discarded has got to.
+#[derive(Debug, Default)]
+enum Chunked {
+    #[default]
+    Size,
+    Data(u64),
+    DataEnd,
+    Trailer,
+}
+
+impl Chunked {
+    /// Consumes what it can of `buf`: `Ok(true)` once the body has ended,
+    /// `Ok(false)` for more bytes, `Err` for a body nginx would not accept.
+    fn skip(&mut self, buf: &mut Vec<u8>) -> Result<bool, ()> {
+        let mut i = 0;
+        let r = loop {
+            match *self {
+                Chunked::Size | Chunked::Trailer => {
+                    let Some(nl) = find(&buf[i..], b"\n") else {
+                        break if buf.len() - i > 4096 { Err(()) } else { Ok(false) };
+                    };
+                    let line = trim_cr(&buf[i..i + nl]);
+                    i += nl + 1;
+                    if matches!(self, Chunked::Trailer) {
+                        if line.is_empty() {
+                            break Ok(true);
+                        }
+                        continue;
+                    }
+                    let hex = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                    let ext_ok = matches!(line.get(hex), None | Some(b';' | b' ' | b'\t'));
+                    if hex == 0 || hex > 15 || !ext_ok {
+                        break Err(());
+                    }
+                    let n = std::str::from_utf8(&line[..hex])
+                        .ok()
+                        .and_then(|h| u64::from_str_radix(h, 16).ok())
+                        .ok_or(())?;
+                    *self = if n == 0 { Chunked::Trailer } else { Chunked::Data(n) };
+                }
+                Chunked::Data(n) => {
+                    let take = n.min((buf.len() - i) as u64);
+                    i += take as usize;
+                    if take < n {
+                        *self = Chunked::Data(n - take);
+                        break Ok(false);
+                    }
+                    *self = Chunked::DataEnd;
+                }
+                Chunked::DataEnd => match buf.get(i..).unwrap_or_default() {
+                    [] | [b'\r'] => break Ok(false),
+                    [b'\n', ..] => {
+                        i += 1;
+                        *self = Chunked::Size;
+                    }
+                    [b'\r', b'\n', ..] => {
+                        i += 2;
+                        *self = Chunked::Size;
+                    }
+                    _ => break Err(()),
+                },
+            }
+        };
+        buf.drain(..i);
+        r
+    }
+}
+
+/// Answers HTTP/1.x the way a default nginx with nothing to serve does: 404
+/// for GET, HEAD and POST, 405 for other methods, and its error statuses for
+/// malformed requests.
+async fn builtin<R: PlainRead, W: PlainWrite>(rx: &mut R, tx: &mut W, first: Vec<u8>) -> io::Result<()> {
+    let mut buf = first;
+    loop {
+        let answer = loop {
+            match parse_head(&buf) {
+                Some(a) => break a,
+                None if buf.len() > MAX_HEAD => break Answer::reject(Status::BadRequest, false),
+                None => match rx.read_chunk().await? {
+                    Some(more) => buf.extend_from_slice(more),
+                    None => return tx.close().await,
+                },
+            }
+        };
+        // nginx answers before the body arrives (no `100 Continue` either: the
+        // response makes it moot), then reads the body only to discard it.
+        tx.write_chunk(&answer.bytes()).await?;
+        if answer.status == Status::TooLarge {
+            return linger(rx, tx).await;
+        }
+        if !answer.keep_alive {
             return tx.close().await;
         }
-        match rx.read_chunk().await? {
-            Some(more) => buf.extend_from_slice(more),
-            None => return tx.close().await,
+        buf.drain(..answer.len);
+        match answer.body {
+            Body::Fixed(mut left) => loop {
+                let take = left.min(buf.len() as u64);
+                buf.drain(..take as usize);
+                left -= take;
+                if left == 0 {
+                    break;
+                }
+                match rx.read_chunk().await? {
+                    Some(more) => buf.extend_from_slice(more),
+                    None => return tx.close().await,
+                }
+            },
+            Body::Chunked => {
+                let mut state = Chunked::default();
+                loop {
+                    match state.skip(&mut buf) {
+                        Ok(true) => break,
+                        Ok(false) => match rx.read_chunk().await? {
+                            Some(more) => buf.extend_from_slice(more),
+                            None => return tx.close().await,
+                        },
+                        Err(()) => return tx.close().await,
+                    }
+                }
+            }
         }
     }
 }
 
-fn response(status: &str, body: &str, keep_alive: bool) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 {status}\r\nServer: nginx\r\nDate: {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{body}",
-        http_date(SystemTime::now()),
-        body.len(),
-        if keep_alive { "keep-alive" } else { "close" }
-    )
-    .into_bytes()
+/// After a 413, nginx goes on reading and discarding rather than closing on a
+/// client that is still sending, which would reset the connection and lose the
+/// response. It closes once the client is quiet for `LINGER_IDLE`.
+async fn linger<R: PlainRead, W: PlainWrite>(rx: &mut R, tx: &mut W) -> io::Result<()> {
+    let deadline = tokio::time::Instant::now() + LINGER_MAX;
+    loop {
+        let wait = LINGER_IDLE.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        match tokio::time::timeout(wait, rx.read_chunk()).await {
+            Ok(Ok(Some(_))) => {}
+            _ => break,
+        }
+    }
+    tx.close().await
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -260,39 +507,275 @@ mod tests {
         assert_eq!(http_date(t), "Sun, 06 Nov 1994 08:49:37 GMT");
     }
 
-    /// A head may arrive across several records; a short prefix is never
-    /// conclusive. `GET ` must not be mistaken for garbage.
+    /// (status, keep-alive) for a complete answer.
+    fn verdict(buf: &[u8]) -> Option<(Status, bool)> {
+        parse_head(buf).map(|a| (a.status, a.keep_alive))
+    }
+
+    /// Each row is what nginx 1.24 sent for that input (a default server
+    /// whose root is missing), probed on a real instance.
     #[test]
-    fn a_split_request_line_is_not_rejected() {
-        assert!(!not_http(b""));
-        assert!(!not_http(b"G"));
-        assert!(!not_http(b"GET"));
-        assert!(!not_http(b"GET / HTTP/1.1\r\n"));
-        assert!(!not_http(b"POST /x HTTP/1.1\r\nHost: a\r\n"));
+    fn heads_get_the_status_nginx_sends() {
+        use Status::*;
+        let host = |s: &str| format!("{s}\r\nHost: a\r\n\r\n").into_bytes();
+        type Row = (Vec<u8>, Option<(Status, bool)>);
+        let rows: Vec<Row> = vec![
+            // Method bytes outside [A-Z_-] are rejected at once, space or not.
+            (host("get / HTTP/1.1"), Some((BadRequest, false))),
+            (b"\x16\x03\x01\x02".to_vec(), Some((BadRequest, false))),
+            (b"P@ST / HTTP/1.1\r\n".to_vec(), Some((BadRequest, false))),
+            (host("G3T / HTTP/1.1"), Some((BadRequest, false))),
+            (b" GET / HTTP/1.1\r\n".to_vec(), Some((BadRequest, false))),
+            // A valid prefix is never conclusive.
+            (b"".to_vec(), None),
+            (b"\r\n".to_vec(), None),
+            (b"GET".to_vec(), None),
+            (b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec(), None),
+            // Methods the static handler does not serve.
+            (host("G_T-X / HTTP/1.1"), Some((NotAllowed, true))),
+            (host("PUT /x HTTP/1.1"), Some((NotAllowed, true))),
+            (host("PROPPATCH / HTTP/1.1"), Some((NotAllowed, true))),
+            (
+                host(&format!("{} / HTTP/1.1", "A".repeat(42))),
+                Some((NotAllowed, true)),
+            ),
+            (host("POST / HTTP/1.1"), Some((NotFound, true))),
+            (host("HEAD / HTTP/1.1"), Some((NotFound, true))),
+            // Request line.
+            (
+                b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec(),
+                Some((NotFound, true)),
+            ),
+            (host("GET  / HTTP/1.1"), Some((NotFound, true))),
+            (b"GET / HTTP/1.1\nHost: a\n\n".to_vec(), Some((NotFound, true))),
+            (b"GET / HTTP/2.0\r\n".to_vec(), Some((BadVersion, false))),
+            (host("GET / HTTP/1.2"), Some((NotFound, true))),
+            (b"GET / HTTP/0.9\r\n\r\n".to_vec(), Some((BadRequest, false))),
+            (b"GET / FOO/1.1\r\n".to_vec(), Some((BadRequest, false))),
+            (host("GET /\x01 HTTP/1.1"), Some((BadRequest, false))),
+            (host("GET /\x7f HTTP/1.1"), Some((BadRequest, false))),
+            (host("GET /\u{ff} HTTP/1.1"), Some((NotFound, true))),
+            // Versions and connection handling.
+            (b"GET / HTTP/1.1\r\n\r\n".to_vec(), Some((BadRequest, false))),
+            (b"GET / HTTP/1.0\r\n\r\n".to_vec(), Some((NotFound, false))),
+            (
+                b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n".to_vec(),
+                Some((NotFound, true)),
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".to_vec(),
+                Some((NotFound, false)),
+            ),
+            // Header lines: decided when the line ends, not the head.
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nbad line\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nbad\r\n".to_vec(), None),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\n Folded: x\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX Y: z\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\n: novalue\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX@Y: z\r\n\r\n".to_vec(),
+                Some((NotFound, true)),
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX:\x01\r\n\r\n".to_vec(),
+                Some((NotFound, true)),
+            ),
+            // Bodies.
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\n".to_vec(),
+                Some((NotFound, true)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1048576\r\n\r\n".to_vec(),
+                Some((NotFound, true)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n".to_vec(),
+                Some((TooLarge, false)),
+            ),
+            (
+                b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 2000000\r\n\r\n".to_vec(),
+                Some((TooLarge, false)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551616\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: abc\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+                Some((BadRequest, false)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n".to_vec(),
+                Some((NotImplemented, false)),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+                Some((NotFound, true)),
+            ),
+        ];
+        for (input, want) in rows {
+            assert_eq!(verdict(&input), want, "for {:?}", String::from_utf8_lossy(&input));
+        }
     }
 
     #[test]
-    fn a_conclusive_non_http_prefix_is_rejected() {
-        // A long but well-formed token is a method, not garbage.
-        assert!(!not_http(b"PROPPATCH "));
-        assert!(!not_http(b"garbage "));
-        assert!(not_http(b"P@ST /"));
-        assert!(not_http(b" leading"));
-        // An over-long run with no method terminator is not conclusive here;
-        // `builtin` enforces MAX_HEAD on the buffer instead.
-        assert!(!not_http(&vec![b'X'; MAX_HEAD + 1]));
+    fn http09_gets_the_bare_page_and_head_gets_no_body() {
+        let get = parse_head(b"GET /\r\n").unwrap();
+        assert!(get.http09);
+        assert_eq!(get.bytes(), page(Status::NotFound).into_bytes());
+        let post = parse_head(b"POST /\r\n").unwrap();
+        assert_eq!(post.bytes(), page(Status::BadRequest).into_bytes());
+        let head = parse_head(b"HEAD /x HTTP/1.1\r\nHost: a\r\n\r\n").unwrap().bytes();
+        assert!(head.ends_with(b"\r\n\r\n"), "HEAD must get headers only");
+        let len = format!("Content-Length: {}\r\n", page(Status::NotFound).len());
+        assert!(contains_ci(&head, len.as_bytes()), "but the page's length");
+        let teapot = parse_head(b"HEAD /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n").unwrap();
+        assert!(teapot.head_only && teapot.bytes().ends_with(b"\r\n\r\n"));
     }
 
     #[test]
-    fn content_length_is_parsed_and_a_hostile_value_is_bounded() {
-        assert_eq!(
-            content_length(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5"),
-            Some(5)
+    fn a_chunked_body_is_skipped_across_reads() {
+        let body = b"5;ext=1\r\nhello\r\nA\r\n0123456789\r\n0\r\nTrailer: x\r\n\r\nNEXT";
+        // Fed a byte at a time, the skipper must end exactly at the body's end.
+        let mut st = Chunked::default();
+        let mut buf = Vec::new();
+        let mut done = false;
+        for &b in body.iter() {
+            buf.push(b);
+            if st.skip(&mut buf).unwrap() {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        assert!(buf.is_empty());
+        let mut buf = body.to_vec();
+        assert_eq!(Chunked::default().skip(&mut buf), Ok(true));
+        assert_eq!(buf, b"NEXT");
+        assert!(Chunked::default().skip(&mut b"zz\r\n".to_vec()).is_err());
+        assert!(Chunked::default().skip(&mut b"5\r\nhelloX".to_vec()).is_err());
+    }
+
+    struct MockRx(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>, Vec<u8>);
+    impl PlainRead for MockRx {
+        async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
+            match self.0.recv().await {
+                Some(v) => {
+                    self.1 = v;
+                    Ok(Some(&self.1))
+                }
+                None => Ok(None),
+            }
+        }
+    }
+    /// Sends what is written, then `None` on close.
+    struct MockTx(tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>);
+    impl PlainWrite for MockTx {
+        async fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+            let _ = self.0.send(Some(data.to_vec()));
+            Ok(())
+        }
+        async fn close(&mut self) -> io::Result<()> {
+            let _ = self.0.send(None);
+            Ok(())
+        }
+    }
+
+    type Client = (
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    );
+
+    fn decoy(first: &[u8]) -> Client {
+        let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = first.to_vec();
+        let task =
+            tokio::spawn(async move { builtin(&mut MockRx(up_rx, Vec::new()), &mut MockTx(down_tx), first).await });
+        (up_tx, down_rx, task)
+    }
+
+    async fn status(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>) -> Option<String> {
+        let out = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()?;
+        Some(String::from_utf8_lossy(&out).lines().next().unwrap().to_owned())
+    }
+
+    /// nginx answers a POST at once, before its body, then discards the body
+    /// and serves the next request on the same connection.
+    #[tokio::test]
+    async fn a_request_is_answered_before_its_body_and_the_body_discarded() {
+        let (up, mut down, _task) = decoy(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\n");
+        assert_eq!(status(&mut down).await.as_deref(), Some("HTTP/1.1 404 Not Found"));
+        up.send(vec![b'x'; 600]).unwrap();
+        let mut rest = vec![b'x'; 400];
+        rest.extend_from_slice(
+            b"PUT /y HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
         );
-        assert_eq!(content_length(b"POST / HTTP/1.1\r\nHost: a"), None);
-        // Parses, but far beyond anything the decoy will wait for; the caller
-        // answers 400 instead of overflowing its wait computation.
-        let huge = content_length(b"POST / HTTP/1.1\r\nContent-Length: 18446744073709551559");
-        assert!(huge.is_some_and(|n| n > MAX_BODY));
+        rest.extend_from_slice(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        up.send(rest).unwrap();
+        assert_eq!(status(&mut down).await.as_deref(), Some("HTTP/1.1 405 Not Allowed"));
+        assert_eq!(status(&mut down).await.as_deref(), Some("HTTP/1.1 404 Not Found"));
+        assert!(down.try_recv().is_err(), "the connection stays open");
+    }
+
+    #[tokio::test]
+    async fn garbage_is_rejected_without_waiting_for_more() {
+        let (_up, mut down, task) = decoy(b"\x16\x03\x01\x02");
+        assert_eq!(status(&mut down).await.as_deref(), Some("HTTP/1.1 400 Bad Request"));
+        assert_eq!(status(&mut down).await, None, "and closed");
+        task.await.unwrap().unwrap();
+    }
+
+    /// After a 413, nginx keeps reading until the client has been quiet for
+    /// five seconds, and only then closes.
+    #[tokio::test(start_paused = true)]
+    async fn a_too_large_body_gets_413_and_a_lingering_close() {
+        let (up, mut down, task) = decoy(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2000000\r\n\r\n");
+        assert_eq!(
+            status(&mut down).await.as_deref(),
+            Some("HTTP/1.1 413 Request Entity Too Large")
+        );
+        let t0 = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        up.send(vec![0; 1000]).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(60), down.recv())
+            .await
+            .unwrap();
+        assert_eq!(closed, Some(None), "nothing more is sent before the close");
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_secs(8) && waited < Duration::from_secs(9),
+            "closes 5 s after the client's last bytes, took {waited:?}"
+        );
+        task.await.unwrap().unwrap();
     }
 }
