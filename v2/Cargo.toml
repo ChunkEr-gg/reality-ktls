@@ -1,0 +1,32 @@
+[package]
+name = "reality-ktls"
+version = "2.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.99"
+description = "Single-port VLESS server: REALITY + Vision and kernel TLS on one :443 socket"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# A standalone workspace: v2 shares nothing with the v1 tree beside it.
+[workspace]
+
+[dependencies]
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+libc = "0.2.186"
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = "symbols"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

@@ -1,0 +1,277 @@
+# reality-ktls v2 — design and module contract
+
+One binary and one public socket (`[::]:443`). Each connection's ClientHello is read
+record by record (never past its last byte) and routed on its SNI:
+
+| SNI | Path |
+|---|---|
+| in `reality.server_names` | REALITY: dial a cover, forward the ClientHello, authenticate. Unauthenticated → splice client⇄cover. Authenticated → our own TLS 1.3 server flight shaped like the cover's, then VLESS (+Vision). |
+| in `ktls.domains` | rustls handshake (aws-lc-rs, X25519MLKEM768, TLS 1.3/1.2), fed one record at a time. Then the first application-data record decides: valid VLESS + known UUID → proxy; anything else → fallback web server (ALPN aware, optional PROXY v2). No waiting for more bytes, so there is no timing oracle. |
+| anything else / not TLS | raw splice to the REALITY cover if REALITY is configured, otherwise close. |
+
+After any handshake the session layer gets `DirectionKeys` (key, iv, seq) for each
+direction. Data then moves via our own record layer (`tls/record.rs`), or the kernel
+(SOL_TLS) once a direction is safe to hand over: at once for ktls sessions, and after
+Vision `End` (or for Mux/UDP/non-Vision) for REALITY sessions. Vision `Direct` drops
+the outer TLS and splices raw TCP.
+
+Runtime: tokio multi-thread. Each connection is **one task**. Its uplink and
+downlink are two futures joined in that task over `TcpStream::split()` (borrowed
+halves, which never send FIN on drop). Per-session state uses `Cell`/`RefCell`, never
+`Mutex`. To abort, call `net::set_linger_zero` and drop: the peer gets RST, never FIN
+followed by RST.
+
+Dependencies: tokio, rustls, aws-lc-rs, libc, serde, toml. **Do not add crates**
+without asking the lead.
+
+## Rules for every agent
+
+- Edit **only** the files your section names. Keep the given public signatures. You
+  may add private items, extra `pub` helpers in your own files, and `#[cfg(test)]`
+  tests. If a contract signature is wrong, say so in your final report; don't change
+  it silently.
+- Build with your own target dir so agents don't block each other. Seed it once:
+  `cp -r /home/boxes/reality-ktls/v2/target /tmp/rk-target-$NAME`, then use
+  `CARGO_TARGET_DIR=/tmp/rk-target-$NAME cargo test --manifest-path /home/boxes/reality-ktls/v2/Cargo.toml <filter>`.
+  cargo lives at `$HOME/.cargo/bin` (`export PATH=$HOME/.cargo/bin:$PATH`).
+- Other agents are editing the same crate at the same time. Keep your files compiling
+  at every step (stubs use `todo!()`). If the build fails in a file you don't own,
+  wait about a minute and retry. Never edit their files.
+- No `unwrap()`/`expect()` on network input, and no panics in steady-state paths.
+  Every `unsafe` block gets a `// SAFETY:` comment.
+- Logging: `crate::log!(level, "event", key = value, ...)` with level 0 error, 1 warn,
+  2 info, 3 debug. **Never log client IP addresses.**
+- Don't run `git commit`. Finish with a short report: what you built, test results,
+  open issues.
+
+## Shared types already written (read-only)
+
+- `tls/record.rs`: `DirectionKeys { version, aead, key, iv, seq }`, `Sealer::seal(ct, plaintext, pad, &mut out)`,
+  `Opener::open(&mut record) -> (inner_ct, range)`, `record_len(buf)`, `DirectionKeys::tls13(aead, hash, secret)`,
+  `DirectionKeys::from_rustls(..)`, `Aead::from_tls13_suite`.
+- `crypto.rs`: `hmac`, `hmac_sha256`, `hmac_sha512`, `hkdf_extract`, `hkdf_expand`, `hkdf_expand_label`, `digest`,
+  `Hash::{Sha256,Sha384}`, `StaticX25519`, `key_exchange(group, client_share) -> (server_share, secret)`,
+  `server_share_len(group)`, `aes_256_gcm_open`, group ids `X25519`, `SECP256R1`, `X25519MLKEM768`.
+- `config.rs`: `Config`, `Reality`, `Ktls`, `User { name, uuid, short_id }`, `split_host_port`.
+- `session/io.rs`: `PlainRead::read_chunk`, `PlainWrite::{write_chunk, close}`.
+- `session/ctx.rs`: `Ctx { shared, user, activity }`, `Activity::{touch, idle_expired}`.
+- `server.rs`: `Shared { config, reality, ktls, local: LocalAddrs, xudp: XudpCache }`.
+- `util.rs`: base64, hex, uuid, `random_bytes::<N>()`, `random_below(n)`.
+
+---
+
+## Agent `hello` — `src/tls/hello.rs`
+
+Fill in every `todo!()`. `read_client_hello`: one overall deadline. Read the 5-byte
+record header, check type 0x16 and version major 3, read exactly `len` body bytes
+(len ≤ 16384+256), and gather handshake bytes across records until the 4-byte
+handshake header's length is satisfied. The first byte must be 0x16 and the handshake
+type 1. Any violation, EOF, timeout, or a total over `MAX_HELLO_BYTES` returns
+`NotHello(all bytes read so far)`. Only a socket error is `Err`. `parse_client_hello`
+must be strict and bounds-checked: legacy_version, random, session_id (≤ 32),
+cipher_suites (even length), compression methods, extensions (no duplicate types;
+total length exactly consumed), and the extensions `server_name` (0), `supported_groups` (10),
+`signature_algorithms` (13), `alpn` (16), `supported_versions` (43), `key_share` (51).
+Extract SNI only for name type 0; lowercase it and strip a trailing dot. GREASE values
+are kept as they are. Tests: build ClientHellos by hand (also a real one: capture
+`openssl s_client` or Python `ssl` output to a local socket in a test helper, or embed
+a hex fixture). Cover fragmentation across 2+ records, truncation at every byte
+(must never panic), and the timeout path.
+
+## Agent `reality` — `src/reality/{mod,auth,cert,cover,handshake}.rs`
+
+**Auth** (match Xray REALITY exactly). Inputs: `hello.reality_x25519()`,
+`hello.random`, `hello.session_id` (must be 32 bytes), `hello.reality_aad()`.
+`shared = X25519(server_private, client_x25519)` (reject all-zero);
+`auth_key = HKDF-SHA256(salt = random[0..20], ikm = shared, info = "REALITY", L = 32)`;
+`plaintext(16) = AES-256-GCM-open(key = auth_key, nonce = random[20..32], aad = reality_aad, ct = session_id[0..16] ‖ tag = session_id[16..32])`.
+The plaintext is `[ver0, ver1, ver2, 0, unix_secs u32 BE, short_id 8 bytes]`. Byte 3
+must be 0. `short_id` maps to a user (constant-time compare over all users). Accept
+only when `|now - unix_secs| * 1000 <= max_time_diff_ms`. Also require TLS 1.3 offered
+and SNI in `server_names` (exact match, or `*.suffix` wildcard). **Replay cache**: key =
+`hello.random`, TTL = `cfg.replay_retention()`, std `Mutex<HashMap>` with periodic
+purge, capped at 1,000,000 entries (when full, reject: fail closed to the cover). Also a
+per-user token bucket (e.g. burst 64, 16/s). Insert only after full auth succeeds.
+
+**Cert** (`cert.rs`). At startup, generate one Ed25519 key pair
+(`aws_lc_rs::signature::Ed25519KeyPair`) and hand-build a DER X.509 v3 certificate
+template: serial 16 random bytes, issuer/subject empty or a single CN, validity
+now−1d..now+10y, Ed25519 SPKI, signatureAlgorithm Ed25519 (1.3.101.112), and a
+64-byte signature BIT STRING. Per connection, the signature bytes are replaced with
+`HMAC-SHA512(auth_key, ed25519_public_key_32)`; the Xray client checks exactly that.
+CertificateVerify: Ed25519 signature (scheme 0x0807) over
+`0x20×64 ‖ "TLS 1.3, server CertificateVerify" ‖ 0x00 ‖ transcript_hash`.
+
+**Cover** (`cover.rs`). `Covers` holds the configured `host:port` list and the index
+of the healthy one; failover is driven by a background prober. Per REALITY
+connection: connect to the current cover (5 s timeout, TCP_NODELAY) and write
+`hello.wire`. Run auth **concurrently** with the cover's reply. If auth fails → return
+`Outcome::Fallback(cover)` immediately (the lead splices; anything the cover already
+sent is still unread in the socket). If auth passes → read the cover's reply, bounded
+in size and time (port v1's logic, below), then drop the cover connection:
+- Record 1 must be a Handshake record holding a TLS 1.3 ServerHello (supported_versions
+  = 0x0304, not an HRR, with the HRR magic random checked). That gives the **template**:
+  cipher suite (must be 0x1301/2/3), key_share group (must have a matching client share
+  we support), and exact extension bytes. If it isn't usable, fall back to our own
+  defaults (suite: client's first of 1301/1302/1303; group: X25519MLKEM768 > X25519 >
+  P-256 among the client's shares; ServerHello extensions supported_versions + key_share)
+  and no record shaping.
+- Then an optional CCS record (`emit_ccs` = whether the cover sent one), then the
+  encrypted records: if the first is ≥ 512 bytes on the wire → `Coalesced{wire_len}`;
+  otherwise read three more → `Positional{wire_lens[4]}`, then a **non-blocking** check
+  (`try_read`) for a fifth record header → `pre_cfin_nst: Option<wire_len>`. Overall
+  budget 3 s for these reads. On timeout, use what you have or no shaping.
+
+**Handshake** (`handshake.rs`). Our ServerHello = the cover's ServerHello message with
+its key_share bytes replaced by ours (same group, so same length), legacy_session_id
+echoing the client's, and the cover's server random kept. With no template, build one
+ourselves. TLS 1.3 key schedule (RFC 8446 §7.1), suite hash SHA-256 or SHA-384 (0x1302).
+Write ServerHello as a plaintext record, then CCS (`14 03 03 00 01 01`) if `emit_ccs`
+(or always, with no template), then EncryptedExtensions (ALPN: under Positional, the
+first client ALPN whose EE fits slot 0, else none; otherwise the client's first ALPN),
+Certificate (one entry, no extensions), CertificateVerify, Finished. Pad the records to
+the cover's shape with TLS 1.3 inner zero padding: Coalesced = all four messages in one
+record of exactly `wire_len`; Positional = one message per record of exactly
+`wire_lens[i]`. If ours don't fit, emit them unshaped in one record (don't fail). If
+`pre_cfin_nst` is set, also send a genuine NewSessionTicket (handshake type 4,
+lifetime 7200, random age_add, 8-byte nonce, random ticket, no extensions) under the
+**server application** key, padded to that length. Send the whole flight with one
+write. Then read from the client (bounded, within `timeout`): skip a plaintext CCS
+record if present; the next record must decrypt under the client handshake key to a
+Finished whose verify_data matches. Anything else → `Outcome::Closed` (the client was
+authenticated, so no cover fallback at this point). After a valid Finished, send
+**post-ClientFinished NewSessionTickets** like the cover does: `Covers` keeps a profile
+of (count, wire lengths) learned by the background prober (a rustls client with a
+no-verify verifier that completes a handshake with the cover and records the wire
+lengths of encrypted records arriving within 300 ms after its Finished; default
+`[count 2, natural size]` when unknown). Return `Established { rx: client app keys
+seq 0, tx: server app keys with seq counting every app-key record sent, leftover: bytes
+read past the Finished record }`.
+
+Testing: unit-test auth with a synthetic transcript (seal with
+`crypto::aes_256_gcm_seal`), test cert DER parsing (feed it to
+`rustls::pki_types::CertificateDer` + `webpki::EndEntityCert` if convenient, or check
+the structure by hand), and test the key schedule against RFC 8448 §3 (simple 1-RTT)
+vectors. An end-to-end handshake test against `rustls` as a client isn't possible
+(rustls refuses REALITY certs); the lead runs a real Xray client later.
+
+## Agent `ktls` — `src/ktls/{accept,sol}.rs`
+
+`KtlsState::new`: load the PEM chain and key with `rustls::pki_types::pem::PemObject`.
+Build a `ServerConfig` with the aws-lc-rs provider (default kx groups with
+X25519MLKEM768 first, as the `prefer-post-quantum` feature gives), TLS 1.3 and 1.2,
+`alpn_protocols = cfg.alpn`, `enable_secret_extraction = true`,
+`send_tls13_tickets = 2`, and a session storage/ticketer like a normal server. Set
+`kernel = cfg.kernel && sol::probe()`.
+
+`handshake`: create a `rustls::ServerConnection`, feed `hello.wire`
+(`read_tls` + `process_new_packets`), then loop: write all pending `write_tls` output
+to the socket; if the handshake is done, stop; otherwise read **exactly one** TLS record
+(header, then body) from the socket and feed it in. After the handshake, flush pending
+output (NewSessionTickets) and call `dangerous_extract_secrets()`, mapping into
+`DirectionKeys::from_rustls(version, ..)`. On a rustls error, write its alert and return
+`Err(InvalidData)`. Overall `timeout`.
+
+`sol.rs` (Linux uapi, via `libc`; define any constants libc lacks): `SOL_TLS = 282`,
+`TCP_ULP = 31`, `TLS_TX = 1`, `TLS_RX = 2`, `TLS_SET_RECORD_TYPE = 1`,
+`TLS_GET_RECORD_TYPE = 2`, `TLS_1_3_VERSION = 0x0304`, cipher types AES_GCM_128 = 51
+(key 16, iv 8, salt 4, rec_seq 8), AES_GCM_256 = 52 (key 32), CHACHA20_POLY1305 = 54
+(key 32, iv 12, salt 0, rec_seq 8). crypto_info iv = `keys.iv[4..12]` with salt =
+`keys.iv[0..4]` for GCM, and the full 12-byte iv for ChaCha. rec_seq = `keys.seq` BE.
+`probe()` builds a loopback pair and tries ULP plus TX/RX installs with dummy keys.
+**This devbox's kernel has no CONFIG_TLS** (ULP returns ENOENT), so `probe()` must
+return false cleanly. Unit-test the struct layouts and the ENOENT path. `splice`:
+thread-local pool of non-blocking pipes (`pipe2(O_NONBLOCK|O_CLOEXEC)`, try
+`F_SETPIPE_SZ` to 512 KiB, keep at most 64 per thread). Loop: `from.readable()`,
+then `try_io(Interest::READABLE, || splice(from → pipe, 512 KiB, SPLICE_F_MOVE|SPLICE_F_NONBLOCK))`;
+0 = EOF; then drain the pipe into `to` with `to.writable()` + try_io splice. A pipe that
+still holds data on error is closed, not pooled. Unit-test `splice` on loopback
+TcpStreams (1 MiB through, EOF propagation). `read_kernel`/`send_close_notify` can only
+be compile-checked here; write them carefully against the kernel docs
+(Documentation/networking/tls.rst).
+
+## Agent `net` — `src/net.rs`
+
+As specified in the stub comments. `LocalAddrs`: `std::sync::RwLock<Vec<IpAddr>>` filled
+from `libc::getifaddrs`, plus a background refresh (the lead calls `refresh()` every 60 s).
+`is_blocked` must handle IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible, NAT64
+(`64:ff9b::/96` embedding a blocked v4), 6to4 (`2002::/16`), and Teredo (`2001::/32`,
+client IPv4 = bitwise NOT of the last 32 bits). Blocked ranges are listed in the stub.
+Do not block `allow_private`-exempt ranges when `allow_private` is set, **except** the
+server's own addresses, which are always blocked (127.0.0.0/8 and ::1 count as "own"
+only when `allow_private` is false, so tests on loopback can work). `dial_tcp`: when
+`host` parses as an IP, no DNS; otherwise `tokio::net::lookup_host`. Happy Eyeballs:
+interleave families starting with the first returned address, start the next attempt
+after 250 ms or when the previous one fails, 10 s overall timeout, first success wins.
+`bind_listeners`: use `libc` socket/setsockopt/bind/listen(4096) for exact control, and
+honour `LISTEN_FDS`/`LISTEN_PID` (fds from 3). `sd_notify`: `std::os::unix::net::UnixDatagram`;
+abstract sockets start with `@`. Tests: a table of blocked/allowed addresses for each
+range, a PROXY v2 header byte check against the spec, dial_tcp to a loopback listener
+(allow_private = true), and dial_tcp refusing 127.0.0.1 when allow_private = false.
+
+## Agent `vision` — `src/session/{vless,vision}.rs`
+
+Port the behaviour of v1 (`/home/boxes/reality-ktls/src/protocol/vless/{decode,vision,padding}.rs`,
+`/home/boxes/reality-ktls/src/server/vision/{traffic,framing,relay_downlink,relay_uplink}.rs`),
+which follows Xray-core v26.10.31. Read those files first. **VLESS request**: version
+0x00, uuid 16, addons length u8 + protobuf addons (field 1 = flow string, field 2 =
+seed bytes; skip unknown fields correctly, reject malformed varints), command u8
+(1 TCP, 2 UDP, 3 Mux), then, unless Mux, port u16 BE + address type (1 = IPv4 4 bytes,
+2 = domain u8 len + bytes (len ≥ 1, valid UTF-8), 3 = IPv6 16 bytes). Flow "" → None,
+"xtls-rprx-vision" or "xtls-rprx-vision-udp443" → Vision, anything else → Invalid.
+**Vision**: frame = [uuid 16, first frame only] command u8, content_len u16 BE,
+padding_len u16 BE, content, padding (zeros). Max wire frame 8192. Commands 0 Continue,
+1 End, 2 Direct. Padding: long padding when content < 900 and `long_padding`:
+`random_below(500) + 900 - content_len`, else `random_below(256)`, capped at
+`8192 - 21 - content_len`. TrafficState and downlink logic: exactly v1's
+`traffic.rs` and `relay_downlink.rs` (`observe`, `is_complete_record_set`, `reshape`,
+the per-piece command choice, the "End one packet early when !tls12_or_above &&
+filter_remaining <= 1, rest unpadded" rule, and long padding while `is_tls` until the
+first app-data piece). Record payload cap: `1186 * (k + 1)` for the k-th record
+(k = records emitted so far by this encoder), max 16384. A frame bigger than the cap
+is split across consecutive records. The prefix (response header) shares the first
+frame's record. Port v1's tests too, including the byte-at-a-time fragmented decode
+and the traffic-state tests.
+
+## Agent `mux` — `src/session/mux.rs`
+
+Mux.Cool frame: `u16 BE metadata_len`, metadata = `session_id u16 BE, status u8
+(1 New, 2 Keep, 3 End, 4 KeepAlive), option u8 (bit0 Data, bit1 Error)`, then
+**if status == New**: `network u8 (1 TCP, 2 UDP)` + `vless::read_port_addr`, then, if
+UDP and ≥ 8 bytes remain, an 8-byte XUDP GlobalID; **else if status == Keep and
+metadata_len > 4**: `network u8 (2)` + port/addr (the per-packet UDP destination,
+XUDP). Ignore any trailing metadata bytes. If option has Data: `u16 BE length` + data.
+Metadata len ≤ 512; data ≤ 65535.
+
+Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
+- New TCP: dial via `net::dial_tcp(host, port, ctx.allow_private(), &ctx.shared.local)`;
+  frame data goes to the socket; socket data comes back as `Keep|Data` frames
+  (metadata len 4); on socket EOF send `End`; on uplink `End` close that sub-session.
+  On dial failure send `End` with option Error.
+- New UDP: get the association from `XudpCache` when a GlobalID is present (key
+  `(ctx.user, global_id)`, so the same GlobalID keeps the same local UDP port: full
+  cone), else a fresh `net::DualUdp`. Each datagram goes to the frame's address (the New
+  address or the Keep frame's per-packet address), resolved with `net::resolve_udp`.
+  Responses go back as `Keep|Data` frames **with** `network=2 + port/addr` of the
+  source (metadata len > 4) so the client knows the sender.
+- `KeepAlive`: no-op (drain any data). Unknown session on Keep: send `End` for it.
+  Multiple concurrent session ids (0..=65535) must work. Uplink parsing must never wait
+  on a destination: per-sub-session bounded channels (drop UDP datagrams when full;
+  TCP may apply backpressure to its own sub-session only). All downlink frames go
+  through one `mpsc` to a single writer loop calling `tx.write_chunk` (batch frames
+  that are ready into one chunk, up to about 16 KiB).
+- `XudpCache`: `Mutex<HashMap<(usize, [u8; 8]), Entry>>` with `Arc<DualUdp>`, a lease
+  count, and a last-used time. Entries with 0 leases expire after 300 s and are evicted
+  LRU when at capacity (4096 overall, 64 per user); **idle entries never block new
+  ones**. When every entry is leased, a new association simply isn't cached.
+- `serve_udp`: plain VLESS UDP, `u16 BE length + payload` both ways, one destination.
+- The session ends when uplink EOF is followed by all sub-sessions finishing, or on
+  `ctx.activity.idle_expired(ctx.idle_timeout())`, or on any I/O error from rx/tx.
+  Call `ctx.activity.touch()` on traffic in either direction.
+
+Run all of this in the caller's task with `tokio::select!`/`join` and spawned
+sub-session tasks (`tokio::spawn` is fine for sub-sessions). Tests: frame codec round
+trips; a full in-memory test with mock `PlainRead`/`PlainWrite` (channels): New TCP to
+a loopback echo server, an XUDP New+Keep to a loopback UDP echo checking that the
+reply carries the source address, the GlobalID cache returning the same local port,
+eviction of idle entries, and session id ≠ 0.

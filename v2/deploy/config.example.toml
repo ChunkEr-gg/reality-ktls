@@ -1,0 +1,37 @@
+# /etc/reality-ktls/config.toml — reload with `systemctl reload reality-ktls`.
+listen = ["[::]:443"]
+log_level = "info"            # error | warn | info | debug; client IPs are never logged
+# client_hello_timeout_ms = 10000
+# idle_timeout_secs = 300
+# max_connections = 16384
+# allow_private_destinations = false
+
+# REALITY: clients that present a REALITY ClientHello for one of these names
+# get the tunnel; everyone else is spliced byte-for-byte to the cover.
+[reality]
+private_key_file = "/etc/reality-ktls/x25519.key"   # or private_key = "..." (reality-ktls generate x25519)
+covers = ["www.example.com:443"]
+server_names = ["www.example.com"]
+# max_time_diff_ms = 90000
+
+# kTLS: a real certificate for your own domain. VLESS clients are recognised
+# from their first record; anything else goes to the fallback (or a built-in
+# nginx-style 404 if none is set).
+[ktls]
+domains = ["vpn.example.org"]
+# Copy the certificate here (see reality-ktls.service for the permissions);
+# `check` runs unprivileged and cannot traverse certbot's root-only live/ dir.
+cert = "/etc/reality-ktls/fullchain.pem"
+key = "/etc/reality-ktls/privkey.pem"
+# alpn = ["http/1.1"]          # h2 is offered only when fallback.h2c is set
+# kernel = true                # SOL_TLS offload when the tls module is loaded
+
+[ktls.fallback]
+http1 = "127.0.0.1:8080"
+# h2c = "127.0.0.1:8081"
+# proxy_protocol = true
+
+[[users]]
+name = "alice"
+uuid = "00000000-0000-4000-8000-000000000000"   # reality-ktls generate uuid
+# short_id = "..."             # default: derived from the private key and uuid
