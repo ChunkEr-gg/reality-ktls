@@ -129,9 +129,7 @@ async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result
     // does not get the interim status twice.
     let mut continue_for: Option<usize> = None;
     loop {
-        let mut head_complete = false;
         while let Some(end) = find(&buf, b"\r\n\r\n") {
-            head_complete = true;
             // The head limit applies to the head; the body has its own.
             if end + 4 > MAX_HEAD {
                 tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
@@ -187,10 +185,11 @@ async fn builtin(rx: &mut Rx<'_>, tx: &mut Tx<'_>, first: Vec<u8>) -> io::Result
             }
             buf.drain(..need);
         }
-        // Only when no head terminator has been seen: at that point the buffer
-        // holds head bytes alone, so the prefix heuristic and the head limit are
-        // both meaningful. Once the head is complete this would count body bytes.
-        if !head_complete && (buf.len() > MAX_HEAD || not_http(&buf)) {
+        // Only when no head terminator is buffered: then the buffer holds head
+        // bytes alone, so the prefix heuristic and the head limit are both
+        // meaningful. Recomputing rather than tracking a flag matters after a
+        // drained request, where a pipelined invalid prefix must still 400.
+        if find(&buf, b"\r\n\r\n").is_none() && (buf.len() > MAX_HEAD || not_http(&buf)) {
             tx.write_chunk(&response("400 Bad Request", BAD_REQUEST_BODY, false))
                 .await?;
             return tx.close().await;

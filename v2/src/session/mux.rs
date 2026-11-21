@@ -711,7 +711,16 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                 };
                 let progress = Arc::new(AtomicU64::new(now_ms()));
                 if has_data && !f.data.is_empty() {
-                    counters.charge(f.data.len());
+                    let n = f.data.len();
+                    // STATUS_NEW carries payload too: without this check the
+                    // session budget is enforceable only through KEEP frames.
+                    if st.queued.load(Ordering::Relaxed) + n > MAX_SESSION_BACKLOG
+                        || st.msgs.load(Ordering::Relaxed) + 1 > MAX_SESSION_QUEUE
+                    {
+                        send_end(dl_tx, f.id, OPT_ERROR).await;
+                        return;
+                    }
+                    counters.charge(n);
                     let _ = tx.send(f.data);
                 }
                 let handle = tokio::spawn(tcp_task(
@@ -1651,13 +1660,22 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         // Stalled: no write progress for longer than the grace period.
         let stalled = now_ms().saturating_sub(STALL_GRACE.as_millis() as u64 + 1_000);
-        let tcp = tcp_sub(tx, stalled);
+        // Wire the session counters to the state, as `serve_mux` does; otherwise
+        // dispatch charges private counters and the assertions below are vacuous.
+        let counters = Counters {
+            bytes: Arc::new(AtomicUsize::new(0)),
+            msgs: Arc::new(AtomicUsize::new(0)),
+            session_bytes: Arc::clone(&st.queued),
+            session_msgs: Arc::clone(&st.msgs),
+        };
+        let tcp = TcpSub {
+            tx: Some(tx),
+            counters: counters.clone(),
+            progress: Arc::new(AtomicU64::new(stalled)),
+        };
         // The task owns the receiver, as in production, so aborting it has to
         // release whatever never reached the destination.
-        let queued = QueuedRx {
-            rx,
-            counters: tcp.counters.clone(),
-        };
+        let queued = QueuedRx { rx, counters };
         let handle = tokio::spawn(async move {
             let _hold = queued;
             std::future::pending::<()>().await;
@@ -1716,13 +1734,15 @@ mod tests {
         let port = sock.sock.local_addr().unwrap().port();
         let hub = UdpHub::start(Arc::clone(&sock));
         let (live_tx, mut live_rx) = mpsc::channel(4);
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Register the sender's own address as the dead peer: the datagram's
+        // source has to match a closed route for this to test the fallback.
+        let peer = sender.local_addr().unwrap();
         let (dead_tx, dead_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
-        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         hub.route(peer, 1, dead_tx);
         // The lease that owned that peer ended, closing its receiver.
         drop(dead_rx);
         hub.route("127.0.0.1:10".parse().unwrap(), 2, live_tx);
-        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         sender
             .send_to(b"after-close", SocketAddr::from(([127, 0, 0, 1], port)))
             .await
