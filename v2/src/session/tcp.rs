@@ -35,8 +35,12 @@ pub async fn relay(
         let mut spliced = false;
         loop {
             if rx.raw_drained() {
-                up += sol::splice(client, dest, activity).await?;
-                spliced = true;
+                // `spliced` means bytes actually moved through splice(2): a
+                // splice that hits EOF immediately proves nothing, and the
+                // e2e suite asserts on this flag.
+                let n = sol::splice(client, dest, activity).await?;
+                up += n;
+                spliced |= n > 0;
                 break;
             }
             match rx.read_chunk().await? {
@@ -57,8 +61,9 @@ pub async fn relay(
         let mut buf = vec![0_u8; DOWNLINK_READ];
         loop {
             if tx.bypasses_userspace() {
-                down += sol::splice(dest, client, activity).await?;
-                spliced = true;
+                let n = sol::splice(dest, client, activity).await?;
+                down += n;
+                spliced |= n > 0;
                 break;
             }
             let cap = tx.max_chunk().min(buf.len());

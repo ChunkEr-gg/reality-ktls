@@ -113,7 +113,6 @@ server_toml $PORT 90000 1 > server.toml
 wait_port 18080 && wait_port 18081 && wait_port $COVER_PORT && wait_port $PORT || exit 2
 echo "server: $("$BIN" version)  xray: $("$XRAY" version | head -1)"
 grep -E "ready|kernel_tls" server.log | sed 's/^/  log: /'
-STAT0_TX=$(tls_stat_val TlsTxSw); STAT0_RX=$(tls_stat_val TlsRxSw)
 echo "tls_stat before: $(tls_stat)"
 
 xray_client reality 11080 "$(reality_out r $PORT $RUUID $PUB $SID xtls-rprx-vision)"
@@ -136,6 +135,9 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
 done
 
 # --- 3. big download integrity + timing -----------------------------------------
+# Snapshot here, not at startup: probe_cipher() runs in every server start and
+# installs TX/RX on a loopback pair, so a startup-to-end delta proves nothing.
+DL0_TX=$(tls_stat_val TlsTxSw); DL0_RX=$(tls_stat_val TlsRxSw)
 want=$(cat www/big.sha256); mib=$(( $(stat -c %s www/big.bin) / 1048576 ))
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
   t0=$(date +%s.%N)
@@ -159,6 +161,11 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   r=$(python3 -I "$HERE/tcp_echo.py" check $p 18081 $((32*1048576)) 2>&1)
   [ "$r" = ok ] && pass "$n 32 MiB echo round trip" || fail "$n 32 MiB echo: $r"
 done
+if [ "${EXPECT_KTLS:-0}" = 1 ]; then
+  [ "$(tls_stat_val TlsTxSw)" -gt "${DL0_TX:-0}" ] && [ "$(tls_stat_val TlsRxSw)" -gt "${DL0_RX:-0}" ] \
+    && pass "kernel TLS carried the download section (TlsTxSw/TlsRxSw grew)" \
+    || fail "kernel TLS counters did not grow while downloading"
+fi
 
 # --- 4. probes see the cover -------------------------------------------------------
 body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
@@ -188,12 +195,12 @@ if C 11084 --max-time 15 -o /dev/null http://127.0.0.1:18080/small.txt 2>/dev/nu
 else sleep 0.5; [ "$(count "rejected path=reality reason=unknown_user")" -gt "$rej0" ] && pass "wrong-uuid: refused inside REALITY" || fail "wrong-uuid: no rejection logged"; fi
 # Stale timestamp: server clock +10 min, window 60 s.
 server_toml 18453 60000 1 > server-skew.toml
-faketime -f '+10m' "$BIN" run -c server-skew.toml > server-skew.log 2>&1 & PIDS+=($!)
+faketime -f '+10m' "$BIN" run -c server-skew.toml $ARGS > server-skew.log 2>&1 & PIDS+=($!)
 wait_port 18453
 reality_negative stale-timestamp 11085 "$(reality_out r 18453 $RUUID $PUB $SID xtls-rprx-vision)"
 # Control: same window without skew accepts; and no fallback -> built-in 404.
 server_toml 18473 60000 0 > server-window.toml
-"$BIN" run -c server-window.toml > server-window.log 2>&1 & PIDS+=($!)
+"$BIN" run -c server-window.toml $ARGS > server-window.log 2>&1 & PIDS+=($!)
 wait_port 18473
 xray_client ctl-window 11090 "$(reality_out r 18473 $RUUID $PUB $SID xtls-rprx-vision)"
 [ "$(C 11090 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "control: no skew, 60 s window accepts" || fail "control window"
@@ -257,8 +264,6 @@ xray_client ktls-carol 11092 "$(ktls_out k $PORT $CUUID '')"
 
 echo "tls_stat after: $(tls_stat)"
 if [ "${EXPECT_KTLS:-0}" = 1 ]; then
-  [ "$(tls_stat_val TlsTxSw)" -gt "${STAT0_TX:-0}" ] && [ "$(tls_stat_val TlsRxSw)" -gt "${STAT0_RX:-0}" ] \
-    && pass "kernel TLS sessions were created (TlsTxSw/TlsRxSw grew)" || fail "kernel TLS counters did not grow"
   grep -q "kernel_tls=true" server.log && pass "server reports kernel_tls=true" || fail "kernel_tls not enabled in server"
   grep "session_done" server.log | grep -q "ktls_tx=true" && pass "a session ran with kernel TX" || fail "no session with ktls_tx=true"
   grep "session_done" server.log | grep -q "ktls_rx=true" && pass "a session ran with kernel RX" || fail "no session with ktls_rx=true"

@@ -6,8 +6,10 @@
 # Needs gcc, make, bc, curl. flex and bison are unpacked locally from .deb
 # files when missing, so no root is needed.
 set -euo pipefail
-UML_DIR=${UML_DIR:-/tmp/rk-uml}; KVER=${KVER:-6.8.12}
-mkdir -p "$UML_DIR"; cd "$UML_DIR"
+# Private per-user directory, matching run.sh: the kernel built here is later
+# executed as this user, so it must not live somewhere another user can write.
+UML_DIR=${UML_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/reality-ktls/uml}; KVER=${KVER:-6.8.12}
+mkdir -p -m 700 "$UML_DIR"; cd "$UML_DIR"
 if ! command -v flex >/dev/null || ! command -v bison >/dev/null; then
   mkdir -p debs tools/root; (cd debs && apt-get download flex bison libfl2 libbison-dev m4)
   for d in debs/*.deb; do dpkg -x "$d" tools/root; done
