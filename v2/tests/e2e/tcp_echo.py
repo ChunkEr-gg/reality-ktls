@@ -36,17 +36,27 @@ def check(socks_port, dest_port, size):
     reply = s.recv(10)
     if len(reply) < 2 or reply[1] != 0:
         return f"SOCKS connect failed {reply!r}"
-    s.sendall(payload)
-    got = b""
-    s.settimeout(3)
+    # Send from a thread while this one reads, so a payload larger than the
+    # buffering along the path cannot deadlock the check, and read until the
+    # whole payload is back instead of waiting on a timeout.
+    s.settimeout(120)
+    sender = threading.Thread(target=lambda: s.sendall(payload), daemon=True)
+    sender.start()
+    got = bytearray()
     try:
-        while len(got) < size + 1:
-            chunk = s.recv(65536)
+        while len(got) < size:
+            chunk = s.recv(min(65536, size - len(got)))
             if not chunk:
                 break
             got += chunk
+        # Anything beyond the payload is a bug (duplicated or leaked bytes).
+        s.settimeout(0.5)
+        extra = s.recv(65536)
+        if extra:
+            got += extra
     except socket.timeout:
         pass
+    got = bytes(got)
     if got == payload:
         return None
     if got.endswith(payload):

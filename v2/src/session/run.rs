@@ -53,6 +53,9 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
         (Ok(rx), Ok(tx)) => (rx, tx),
         _ => return abort(&client),
     };
+    // The flow is only known once the request is parsed: until Vision is
+    // configured, the kernel must not take over RX.
+    rx.hold_kernel();
     let timeout = shared.config.client_hello_timeout;
     let mut head = Vec::new();
     let request = loop {
@@ -100,6 +103,7 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
         crate::log!(2, "rejected", path = "reality", reason = "vision", error = e);
         return abort(&client);
     }
+    rx.release_kernel();
     dispatch(&shared, user, &client, rx, tx, request, &activity, "reality").await;
 }
 

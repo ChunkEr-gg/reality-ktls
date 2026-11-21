@@ -75,6 +75,9 @@ pub struct Rx<'a> {
     activity: &'a Activity,
     /// The kernel may take over this direction; read record-exact until it does.
     kernel_ok: bool,
+    /// While set, RX stays in userspace even if the kernel could take over
+    /// (the flow, and so whether Vision frames follow, is not known yet).
+    kernel_hold: bool,
     eof: bool,
 }
 
@@ -104,12 +107,23 @@ impl<'a> Rx<'a> {
             traffic,
             activity,
             kernel_ok,
+            kernel_hold: false,
             eof: false,
         })
     }
 
     pub fn set_vision(&mut self, uuid: [u8; 16]) {
         self.vision = Some(VisionDecoder::new(uuid));
+    }
+
+    /// Keeps RX in userspace until `release_kernel`, so a Vision decoder that
+    /// is configured after the first records are read still sees every frame.
+    pub fn hold_kernel(&mut self) {
+        self.kernel_hold = true;
+    }
+
+    pub fn release_kernel(&mut self) {
+        self.kernel_hold = false;
     }
 
     /// Queues plaintext to be returned by the next `read_chunk` (the payload
@@ -161,7 +175,7 @@ impl<'a> Rx<'a> {
     }
 
     fn try_kernel(&mut self) {
-        if !self.kernel_ok || self.start != self.end || self.vision_framed() {
+        if !self.kernel_ok || self.kernel_hold || self.start != self.end || self.vision_framed() {
             return;
         }
         if let RxMode::Soft(opener) = &self.mode {
@@ -478,7 +492,11 @@ impl<'a> Tx<'a> {
         } else {
             self.seal_records(data)?;
         }
-        self.flush().await
+        self.flush().await?;
+        // Unframed from here on (no Vision, or Vision ended): the kernel can
+        // take over the next record. A no-op once it already has.
+        self.try_kernel();
+        Ok(())
     }
 }
 

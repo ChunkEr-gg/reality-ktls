@@ -57,6 +57,17 @@ The e2e suite drives a real Xray-core client against one port, with nginx as the
 
 It needs nginx, faketime, curl, openssl and python3.
 
+### Kernel TLS without root or KVM
+
+`tests/uml/` runs the same suite inside a User-Mode Linux guest (kernel 6.8, `CONFIG_TLS=y`) whose root is the host filesystem, so nothing else needs installing:
+
+```sh
+tests/uml/build.sh            # once: builds the guest kernel, ~10 minutes
+tests/uml/run.sh              # e2e with kernel TLS; KERNEL=0 for userspace
+```
+
+With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, that sessions ran with kernel TX and RX, and that downloads were spliced. UML is slow (1 CPU), so it checks correctness, not speed.
+
 ## Not in v2 yet
 
 - io_uring

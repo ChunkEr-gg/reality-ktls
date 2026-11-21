@@ -8,7 +8,7 @@
 #   BIG_MB  size of the large download (default 256)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
-W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover"; cd "$W"
+W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover" "$W/nginx-tmp"; cd "$W"
 BIN=${BIN:-$ROOT/target/release/reality-ktls}; ARGS=${ARGS:-}
 XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
 RUUID=11111111-1111-4111-8111-111111111111 KUUID=2b1d4c3e-5f60-4781-92a3-b4c5d6e7f809 SID=0123456789abcdef
@@ -27,6 +27,7 @@ cat > nginx.conf <<EOF
 $NGINX_USER worker_processes 1; pid $W/nginx.pid; error_log $W/nginx-error.log;
 events {}
 http { access_log $W/nginx-access.log;
+  client_body_temp_path $W/nginx-tmp/body; proxy_temp_path $W/nginx-tmp/proxy; fastcgi_temp_path $W/nginx-tmp/fcgi; uwsgi_temp_path $W/nginx-tmp/uwsgi; scgi_temp_path $W/nginx-tmp/scgi;
   server { listen 127.0.0.1:$COVER_PORT ssl http2; server_name cover.test;
     ssl_certificate $W/cover.pem; ssl_certificate_key $W/cover.key;
     ssl_protocols TLSv1.2 TLSv1.3; root $W/cover; }
@@ -88,6 +89,8 @@ xray_client() { # name socks-port outbound-json [env...]
 }
 C() { curl -sS --max-time 600 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
 count() { grep -c "$1" server.log; }
+tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
+tls_stat_val() { awk -v k="$1" '$1==k {print $2}' /proc/net/tls_stat 2>/dev/null || echo 0; }
 
 for port in 18080 18081 18446 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use"; exit 2; fi
@@ -104,6 +107,8 @@ server_toml $PORT 90000 1 > server.toml
 wait_port 18080 && wait_port 18081 && wait_port $COVER_PORT && wait_port $PORT || exit 2
 echo "server: $("$BIN" version)  xray: $("$XRAY" version | head -1)"
 grep -E "ready|kernel_tls" server.log | sed 's/^/  log: /'
+STAT0_TX=$(tls_stat_val TlsTxSw); STAT0_RX=$(tls_stat_val TlsRxSw)
+echo "tls_stat before: $(tls_stat)"
 
 xray_client reality 11080 "$(reality_out r $PORT $RUUID $PUB $SID xtls-rprx-vision)"
 xray_client ktls    11081 "$(ktls_out k $PORT $KUUID '')"
@@ -232,6 +237,15 @@ kill -HUP "$(pgrep -f "run -c server.toml" | head -1)"; sleep 0.5
 grep -q "reloaded" server.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
 [ "$(C 11080 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "serving after reload" || fail "after reload"
 
+echo "tls_stat after: $(tls_stat)"
+if [ "${EXPECT_KTLS:-0}" = 1 ]; then
+  [ "$(tls_stat_val TlsTxSw)" -gt "${STAT0_TX:-0}" ] && [ "$(tls_stat_val TlsRxSw)" -gt "${STAT0_RX:-0}" ] \
+    && pass "kernel TLS sessions were created (TlsTxSw/TlsRxSw grew)" || fail "kernel TLS counters did not grow"
+  grep -q "kernel_tls=true" server.log && pass "server reports kernel_tls=true" || fail "kernel_tls not enabled in server"
+  grep "session_done" server.log | grep -q "ktls_tx=true" && pass "a session ran with kernel TX" || fail "no session with ktls_tx=true"
+  grep "session_done" server.log | grep -q "ktls_rx=true" && pass "a session ran with kernel RX" || fail "no session with ktls_rx=true"
+  grep -E "session_done path=ktls .*command=tcp" server.log | grep -q "splice_down=true" && pass "kTLS download used splice" || fail "no spliced kTLS download"
+fi
 echo "--- session summary"; grep -oE "session_(done|aborted) path=[a-z]+ .*command=[a-z]+ vision=[a-z]+" server.log | sed 's/ user=[^ ]*//' | sort | uniq -c
 grep -c "session_aborted" server.log | sed 's/^/session_aborted: /'
 echo "RESULT: $FAILS failure(s)"
