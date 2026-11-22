@@ -202,7 +202,7 @@ from `libc::getifaddrs`, plus a background refresh (the lead calls `refresh()` e
 client IPv4 = bitwise NOT of the last 32 bits). Blocked ranges are listed in the stub.
 Do not block `allow_private`-exempt ranges when `allow_private` is set, **except** the
 server's own addresses, which are always blocked (127.0.0.0/8 and ::1 count as "own"
-only when `allow_private` is false, so tests on loopback can work). `dial_tcp`: when
+only when `allow_private` is false, so tests on loopback can work). `dial_tcp` (since moved to `outbound.rs`): when
 `host` parses as an IP, no DNS; otherwise `tokio::net::lookup_host`. Happy Eyeballs:
 interleave families starting with the first returned address, start the next attempt
 after 250 ms or when the previous one fails, 10 s overall timeout, first success wins.
@@ -247,7 +247,7 @@ XUDP). Ignore any trailing metadata bytes. If option has Data: `u16 BE length` +
 Metadata len ≤ 512; data ≤ 65535.
 
 Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
-- New TCP: dial via `net::dial_tcp(host, port, ctx.allow_private(), &ctx.shared.local)`;
+- New TCP: dial via `ctx.shared.outbound.dial_tcp(host, port, &ctx.shared.local)` (originally `net::dial_tcp`; see the operations layer below);
   frame data goes to the socket; socket data comes back as `Keep|Data` frames
   (metadata len 4); on socket EOF send `End`; on uplink `End` close that sub-session
   by dropping its sender so the task drains what is queued, and **do not answer with
@@ -303,3 +303,40 @@ trips; a full in-memory test with mock `PlainRead`/`PlainWrite` (channels): New 
 a loopback echo server, an XUDP New+Keep to a loopback UDP echo checking that the
 reply carries the source address, the GlobalID cache returning the same local port,
 eviction of idle entries, and session id ≠ 0.
+
+---
+
+## Operations layer (added after the first build)
+
+- `outbound.rs`: `Outbound` owns every destination decision. `dial_tcp(host, port,
+  local)` and `resolve_udp(..)` check, in order: `block` domain/port rules (before
+  DNS), resolution via `dns::Resolver`, `block` IP rules and `net::is_blocked`, the
+  `ip` family policy. Then the destination is dialled directly (`net::race_connect`,
+  Happy Eyeballs, `connect_timeout`) or, when it matches `via_proxy`, through the SOCKS5
+  upstream. The proxy always receives the vetted IP, never the name, so a proxy on this
+  host cannot be used to reach loopback. Errors for refused destinations are
+  `PermissionDenied`. `bittorrent_tcp`/`bittorrent_udp` recognise the BitTorrent
+  handshake, DHT, tracker and uTP SYN (first packet to a peer only).
+- `dns.rs`: one process-wide `Resolver`, carried across reloads while `[dns]` is
+  unchanged. Concurrent lookups of one name share a query (`OnceCell` per name).
+  Positive answers are cached for their TTL, clamped to `min_ttl..max_ttl`. Negative
+  answers are cached 10 s and failures 2 s. With no servers, the system resolver is used
+  with `system_ttl`. The stub resolver uses a random ID and a fresh socket per query,
+  checks the question, sends EDNS(0) at 1232, falls back to TCP on TC, and queries A and
+  AAAA in parallel.
+- Handshake limit (`server.rs`): a resizable `Limiter` of `max_handshakes`. A slot
+  is held from the ClientHello to the end of the REALITY/kTLS handshake (never during a
+  cover splice or a session). Each handshake runs under `handshake_timeout`.
+- Session accounting: `tcp::relay` keeps `Totals` in a `Cell` as bytes move, and `Ctx`
+  counts Mux/UDP bytes, so `run::dispatch` logs one `session` line at info for every
+  session, failed or not.
+- `util.rs` log sink: stderr, or a 0600 file rotated by size, with RFC 3339 UTC
+  timestamps. `set_log_file` is called at start and on every reload.
+- `check_cover.rs`: a blocking, std-only probe (rustls `ClientConnection`, WebPKI
+  roots from the system bundle). It never runs inside the server.
+- `cli/`: `setup` (wizard), `menu` (numbered management menu), and `user` (scripted
+  add, remove and list). `term.rs` holds prompts that are generic over
+  BufRead/Write, so tests can script them. `doc.rs` edits the TOML as text, so comments
+  survive; reads go through the real parser. Every save is validated with
+  `config::parse` and `Shared::build` before writing. `system.rs` wraps systemctl,
+  journalctl, useradd and file permissions. The only network access is the cover probe.

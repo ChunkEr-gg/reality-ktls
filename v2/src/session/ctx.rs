@@ -49,13 +49,29 @@ pub struct Ctx {
     /// Index into `shared.config.users`.
     pub user: usize,
     pub activity: Activity,
+    /// Plaintext bytes read from the client (framing included).
+    pub up: Cell<u64>,
+    /// Plaintext bytes written to the client (framing included).
+    pub down: Cell<u64>,
 }
 
 impl Ctx {
+    pub fn new(shared: Arc<Shared>, user: usize) -> Self {
+        Ctx {
+            shared,
+            user,
+            activity: Activity::new(),
+            up: Cell::new(0),
+            down: Cell::new(0),
+        }
+    }
     pub fn idle_timeout(&self) -> Duration {
         self.shared.config.idle_timeout
     }
-    pub fn allow_private(&self) -> bool {
-        self.shared.config.allow_private_destinations
+    pub fn count_up(&self, n: usize) {
+        self.up.set(self.up.get() + n as u64);
+    }
+    pub fn count_down(&self, n: usize) {
+        self.down.set(self.down.get() + n as u64);
     }
 }

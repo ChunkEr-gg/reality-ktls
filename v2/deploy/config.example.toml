@@ -1,10 +1,48 @@
 # /etc/reality-ktls/config.toml — reload with `systemctl reload reality-ktls`.
 listen = ["[::]:443"]
 log_level = "info"            # error | warn | info | debug; client IPs are never logged
+# public_address = "203.0.113.7"  # what `share` and the menu put in links
 # client_hello_timeout_ms = 10000
 # idle_timeout_secs = 300
 # max_connections = 16384
 # allow_private_destinations = false
+# Each TLS handshake (REALITY or kTLS) holds one of max_handshakes slots for at
+# most handshake_timeout_ms; a connection that finds no slot in that time is reset.
+# handshake_timeout_ms = 10000
+# max_handshakes = 1024
+# connect_timeout_ms = 10000    # dialling a destination, all addresses together
+
+# Logs go to stderr (the journal under systemd) unless log_file is set. The file
+# is created 0600 and rotated by size: log_file.1 ... log_file.<keep>. With the
+# shipped unit, /var/log/reality-ktls is writable (LogsDirectory=).
+# log_file = "/var/log/reality-ktls/server.log"
+# log_file_max_mb = 16
+# log_file_keep = 5
+
+# Destination DNS. Without servers, the system resolver is used and its answers
+# are cached for system_ttl_secs. With servers, queries go to them directly
+# (UDP, TCP on truncation) and answers are cached for their own TTL, clamped.
+# [dns]
+# servers = ["1.1.1.1", "8.8.8.8:53", "2606:4700:4700::1111"]
+# timeout_ms = 5000
+# cache_size = 4096
+# min_ttl_secs = 10
+# max_ttl_secs = 3600
+# system_ttl_secs = 60
+
+# Where client traffic may go, and how. Rule entries: a domain (also matches
+# its subdomains), an IP or CIDR, "port:N" or "port:N-M", and in block only,
+# "bittorrent" (BitTorrent handshakes over TCP, DHT/tracker/uTP over UDP).
+# [outbound]
+# ip = "auto"                   # auto | prefer_ipv4 | prefer_ipv6 | ipv4_only | ipv6_only
+# block = ["bittorrent", "port:25", "example.net", "198.51.100.0/24"]
+# One SOCKS5 upstream for TCP. Destinations matching via_proxy (all of them if
+# via_proxy is empty) are resolved here, checked against the rules above, and
+# handed to the proxy as an IP. UDP to such a destination is refused.
+# proxy = "127.0.0.1:1080"
+# proxy_username = "user"
+# proxy_password = "pass"
+# via_proxy = ["openai.com", "port:8443"]
 
 # REALITY: clients that present a REALITY ClientHello for one of these names
 # get the tunnel; everyone else is spliced byte-for-byte to the cover.
@@ -21,6 +59,7 @@ server_names = ["www.example.com"]
 domains = ["vpn.example.org"]
 # Copy the certificate here (see reality-ktls.service for the permissions);
 # `check` runs unprivileged and cannot traverse certbot's root-only live/ dir.
+# deploy/certbot-deploy-hook.sh does the copy and reload on every renewal.
 cert = "/etc/reality-ktls/fullchain.pem"
 key = "/etc/reality-ktls/privkey.pem"
 # alpn = ["http/1.1"]          # h2 is offered only when fallback.h2c is set

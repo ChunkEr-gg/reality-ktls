@@ -1,6 +1,9 @@
 //! Small encoders and the process logger. Nothing here touches the network.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(2);
@@ -14,8 +17,140 @@ pub fn log_enabled(level: u8) -> bool {
     level <= LOG_LEVEL.load(Ordering::Relaxed)
 }
 
-/// One log line: `level event key=value ...` on stderr (journald adds time).
-/// Client IP addresses are never passed to this macro.
+/// Where log lines go instead of stderr, and when the file is rotated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogFile {
+    pub path: PathBuf,
+    /// Rotate once the file would grow past this.
+    pub max_bytes: u64,
+    /// Rotated files kept: `path.1` (newest) to `path.<keep>`.
+    pub keep: u16,
+}
+
+struct Sink {
+    cfg: LogFile,
+    file: std::fs::File,
+    size: u64,
+}
+
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Sends log lines to `file`, or back to stderr with `None`. Re-opening the
+/// same path is how a reload picks up a file moved away by logrotate.
+pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
+    let sink = match file {
+        None => None,
+        Some(cfg) => {
+            let f = open_log(&cfg.path).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
+            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            Some(Sink {
+                cfg: cfg.clone(),
+                file: f,
+                size,
+            })
+        }
+    };
+    let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+    *g = sink;
+    Ok(())
+}
+
+impl Sink {
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let name = |n: u16| {
+            let mut p = self.cfg.path.clone().into_os_string();
+            p.push(format!(".{n}"));
+            PathBuf::from(p)
+        };
+        let _ = std::fs::remove_file(name(self.cfg.keep));
+        for n in (1..self.cfg.keep).rev() {
+            let _ = std::fs::rename(name(n), name(n + 1));
+        }
+        std::fs::rename(&self.cfg.path, name(1))?;
+        self.file = open_log(&self.cfg.path)?;
+        self.size = 0;
+        Ok(())
+    }
+
+    fn write(&mut self, line: &str) -> std::io::Result<()> {
+        let len = line.len() as u64;
+        if self.size > 0 && self.size + len > self.cfg.max_bytes {
+            self.rotate()?;
+        }
+        self.file.write_all(line.as_bytes())?;
+        self.size += len;
+        Ok(())
+    }
+}
+
+/// Writes one finished log line: to the log file with a UTC timestamp, or to
+/// stderr without one (journald adds its own). If the file cannot be written
+/// the line still reaches stderr.
+pub fn emit(line: &str) {
+    let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(sink) = g.as_mut() {
+        let stamped = format!("{} {line}\n", rfc3339(std::time::SystemTime::now()));
+        if sink.write(&stamped).is_ok() {
+            return;
+        }
+    }
+    drop(g);
+    eprintln!("{line}");
+}
+
+/// `2026-11-21T16:12:42.225Z`.
+pub fn rfc3339(t: std::time::SystemTime) -> String {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (y, m, day) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        d.subsec_millis()
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
+/// algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// The inverse of [`civil_from_days`].
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// One log line: `level event key=value ...` on stderr (journald adds time),
+/// or in the configured log file. Client IP addresses are never passed to
+/// this macro.
 #[macro_export]
 macro_rules! log {
     ($level:expr, $event:expr $(, $key:ident = $value:expr)* $(,)?) => {
@@ -29,7 +164,7 @@ macro_rules! log {
                 use std::fmt::Write as _;
                 let _ = write!(line, " {}={}", stringify!($key), $value);
             } )*
-            eprintln!("{line}");
+            $crate::util::emit(&line);
         }
     };
 }
@@ -110,6 +245,14 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 /// Uniform in `0..upper` (upper > 0), rejection sampled.
+/// A random (version 4) UUID.
+pub fn random_uuid() -> [u8; 16] {
+    let mut u = random_bytes::<16>();
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    u
+}
+
 pub fn random_below(upper: u32) -> u32 {
     let zone = u32::MAX - (u32::MAX % upper);
     loop {
@@ -131,6 +274,50 @@ mod tests {
             assert_eq!(base64_decode(&base64url_encode(&data)).unwrap(), data);
         }
         assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn dates_convert_both_ways() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(days_from_civil(2038, 1, 19), 24_855);
+        for z in (-800_000..800_000).step_by(997) {
+            let (y, m, d) = civil_from_days(z);
+            assert_eq!(days_from_civil(y, m, d), z);
+        }
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_795_278_762_225);
+        assert_eq!(rfc3339(t), "2026-11-21T16:32:42.225Z");
+    }
+
+    #[test]
+    fn the_log_file_rotates_and_keeps_its_limit() {
+        let dir = std::env::temp_dir().join(format!("rk-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.log");
+        let cfg = LogFile {
+            path: path.clone(),
+            max_bytes: 100,
+            keep: 2,
+        };
+        let mut sink = Sink {
+            cfg,
+            file: open_log(&path).unwrap(),
+            size: 0,
+        };
+        for i in 0..10 {
+            sink.write(&format!("{i:0>39}\n")).unwrap(); // 40 bytes a line
+        }
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        // 2 lines per file: 8,9 live; 6,7 in .1; 4,5 in .2; nothing older.
+        assert!(read(&path).ends_with("9\n") && read(&path).lines().count() == 2);
+        assert!(read(&dir.join("server.log.1")).starts_with(&format!("{:0>39}", 6)));
+        assert!(read(&dir.join("server.log.2")).starts_with(&format!("{:0>39}", 4)));
+        assert!(!dir.join("server.log.3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

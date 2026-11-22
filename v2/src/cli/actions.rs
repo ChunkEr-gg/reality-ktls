@@ -1,0 +1,232 @@
+//! Steps shared by `setup` and `menu`.
+
+use std::io::{BufRead, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use super::doc::Doc;
+use super::system::{self, SERVICE};
+use super::term::{Color, Res, Term};
+use crate::config::Config;
+
+const CERTBOT_HOOK: &str = include_str!("../../deploy/certbot-deploy-hook.sh");
+const HOOK_PATH: &str = "/etc/letsencrypt/renewal-hooks/deploy/reality-ktls.sh";
+const CERT_DIR: &str = "/etc/reality-ktls";
+
+/// Prints a user's links, coloured and labelled.
+pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, name: &str, address: Option<&str>) {
+    let opts = crate::share::Opts {
+        address,
+        sni: None,
+        port: None,
+        format: "uri",
+    };
+    match crate::share::links(config, name, &opts) {
+        Ok(links) => {
+            for n in &links.notes {
+                t.warn(n);
+            }
+            for (label, link) in &links.lines {
+                let head = t.paint(Color::Bold, &format!("{name} ({label})"));
+                t.say(&head);
+                let link = t.paint(Color::Green, link);
+                t.say(&format!("  {link}"));
+            }
+        }
+        Err(e) => t.err(&e),
+    }
+}
+
+/// Validates `doc` like `check` does and writes it. False when the user
+/// chose not to save a config that fails the full check.
+pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
+    let text = doc.text();
+    let base = path.parent().unwrap_or(Path::new("."));
+    let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
+    if let Err(e) = crate::server::Shared::build(config, true, None) {
+        t.warn(&format!("the server would refuse this config: {e}"));
+        if !t.confirm("Save anyway?", false)? {
+            return Ok(false);
+        }
+    }
+    system::write_config(path, &text)?;
+    t.ok(&format!("saved {} (the previous version is in .bak)", path.display()));
+    Ok(true)
+}
+
+/// Offers to apply a saved change to the running service. Listen addresses
+/// change only on restart; everything else reloads without dropping
+/// connections.
+pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, restart: bool) -> Res<()> {
+    let running = system::status().is_some_and(|s| s.active == "active");
+    if !running {
+        t.note("The service is not running; the change applies when it starts.");
+        return Ok(());
+    }
+    let (q, verb) = if restart {
+        ("Restart the service now (open connections are closed)?", "restart")
+    } else {
+        ("Reload the service now (connections stay up)?", "reload")
+    };
+    if t.confirm(q, true)? {
+        match system::systemctl(&[verb, SERVICE]) {
+            Ok(()) => t.ok(&format!("{verb}ed")),
+            Err(e) => t.err(&e),
+        }
+    }
+    Ok(())
+}
+
+/// Makes a key or certificate readable by the service group (root:group 0640).
+fn share_file<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let r = system::give_group(path, system::ACCOUNT).and_then(|()| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).map_err(|e| e.to_string())
+    });
+    if let Err(e) = r {
+        t.warn(&format!("{}: {e}", path.display()));
+    }
+}
+
+/// Installs the account, binary and unit and enables the service; does not
+/// start it. Needs root.
+pub fn install_service<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config_path: &Path,
+    config: Option<&Config>,
+) -> Res<()> {
+    if !system::is_root() {
+        return Err("installing the service needs root (sudo)".into());
+    }
+    if system::status().is_none() {
+        return Err("systemd is not running on this host; start the server with `reality-ktls run`".into());
+    }
+    if system::ensure_account()? {
+        t.ok(&format!("created the system account {}", system::ACCOUNT));
+    }
+    let bin = system::install_binary()?;
+    t.ok(&format!("binary at {}", bin.display()));
+    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let _ = system::give_group(&config_path, system::ACCOUNT);
+    if let Some(dir) = config_path.parent() {
+        let _ = system::give_group(dir, system::ACCOUNT);
+    }
+    if let Some(k) = config.and_then(|c| c.ktls.as_ref()) {
+        share_file(t, &k.cert);
+        share_file(t, &k.key);
+    }
+    system::write_unit(&bin, &config_path)?;
+    t.ok(&format!("installed {}", system::UNIT_PATH));
+    if !system::tls_module_loaded() {
+        t.note("Kernel TLS needs the `tls` module; without it TLS runs in userspace (slower).");
+        if t.confirm("Load the tls module now and at every boot?", true)? {
+            match system::load_tls_module() {
+                Ok(()) => t.ok("tls module loaded"),
+                Err(e) => t.warn(&format!("could not load it: {e}")),
+            }
+        }
+    }
+    system::systemctl(&["enable", SERVICE])?;
+    t.ok("enabled at boot");
+    Ok(())
+}
+
+/// Starts (or restarts) the service and reports whether it came up.
+pub fn start_service<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
+    let running = system::status().is_some_and(|s| s.active == "active");
+    system::systemctl(&[if running { "restart" } else { "start" }, SERVICE])
+        .map_err(|e| format!("{e}\n  see: journalctl -u {SERVICE} -n 30"))?;
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    match system::status() {
+        Some(s) if s.active == "active" => {
+            t.ok("the service is running");
+            Ok(())
+        }
+        _ => {
+            let log =
+                system::run("journalctl", &["-u", SERVICE, "-n", "15", "--no-pager", "-o", "cat"]).unwrap_or_default();
+            Err(format!("the service did not stay up. Last log lines:\n{log}"))
+        }
+    }
+}
+
+/// After setup: install and start the service when possible, else explain.
+pub fn offer_service<R: BufRead, W: Write>(t: &mut Term<R, W>, config_path: &Path, config: &Config) -> Res<bool> {
+    t.heading("Service");
+    if !system::is_root() || system::status().is_none() {
+        t.note("Start the server with:");
+        t.note(&format!("  reality-ktls run -c {}", config_path.display()));
+        if system::status().is_some() {
+            t.note("or rerun `sudo reality-ktls setup` to install it as a systemd service.");
+        }
+        return Ok(false);
+    }
+    if !t.confirm("Install reality-ktls as a systemd service?", true)? {
+        return Ok(false);
+    }
+    install_service(t, config_path, Some(config))?;
+    Ok(true)
+}
+
+/// For kTLS: get a certificate with certbot when it is missing, and install
+/// the renewal hook that copies it where the service can read it.
+pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config) -> Res<()> {
+    let Some(k) = &config.ktls else { return Ok(()) };
+    let Some(domain) = k.domains.iter().find(|d| !d.starts_with("*.")) else {
+        return Ok(());
+    };
+    let default_paths =
+        k.cert == Path::new(CERT_DIR).join("fullchain.pem") && k.key == Path::new(CERT_DIR).join("privkey.pem");
+    if k.cert.exists() && k.key.exists() {
+        return Ok(());
+    }
+    t.heading(&format!("Certificate for {domain}"));
+    if !system::is_root() || !default_paths {
+        t.note("Put the certificate chain and key at the configured paths, then start the server.");
+        t.note("deploy/certbot-deploy-hook.sh automates this for certbot.");
+        return Ok(());
+    }
+    let live = Path::new("/etc/letsencrypt/live").join(domain);
+    if !live.exists() {
+        if !system::have("certbot") {
+            t.note("certbot is not installed (e.g. `apt install certbot`). Then run:");
+            t.note(&format!("  certbot certonly --standalone -d {domain}"));
+            t.note("and `sudo reality-ktls setup` again, or copy the files by hand.");
+            return Ok(());
+        }
+        t.note(&format!(
+            "{domain} must point to this server, and port 80 must be free for a moment."
+        ));
+        if !t.confirm("Request a Let's Encrypt certificate with certbot now?", true)? {
+            return Ok(());
+        }
+        system::run_foreground("certbot", &["certonly", "--standalone", "-d", domain])?;
+        if !live.exists() {
+            return Err("certbot did not produce a certificate".into());
+        }
+    }
+    system::ensure_account()?;
+    let hook = CERTBOT_HOOK.replacen("set -eu\n", &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\n"), 1);
+    if let Some(dir) = Path::new(HOOK_PATH).parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(HOOK_PATH, hook).map_err(|e| format!("{HOOK_PATH}: {e}"))?;
+    std::fs::set_permissions(HOOK_PATH, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    t.ok(&format!("installed the renewal hook {HOOK_PATH}"));
+    // Run it once now to copy the current certificate.
+    let out = std::process::Command::new(HOOK_PATH)
+        .env("RENEWED_LINEAGE", &live)
+        .output()
+        .map_err(|e| format!("{HOOK_PATH}: {e}"))?;
+    if out.status.success() {
+        t.ok(&format!("copied the certificate to {CERT_DIR}"));
+        Ok(())
+    } else {
+        Err(format!(
+            "the hook failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}

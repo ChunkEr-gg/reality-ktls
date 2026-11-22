@@ -8,8 +8,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
+use crate::dns::Resolver;
 use crate::ktls::accept::KtlsState;
 use crate::net::{self, LocalAddrs};
+use crate::outbound::Outbound;
 use crate::reality::{self, Outcome, RealityState};
 use crate::session::ctx::Activity;
 use crate::session::mux::XudpCache;
@@ -21,6 +23,8 @@ pub struct Shared {
     pub reality: Option<Arc<RealityState>>,
     pub ktls: Option<KtlsState>,
     pub local: LocalAddrs,
+    /// Destination policy, DNS and the optional proxy for this generation.
+    pub outbound: Outbound,
     /// Process-wide, so a reload does not split a XUDP GlobalID's mapping.
     pub xudp: Arc<XudpCache>,
     /// Whether SOL_TLS is usable, probed once per generation. Independent of
@@ -30,16 +34,10 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn build(
-        config: Config,
-        no_kernel: bool,
-        previous: Option<&Shared>,
-    ) -> Result<Self, String> {
+    pub fn build(config: Config, no_kernel: bool, previous: Option<&Shared>) -> Result<Self, String> {
         // `[ktls].kernel = false` is a global disable; `--no-kernel-tls` too.
         // Anything else may use the kernel, whether or not [ktls] is configured.
-        let kernel = !no_kernel
-            && !config.ktls.as_ref().is_some_and(|k| !k.kernel)
-            && crate::ktls::sol::probe();
+        let kernel = !no_kernel && !config.ktls.as_ref().is_some_and(|k| !k.kernel) && crate::ktls::sol::probe();
         let reality = match &config.reality {
             Some(r) => {
                 let mut state = RealityState::new(r, &config.users)?;
@@ -68,11 +66,19 @@ impl Shared {
             }
             None => None,
         };
+        // Keep the DNS cache across a reload that leaves `[dns]` alone.
+        let resolver = previous
+            .map(|p| p.outbound.resolver())
+            .filter(|r| r.config() == &config.dns)
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(Resolver::new(config.dns.clone())));
+        let outbound = Outbound::new(config.outbound.clone(), resolver);
         Ok(Shared {
             config,
             reality,
             ktls,
             local: LocalAddrs::new(),
+            outbound,
             xudp: previous
                 .map(|p| Arc::clone(&p.xudp))
                 .unwrap_or_else(|| Arc::new(XudpCache::new())),
@@ -193,8 +199,10 @@ impl Drop for Admission {
 
 pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: bool) -> Result<(), String> {
     crate::util::set_log_level(config.log_level);
+    crate::util::set_log_file(config.log_file.as_ref())?;
     let listeners = net::bind_listeners(&config.listen).map_err(|e| format!("bind {:?}: {e}", config.listen))?;
     let limiter = Limiter::new(config.max_connections);
+    let handshakes = Limiter::new(config.max_handshakes);
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
     log_ready(&shared, no_kernel);
     let current: Current = Arc::new(RwLock::new(shared));
@@ -212,6 +220,7 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
             listener,
             Arc::clone(&current),
             Arc::clone(&limiter),
+            Arc::clone(&handshakes),
             Arc::clone(&workers),
         ));
     }
@@ -248,6 +257,11 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
                 }) {
                     Ok(new) => {
                         crate::util::set_log_level(new.config.log_level);
+                        // A file that cannot be opened keeps the old sink: the
+                        // reload itself is still good.
+                        if let Err(e) = crate::util::set_log_file(new.config.log_file.as_ref()) {
+                            crate::log!(0, "log_file_failed", error = e);
+                        }
                         // Retire the old generation's prober only now that the
                         // new one is built: a failed reload must leave the live
                         // generation still probing its covers.
@@ -258,6 +272,9 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
                         }
                         if limiter.resize(new.config.max_connections) {
                             crate::log!(2, "reload_connections", max = new.config.max_connections);
+                        }
+                        if handshakes.resize(new.config.max_handshakes) {
+                            crate::log!(2, "reload_handshakes", max = new.config.max_handshakes);
                         }
                         if let Ok(mut w) = current.write() {
                             *w = Arc::new(new);
@@ -306,6 +323,7 @@ struct Job {
     peer: SocketAddr,
     shared: Arc<Shared>,
     permit: Admission,
+    handshakes: Arc<Limiter>,
 }
 
 /// Thread-per-core: every connection lives on one worker's current-thread
@@ -329,7 +347,7 @@ fn spawn_workers() -> Result<Vec<tokio::sync::mpsc::UnboundedSender<Job>>, Strin
                             continue;
                         };
                         tokio::task::spawn_local(async move {
-                            handle(job.shared, sock, job.peer).await;
+                            handle(job.shared, sock, job.peer, &job.handshakes).await;
                             drop(job.permit);
                         });
                     }
@@ -345,6 +363,7 @@ async fn accept_loop(
     listener: TcpListener,
     current: Current,
     limiter: Arc<Limiter>,
+    handshakes: Arc<Limiter>,
     workers: Arc<Vec<tokio::sync::mpsc::UnboundedSender<Job>>>,
 ) {
     let mut next = 0_usize;
@@ -375,30 +394,54 @@ async fn accept_loop(
             peer,
             shared,
             permit,
+            handshakes: Arc::clone(&handshakes),
         });
     }
 }
 
-async fn handle(shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr) {
+/// A handshake slot, waited for at most one handshake timeout. `None` when
+/// every slot stayed busy: the connection is then reset, like any other
+/// handshake that does not finish in time.
+async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Admission> {
+    match tokio::time::timeout(shared.config.handshake_timeout, handshakes.admit()).await {
+        Ok(Some(slot)) => Some(slot),
+        _ => {
+            crate::log!(1, "handshake_slots_exhausted", max = shared.config.max_handshakes);
+            None
+        }
+    }
+}
+
+async fn handle(shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr, handshakes: &Arc<Limiter>) {
     let _ = sock.set_nodelay(true);
     let local = sock.local_addr().unwrap_or(peer);
-    let timeout = shared.config.client_hello_timeout;
-    let hello = match hello::read_client_hello(&mut sock, timeout).await {
+    let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
         Ok(ReadHello::Hello(h)) => h,
         Ok(ReadHello::NotHello(bytes)) => return to_cover(&shared, sock, &bytes).await,
         Err(_) => return,
     };
+    let timeout = shared.config.handshake_timeout;
     match route(&shared, &hello) {
         Route::Ktls => {
             let Some(k) = shared.ktls.as_ref() else { return };
-            match crate::ktls::accept::handshake(k, &mut sock, &hello, timeout).await {
+            let Some(slot) = handshake_slot(&shared, handshakes).await else {
+                return net::set_linger_zero(&sock);
+            };
+            let result = crate::ktls::accept::handshake(k, &mut sock, &hello, timeout).await;
+            drop(slot);
+            match result {
                 Ok(est) => run::run_ktls(Arc::clone(&shared), sock, est, peer, local).await,
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
             }
         }
         Route::Reality => {
             let Some(r) = shared.reality.clone() else { return };
-            match reality::accept(&r, &mut sock, &hello, timeout).await {
+            let Some(slot) = handshake_slot(&shared, handshakes).await else {
+                return net::set_linger_zero(&sock);
+            };
+            let outcome = reality::accept(&r, &mut sock, &hello, timeout).await;
+            drop(slot);
+            match outcome {
                 Outcome::Established(est) => run::run_reality(Arc::clone(&shared), sock, est).await,
                 Outcome::Fallback(cover) => splice_cover(&shared, sock, cover).await,
                 Outcome::Closed => net::set_linger_zero(&sock),

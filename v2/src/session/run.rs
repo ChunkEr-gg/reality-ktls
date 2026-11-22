@@ -237,6 +237,7 @@ async fn dispatch(
     path: &'static str,
 ) {
     tx.set_prefix(vless::RESPONSE_HEADER);
+    let started = tokio::time::Instant::now();
     let idle = shared.config.idle_timeout;
     let name = shared.config.users[user].name.clone();
     let command = match request.command {
@@ -253,57 +254,43 @@ async fn dispatch(
         command = command,
         vision = vision
     );
-    let result: io::Result<String> = match request.command {
+    // (bytes up, bytes down, details) whether or not the session failed.
+    let mut moved = (0_u64, 0_u64, String::new());
+    let result: io::Result<()> = match request.command {
         Command::Tcp => {
             let Some((addr, port)) = request.dest.clone() else {
                 return abort(client);
             };
-            let dest = match tokio::time::timeout(
-                Duration::from_secs(15),
-                net::dial_tcp(
-                    &addr.host(),
-                    port,
-                    shared.config.allow_private_destinations,
-                    &shared.local,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(d)) => d,
-                Ok(Err(e)) => {
-                    crate::log!(3, "dial_failed", user = name, error = e);
-                    return abort(client);
+            match shared.outbound.dial_tcp(&addr.host(), port, &shared.local).await {
+                Err(e) => Err(io::Error::new(e.kind(), format!("dial: {e}"))),
+                Ok(dest) => {
+                    let totals = std::cell::Cell::new(tcp::Totals::default());
+                    let sniff = shared.outbound.block_bittorrent();
+                    let r = tokio::select! {
+                        r = tcp::relay(client, &mut rx, &mut tx, &dest, activity, sniff, &totals) => r,
+                        _ = activity.idle_expired(idle) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
+                    };
+                    if r.is_err() {
+                        abort(&dest);
+                    }
+                    let t = totals.get();
+                    moved = (
+                        t.up,
+                        t.down,
+                        format!(
+                            " splice_up={} splice_down={} ktls_rx={} ktls_tx={}",
+                            t.up_spliced,
+                            t.down_spliced,
+                            rx.is_kernel(),
+                            tx.is_kernel()
+                        ),
+                    );
+                    r
                 }
-                Err(_) => {
-                    crate::log!(3, "dial_failed", user = name, error = "timeout");
-                    return abort(client);
-                }
-            };
-            let r = tokio::select! {
-                r = tcp::relay(client, &mut rx, &mut tx, &dest, activity) => r,
-                _ = activity.idle_expired(idle) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
-            };
-            if r.is_err() {
-                abort(&dest);
             }
-            r.map(|t| {
-                format!(
-                    "up={} down={} splice_up={} splice_down={} ktls_rx={} ktls_tx={}",
-                    t.up,
-                    t.down,
-                    t.up_spliced,
-                    t.down_spliced,
-                    rx.is_kernel(),
-                    tx.is_kernel()
-                )
-            })
         }
         Command::Udp | Command::Mux => {
-            let ctx = Ctx {
-                shared: Arc::clone(shared),
-                user,
-                activity: Activity::new(),
-            };
+            let ctx = Ctx::new(Arc::clone(shared), user);
             let r = async {
                 tx.flush_prefix().await?;
                 tx.kernel_now();
@@ -324,27 +311,42 @@ async fn dispatch(
             if r.is_ok() {
                 let _ = super::io::PlainWrite::close(&mut tx).await;
             }
-            r.map(|()| format!("ktls_rx={} ktls_tx={}", rx.is_kernel(), tx.is_kernel()))
+            moved = (
+                ctx.up.get(),
+                ctx.down.get(),
+                format!(" ktls_rx={} ktls_tx={}", rx.is_kernel(), tx.is_kernel()),
+            );
+            r
         }
     };
+    let secs = format!("{:.1}", started.elapsed().as_secs_f64());
+    let (up, down, details) = moved;
     match result {
-        Ok(summary) => crate::log!(
-            3,
-            "session_done",
+        Ok(()) => crate::log!(
+            2,
+            "session",
             path = path,
             user = name,
             command = command,
             vision = vision,
-            stats = summary
+            secs = secs,
+            up = up,
+            down = down,
+            detail = format_args!("ok{details}")
         ),
         Err(e) => {
+            // The error last: its text has spaces.
             crate::log!(
-                3,
-                "session_aborted",
+                2,
+                "session",
                 path = path,
                 user = name,
                 command = command,
                 vision = vision,
+                secs = secs,
+                up = up,
+                down = down,
+                detail = format_args!("failed{details}"),
                 error = e
             );
             abort(client);

@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use super::ctx::Ctx;
 use super::io::{PlainRead, PlainWrite};
 use super::vless::{Address, read_port_addr, write_port_addr};
-use crate::net::{DualUdp, dial_tcp, resolve_udp};
+use crate::net::DualUdp;
 use crate::server::Shared;
 
 const STATUS_NEW: u8 = 1;
@@ -250,16 +250,12 @@ impl XudpCache {
         self.acquire_at(key, Instant::now())
     }
 
-    fn acquire_at(
-        &self,
-        key: CacheKey,
-        now: Instant,
-    ) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
+    fn acquire_at(&self, key: CacheKey, now: Instant) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
         {
             let mut map = self.map.lock().map_err(|_| io::Error::other("xudp cache poisoned"))?;
-            let stale = map.get(&key).is_some_and(|e| {
-                e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL
-            });
+            let stale = map
+                .get(&key)
+                .is_some_and(|e| e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL);
             if stale {
                 // Expired: let the GlobalID get a fresh socket rather than
                 // inheriting datagrams still queued on the retired one.
@@ -698,6 +694,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
                     while !rest.is_empty() {
                         if batch.len() == cap {
                             tx.write_chunk(&batch).await?;
+                            ctx.count_down(batch.len());
                             ctx.activity.touch();
                             batch.clear();
                         }
@@ -720,6 +717,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
         }
         if !batch.is_empty() {
             tx.write_chunk(&batch).await?;
+            ctx.count_down(batch.len());
             ctx.activity.touch();
             batch.clear();
         }
@@ -742,6 +740,7 @@ async fn uplink<R: PlainRead>(
         {
             let Some(chunk) = rx.read_chunk().await? else { break };
             ctx.activity.touch();
+            ctx.count_up(chunk.len());
             buf.extend_from_slice(chunk);
         }
         while let Some((frame, n)) = parse_frame(&buf[start..])? {
@@ -897,7 +896,6 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                 }
                 let handle = tokio::spawn(tcp_task(
                     ctx.shared.clone(),
-                    ctx.allow_private(),
                     f.id,
                     gen_id,
                     dest,
@@ -931,15 +929,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                 if has_data && !f.data.is_empty() {
                     let _ = tx.try_send((dest.0.clone(), dest.1, f.data));
                 }
-                let handle = tokio::spawn(udp_task(
-                    ctx.shared.clone(),
-                    ctx.allow_private(),
-                    f.id,
-                    gen_id,
-                    lease,
-                    rx,
-                    dl_tx.clone(),
-                ));
+                let handle = tokio::spawn(udp_task(ctx.shared.clone(), f.id, gen_id, lease, rx, dl_tx.clone()));
                 Sub {
                     gen_id,
                     kind: SubKind::Udp { tx, dest: Some(dest) },
@@ -1007,9 +997,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     _ => false,
                 }
             };
-            if !half_closed
-                && let Some(s) = st.subs.borrow_mut().remove(&f.id)
-            {
+            if !half_closed && let Some(s) = st.subs.borrow_mut().remove(&f.id) {
                 s.handle.abort();
             }
         }
@@ -1024,12 +1012,7 @@ fn open_udp(ctx: &Ctx, global_id: Option<[u8; 8]>) -> io::Result<Lease> {
             let key = (ctx.shared.config.users[ctx.user].uuid, g);
             let (sock, hub) = shared.xudp.acquire(key)?;
             let key = hub.as_ref().map(|_| key);
-            Ok(Lease {
-                sock,
-                shared,
-                key,
-                hub,
-            })
+            Ok(Lease { sock, shared, key, hub })
         }
         None => Ok(Lease {
             sock: Arc::new(DualUdp::bind()?),
@@ -1042,7 +1025,6 @@ fn open_udp(ctx: &Ctx, global_id: Option<[u8; 8]>) -> io::Result<Lease> {
 
 async fn tcp_task(
     shared: Arc<Shared>,
-    allow_private: bool,
     id: u16,
     gen_id: u64,
     dest: (Address, u16),
@@ -1056,11 +1038,15 @@ async fn tcp_task(
     // fit one writer chunk or Vision rejects it and kills the session.
     let payload = cap.saturating_sub(8).max(1);
     let result: io::Result<()> = async {
-        let stream = dial_tcp(&dest.0.host(), dest.1, allow_private, &shared.local).await?;
+        let stream = shared.outbound.dial_tcp(&dest.0.host(), dest.1, &shared.local).await?;
         let (mut r, mut w) = stream.into_split();
         let up = async {
             let mut data_rx = data_rx;
+            let mut first = shared.outbound.block_bittorrent();
             while let Some(d) = data_rx.rx.recv().await {
+                if std::mem::take(&mut first) && crate::outbound::bittorrent_tcp(&d) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
+                }
                 // Gives the charge back when this frame is written, when the
                 // write fails, or when the task is aborted mid-write.
                 let _charge = Charge {
@@ -1109,7 +1095,6 @@ async fn tcp_task(
 
 async fn udp_task(
     shared: Arc<Shared>,
-    allow_private: bool,
     id: u16,
     gen_id: u64,
     lease: Lease,
@@ -1128,8 +1113,16 @@ async fn udp_task(
         // then costs no lock.
         let mut routed: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
         let mut seen = u64::MAX;
+        let mut bt = BtFilter::new(shared.outbound.block_bittorrent());
         while let Some((addr, port, data)) = data_rx.recv().await {
-            if let Ok(sa) = resolve_udp(&addr.host(), port, allow_private, &shared.local, prefer).await {
+            if let Ok(sa) = shared
+                .outbound
+                .resolve_udp(&addr.host(), port, &shared.local, prefer)
+                .await
+            {
+                if bt.blocks(sa, &data) {
+                    continue;
+                }
                 if let Some(h) = &hub
                     && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
                 {
@@ -1176,6 +1169,46 @@ async fn udp_task(
     let _ = dl_tx.send(Msg::Done(id, gen_id)).await;
 }
 
+/// Drops BitTorrent datagrams, and everything after them to the same peer.
+struct BtFilter {
+    on: bool,
+    /// Peers already sent to; a uTP SYN only counts as the first packet.
+    seen: std::collections::HashSet<SocketAddr>,
+    blocked: std::collections::HashSet<SocketAddr>,
+}
+
+impl BtFilter {
+    fn new(on: bool) -> Self {
+        BtFilter {
+            on,
+            seen: std::collections::HashSet::new(),
+            blocked: std::collections::HashSet::new(),
+        }
+    }
+
+    fn blocks(&mut self, peer: SocketAddr, data: &[u8]) -> bool {
+        if !self.on {
+            return false;
+        }
+        if self.blocked.contains(&peer) {
+            return true;
+        }
+        if self.seen.len() >= ROUTE_CAP {
+            self.seen.clear();
+        }
+        let first = self.seen.insert(peer);
+        if crate::outbound::bittorrent_udp(data, first) {
+            if self.blocked.len() >= ROUTE_CAP {
+                self.blocked.clear();
+            }
+            self.blocked.insert(peer);
+            crate::log!(3, "bittorrent_blocked", network = "udp");
+            return true;
+        }
+        false
+    }
+}
+
 /// Queues one datagram from `src` for the client; `Err` once the session is gone.
 async fn reply(dl_tx: &mpsc::Sender<Msg>, id: u16, src: SocketAddr, data: &[u8]) -> Result<(), ()> {
     if data.len() > MAX_UDP_PAYLOAD {
@@ -1200,8 +1233,12 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
 ) -> io::Result<()> {
     let sock = DualUdp::bind()?;
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
-    let target = resolve_udp(&dest.0.host(), dest.1, ctx.allow_private(), &ctx.shared.local, prefer).await?;
+    let outbound = &ctx.shared.outbound;
+    let target = outbound
+        .resolve_udp(&dest.0.host(), dest.1, &ctx.shared.local, prefer)
+        .await?;
     let sock = &sock;
+    let mut bt = BtFilter::new(outbound.block_bittorrent());
 
     let up = async {
         let mut buf: Vec<u8> = Vec::new();
@@ -1212,6 +1249,7 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                     return Ok::<(), io::Error>(());
                 };
                 ctx.activity.touch();
+                ctx.count_up(chunk.len());
                 buf.extend_from_slice(chunk);
             }
             while buf.len() - start >= 2 {
@@ -1219,8 +1257,11 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                 if buf.len() - start < 2 + len {
                     break;
                 }
-                // UDP send errors drop the datagram, as UDP would.
-                let _ = sock.send_to(&buf[start + 2..start + 2 + len], target).await;
+                let datagram = &buf[start + 2..start + 2 + len];
+                if !bt.blocks(target, datagram) {
+                    // UDP send errors drop the datagram, as UDP would.
+                    let _ = sock.send_to(datagram, target).await;
+                }
                 start += 2 + len;
             }
             if start == buf.len() {
@@ -1241,6 +1282,7 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
             }
             buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
             tx.write_chunk(&buf[..2 + n]).await?;
+            ctx.count_down(2 + n);
             ctx.activity.touch();
         }
     };
@@ -1288,19 +1330,20 @@ mod tests {
     fn test_ctx() -> Ctx {
         let text = "allow_private_destinations = true\nidle_timeout_secs = 30\n[reality]\nprivate_key = \"B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY\"\ncovers = [\"a.example:443\"]\nserver_names = [\"a.example\"]\n[[users]]\nname = \"a\"\nuuid = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n";
         let config = crate::config::parse(text, Path::new("/")).unwrap();
+        let outbound = crate::outbound::Outbound::new(
+            config.outbound.clone(),
+            Arc::new(crate::dns::Resolver::new(config.dns.clone())),
+        );
         let shared = Arc::new(Shared {
             config,
             reality: None,
             ktls: None,
             local: LocalAddrs::new(),
+            outbound,
             xudp: Arc::new(XudpCache::new()),
             kernel: false,
         });
-        Ctx {
-            shared,
-            user: 0,
-            activity: super::super::ctx::Activity::new(),
-        }
+        Ctx::new(shared, 0)
     }
 
     fn frame(
@@ -1634,9 +1677,7 @@ mod tests {
         // Fill one user's quota with idle entries.
         for i in 0..XUDP_MAX_PER_USER {
             let key = ukey(0, i as u8);
-            let (_, hub) = cache
-                .acquire_at(key, t0 + Duration::from_secs(i as u64))
-                .unwrap();
+            let (_, hub) = cache.acquire_at(key, t0 + Duration::from_secs(i as u64)).unwrap();
             assert!(hub.is_some());
             cache.release(key);
         }
@@ -1836,8 +1877,15 @@ mod tests {
         // sub-session, so the *destination* is what proves the drain happened.
         run_mux(&ctx, |up, _out| async move {
             let (a, p) = v4(port);
-            up.send(frame(1, STATUS_NEW, OPT_DATA, Some((NET_TCP, a, p)), &[], Some(b"payload")))
-                .unwrap();
+            up.send(frame(
+                1,
+                STATUS_NEW,
+                OPT_DATA,
+                Some((NET_TCP, a, p)),
+                &[],
+                Some(b"payload"),
+            ))
+            .unwrap();
             up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
         })
         .await;
@@ -2034,11 +2082,9 @@ mod tests {
                 s.read_exact(&mut got).await.unwrap();
                 (s, got)
             };
-            let ((), (_s, got)) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(d, accept)
-            })
-            .await
-            .expect("the payload must be written and the uplink resume");
+            let ((), (_s, got)) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(d, accept) })
+                .await
+                .expect("the payload must be written and the uplink resume");
             assert_eq!(got, vec![9u8; payload]);
             assert!(st.subs.borrow().contains_key(&5), "the stream must not be rejected");
             assert!(dl_rx.try_recv().is_err(), "no End may be sent");

@@ -58,6 +58,16 @@ listen = ["127.0.0.1:$1"]
 log_level = "debug"
 allow_private_destinations = true
 idle_timeout_secs = 60
+max_handshakes = 64
+handshake_timeout_ms = 5000
+connect_timeout_ms = 3000
+
+[outbound]
+block = ["blocked.test", "port:18099", "127.0.0.2", "bittorrent"]
+proxy = "127.0.0.1:11095"
+proxy_username = "rk"
+proxy_password = "e2e-secret"
+via_proxy = ["port:18082"]
 
 [reality]
 private_key = "$PK"
@@ -98,19 +108,21 @@ count() { grep -c "$1" server.log; }
 tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
 tls_stat_val() { awk -v k="$1" '$1==k {print $2}' /proc/net/tls_stat 2>/dev/null || echo 0; }
 
-for port in 18080 18081 18446 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092); do
+for port in 18080 18081 18082 11095 18446 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use"; exit 2; fi
 done
 
 # --- processes ------------------------------------------------------------------
 nginx -c "$W/nginx.conf" || { echo "nginx failed to start"; exit 2; }
 (cd www && exec python3 -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) & PIDS+=($!)
+(cd www && exec python3 -m http.server 18082 --bind 127.0.0.1 > "$W/http-proxied.log" 2>&1) & PIDS+=($!)
+python3 -I "$HERE/socks5.py" 11095 rk e2e-secret > socks5.log 2>&1 & PIDS+=($!)
 python3 -I "$HERE/udp.py" server 15353 > udp-server.log 2>&1 & PIDS+=($!)
 python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 & PIDS+=($!)
 server_toml $PORT 90000 1 > server.toml
 "$BIN" check -c server.toml && pass "config check" || fail "config check"
 "$BIN" run -c server.toml $ARGS > server.log 2>&1 & PIDS+=($!)
-wait_port 18080 && wait_port 18081 && wait_port $COVER_PORT && wait_port $PORT || exit 2
+wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 11095 && wait_port $COVER_PORT && wait_port $PORT || exit 2
 echo "server: $("$BIN" version)  xray: $("$XRAY" version | head -1)"
 grep -E "ready|kernel_tls" server.log | sed 's/^/  log: /'
 echo "tls_stat before: $(tls_stat)"
@@ -154,7 +166,7 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   [ "$got" = "$want" ] && pass "$n ${mib} MiB HTTPS-in-tunnel sha256 ok (${t}s)" || fail "$n ${mib} MiB HTTPS-in-tunnel sha256 got $got"
 done
 sleep 0.5
-grep -q "session_done path=reality .*vision=true .*splice_up=true splice_down=true" server.log \
+grep -q "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true" server.log \
   && pass "Vision Direct reached: both directions spliced" || fail "Vision Direct: $(grep 'vision=true' server.log | grep -o 'stats=.*' | tail -1)"
 # Upload integrity (client -> server direction).
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
@@ -244,11 +256,16 @@ before=$(count "command=udp")
 python3 -I "$HERE/udp.py" client 11088 15353 > udp-ktls-plain.out 2>&1 && sleep 0.5 && [ "$(count "command=udp")" -gt "$before" ] \
   && pass "kTLS UDP as VLESS command 0x02: $(tail -1 udp-ktls-plain.out)" || fail "ktls plain UDP: $(tail -3 udp-ktls-plain.out)"
 grep -q "session_start path=reality.*command=mux" server.log && grep -q "session_start path=ktls.*command=mux" server.log && pass "server log shows mux (XUDP) sessions on both paths" || fail "no mux session in log"
+# Mux sessions outlive the test (Xray keeps them open); the 0x02 one has ended.
+grep -qE "session path=ktls user=bob command=udp vision=false secs=[0-9.]+ up=[1-9][0-9]* down=[1-9][0-9]* detail=ok" server.log \
+  && pass "UDP session line counts bytes both ways" || fail "UDP session line: $(grep 'session path=.*command=udp' server.log | tail -1)"
 
 # --- 8. reload keeps serving ---------------------------------------------------------------
 # Add a user the running generation has never seen: a reload that builds but
 # fails to swap the new Shared still logs "reloaded" and still serves alice, so
 # only a new credential can tell the two apart.
+sed -i "1i log_file = \"$W/server-file.log\"" server.toml
+rm -f server-file.log*
 cat >> server.toml <<EOF
 
 [[users]]
@@ -256,20 +273,59 @@ name = "carol"
 uuid = "$CUUID"
 EOF
 kill -HUP "$(pgrep -f "run -c server.toml" | head -1)"; sleep 0.5
-grep -q "reloaded" server.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
+grep -q "reloaded" server.log server-file.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
 xray_client ktls-carol 11092 "$(ktls_out k $PORT $CUUID '')"
 [ "$(C 11092 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] \
   && pass "user added by the reload is served" || fail "reload did not install the new generation"
 [ "$(C 11080 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "serving after reload" || fail "after reload"
+sleep 0.3
+[ "$(stat -c %a server-file.log 2>/dev/null)" = 600 ] && pass "log_file created by the reload, mode 0600" || fail "log_file: $(ls -l server-file.log* 2>&1)"
+grep -qE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\.[0-9]+)?Z .*session path=ktls user=carol command=tcp .*up=[1-9][0-9]* down=[1-9][0-9]* detail=ok" server-file.log \
+  && pass "log_file carries timestamped session lines with user and bytes" || fail "log_file content: $(tail -2 server-file.log)"
+
+# --- 9. outbound rules -----------------------------------------------------------------------
+LOGS() { cat server.log server-file.log 2>/dev/null; }
+blocked0=$(LOGS | grep -c "error=dial: blocked by rule")
+for u in http://blocked.test:18080/ http://www.blocked.test:18080/ http://127.0.0.1:18099/ http://127.0.0.2:18080/; do
+  C 11081 --max-time 10 "$u" > /dev/null 2>&1 && fail "blocked destination $u was served"
+done
+sleep 0.3
+n=$(( $(LOGS | grep -c "error=dial: blocked by rule") - blocked0 ))
+[ "$n" = 4 ] && pass "block rules refuse domain, subdomain, port and IP before dialling" || fail "block rules: $n of 4 refused"
+[ "$(C 11081 http://127.0.0.1:18082/small.txt)" = "$(cat www/small.txt)" ] && grep -q "^CONNECT 127.0.0.1:18082$" socks5.log \
+  && pass "via_proxy destination went through the authenticated SOCKS5 upstream" || fail "proxy: $(cat socks5.log)"
+grep -q "18080" socks5.log && fail "a direct destination went through the proxy" || pass "other destinations stay direct"
+bt=$(python3 -I - 11081 18081 <<'PY'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+s.sendall(b"\x05\x01\x00"); s.recv(2)
+s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + int(sys.argv[2]).to_bytes(2, "big")); s.recv(10)
+s.sendall(b"\x13BitTorrent protocol" + bytes(8) + bytes(40))
+try:
+    print("echoed" if s.recv(100) else "closed")
+except OSError:
+    print("closed")
+PY
+)
+sleep 0.3
+[ "$bt" = closed ] && LOGS | grep -c "error=blocked: bittorrent" > /dev/null && pass "a BitTorrent handshake ends the session" || fail "bittorrent: $bt"
+
+# --- 10. check-cover -----------------------------------------------------------------------
+"$BIN" check-cover 127.0.0.1:$COVER_PORT --sni cover.test > check-cover.out 2>&1; rc=$?
+# The e2e cover is self-signed: the trust check fails, the rest is still probed.
+[ $rc != 0 ] && grep -qi "TLS 1.3" check-cover.out && grep -qi "h2" check-cover.out \
+  && pass "check-cover probes the cover and fails its self-signed certificate" || fail "check-cover: rc=$rc $(cat check-cover.out)"
+"$BIN" check-cover -c server.toml 127.0.0.1:$PORT --sni cover.test > check-cover-loop.out 2>&1
+grep -q "loop back" check-cover-loop.out && pass "check-cover refuses a cover that is this server" || fail "check-cover loop: $(cat check-cover-loop.out)"
 
 echo "tls_stat after: $(tls_stat)"
 if [ "${EXPECT_KTLS:-0}" = 1 ]; then
   grep -q "kernel_tls=true" server.log && pass "server reports kernel_tls=true" || fail "kernel_tls not enabled in server"
-  grep "session_done" server.log | grep -q "ktls_tx=true" && pass "a session ran with kernel TX" || fail "no session with ktls_tx=true"
-  grep "session_done" server.log | grep -q "ktls_rx=true" && pass "a session ran with kernel RX" || fail "no session with ktls_rx=true"
-  grep -E "session_done path=ktls .*command=tcp" server.log | grep -q "splice_down=true" && pass "kTLS download used splice" || fail "no spliced kTLS download"
+  LOGS | grep "session path=" | grep -c "ktls_tx=true" > /dev/null && pass "a session ran with kernel TX" || fail "no session with ktls_tx=true"
+  LOGS | grep "session path=" | grep -c "ktls_rx=true" > /dev/null && pass "a session ran with kernel RX" || fail "no session with ktls_rx=true"
+  LOGS | grep -E "session path=ktls .*command=tcp" | grep -c "splice_down=true" > /dev/null && pass "kTLS download used splice" || fail "no spliced kTLS download"
 fi
-echo "--- session summary"; grep -oE "session_(done|aborted) path=[a-z]+ .*command=[a-z]+ vision=[a-z]+" server.log | sed 's/ user=[^ ]*//' | sort | uniq -c
-grep -c "session_aborted" server.log | sed 's/^/session_aborted: /'
+echo "--- session summary"; LOGS | grep -oE "session path=[a-z]+ .*command=[a-z]+ vision=[a-z]+ .*detail=[a-z]+" \
+  | sed -E 's/ user=[^ ]*//; s/ secs=.* detail=/ /' | sort | uniq -c
 echo "RESULT: $FAILS failure(s)"
 exit $FAILS
