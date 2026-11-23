@@ -1296,9 +1296,15 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     let sock = DualUdp::bind()?;
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
     let outbound = &ctx.shared.outbound;
-    let target = outbound
-        .resolve_udp(&dest.0.host(), dest.1, &ctx.shared.local, prefer)
-        .await?;
+    let idle = ctx.idle_timeout();
+    // The lookup is part of the session: it must not hold the connection's
+    // slot past the idle deadline, which nothing else enforces before the
+    // relay below starts.
+    let host = dest.0.host();
+    let target = tokio::select! {
+        t = outbound.resolve_udp(&host, dest.1, &ctx.shared.local, prefer) => t?,
+        _ = ctx.activity.idle_expired(idle) => return Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
+    };
     let sock = &sock;
     let mut bt = BtFilter::new(outbound.block_bittorrent());
 
@@ -1348,7 +1354,6 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
             ctx.activity.touch();
         }
     };
-    let idle = ctx.idle_timeout();
     tokio::select! {
         r = up => r,
         r = down => r,
@@ -2107,15 +2112,43 @@ mod tests {
         );
     }
 
+    /// A plain UDP session whose destination lookup hangs ends at the idle
+    /// deadline: nothing else bounds it before the relay starts.
+    #[tokio::test]
+    async fn a_hanging_udp_lookup_ends_at_the_idle_deadline() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tail = format!(
+            "[dns]\nservers = [\"{}\"]\ntimeout_ms = 30000\n",
+            silent.local_addr().unwrap()
+        );
+        let ctx = test_ctx_with(1, &tail);
+        let (_up, up_rx) = unbounded_channel();
+        let (down_tx, _down_rx) = unbounded_channel();
+        let mut rx = MockRx { rx: up_rx, cur: vec![] };
+        let mut tx = MockTx(down_tx);
+        let dest = (Address::Domain("udp.example.com".into()), 53);
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(10), serve_udp(&ctx, &mut rx, &mut tx, dest))
+            .await
+            .expect("the idle deadline must end the lookup");
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
     /// A first frame refused as BitTorrent is dequeued and dropped; its charge
     /// must still come back, or the session's budget shrinks for good.
     #[tokio::test]
     async fn a_refused_first_frame_gives_its_charge_back() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        // The dial must succeed, or the End below is a dial failure's, which
+        // never dequeues the frame and so tests nothing.
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let _held = listener.accept().await;
-            std::future::pending::<()>().await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let mut b = [0u8; 64];
+            assert_eq!(s.read(&mut b).await.unwrap_or(0), 0, "nothing may be forwarded");
         });
         let ctx = test_ctx_with(30, "[outbound]\nblock = [\"bittorrent\"]\n");
         let st = empty_state();
@@ -2142,6 +2175,7 @@ mod tests {
         };
         let (end, _) = parse_frame(&f).unwrap().unwrap();
         assert_eq!((end.id, end.status, end.option), (1, STATUS_END, OPT_ERROR));
+        accepted_rx.await.expect("the destination was dialed");
         assert_eq!(st.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
         assert_eq!(st.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
     }

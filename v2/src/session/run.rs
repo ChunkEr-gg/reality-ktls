@@ -292,7 +292,12 @@ async fn dispatch(
         Command::Udp | Command::Mux => {
             let ctx = Ctx::new(Arc::clone(shared), user);
             let r = async {
-                tx.flush_prefix().await?;
+                // Bounded here, since neither handler is running yet to
+                // enforce idleness: a client that never reads would hold the
+                // slot.
+                tokio::time::timeout(idle, tx.flush_prefix())
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle"))??;
                 tx.kernel_now();
                 if request.command == Command::Mux {
                     mux::serve_mux(&ctx, &mut rx, &mut tx).await
