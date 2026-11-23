@@ -219,6 +219,34 @@ pub fn install_binary() -> Res<PathBuf> {
     Ok(target)
 }
 
+/// The binary the certbot hook should run, without disturbing a service that
+/// was not set up here: `BIN_PATH` when it is this executable, or when it is
+/// free (this executable is copied there); otherwise this executable where it
+/// is, since `BIN_PATH` may be another install's (a v1 unit runs it with its
+/// own config).
+pub fn binary_for_hook() -> Res<PathBuf> {
+    let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
+    match hook_binary(&me, Path::new(BIN_PATH)) {
+        HookBinary::Install => install_binary(),
+        HookBinary::Use(p) => Ok(p),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum HookBinary {
+    Install,
+    Use(PathBuf),
+}
+
+fn hook_binary(me: &Path, target: &Path) -> HookBinary {
+    let me = std::fs::canonicalize(me).unwrap_or_else(|_| me.to_path_buf());
+    match std::fs::canonicalize(target) {
+        Ok(t) if t == me => HookBinary::Use(target.to_path_buf()),
+        Ok(_) => HookBinary::Use(me),
+        Err(_) => HookBinary::Install,
+    }
+}
+
 pub fn write_unit(bin: &Path, config: &Path) -> Res<()> {
     std::fs::write(UNIT_PATH, unit_text(bin, config)).map_err(|e| format!("{UNIT_PATH}: {e}"))?;
     systemctl(&["daemon-reload"])
@@ -251,6 +279,29 @@ pub fn remove_unit() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hook_never_replaces_another_binary() {
+        let dir = std::env::temp_dir().join(format!("rk-hookbin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me, target) = (dir.join("downloaded"), dir.join("installed"));
+        std::fs::write(&me, "v2").unwrap();
+        assert_eq!(hook_binary(&me, &target), HookBinary::Install, "a free path is taken");
+        std::fs::write(&target, "v1").unwrap();
+        let me_abs = std::fs::canonicalize(&me).unwrap();
+        assert_eq!(
+            hook_binary(&me, &target),
+            HookBinary::Use(me_abs),
+            "another binary stays"
+        );
+        assert_eq!(
+            hook_binary(&target, &target),
+            HookBinary::Use(target.clone()),
+            "already installed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_unit_follows_the_paths() {
