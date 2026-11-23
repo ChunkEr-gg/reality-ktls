@@ -1249,7 +1249,15 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
 ) -> io::Result<()> {
     let sock = DualUdp::bind()?;
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
-    let target = resolve_udp(&dest.0.host(), dest.1, ctx.allow_private(), &ctx.shared.local, prefer).await?;
+    let idle = ctx.idle_timeout();
+    // The lookup is part of the session: it must not hold the connection's
+    // slot past the idle deadline, which nothing else enforces before the
+    // relay below starts.
+    let host = dest.0.host();
+    let target = tokio::select! {
+        t = resolve_udp(&host, dest.1, ctx.allow_private(), &ctx.shared.local, prefer) => t?,
+        _ = ctx.activity.idle_expired(idle) => return Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
+    };
     let sock = &sock;
 
     let up = async {
@@ -1293,7 +1301,6 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
             ctx.activity.touch();
         }
     };
-    let idle = ctx.idle_timeout();
     tokio::select! {
         r = up => r,
         r = down => r,
