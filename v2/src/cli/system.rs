@@ -203,35 +203,54 @@ pub fn ensure_account() -> Res<bool> {
 
 /// Copies this executable to `BIN_PATH` unless it already is that file.
 /// Returns where the service will run it from. A dedicated copy kept for the
-/// certbot hook is updated too, so renewals check with the same build.
+/// certbot hook is updated too, so renewals check with the same build. Both
+/// copies are staged before either is put in place, so a hook copy that
+/// cannot be written leaves the service binary untouched.
 pub fn install_binary() -> Res<PathBuf> {
     let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
     let target = PathBuf::from(BIN_PATH);
     let same = std::fs::canonicalize(&target).is_ok_and(|t| std::fs::canonicalize(&me).is_ok_and(|m| m == t));
-    if !same {
-        copy_binary(&me, &target, &|_| true)?;
+    let hook_copy = Path::new(HOOK_BIN_PATH);
+    let mut staged = Vec::new();
+    let mut stage_all = || -> Res<()> {
+        if hook_copy.exists() {
+            staged.push((stage_binary(&me, hook_copy, &root_only)?, hook_copy.to_path_buf()));
+        }
+        if !same {
+            staged.push((stage_binary(&me, &target, &|_| true)?, target.clone()));
+        }
+        Ok(())
+    };
+    if let Err(e) = stage_all() {
+        for (tmp, _) in &staged {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(e);
     }
-    if Path::new(HOOK_BIN_PATH).exists() {
-        copy_binary(&me, Path::new(HOOK_BIN_PATH), &root_only)?;
+    // The service binary last: if it cannot move, the hook already checks
+    // with the new build, which is harmless.
+    for (tmp, to) in staged {
+        std::fs::rename(&tmp, &to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
     Ok(target)
 }
 
-/// Where the certbot hook gets its own copy when `BIN_PATH` is taken.
+/// Where the certbot hook gets its own copy when `BIN_PATH` will not do.
 pub const HOOK_BIN_PATH: &str = "/usr/local/libexec/reality-ktls/reality-ktls";
 
-/// The binary the certbot hook (run as root) should use. It is always a
-/// root-owned copy no one else can replace: `BIN_PATH` when it is free, or
-/// already this build and safe; otherwise a dedicated copy at
-/// `HOOK_BIN_PATH`, so another install at `BIN_PATH` (a v1 unit runs it with
-/// its own config) is never replaced, and a user's checkout is never run.
+/// The binary the certbot hook (run as root) should use. It is always an
+/// executable copy that only root can replace: `BIN_PATH` when it is free in
+/// a root-controlled directory, or already this build and safe; otherwise a
+/// dedicated copy at `HOOK_BIN_PATH`, so another install at `BIN_PATH` (a v1
+/// unit runs it with its own config) is never replaced, and a user's
+/// checkout is never run.
 pub fn binary_for_hook() -> Res<PathBuf> {
     let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
-    let trusted = |p: &Path| root_only(p) && p.parent().is_none_or(root_controlled);
-    match hook_binary(&me, Path::new(BIN_PATH), Path::new(HOOK_BIN_PATH), &trusted) {
+    match hook_binary(&me, Path::new(BIN_PATH), Path::new(HOOK_BIN_PATH), &root_only) {
         HookBinary::Use(p) => Ok(p),
         HookBinary::Copy(p) => {
-            copy_binary(&me, &p, &root_only)?;
+            let tmp = stage_binary(&me, &p, &root_only)?;
+            std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
             Ok(p)
         }
     }
@@ -243,10 +262,10 @@ fn root_only(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
-/// `dir` and every directory above it are `root_only`: nothing in it can be
-/// replaced by anyone but root.
-fn root_controlled(dir: &Path) -> bool {
-    dir.ancestors().all(root_only)
+/// Every existing directory from `dir` up passes `ok`. Missing ones are
+/// created by root, 0755.
+fn dirs_ok(dir: &Path, ok: &dyn Fn(&Path) -> bool) -> bool {
+    dir.ancestors().filter(|d| d.exists()).all(ok)
 }
 
 #[derive(Debug, PartialEq)]
@@ -255,26 +274,33 @@ enum HookBinary {
     Copy(PathBuf),
 }
 
-fn hook_binary(me: &Path, target: &Path, own: &Path, trusted: &dyn Fn(&Path) -> bool) -> HookBinary {
+/// `ok` says whether only root controls a file or directory.
+fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool) -> HookBinary {
+    let in_safe_dir = |p: &Path| p.parent().is_none_or(|d| dirs_ok(d, ok));
     // Anything at `target`, a dangling symlink included, belongs to someone.
     if std::fs::symlink_metadata(target).is_err() {
-        return HookBinary::Copy(target.to_path_buf());
+        return HookBinary::Copy(if in_safe_dir(target) { target } else { own }.to_path_buf());
     }
     let me = std::fs::canonicalize(me).unwrap_or_else(|_| me.to_path_buf());
     // The same build: this file, or a copy of it (setup installed the
     // service from a download a moment ago).
     let same_build = |t: &Path| t == me || std::fs::read(t).is_ok_and(|a| std::fs::read(&me).is_ok_and(|b| a == b));
+    let runnable = |t: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(t).is_ok_and(|m| m.is_file() && m.mode() & 0o100 != 0)
+    };
     match std::fs::canonicalize(target) {
-        Ok(t) if same_build(&t) && trusted(&t) => HookBinary::Use(target.to_path_buf()),
+        Ok(t) if same_build(&t) && runnable(&t) && ok(&t) && in_safe_dir(&t) => HookBinary::Use(target.to_path_buf()),
         _ => HookBinary::Copy(own.to_path_buf()),
     }
 }
 
-/// Copies `from` to `to` (0755, parent directories created 0755) through a
-/// temporary name and a rename: replacing a running binary in place fails
-/// with ETXTBSY. Every directory above `to` must pass `dir_ok`, so a copy a
-/// root hook will run cannot sit where someone else could swap it.
-fn copy_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<()> {
+/// Copies `from` next to `to` under a temporary name (0755, parent
+/// directories created 0755) and returns that name, for a rename into place:
+/// replacing a running binary in place fails with ETXTBSY. Every directory
+/// above `to` must pass `dir_ok`, so a copy a root hook will run cannot sit
+/// where someone else could swap it.
+fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<PathBuf> {
     if let Some(dir) = to.parent() {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -292,7 +318,7 @@ fn copy_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<()
     std::fs::copy(from, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))
+    Ok(tmp)
 }
 
 pub fn write_unit(bin: &Path, config: &Path) -> Res<()> {
@@ -336,13 +362,22 @@ mod tests {
         let (me, target, own) = (dir.join("checkout"), dir.join("installed"), dir.join("own"));
         std::fs::write(&me, "v2").unwrap();
         let yes = |_: &Path| true;
-        let no = |_: &Path| false;
         let copy_own = HookBinary::Copy(own.clone());
+        let exec = |p: &Path, on: bool| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(if on { 0o755 } else { 0o644 })).unwrap()
+        };
 
         assert_eq!(
             hook_binary(&me, &target, &own, &yes),
             HookBinary::Copy(target.clone()),
             "a free path is taken"
+        );
+        // ... but not in a directory others control.
+        let shared = |p: &Path| p != dir.as_path();
+        assert_eq!(
+            hook_binary(&me, &target, &own, &shared),
+            copy_own,
+            "a free path in a shared directory"
         );
         std::os::unix::fs::symlink(dir.join("gone"), &target).unwrap();
         assert_eq!(
@@ -352,13 +387,15 @@ mod tests {
         );
         std::fs::remove_file(&target).unwrap();
         std::fs::write(&target, "v1").unwrap();
+        exec(&target, true);
         assert_eq!(hook_binary(&me, &target, &own, &yes), copy_own, "another binary stays");
         std::fs::remove_file(&target).unwrap();
+        exec(&me, true);
         std::os::unix::fs::symlink(&me, &target).unwrap();
         assert_eq!(
-            hook_binary(&me, &target, &own, &no),
+            hook_binary(&me, &target, &own, &|p| p != me.as_path()),
             copy_own,
-            "a link to a replaceable file is not run"
+            "a link to a replaceable file"
         );
         assert_eq!(
             hook_binary(&me, &target, &own, &yes),
@@ -367,27 +404,39 @@ mod tests {
         );
         std::fs::remove_file(&target).unwrap();
         std::fs::write(&target, "v2").unwrap();
+        exec(&target, false);
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            copy_own,
+            "the same build, not executable"
+        );
+        exec(&target, true);
         assert_eq!(
             hook_binary(&me, &target, &own, &yes),
             HookBinary::Use(target.clone()),
             "a copy of this build"
         );
         assert_eq!(
-            hook_binary(&me, &target, &own, &no),
+            hook_binary(&me, &target, &own, &shared),
             copy_own,
-            "but not a replaceable one"
+            "but not in a shared directory"
         );
 
-        copy_binary(&me, &dir.join("sub/dir/bin"), &|_| true).unwrap();
-        assert_eq!(std::fs::read(dir.join("sub/dir/bin")).unwrap(), b"v2");
-        let e = copy_binary(&me, &dir.join("other/bin"), &|d| !d.ends_with("other")).unwrap_err();
+        let tmp = stage_binary(&me, &dir.join("sub/dir/bin"), &yes).unwrap();
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"v2");
+        assert!(!dir.join("sub/dir/bin").exists(), "only staged");
+        let e = stage_binary(&me, &dir.join("other/bin"), &|d| !d.ends_with("other")).unwrap_err();
         assert!(e.contains("other: must be owned by root"), "{e}");
         assert!(
-            !dir.join("other/bin").exists(),
-            "nothing is copied into a directory others control"
+            std::fs::read_dir(dir.join("other")).unwrap().next().is_none(),
+            "nothing is copied there"
         );
-        // /tmp (sticky, writable by all) can never hold the hook's binary.
-        assert!(!root_controlled(&std::env::temp_dir()));
+
+        // A group-writable directory is never root-controlled, whoever owns it.
+        let group = dir.join("group");
+        std::fs::create_dir(&group).unwrap();
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!root_only(&group) && !dirs_ok(&group, &root_only));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
