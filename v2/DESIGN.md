@@ -320,8 +320,10 @@ eviction of idle entries, and session id ≠ 0.
 - `dns.rs`: one process-wide `Resolver`, carried across reloads while `[dns]` is
   unchanged. Concurrent lookups of one name share a query (`OnceCell` per name).
   Positive answers are cached for their TTL, clamped to `min_ttl..max_ttl`. Negative
-  answers are cached 10 s and failures 2 s. With no servers, the system resolver is used
-  with `system_ttl`. The stub resolver uses a random ID and a fresh socket per query,
+  answers are cached 10 s and failures 2 s, counted from when the answer arrives. A CNAME
+  chain's lowest TTL bounds the answer's. Pending slots count toward `cache_size`, and a
+  slot whose lookup was abandoned is evicted. With no servers, the system resolver is used
+  with `system_ttl`, on the absolute name (`host.`), and `localhost` is loopback. The stub resolver uses a random ID and a fresh socket per query,
   checks the question, sends EDNS(0) at 1232, falls back to TCP on TC, and queries A and
   AAAA in parallel.
 - Handshake limit (`server.rs`): a resizable `Limiter` of `max_handshakes`. A slot

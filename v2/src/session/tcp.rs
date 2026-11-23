@@ -24,9 +24,10 @@ pub struct Totals {
 
 /// Runs until both directions finish or one fails. On `Err` the caller
 /// resets both connections. `totals` is kept current as bytes move, so a
-/// session that fails still reports what it carried. With `sniff_bt`, a first
-/// uplink chunk that is a BitTorrent handshake ends the session before it
-/// reaches the destination.
+/// session that fails still reports what it carried, spliced bytes included.
+/// With `sniff_bt`, an uplink that opens with a BitTorrent handshake, in one
+/// chunk or several, ends the session before the handshake is complete at the
+/// destination.
 pub async fn relay(
     client: &TcpStream,
     rx: &mut Rx<'_>,
@@ -42,22 +43,25 @@ pub async fn relay(
         totals.set(t);
     };
     let uplink = async {
-        let mut first = sniff_bt;
+        let mut sniff = crate::outbound::BtTcpSniff::new(sniff_bt);
         loop {
             if rx.raw_drained() {
                 // `spliced` means bytes actually moved through splice(2): a
                 // splice that hits EOF immediately proves nothing, and the
-                // e2e suite asserts on this flag.
-                let n = sol::splice(client, dest, activity).await?;
-                add(&|t| {
-                    t.up += n;
-                    t.up_spliced |= n > 0;
-                });
+                // e2e suite asserts on this flag. Counted as they move, so a
+                // splice cut short still reports what it carried.
+                sol::splice_counted(client, dest, activity, &|n| {
+                    add(&|t| {
+                        t.up += n as u64;
+                        t.up_spliced = true;
+                    })
+                })
+                .await?;
                 break;
             }
             match rx.read_chunk().await? {
                 Some(data) => {
-                    if std::mem::take(&mut first) && crate::outbound::bittorrent_tcp(data) {
+                    if sniff.blocks(data) {
                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
                     }
                     let n = data.len() as u64;
@@ -75,11 +79,13 @@ pub async fn relay(
         let mut buf = vec![0_u8; DOWNLINK_READ];
         loop {
             if tx.bypasses_userspace() {
-                let n = sol::splice(dest, client, activity).await?;
-                add(&|t| {
-                    t.down += n;
-                    t.down_spliced |= n > 0;
-                });
+                sol::splice_counted(dest, client, activity, &|n| {
+                    add(&|t| {
+                        t.down += n as u64;
+                        t.down_spliced = true;
+                    })
+                })
+                .await?;
                 break;
             }
             let cap = tx.max_chunk().min(buf.len());

@@ -28,6 +28,7 @@ impl KtlsState {
         if certs.is_empty() {
             return Err(format!("{}: no certificates", cfg.cert.display()));
         }
+        covers_domains(&certs[0], &cfg.domains).map_err(|e| format!("{}: {e}", cfg.cert.display()))?;
         let key = PrivateKeyDer::from_pem_file(&cfg.key).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
@@ -45,6 +46,26 @@ impl KtlsState {
             server_config: Arc::new(server_config),
         })
     }
+}
+
+/// Whether the leaf certificate is valid for every configured domain; a
+/// wildcard entry is tried with a name under it. Serving a certificate for
+/// some other site (a renewal hook copying the wrong lineage, a typo) would
+/// make every client fail, so it is refused at load, where a reload keeps the
+/// pair that works.
+fn covers_domains(leaf: &CertificateDer<'_>, domains: &[String]) -> Result<(), String> {
+    let parsed = rustls::server::ParsedCertificate::try_from(leaf).map_err(|e| e.to_string())?;
+    for d in domains {
+        let name = match d.strip_prefix("*.") {
+            Some(parent) => format!("reality-ktls-check.{parent}"),
+            None => d.clone(),
+        };
+        let name =
+            rustls::pki_types::ServerName::try_from(name.as_str()).map_err(|_| format!("`{d}` is not a DNS name"))?;
+        rustls::client::verify_server_name(&parsed, &name)
+            .map_err(|_| format!("the certificate is not valid for `{d}`"))?;
+    }
+    Ok(())
 }
 
 pub struct KtlsEstablished {
@@ -404,5 +425,14 @@ mod tests {
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         client.await.unwrap();
+    }
+
+    #[test]
+    fn a_certificate_for_another_name_is_refused() {
+        let leaf = CertificateDer::pem_slice_iter(CERT.as_bytes()).next().unwrap().unwrap();
+        assert!(covers_domains(&leaf, &["test.local".into()]).is_ok());
+        let err = covers_domains(&leaf, &["test.local".into(), "vpn.example.org".into()]).unwrap_err();
+        assert!(err.contains("vpn.example.org"), "{err}");
+        assert!(covers_domains(&leaf, &["*.local".into()]).is_err());
     }
 }

@@ -160,10 +160,10 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
             return out;
         }
     };
-    let Some(&first) = addrs.first() else {
+    if addrs.is_empty() {
         out.push(line(Verdict::Fail, "resolves to no address"));
         return out;
-    };
+    }
     let list = addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", ");
     if addrs.iter().any(|a| own.is_self(*a)) {
         out.push(line(
@@ -174,15 +174,11 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
     }
     out.push(line(Verdict::Ok, format!("resolves to {list}")));
 
-    let started = Instant::now();
-    let sock = match connect(first) {
-        Ok(s) => s,
-        Err(e) => {
-            out.push(line(Verdict::Fail, format!("connect to {first}: {e}")));
-            return out;
-        }
+    // The server tries the addresses in order too, so one that fails only
+    // costs time; it is worth a warning, not a failure.
+    let Some((first, sock, rtt)) = connect_any(&addrs, &mut out) else {
+        return out;
     };
-    let rtt = started.elapsed();
     let ms = rtt.as_millis();
     out.push(if rtt > FAR {
         line(
@@ -288,6 +284,34 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
         }
     });
     out
+}
+
+/// Connects to the first address that answers, with the time that took.
+/// Addresses that fail before it are warned about; if all fail, that is the
+/// verdict.
+fn connect_any(addrs: &[SocketAddr], out: &mut Vec<Line>) -> Option<(SocketAddr, TcpStream, Duration)> {
+    let mut failed = Vec::new();
+    for &addr in addrs {
+        let started = Instant::now();
+        match connect(addr) {
+            Ok(s) => {
+                let rtt = started.elapsed();
+                if !failed.is_empty() {
+                    out.push(line(
+                        Verdict::Warn,
+                        format!(
+                            "connect to {} failed; each connection waits for that before using {addr}",
+                            failed.join(", ")
+                        ),
+                    ));
+                }
+                return Some((addr, s, rtt));
+            }
+            Err(e) => failed.push(format!("{addr} ({e})")),
+        }
+    }
+    out.push(line(Verdict::Fail, format!("connect failed: {}", failed.join(", "))));
+    None
 }
 
 fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
@@ -543,5 +567,21 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
             listen: &[elsewhere],
         };
         assert_eq!(verdict(&probe(&target, &own, None, &provider), "loop"), None);
+    }
+
+    #[test]
+    fn a_dead_first_address_is_a_warning_when_a_later_one_answers() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let mut out = Vec::new();
+        let (used, _, _) = connect_any(&[dead_addr, live.local_addr().unwrap()], &mut out).expect("second answers");
+        assert_eq!(used, live.local_addr().unwrap());
+        assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Warn && l.text.contains(&dead_addr.to_string())));
+
+        let mut out = Vec::new();
+        assert!(connect_any(&[dead_addr], &mut out).is_none());
+        assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail));
     }
 }

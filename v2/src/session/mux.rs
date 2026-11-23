@@ -1092,7 +1092,7 @@ async fn tcp_task(
         let (mut r, mut w) = stream.into_split();
         let up = async {
             let mut data_rx = data_rx;
-            let mut first = shared.outbound.block_bittorrent();
+            let mut sniff = crate::outbound::BtTcpSniff::new(shared.outbound.block_bittorrent());
             while let Some(d) = data_rx.rx.recv().await {
                 // Gives the charge back when this frame is written, when the
                 // write fails or is refused, or when the task is aborted
@@ -1102,7 +1102,7 @@ async fn tcp_task(
                     counters: counters.clone(),
                     n: d.len(),
                 };
-                if std::mem::take(&mut first) && crate::outbound::bittorrent_tcp(&d) {
+                if sniff.blocks(&d) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
                 }
                 // Stamped after every partial write, not once per frame: a

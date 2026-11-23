@@ -172,7 +172,21 @@ pub fn offer_service<R: BufRead, W: Write>(t: &mut Term<R, W>, config_path: &Pat
 
 /// For kTLS: get a certificate with certbot when it is missing, and install
 /// the renewal hook that copies it where the service can read it.
-pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config) -> Res<()> {
+/// The deploy hook with this install's lineage and config path filled in: it
+/// must check the config the service runs with, and renew only its own
+/// certificate.
+fn hook_for(domain: &str, config_path: &Path) -> String {
+    // Absolute: certbot runs hooks from its own working directory.
+    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let config = config_path.display().to_string().replace('\'', "'\\''");
+    CERTBOT_HOOK.replacen(
+        "set -eu\n",
+        &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\n"),
+        1,
+    )
+}
+
+pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, config_path: &Path) -> Res<()> {
     let Some(k) = &config.ktls else { return Ok(()) };
     let Some(domain) = k.domains.iter().find(|d| !d.starts_with("*.")) else {
         return Ok(());
@@ -208,7 +222,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
         }
     }
     system::ensure_account()?;
-    let hook = CERTBOT_HOOK.replacen("set -eu\n", &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\n"), 1);
+    let hook = hook_for(domain, config_path);
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -228,5 +242,55 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
             "the hook failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_hook(script: &str, dest: &Path, lineage: &Path) -> std::process::Output {
+        let group = std::process::Command::new("id").arg("-gn").output().unwrap();
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("DEST", dest)
+            .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
+            .env("RENEWED_LINEAGE", lineage)
+            .output()
+            .unwrap()
+    }
+
+    /// The installed hook names its lineage and config, and the hook leaves
+    /// the certificate alone for any other lineage, or with no DOMAIN at all.
+    #[test]
+    fn the_hook_renews_only_its_own_lineage() {
+        let dir = std::env::temp_dir().join(format!("rk-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dest, other) = (dir.join("dest"), dir.join("live/web.example.org"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("fullchain.pem"), "web").unwrap();
+        std::fs::write(other.join("privkey.pem"), "web").unwrap();
+        std::fs::write(dest.join("fullchain.pem"), "ours").unwrap();
+        let config = dest.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+
+        let hook = hook_for("vpn.example.org", &config);
+        assert!(hook.contains("DOMAIN=${DOMAIN:-vpn.example.org}"), "{hook}");
+        assert!(
+            hook.contains(&format!("CONFIG=${{CONFIG:-'{}'}}", config.display())),
+            "{hook}"
+        );
+        let out = run_hook(&hook, &dest, &other);
+        assert!(out.status.success(), "another lineage is skipped quietly");
+
+        let out = run_hook(CERTBOT_HOOK, &dest, &other);
+        assert!(!out.status.success(), "no DOMAIN is an error");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("DOMAIN is not set"));
+
+        assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
+        assert!(!dest.join("fullchain.pem.new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

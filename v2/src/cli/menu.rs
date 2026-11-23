@@ -353,7 +353,18 @@ fn check_covers<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()
 
 fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
-    let current = c.listen.first().map_or(443, |a| a.port()).to_string();
+    // One port for every listener is the usual case, and they move together.
+    // Listeners on different ports are changed one at a time: moving them all
+    // to one port would bind the same address twice.
+    let one_port = c.listen.windows(2).all(|w| w[0].port() == w[1].port());
+    let which = if one_port {
+        None
+    } else {
+        let labels: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        Some(t.choose("Change which listener", &refs, 0)?)
+    };
+    let current = c.listen[which.unwrap_or(0)].port().to_string();
     let port = t.ask_valid("New port", Some(&current), |s| match s.parse::<u16>() {
         Ok(p) if p > 0 => Ok(p),
         _ => Err("enter a port from 1 to 65535".into()),
@@ -361,7 +372,11 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     let listen: Vec<String> = c
         .listen
         .iter()
-        .map(|a| std::net::SocketAddr::new(a.ip(), port).to_string())
+        .enumerate()
+        .map(|(i, a)| {
+            let p = if which.is_none_or(|w| w == i) { port } else { a.port() };
+            std::net::SocketAddr::new(a.ip(), p).to_string()
+        })
         .collect();
     doc.set(None, "listen", &strings(&listen));
     if actions::save(t, path, &doc)? {
@@ -559,6 +574,38 @@ mod tests {
         assert!(c.outbound.block.bittorrent);
         // Enter at the address prompt keeps the current one.
         assert_eq!(c.public_address.as_deref(), Some("203.0.113.7"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Listeners on different ports are changed one at a time, and a change
+    /// that would collide with another listener is not saved.
+    #[test]
+    fn listeners_on_different_ports_change_one_at_a_time() {
+        let path = temp_config("ports");
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            r#"listen = ["[::]:443"]"#,
+            r#"listen = ["192.0.2.10:443", "192.0.2.10:8443"]"#,
+        );
+        std::fs::write(&path, text).unwrap();
+        // Move the second to 9443; then try moving the first onto 9443 too.
+        let mut t = scripted(
+            "14
+2
+9443
+
+14
+1
+9443
+
+0
+",
+        );
+        run(&mut t, &path).unwrap();
+        let out = output(&t);
+        assert!(out.contains("cannot both be bound"), "{out}");
+        let c = crate::config::load(&path).unwrap();
+        let ports: Vec<u16> = c.listen.iter().map(|a| a.port()).collect();
+        assert_eq!(ports, [443, 9443]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

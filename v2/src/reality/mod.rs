@@ -85,12 +85,16 @@ pub async fn accept(
     // Authentication is a few microseconds of CPU; do it before touching the
     // network so the cover sees the same bytes either way.
     let authed = state.auth.check(hello);
-    let Some(mut cover) = state.covers.connect().await else {
+    // Each cover gets its own connect timeout, so trying several could run
+    // well past the handshake deadline; the whole attempt is bounded by it.
+    let reach = async {
+        let mut cover = state.covers.connect().await?;
+        cover.write_all(&hello.wire).await.ok()?;
+        Some(cover)
+    };
+    let Ok(Some(mut cover)) = tokio::time::timeout_at(deadline, reach).await else {
         return Outcome::Closed;
     };
-    if cover.write_all(&hello.wire).await.is_err() {
-        return Outcome::Closed;
-    }
     let Some(authed) = authed else {
         return Outcome::Fallback(cover);
     };
@@ -239,5 +243,32 @@ mod tests {
         peer.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello-bytes");
         let _ = cover.shutdown().await;
+    }
+
+    /// A cover that never answers the connect (its accept queue is full, so
+    /// the SYN is dropped) costs no more than the handshake timeout.
+    #[tokio::test]
+    async fn an_unanswering_cover_ends_at_the_deadline() {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let cover_l = sock.listen(0).unwrap();
+        let addr = cover_l.local_addr().unwrap();
+        // Fill the queue; later SYNs are dropped and the connect hangs.
+        let mut fillers = Vec::new();
+        for _ in 0..4 {
+            if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await {
+                fillers.push(s);
+            }
+        }
+        let (mut cfg, users) = at::config(90_000);
+        cfg.covers = vec![addr.to_string()];
+        let state = Arc::new(RealityState::build(&cfg, &users).unwrap());
+        let (hello, _) = at::transcript(&at::Spec::default());
+        let (_c, mut server_side) = pair().await;
+        let started = std::time::Instant::now();
+        let out = accept(&state, &mut server_side, &hello, Duration::from_millis(300)).await;
+        assert!(matches!(out, Outcome::Closed));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        drop(fillers);
     }
 }

@@ -36,7 +36,12 @@ struct Sink {
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
 fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    // systemd creates /var/log/reality-ktls (LogsDirectory=); run any other
+    // way, the directory may not exist yet.
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new().recursive(true).mode(0o750).create(dir)?;
+    }
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -294,7 +299,8 @@ mod tests {
     fn the_log_file_rotates_and_keeps_its_limit() {
         let dir = std::env::temp_dir().join(format!("rk-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // The directory is created on open (here two levels deep).
+        let dir = dir.join("nested");
         let path = dir.join("server.log");
         let cfg = LogFile {
             path: path.clone(),
@@ -317,7 +323,7 @@ mod tests {
         assert!(read(&dir.join("server.log.1")).starts_with(&format!("{:0>39}", 6)));
         assert!(read(&dir.join("server.log.2")).starts_with(&format!("{:0>39}", 4)));
         assert!(!dir.join("server.log.3").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

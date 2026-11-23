@@ -3,8 +3,13 @@
 //! Two backends:
 //!
 //! * **system** (default): `getaddrinfo` on tokio's blocking pool, so
-//!   `/etc/hosts`, `nsswitch` and the system's resolver configuration apply.
-//!   It reports no TTL, so answers are kept for `system_ttl`.
+//!   `nsswitch` and the system's resolver configuration apply. It reports no
+//!   TTL, so answers are kept for `system_ttl`. Names are always asked as
+//!   absolute (a trailing dot): a client's `printer` must not become
+//!   `printer.corp.example` through the host's search list after the block
+//!   and proxy rules have judged the name as given. glibc does not match an
+//!   absolute name against `/etc/hosts`, so hosts-file names do not resolve
+//!   for clients; `localhost` (RFC 6761) is answered with loopback directly.
 //! * **servers**: a small stub resolver that asks the configured servers
 //!   directly over UDP (TCP when truncated), A and AAAA in parallel, and keeps
 //!   each answer for its own TTL clamped to `[min_ttl, max_ttl]`.
@@ -32,6 +37,7 @@ const FAILURE_TTL: Duration = Duration::from_secs(2);
 const EDNS_UDP: u16 = 1232;
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
+const QTYPE_CNAME: u16 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsConfig {
@@ -120,17 +126,23 @@ impl Resolver {
             evict(&mut map, self.cfg.cache_size, now);
         }
         let s: Slot = Arc::new(OnceCell::new());
-        map.insert(key.to_owned(), Arc::clone(&s));
+        // Full of lookups still in flight: resolve this one uncached rather
+        // than grow past the limit.
+        if map.len() < self.cfg.cache_size {
+            map.insert(key.to_owned(), Arc::clone(&s));
+        }
         s
     }
 
     async fn resolve(&self, host: &str) -> (Answer, Instant) {
-        let now = Instant::now();
         let (answer, ttl) = if self.cfg.servers.is_empty() {
             self.resolve_system(host).await
         } else {
             self.resolve_servers(host).await
         };
+        // Counted from the answer, not the question: a failure that took the
+        // whole timeout to arrive must still be remembered for its TTL.
+        let now = Instant::now();
         let ttl = match answer {
             Ok(_) => ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl),
             Err(Failure::NotFound) => NEGATIVE_TTL.min(self.cfg.max_ttl),
@@ -140,7 +152,14 @@ impl Resolver {
     }
 
     async fn resolve_system(&self, host: &str) -> (Answer, Duration) {
-        let answer = match timeout(self.cfg.timeout, tokio::net::lookup_host((host, 0))).await {
+        // RFC 6761: loopback, always, and never through a search list. Asked
+        // as absolute, glibc would not find it in /etc/hosts.
+        if host == "localhost" || host.ends_with(".localhost") {
+            let lo: [IpAddr; 2] = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+            return (Ok(lo.into()), self.cfg.system_ttl);
+        }
+        let absolute = format!("{host}.");
+        let answer = match timeout(self.cfg.timeout, tokio::net::lookup_host((absolute.as_str(), 0))).await {
             Err(_) => Err(Failure::Timeout),
             Ok(Err(_)) => Err(Failure::NotFound),
             Ok(Ok(addrs)) => {
@@ -173,10 +192,14 @@ impl Resolver {
     }
 }
 
-/// Drops expired entries; if that is not enough, the eighth of the rest that
-/// expires soonest. Entries still being resolved are kept.
+/// Drops expired entries, and empty ones nobody is resolving any more (their
+/// caller was cancelled mid-lookup); if that is not enough, the eighth of the
+/// rest that expires soonest. Entries still being resolved are kept.
 fn evict(map: &mut HashMap<String, Slot>, cap: usize, now: Instant) {
-    map.retain(|_, s| s.get().is_none_or(|(_, e)| *e > now));
+    map.retain(|_, s| match s.get() {
+        Some((_, e)) => *e > now,
+        None => Arc::strong_count(s) > 1,
+    });
     if map.len() < cap {
         return;
     }
@@ -322,6 +345,7 @@ fn parse_reply_inner(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<Par
     let mut at = q_end + 4;
     let mut ips = Vec::new();
     let mut ttl = u32::MAX;
+    let mut alias_ttl = u32::MAX;
     for _ in 0..ancount {
         at = skip_name(msg, at)?;
         let rtype = u16_at(msg, at)?;
@@ -330,8 +354,13 @@ fn parse_reply_inner(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<Par
         let rdlen = usize::from(u16_at(msg, at + 8)?);
         let rdata = msg.get(at + 10..at + 10 + rdlen)?;
         at += 10 + rdlen;
+        if class == 1 && rtype == QTYPE_CNAME {
+            // The answer is only as fresh as every alias leading to it.
+            alias_ttl = alias_ttl.min(rttl);
+            continue;
+        }
         if class != 1 || rtype != qtype {
-            continue; // CNAMEs and the like: the chain's addresses follow.
+            continue;
         }
         let ip = match (rtype, rdlen) {
             (QTYPE_A, 4) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(rdata).ok()?)),
@@ -346,7 +375,7 @@ fn parse_reply_inner(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<Par
     Some(Parsed::Answer(if ips.is_empty() {
         TypeAnswer::NoData
     } else {
-        TypeAnswer::Found(ips, ttl)
+        TypeAnswer::Found(ips, ttl.min(alias_ttl))
     }))
 }
 
@@ -480,6 +509,7 @@ pub mod tests {
     fn replies_are_parsed_and_foreign_ones_ignored() {
         let name = encode_name("example.com").unwrap();
         let q = build_query(0x1234, &name, QTYPE_A);
+        // The CNAME's 50 s bounds the answer, below either address's TTL.
         let cname = (5u16, 50u32, b"\x03www\xc0\x0c".to_vec());
         let r = reply(
             &q,
@@ -491,7 +521,7 @@ pub mod tests {
             parse_reply(&r, 0x1234, &name, QTYPE_A),
             Parsed::Answer(TypeAnswer::Found(
                 vec!["1.2.3.4".parse().unwrap(), "1.2.3.5".parse().unwrap()],
-                60
+                50
             ))
         );
         assert_eq!(parse_reply(&r, 0x1235, &name, QTYPE_A), Parsed::Foreign, "wrong id");
@@ -603,6 +633,87 @@ pub mod tests {
         assert!(Instant::now() > before, "expired: asked again");
     }
 
+    /// A failure that took the whole (default, five-second) timeout is still
+    /// remembered for its TTL after it arrives.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_failure_is_still_cached() {
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = Resolver::new(DnsConfig {
+            servers: vec![dead.local_addr().unwrap()],
+            ..DnsConfig::default()
+        });
+        assert!(r.cfg.timeout > FAILURE_TTL);
+        assert!(r.lookup("gone.example").await.is_err());
+        let before = Instant::now();
+        assert!(r.lookup("gone.example").await.is_err());
+        assert_eq!(Instant::now(), before, "answered from the cache, no new query");
+    }
+
+    /// Lookups cancelled part-way leave nothing behind that outlives them,
+    /// and lookups in flight never push the cache past its size.
+    #[tokio::test]
+    async fn cancelled_and_in_flight_lookups_respect_the_cache_size() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = Arc::new(Resolver::new(DnsConfig {
+            servers: vec![silent.local_addr().unwrap()],
+            timeout: Duration::from_secs(30),
+            cache_size: 4,
+            ..DnsConfig::default()
+        }));
+        for i in 0..20 {
+            let _ = tokio::time::timeout(Duration::from_millis(5), r.lookup(&format!("n{i}.example"))).await;
+        }
+        assert!(r.cache.lock().unwrap().len() <= 4, "cancelled lookups are evicted");
+        let held: Vec<_> = (0..8)
+            .map(|i| {
+                let r = Arc::clone(&r);
+                tokio::spawn(async move { r.lookup(&format!("held{i}.example")).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            r.cache.lock().unwrap().len() <= 4,
+            "in-flight lookups stay within the size"
+        );
+        for h in held {
+            h.abort();
+        }
+    }
+
+    /// `localhost` is loopback without asking anyone (it would otherwise be
+    /// asked as `localhost.`, which glibc does not look up in /etc/hosts).
+    #[tokio::test]
+    async fn localhost_is_loopback() {
+        let r = Resolver::new(DnsConfig::default());
+        let got = r.lookup("LocalHost.").await.unwrap();
+        assert!(got.iter().all(|ip| ip.is_loopback()) && got.len() == 2);
+        assert!(
+            r.lookup("app.localhost")
+                .await
+                .unwrap()
+                .iter()
+                .all(|ip| ip.is_loopback())
+        );
+    }
+
+    /// A record reached through an alias lives no longer than the alias.
+    #[test]
+    fn an_alias_bounds_the_ttl_of_its_target() {
+        let name = encode_name("www.example").unwrap();
+        let q = build_query(7, &name, QTYPE_A);
+        let target = encode_name("cdn.example").unwrap();
+        let r = reply(
+            &q,
+            0,
+            false,
+            &[(QTYPE_CNAME, 30, target), (QTYPE_A, 300, vec![192, 0, 2, 9])],
+        );
+        assert_eq!(
+            parse_reply(&r, 7, &name, QTYPE_A),
+            Parsed::Answer(TypeAnswer::Found(vec!["192.0.2.9".parse().unwrap()], 30))
+        );
+    }
+
     #[test]
     fn eviction_keeps_the_cache_under_its_size() {
         let now = Instant::now();
@@ -611,10 +722,14 @@ pub mod tests {
             let cell = OnceCell::new_with(Some((Err(Failure::NotFound), now + Duration::from_secs(i + 1))));
             map.insert(format!("n{i}"), Arc::new(cell));
         }
-        map.insert("pending".into(), Arc::new(OnceCell::new()));
+        let pending: Slot = Arc::new(OnceCell::new());
+        map.insert("pending".into(), Arc::clone(&pending));
+        // Empty and owned by nobody else: its lookup was cancelled.
+        map.insert("abandoned".into(), Arc::new(OnceCell::new()));
         evict(&mut map, 100, now);
         assert!(map.len() < 100);
         assert!(map.contains_key("pending"), "in-flight entries are never evicted");
+        assert!(!map.contains_key("abandoned"), "abandoned ones are");
         assert!(map.contains_key("n99"), "the longest-lived survive");
         assert!(!map.contains_key("n0"));
     }

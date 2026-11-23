@@ -46,8 +46,9 @@ pub struct Answers {
 
 /// What the wizard needs from the outside world, so tests can stand in.
 pub struct Env<'a> {
-    /// Probes a cover; `None` skips the check.
-    pub probe: &'a dyn Fn(&Target) -> Option<Vec<Line>>,
+    /// Probes a cover for a server listening on the given port; `None`
+    /// skips the check.
+    pub probe: &'a dyn Fn(&Target, u16) -> Option<Vec<Line>>,
     /// Global addresses on this host, offered for share links.
     pub public_ips: Vec<IpAddr>,
     pub exists: &'a dyn Fn(&str) -> bool,
@@ -92,7 +93,7 @@ fn ask_address<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, required: bo
     })
 }
 
-fn ask_cover<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env) -> Res<(String, String)> {
+fn ask_cover<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, port: u16) -> Res<(String, String)> {
     t.note("Unauthenticated visitors are passed through to a real website (the cover),");
     t.note("so probes see that site. Pick a large HTTPS site that is reachable from this");
     t.note("server; one hosted near the server works best.");
@@ -134,7 +135,7 @@ fn ask_cover<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env) -> Res<(String
             addr: addr.clone(),
             sni: sni.clone(),
         };
-        match (env.probe)(&target) {
+        match (env.probe)(&target, port) {
             None => return Ok((addr, sni)),
             Some(lines) => {
                 t.say(&format!("Checking {addr} (sni {sni}) ..."));
@@ -225,7 +226,7 @@ pub fn wizard<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env) -> Res<Option
 
     t.heading("3/5  Transport");
     let reality = if want_reality {
-        let (cover, server_name) = ask_cover(t, env)?;
+        let (cover, server_name) = ask_cover(t, env, port)?;
         let (private, public) = crypto::generate_x25519();
         let public_key = util::base64url_encode(&public);
         t.ok(&format!("generated a REALITY key pair (public key {public_key})"));
@@ -409,8 +410,9 @@ pub fn command(config_path: &Path) -> Res<()> {
         .into_iter()
         .filter(|ip| !crate::net::is_blocked(*ip, false, &nobody))
         .collect();
-    let listen = [std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 443))];
-    let probe = |target: &Target| {
+    // The cover must not be this server on the port it is about to listen on.
+    let probe = |target: &Target, port: u16| {
+        let listen = [std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))];
         let own = crate::check_cover::Own {
             addrs: &local,
             listen: &listen,
@@ -448,7 +450,7 @@ pub fn command(config_path: &Path) -> Res<()> {
             false
         }
     };
-    if let Err(e) = actions::offer_certbot_hook(&mut t, &config) {
+    if let Err(e) = actions::offer_certbot_hook(&mut t, &config, config_path) {
         t.err(&e);
     }
     if installed && let Err(e) = actions::start_service(&mut t) {
@@ -473,7 +475,7 @@ mod tests {
     use crate::check_cover::Verdict;
     use crate::cli::term::tests::{output, scripted};
 
-    fn env<'a>(probe: &'a dyn Fn(&Target) -> Option<Vec<Line>>, exists: &'a dyn Fn(&str) -> bool) -> Env<'a> {
+    fn env<'a>(probe: &'a dyn Fn(&Target, u16) -> Option<Vec<Line>>, exists: &'a dyn Fn(&str) -> bool) -> Env<'a> {
         Env {
             probe,
             public_ips: vec!["203.0.113.7".parse().unwrap()],
@@ -488,7 +490,8 @@ mod tests {
         // BitTorrent block, prefer IPv4, log file, confirm.
         let input = "1\n\n1\n2\nn\n5\ncover.example:8443\nalice\ny\n\nn\nn\n2\n2\n\n";
         let mut t = scripted(input);
-        let probe = |target: &Target| {
+        let probe = |target: &Target, port: u16| {
+            assert_eq!(port, 443);
             let verdict = if target.sni == "www.apple.com" {
                 Verdict::Fail
             } else {
@@ -553,7 +556,13 @@ mod tests {
         let input =
             "3\n8443\n2\nvpn.example.org\n\nwww.microsoft.com\nvpn.example.org\n\n\n127.0.0.1:8080\nbob\nn\n\n\n\n\n";
         let mut t = scripted(input);
-        let a = wizard(&mut t, &env(&|_| None, &|_| false)).unwrap().expect("confirmed");
+        let probed = std::cell::Cell::new(0);
+        let probe = |_: &Target, port: u16| {
+            probed.set(port);
+            None
+        };
+        let a = wizard(&mut t, &env(&probe, &|_| false)).unwrap().expect("confirmed");
+        assert_eq!(probed.get(), 8443, "the cover is checked against the chosen port");
         let out = output(&t);
         assert!(out.contains("kTLS needs a different name"), "{out}");
         assert!(
@@ -575,6 +584,6 @@ mod tests {
     fn declining_the_summary_writes_nothing() {
         let input = "1\n\n1\n\nalice\nn\n\n\n\nn\n";
         let mut t = scripted(input);
-        assert!(wizard(&mut t, &env(&|_| None, &|_| true)).unwrap().is_none());
+        assert!(wizard(&mut t, &env(&|_, _| None, &|_| true)).unwrap().is_none());
     }
 }

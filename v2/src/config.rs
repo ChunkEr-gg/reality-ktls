@@ -240,6 +240,20 @@ fn redact_strings(message: &str) -> String {
     out
 }
 
+/// Whether two listening sockets would collide on bind: the same port and
+/// the same address, or a wildcard covering the other. `[::]` is bound
+/// dual-stack, so it covers IPv4 too; `0.0.0.0` covers only IPv4.
+fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    let covers = |w: SocketAddr, o: SocketAddr| match w.ip() {
+        std::net::IpAddr::V6(ip) => ip.is_unspecified(),
+        std::net::IpAddr::V4(ip) => ip.is_unspecified() && o.is_ipv4(),
+    };
+    a.ip() == b.ip() || covers(a, b) || covers(b, a)
+}
+
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
@@ -266,6 +280,11 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
         .collect::<Result<Vec<SocketAddr>, _>>()?;
     if listen.is_empty() {
         return Err("listen: at least one address is required".into());
+    }
+    for (i, a) in listen.iter().enumerate() {
+        if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
+            return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
+        }
     }
     let log_level = match raw.log_level.as_deref().unwrap_or("info") {
         "error" => 0,
@@ -386,6 +405,11 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             (None, Some(r)) => derive_short_id(&r.private_key, &uuid),
             (None, None) => [0; 8],
         };
+        // Names identify users to the operator (logs, share links, the menu
+        // and `user remove`), so two of one name would be ambiguous there.
+        if users.iter().any(|o: &User| o.name == u.name) {
+            return Err(format!("user `{}`: duplicate name", u.name));
+        }
         if users.iter().any(|o: &User| o.uuid == uuid) {
             return Err(format!("user `{}`: duplicate uuid", u.name));
         }
@@ -693,6 +717,32 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         );
         assert_eq!(line_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_column("é=", 2), (1, 2));
+    }
+
+    #[test]
+    fn duplicate_names_and_colliding_listeners_are_refused() {
+        let reality = format!("[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n");
+        let user = |uuid: &str| format!("[[users]]\nname=\"alex\"\nuuid=\"{uuid}\"\n");
+        let two = format!(
+            "{reality}{}{}",
+            user("b831381d-6324-4d53-ad4f-8cda48b30811"),
+            user("c831381d-6324-4d53-ad4f-8cda48b30811")
+        );
+        let e = parse(&two, Path::new("/")).unwrap_err();
+        assert!(e.contains("duplicate name"), "{e}");
+        let one = user("b831381d-6324-4d53-ad4f-8cda48b30811");
+        for (listen, ok) in [
+            (r#"["192.0.2.1:443", "192.0.2.1:8443"]"#, true),
+            (r#"["192.0.2.1:443", "192.0.2.2:443"]"#, true),
+            (r#"["0.0.0.0:443", "[2001:db8::1]:443"]"#, true),
+            (r#"["192.0.2.1:9443", "192.0.2.1:9443"]"#, false),
+            (r#"["0.0.0.0:443", "192.0.2.1:443"]"#, false),
+            (r#"["[::]:443", "192.0.2.1:443"]"#, false),
+            (r#"["[2001:db8::1]:443", "[::]:443"]"#, false),
+        ] {
+            let r = parse(&format!("listen = {listen}\n{reality}{one}"), Path::new("/"));
+            assert_eq!(r.is_ok(), ok, "{listen}: {:?}", r.err());
+        }
     }
 
     #[test]

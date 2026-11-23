@@ -117,21 +117,28 @@ impl Rules {
     }
 
     fn domain_hit(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.');
+        // Bytes, not `str` slices: a client's name can hold multi-byte
+        // characters, and slicing one in half panics.
+        let host = host.trim_end_matches('.').as_bytes();
         self.domains.iter().any(|d| {
+            let d = d.as_bytes();
             host.len() >= d.len()
                 && host[host.len() - d.len()..].eq_ignore_ascii_case(d)
-                && (host.len() == d.len() || host.as_bytes()[host.len() - d.len() - 1] == b'.')
+                && (host.len() == d.len() || host[host.len() - d.len() - 1] == b'.')
         })
     }
 
     fn ip_hit(&self, ip: IpAddr) -> bool {
-        // An IPv4-mapped IPv6 address is the IPv4 address.
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            v4 => v4,
+        // An IPv4-mapped IPv6 address is the IPv4 address, on either side: a
+        // destination is tested in both forms, so a rule written in either
+        // form catches it.
+        let mapped = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
+            IpAddr::V4(v4) => Some(IpAddr::V6(v4.to_ipv6_mapped())),
         };
-        self.nets.iter().any(|(net, len)| in_net(ip, *net, *len))
+        self.nets
+            .iter()
+            .any(|(net, len)| in_net(ip, *net, *len) || mapped.is_some_and(|m| in_net(m, *net, *len)))
     }
 
     fn port_hit(&self, port: u16) -> bool {
@@ -405,9 +412,43 @@ async fn socks5_connect(proxy: &Proxy, target: SocketAddr) -> io::Result<TcpStre
 
 // ------------------------------------------------------------- BitTorrent
 
+const BT_HANDSHAKE: &[u8; 20] = b"\x13BitTorrent protocol";
+
 /// A BitTorrent peer-wire handshake: `\x13BitTorrent protocol`.
+#[cfg(test)]
 pub fn bittorrent_tcp(first: &[u8]) -> bool {
-    first.len() >= 20 && first[0] == 19 && &first[1..20] == b"BitTorrent protocol"
+    first.starts_with(BT_HANDSHAKE)
+}
+
+/// Watches the start of a TCP stream for a BitTorrent handshake, which a
+/// client may split across as many writes as it likes.
+pub struct BtTcpSniff {
+    head: Vec<u8>,
+    /// Still deciding.
+    on: bool,
+}
+
+impl BtTcpSniff {
+    pub fn new(on: bool) -> Self {
+        BtTcpSniff { head: Vec::new(), on }
+    }
+
+    /// Feeds the next chunk of the stream; true once it has proved to be a
+    /// BitTorrent handshake. Bytes of a split one may already have been
+    /// forwarded by then, but never the whole handshake.
+    pub fn blocks(&mut self, chunk: &[u8]) -> bool {
+        if !self.on || chunk.is_empty() {
+            return false;
+        }
+        let take = chunk.len().min(BT_HANDSHAKE.len() - self.head.len());
+        self.head.extend_from_slice(&chunk[..take]);
+        if !BT_HANDSHAKE.starts_with(&self.head) {
+            self.on = false;
+            self.head = Vec::new();
+            return false;
+        }
+        self.head.len() == BT_HANDSHAKE.len()
+    }
 }
 
 /// A BitTorrent datagram. `first` is whether it is the first one to this peer:
@@ -646,6 +687,56 @@ mod tests {
         assert_eq!(a, sa("1.1.1.1:53"));
         let e = o.resolve_udp("10.0.0.1", 53, &l, None).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// A destination name is the client's: multi-byte characters must not
+    /// make suffix matching slice a character in half.
+    #[test]
+    fn unicode_names_never_panic_the_matcher() {
+        let r = rules(&["example.com", "a.b"]);
+        for host in [
+            "ééééééééééé.com",
+            "xé.b",
+            "é",
+            "日本語.example.com",
+            "日本語example.com",
+        ] {
+            let _ = r.domain_hit(host);
+        }
+        assert!(r.domain_hit("日本語.example.com"));
+        assert!(!r.domain_hit("日本語example.com"));
+    }
+
+    /// A rule in IPv4-mapped form catches the plain IPv4 destination, and a
+    /// plain IPv4 rule the mapped one.
+    #[test]
+    fn mapped_and_plain_ipv4_rules_match_both_forms() {
+        let mapped = rules(&["::ffff:198.51.100.0/120"]);
+        assert!(mapped.ip_hit("198.51.100.7".parse().unwrap()));
+        assert!(mapped.ip_hit("::ffff:198.51.100.7".parse().unwrap()));
+        let plain = rules(&["198.51.100.7"]);
+        assert!(plain.ip_hit("::ffff:198.51.100.7".parse().unwrap()));
+        assert!(!plain.ip_hit("198.51.100.8".parse().unwrap()));
+        assert!(!mapped.ip_hit("2001:db8::1".parse().unwrap()));
+    }
+
+    /// A handshake split across writes is caught when its last byte arrives;
+    /// a stream that diverges is let go at once and never re-examined.
+    #[test]
+    fn a_split_bittorrent_handshake_is_caught() {
+        let mut hs = vec![19u8];
+        hs.extend_from_slice(b"BitTorrent protocol");
+        hs.extend_from_slice(&[0; 8]);
+        let mut s = BtTcpSniff::new(true);
+        for b in &hs[..19] {
+            assert!(!s.blocks(std::slice::from_ref(b)));
+        }
+        assert!(s.blocks(&hs[19..]), "the twentieth byte completes it");
+        let mut s = BtTcpSniff::new(true);
+        assert!(!s.blocks(&[19, b'B', b'X']));
+        assert!(!s.blocks(&hs), "a stream that diverged is not re-examined");
+        assert!(!BtTcpSniff::new(false).blocks(&hs), "off");
+        assert!(BtTcpSniff::new(true).blocks(&hs), "whole, in one chunk");
     }
 
     #[test]

@@ -70,11 +70,16 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   configured user can be used on *either* path — subject to the short-id rule above on
   REALITY. Changing a user's short id therefore revokes their REALITY access while their
   kTLS access, which only needs the UUID, keeps working.
+  Names must be unique (they identify the user in logs and in `user remove`).
 - **The example placeholder UUID is refused** (`00000000-0000-4000-8000-…`), so a copy of
   `deploy/config.example.toml` fails `check` until you generate a real one.
 - **kTLS certificates from Let's Encrypt:** there is no built-in ACME. Use certbot with
   [`deploy/certbot-deploy-hook.sh`](deploy/certbot-deploy-hook.sh), which copies each
-  renewed certificate where the service user can read it and reloads.
+  renewed certificate where the service user can read it and reloads. Set `DOMAIN` in it
+  (the lineage name; `setup` fills it in): certbot runs every hook for every renewal, and
+  the hook refuses to run without it. It keeps the old pair if `check` rejects the new
+  one, and `check` rejects a certificate that is not valid for every `[ktls] domains`
+  name.
 - **kTLS certificates:** `share` does not emit `pinnedPeerCertSha256`, so a link for a
   self-signed certificate must have that pin added by hand, or the client will reject the
   certificate.
@@ -90,12 +95,15 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   `session path=reality user=alice command=tcp vision=true secs=12.4 up=5321 down=901223 detail=ok …`,
   or `detail=failed … error=…` when it ended badly. No client addresses are logged.
 - **Log file:** `log_file` writes to a file (0600) instead of stderr and rotates by size
-  (`log_file_max_mb`, `log_file_keep`). It is reopened on reload.
+  (`log_file_max_mb`, `log_file_keep`). It is reopened on reload, and its directory is
+  created if missing.
 - **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes;
   each handshake has `handshake_timeout_ms`. Connections that find no slot are reset, so a
   flood of slow handshakes cannot use up `max_connections`.
 - **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
-  your own servers), and `[outbound] ip` selects or prefers an address family.
+  your own servers), and `[outbound] ip` selects or prefers an address family. Through
+  the system resolver, names are looked up as absolute (no search domains, so
+  `/etc/hosts` is not consulted), and `localhost` resolves to loopback.
   `connect_timeout_ms` bounds each dial.
 - **Rules:** `[outbound] block` refuses domains (and their subdomains), IPs/CIDRs, ports,
   and BitTorrent. One SOCKS5 upstream (`proxy`, optional username/password) can carry the
