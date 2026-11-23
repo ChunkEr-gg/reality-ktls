@@ -19,6 +19,7 @@ DOMAIN=${DOMAIN:-}
 DEST=${DEST:-/etc/reality-ktls}
 CONFIG=${CONFIG:-$DEST/config.toml}
 GROUP=${GROUP:-reality-ktls}
+BIN=${BIN:-/usr/local/bin/reality-ktls}
 
 [ -n "${RENEWED_LINEAGE:-}" ] || { echo "RENEWED_LINEAGE is not set (run by certbot)" >&2; exit 1; }
 if [ -z "$DOMAIN" ]; then
@@ -29,7 +30,8 @@ fi
 
 # Write next to the target and rename, so the server never reads a half-written
 # file, and the key is never readable by others even for a moment. The pair in
-# use is kept until the new one has passed `check`.
+# use is kept until the new one has passed `check`; if there was none, a
+# rejected pair is removed again, so a later run (or `setup`) starts afresh.
 umask 077
 install -m 640 -g "$GROUP" "$RENEWED_LINEAGE/fullchain.pem" "$DEST/fullchain.pem.new"
 install -m 640 -g "$GROUP" "$RENEWED_LINEAGE/privkey.pem" "$DEST/privkey.pem.new"
@@ -44,7 +46,7 @@ mv -f "$DEST/privkey.pem.new" "$DEST/privkey.pem"
 
 # `check` loads the pair and refuses one that does not cover the configured
 # kTLS domains, so a wrong certificate is put back before any reload.
-if /usr/local/bin/reality-ktls check -c "$CONFIG"; then
+if "$BIN" check -c "$CONFIG"; then
   rm -f "$DEST/fullchain.pem.old" "$DEST/privkey.pem.old"
   systemctl try-reload-or-restart reality-ktls
 else
@@ -53,7 +55,8 @@ else
     mv -f "$DEST/privkey.pem.old" "$DEST/privkey.pem"
     echo "reality-ktls: check failed with the new certificate; kept the old one" >&2
   else
-    echo "reality-ktls: check failed with the new certificate" >&2
+    rm -f "$DEST/fullchain.pem" "$DEST/privkey.pem"
+    echo "reality-ktls: check failed with the new certificate; nothing was installed" >&2
   fi
   exit 1
 fi

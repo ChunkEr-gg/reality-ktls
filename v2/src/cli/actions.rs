@@ -293,4 +293,51 @@ mod tests {
         assert!(!dest.join("fullchain.pem.new").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// A pair that `check` rejects is never left in place: the previous pair
+    /// comes back, and with none, nothing stays (so setup copies again later).
+    #[test]
+    fn a_rejected_certificate_is_rolled_back() {
+        let dir = std::env::temp_dir().join(format!("rk-hook-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dest, live) = (dir.join("dest"), dir.join("live/vpn.example.org"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("fullchain.pem"), "wrong").unwrap();
+        std::fs::write(live.join("privkey.pem"), "wrong").unwrap();
+        let config = dest.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let hook = hook_for("vpn.example.org", &config);
+        let run = || {
+            let group = std::process::Command::new("id").arg("-gn").output().unwrap();
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&hook)
+                .env("DEST", &dest)
+                .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
+                .env("RENEWED_LINEAGE", &live)
+                .env("BIN", "false")
+                .output()
+                .unwrap()
+        };
+        let names = |d: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+
+        assert!(!run().status.success());
+        assert_eq!(names(&dest), ["config.toml"], "a first pair that fails leaves nothing");
+
+        std::fs::write(dest.join("fullchain.pem"), "ours").unwrap();
+        std::fs::write(dest.join("privkey.pem"), "ours").unwrap();
+        assert!(!run().status.success());
+        assert_eq!(names(&dest), ["config.toml", "fullchain.pem", "privkey.pem"]);
+        assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
+        assert_eq!(std::fs::read_to_string(dest.join("privkey.pem")).unwrap(), "ours");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -94,9 +94,9 @@ impl Rules {
                 if len > max {
                     return Err(bad("has a bad prefix length"));
                 }
-                r.nets.push((ip, len));
+                r.nets.push(as_ipv4_net(ip, len));
             } else if let Ok(ip) = s.parse::<IpAddr>() {
-                r.nets.push((ip, if ip.is_ipv4() { 32 } else { 128 }));
+                r.nets.push(as_ipv4_net(ip, if ip.is_ipv4() { 32 } else { 128 }));
             } else {
                 let d = s.strip_prefix("*.").unwrap_or(&s).trim_end_matches('.');
                 let ok = !d.is_empty()
@@ -129,20 +129,27 @@ impl Rules {
     }
 
     fn ip_hit(&self, ip: IpAddr) -> bool {
-        // An IPv4-mapped IPv6 address is the IPv4 address, on either side: a
-        // destination is tested in both forms, so a rule written in either
-        // form catches it.
-        let mapped = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
-            IpAddr::V4(v4) => Some(IpAddr::V6(v4.to_ipv6_mapped())),
-        };
-        self.nets
-            .iter()
-            .any(|(net, len)| in_net(ip, *net, *len) || mapped.is_some_and(|m| in_net(m, *net, *len)))
+        // An IPv4-mapped IPv6 address is the IPv4 address. Rules inside
+        // ::ffff:0:0/96 were turned into IPv4 rules when parsed, so both
+        // sides compare as IPv4, and an ordinary IPv6 rule (even ::/0)
+        // never matches an IPv4 destination.
+        self.nets.iter().any(|(net, len)| in_net(ip.to_canonical(), *net, *len))
     }
 
     fn port_hit(&self, port: u16) -> bool {
         self.ports.iter().any(|(a, b)| (*a..=*b).contains(&port))
+    }
+}
+
+/// A rule written within ::ffff:0:0/96 is the equivalent IPv4 rule; any other
+/// rule is kept as written.
+fn as_ipv4_net(ip: IpAddr, len: u8) -> (IpAddr, u8) {
+    match ip {
+        IpAddr::V6(v6) if len >= 96 => match v6.to_ipv4_mapped() {
+            Some(v4) => (IpAddr::V4(v4), len - 96),
+            None => (ip, len),
+        },
+        _ => (ip, len),
     }
 }
 
@@ -718,6 +725,14 @@ mod tests {
         assert!(plain.ip_hit("::ffff:198.51.100.7".parse().unwrap()));
         assert!(!plain.ip_hit("198.51.100.8".parse().unwrap()));
         assert!(!mapped.ip_hit("2001:db8::1".parse().unwrap()));
+        // Ordinary IPv6 rules stay IPv6: a catch-all does not take IPv4.
+        let any6 = rules(&["::/0"]);
+        assert!(any6.ip_hit("2001:db8::1".parse().unwrap()));
+        assert!(!any6.ip_hit("1.1.1.1".parse().unwrap()));
+        assert!(!any6.ip_hit("::ffff:1.1.1.1".parse().unwrap()));
+        let all_mapped = rules(&["::ffff:0:0/96"]);
+        assert!(all_mapped.ip_hit("1.1.1.1".parse().unwrap()));
+        assert!(!all_mapped.ip_hit("2001:db8::1".parse().unwrap()));
     }
 
     /// A handshake split across writes is caught when its last byte arrives;

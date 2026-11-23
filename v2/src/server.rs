@@ -98,6 +98,16 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// `*.example.com` matches exactly one label in front of example.com, the
+/// way a certificate's wildcard does (RFC 6125 6.4.3). kTLS serves its own
+/// certificate, so it takes only the names that certificate can be valid for.
+pub fn cert_name_matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => name_matches(pattern, name) && !name[..name.len() - suffix.len() - 1].contains('.'),
+        None => pattern == name,
+    }
+}
+
 enum Route {
     Reality,
     Ktls,
@@ -109,7 +119,7 @@ fn route(shared: &Shared, hello: &ClientHello) -> Route {
         return Route::Cover;
     };
     if let Some(k) = &shared.config.ktls
-        && k.domains.iter().any(|d| name_matches(d, sni))
+        && k.domains.iter().any(|d| cert_name_matches(d, sni))
     {
         return Route::Ktls;
     }
@@ -582,5 +592,10 @@ mod tests {
         assert!(!name_matches("*.example.com", "example.com"));
         assert!(!name_matches("*.example.com", "aexample.com"));
         assert!(name_matches("example.com", "example.com"));
+        // kTLS presents its own certificate, whose wildcard covers one label.
+        assert!(cert_name_matches("*.example.com", "a.example.com"));
+        assert!(!cert_name_matches("*.example.com", "a.b.example.com"));
+        assert!(!cert_name_matches("*.example.com", "example.com"));
+        assert!(cert_name_matches("example.com", "example.com"));
     }
 }

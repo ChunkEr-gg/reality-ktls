@@ -78,8 +78,9 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   renewed certificate where the service user can read it and reloads. Set `DOMAIN` in it
   (the lineage name; `setup` fills it in): certbot runs every hook for every renewal, and
   the hook refuses to run without it. It keeps the old pair if `check` rejects the new
-  one, and `check` rejects a certificate that is not valid for every `[ktls] domains`
-  name.
+  one (or removes the new one if there was none), and `check` rejects a certificate that
+  is not valid for every `[ktls] domains` name. A `*.` entry there covers one label, as
+  a certificate's wildcard does.
 - **kTLS certificates:** `share` does not emit `pinnedPeerCertSha256`, so a link for a
   self-signed certificate must have that pin added by hand, or the client will reject the
   certificate.
@@ -89,6 +90,8 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 - **Choosing a cover:** `check-cover` probes each REALITY cover the way a client would
   and reports what makes a poor one: an untrusted or soon-expiring certificate, no TLS 1.3,
   no X25519MLKEM768, no h2, a slow connect, or an address that is this server itself.
+  It tries the cover's addresses in order within the 5 s the server allows, so an address
+  that drops connections fails the check even when a later one answers.
   With no targets it checks every `covers` × `server_names` pair from the config. It
   exits non-zero when a check fails.
 - **Session log:** every VLESS session ends with one info line, for example
@@ -106,7 +109,8 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   `/etc/hosts` is not consulted), and `localhost` resolves to loopback.
   `connect_timeout_ms` bounds each dial.
 - **Rules:** `[outbound] block` refuses domains (and their subdomains), IPs/CIDRs, ports,
-  and BitTorrent. One SOCKS5 upstream (`proxy`, optional username/password) can carry the
+  and BitTorrent. An IPv4-mapped destination or rule counts as IPv4; other IPv6 rules,
+  `::/0` included, never match IPv4. One SOCKS5 upstream (`proxy`, optional username/password) can carry the
   TCP destinations listed in `via_proxy`. UDP to those destinations is refused rather than
   sent directly. The private-address and own-address blocks apply before either.
 

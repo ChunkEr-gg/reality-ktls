@@ -176,7 +176,7 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
 
     // The server tries the addresses in order too, so one that fails only
     // costs time; it is worth a warning, not a failure.
-    let Some((first, sock, rtt)) = connect_any(&addrs, &mut out) else {
+    let Some((first, sock, rtt)) = connect_any(&addrs, crate::reality::cover::CONNECT_TIMEOUT, &mut out) else {
         return out;
     };
     let ms = rtt.as_millis();
@@ -214,7 +214,7 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
                 Err(e) => {
                     out.push(line(Verdict::Fail, format!("certificate: {e}")));
                     // Run the remaining checks anyway, without trust.
-                    match connect(first).and_then(|s| handshake(s, &t.sni, no_verify, provider)) {
+                    match connect(first, IO_TIMEOUT).and_then(|s| handshake(s, &t.sni, no_verify, provider)) {
                         Ok(c) => c,
                         Err(e) => {
                             out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
@@ -286,14 +286,33 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
     out
 }
 
-/// Connects to the first address that answers, with the time that took.
-/// Addresses that fail before it are warned about; if all fail, that is the
-/// verdict.
-fn connect_any(addrs: &[SocketAddr], out: &mut Vec<Line>) -> Option<(SocketAddr, TcpStream, Duration)> {
+/// Connects to the first address that answers, with the time that took,
+/// trying them in order within one `budget` as the server's cover dial does.
+/// Addresses that fail before it are warned about; if all fail, or the
+/// budget runs out first (an address that drops SYNs uses all of it), that
+/// is the verdict.
+fn connect_any(
+    addrs: &[SocketAddr],
+    budget: Duration,
+    out: &mut Vec<Line>,
+) -> Option<(SocketAddr, TcpStream, Duration)> {
     let mut failed = Vec::new();
+    let deadline = Instant::now() + budget;
     for &addr in addrs {
         let started = Instant::now();
-        match connect(addr) {
+        let left = deadline.saturating_duration_since(started);
+        if left.is_zero() {
+            out.push(line(
+                Verdict::Fail,
+                format!(
+                    "connect: the server gives a cover {} s over all its addresses, and {} used it up",
+                    budget.as_secs(),
+                    failed.join(", ")
+                ),
+            ));
+            return None;
+        }
+        match connect(addr, left.min(IO_TIMEOUT)) {
             Ok(s) => {
                 let rtt = started.elapsed();
                 if !failed.is_empty() {
@@ -314,8 +333,8 @@ fn connect_any(addrs: &[SocketAddr], out: &mut Vec<Line>) -> Option<(SocketAddr,
     None
 }
 
-fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&addr, IO_TIMEOUT)?;
+fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let s = TcpStream::connect_timeout(&addr, timeout)?;
     s.set_read_timeout(Some(IO_TIMEOUT))?;
     s.set_write_timeout(Some(IO_TIMEOUT))?;
     Ok(s)
@@ -576,12 +595,43 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
         let dead_addr = dead.local_addr().unwrap();
         drop(dead);
         let mut out = Vec::new();
-        let (used, _, _) = connect_any(&[dead_addr, live.local_addr().unwrap()], &mut out).expect("second answers");
+        let (used, _, _) =
+            connect_any(&[dead_addr, live.local_addr().unwrap()], IO_TIMEOUT, &mut out).expect("second answers");
         assert_eq!(used, live.local_addr().unwrap());
         assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Warn && l.text.contains(&dead_addr.to_string())));
 
         let mut out = Vec::new();
-        assert!(connect_any(&[dead_addr], &mut out).is_none());
+        assert!(connect_any(&[dead_addr], IO_TIMEOUT, &mut out).is_none());
         assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail));
+    }
+
+    /// An address that drops SYNs uses up the budget the server gives a
+    /// cover, so a later address that would answer does not save the check.
+    #[tokio::test]
+    async fn a_silent_first_address_uses_up_the_budget() {
+        // A full accept queue drops further SYNs: the connect just hangs.
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let silent = sock.listen(0).unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let fillers: Vec<_> = (0..4)
+            .filter_map(|_| TcpStream::connect_timeout(&silent_addr, Duration::from_millis(200)).ok())
+            .collect();
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let got = connect_any(
+            &[silent_addr, live.local_addr().unwrap()],
+            Duration::from_millis(300),
+            &mut out,
+        );
+        assert!(got.is_none(), "the live address comes too late");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail && l.text.contains("used it up")),
+            "{:?}",
+            out.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        drop(fillers);
     }
 }

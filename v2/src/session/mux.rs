@@ -2144,11 +2144,13 @@ mod tests {
         // The dial must succeed, or the End below is a dial failure's, which
         // never dequeues the frame and so tests nothing.
         let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let destination = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let _ = accepted_tx.send(());
             let mut b = [0u8; 64];
-            assert_eq!(s.read(&mut b).await.unwrap_or(0), 0, "nothing may be forwarded");
+            // EOF (or a reset) once the sub-session is torn down, with no
+            // byte of the handshake before it.
+            s.read(&mut b).await.unwrap_or(0)
         });
         let ctx = test_ctx_with(30, "[outbound]\nblock = [\"bittorrent\"]\n");
         let st = empty_state();
@@ -2176,6 +2178,11 @@ mod tests {
         let (end, _) = parse_frame(&f).unwrap().unwrap();
         assert_eq!((end.id, end.status, end.option), (1, STATUS_END, OPT_ERROR));
         accepted_rx.await.expect("the destination was dialed");
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), destination)
+            .await
+            .expect("the destination connection is closed")
+            .unwrap();
+        assert_eq!(forwarded, 0, "nothing may be forwarded");
         assert_eq!(st.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
         assert_eq!(st.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
     }

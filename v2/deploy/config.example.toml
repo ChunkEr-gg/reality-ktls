@@ -33,7 +33,8 @@ log_level = "info"            # error | warn | info | debug; client IPs are neve
 # system_ttl_secs = 60
 
 # Where client traffic may go, and how. Rule entries: a domain (also matches
-# its subdomains), an IP or CIDR, "port:N" or "port:N-M", and in block only,
+# its subdomains), an IP or CIDR (IPv6 ones do not match IPv4 destinations;
+# write ::ffff:a.b.c.d/N or plain IPv4), "port:N" or "port:N-M", and in block only,
 # "bittorrent" (BitTorrent handshakes over TCP, DHT/tracker/uTP over UDP).
 # [outbound]
 # ip = "auto"                   # auto | prefer_ipv4 | prefer_ipv6 | ipv4_only | ipv6_only
@@ -58,7 +59,7 @@ server_names = ["www.example.com"]
 # from their first record; anything else goes to the fallback (or a built-in
 # nginx-style 404 if none is set).
 [ktls]
-domains = ["vpn.example.org"]
+domains = ["vpn.example.org"]  # "*.example.org" covers one label, as in a certificate
 # Copy the certificate here (see reality-ktls.service for the permissions);
 # `check` runs unprivileged and cannot traverse certbot's root-only live/ dir.
 # deploy/certbot-deploy-hook.sh does the copy and reload on every renewal.

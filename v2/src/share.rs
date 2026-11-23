@@ -21,6 +21,13 @@ fn sni_in(names: &[String], s: &str) -> bool {
     names.iter().any(|n| crate::server::name_matches(n, &s))
 }
 
+/// `sni_in` for `[ktls] domains`, whose wildcards cover one label, as
+/// `route()` matches them.
+fn ktls_sni_in(domains: &[String], s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    domains.iter().any(|n| crate::server::cert_name_matches(n, &s))
+}
+
 /// `host:port`, bracketing an IPv6 literal. A bare `2001:db8::1:443` in a URI
 /// authority parses as a host, not as host plus port.
 fn authority(host: &str, port: u16) -> String {
@@ -69,7 +76,7 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
         .ktls
         .as_ref()
         .zip(o.sni)
-        .is_some_and(|(k, s)| sni_in(&k.domains, s));
+        .is_some_and(|(k, s)| ktls_sni_in(&k.domains, s));
     // ktls wins in `route()`, so a name both namespaces claim can never
     // authenticate as REALITY and must not be exported as one.
     let sni_hits_reality = !sni_hits_ktls
@@ -122,7 +129,7 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
         let sid = util::hex(&user.short_id);
         // A wildcard is not a usable SNI: `name_matches` rejects the bare
         // suffix, so exporting `*.example.com` would produce a dead link.
-        let shadowed = |name: &str| config.ktls.as_ref().is_some_and(|k| sni_in(&k.domains, name));
+        let shadowed = |name: &str| config.ktls.as_ref().is_some_and(|k| ktls_sni_in(&k.domains, name));
         let concrete = r
             .server_names
             .iter()
@@ -170,6 +177,11 @@ mod tests {
         assert!(!sni_in(&names, "example.com"));
         assert!(sni_in(&names, "VPN.example.org"));
         assert!(!sni_in(&names, "other.example.org"));
+        assert!(ktls_sni_in(&names, "a.example.com"));
+        assert!(
+            !ktls_sni_in(&names, "a.b.example.com"),
+            "a certificate wildcard is one label"
+        );
     }
 
     #[test]
