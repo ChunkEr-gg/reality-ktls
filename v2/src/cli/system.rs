@@ -229,8 +229,13 @@ pub fn install_binary() -> Res<PathBuf> {
     }
     // The service binary last: if it cannot move, the hook already checks
     // with the new build, which is harmless.
-    for (tmp, to) in staged {
-        std::fs::rename(&tmp, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    for (i, (tmp, to)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, to) {
+            for (left, _) in &staged[i..] {
+                let _ = std::fs::remove_file(left);
+            }
+            return Err(format!("{}: {e}", to.display()));
+        }
     }
     Ok(target)
 }
