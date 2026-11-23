@@ -304,10 +304,10 @@ async fn dispatch(
                     mux::serve_udp(&ctx, &mut rx, &mut tx, dest).await
                 }
             };
-            let r = tokio::select! {
-                r = r => r,
-                _ = activity.idle_expired(idle) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
-            };
+            // No transport idle timer here: both handlers enforce idleness
+            // themselves, and only they can see an upload still draining into
+            // a destination while nothing crosses the client stream.
+            let r = r.await;
             if r.is_ok() {
                 let _ = super::io::PlainWrite::close(&mut tx).await;
             }

@@ -72,11 +72,25 @@ const STALL_GRACE: Duration = Duration::from_secs(60);
 /// them, and the longest a waiting uplink goes between checks.
 const REAP_TICK: Duration = Duration::from_secs(5);
 
-/// Milliseconds since the Unix epoch; only used to measure write progress.
+/// Where `now_ms` counts from. A day in, so a test can backdate a timestamp
+/// with a plain subtraction without it saturating at zero.
+const CLOCK_START_MS: u64 = 86_400_000;
+
+fn clock_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// A monotonic millisecond clock that fits an atomic, so tasks on other
+/// threads can stamp progress. Only used to measure write progress; a wall
+/// clock stepping back or forth would fake a stall or hide one.
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    CLOCK_START_MS + clock_epoch().elapsed().as_millis() as u64
+}
+
+/// The `Instant` a `now_ms` stamp stands for.
+fn instant_of(ms: u64) -> tokio::time::Instant {
+    tokio::time::Instant::from_std(clock_epoch() + Duration::from_millis(ms.saturating_sub(CLOCK_START_MS)))
 }
 /// Largest UDP payload one Mux frame may carry: Xray's `buf.Size`. Its client
 /// fails a larger packet frame with "packet size too large", and that error ends
@@ -176,17 +190,20 @@ impl UdpHub {
     /// Points replies from `peer` at sub-session `id`, and makes it the default
     /// sink for sources the association has not addressed yet.
     ///
-    /// Returns the epoch before and after: a caller whose last-seen epoch is not
-    /// `before` has lost routes to another sub-session since.
-    fn route(&self, peer: SocketAddr, id: u16, tx: mpsc::Sender<(SocketAddr, Vec<u8>)>) -> (u64, u64) {
+    /// Returns the epoch before and after, and whether a route was evicted to
+    /// make room. A caller whose last-seen epoch is not `before` has lost
+    /// routes to another sub-session since; one told of an eviction may have
+    /// lost one of its own, even though it made the only change.
+    fn route(&self, peer: SocketAddr, id: u16, tx: mpsc::Sender<(SocketAddr, Vec<u8>)>) -> (u64, u64, bool) {
         let Ok(mut r) = self.routes.lock() else {
-            return (u64::MAX, u64::MAX);
+            return (u64::MAX, u64::MAX, true);
         };
         let before = self.epoch.load(Ordering::Acquire);
         let ours = |s: Option<&Sink>| s.is_some_and(|(i, t)| *i == id && t.same_channel(&tx));
         if ours(r.by_peer.get(&peer)) && ours(r.default.as_ref()) {
-            return (before, before);
+            return (before, before, false);
         }
+        let mut evicted = false;
         {
             if r.by_peer.len() >= ROUTE_CAP && !r.by_peer.contains_key(&peer) {
                 // Drop routes whose lease is gone first; only then evict one, so
@@ -196,13 +213,14 @@ impl UdpHub {
                     && let Some(k) = r.by_peer.keys().next().copied()
                 {
                     r.by_peer.remove(&k);
+                    evicted = true;
                 }
             }
             r.by_peer.insert(peer, (id, tx.clone()));
             r.default = Some((id, tx));
         }
         self.epoch.store(before + 1, Ordering::Release);
-        (before, before + 1)
+        (before, before + 1, evicted)
     }
 }
 
@@ -519,6 +537,10 @@ struct State {
     msgs: Arc<AtomicUsize>,
     /// Signalled whenever any TCP sub-session's backlog shrinks.
     drained: Arc<Notify>,
+    /// `now_ms()` when any TCP sub-session last wrote to its destination. An
+    /// upload held by `backpressure` moves no client bytes while it drains,
+    /// and that is not idleness.
+    progress: Arc<AtomicU64>,
 }
 
 impl State {
@@ -530,6 +552,7 @@ impl State {
             queued: Arc::new(AtomicUsize::new(0)),
             msgs: Arc::new(AtomicUsize::new(0)),
             drained: Arc::new(Notify::new()),
+            progress: Arc::new(AtomicU64::new(now_ms())),
         }
     }
 
@@ -550,6 +573,8 @@ struct Counters {
     /// went from empty to non-empty. Measuring from the last write alone would
     /// make a sub-session that sat idle look stalled the moment data arrived.
     moved: Arc<AtomicU64>,
+    /// The session's `State::progress`.
+    progress: Arc<AtomicU64>,
     drained: Arc<Notify>,
 }
 
@@ -561,6 +586,7 @@ impl Counters {
             session_bytes: Arc::clone(&st.queued),
             session_msgs: Arc::clone(&st.msgs),
             moved: Arc::new(AtomicU64::new(now_ms())),
+            progress: Arc::clone(&st.progress),
             drained: Arc::clone(&st.drained),
         }
     }
@@ -573,6 +599,13 @@ impl Counters {
         self.bytes.fetch_add(n, Ordering::Relaxed);
         self.session_bytes.fetch_add(n, Ordering::Relaxed);
         self.session_msgs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Some of the backlog reached the destination.
+    fn wrote(&self) {
+        let now = now_ms();
+        self.moved.store(now, Ordering::Relaxed);
+        self.progress.store(now, Ordering::Relaxed);
     }
 
     /// Undoes one `charge` without owning it (the shed/rollback paths).
@@ -672,7 +705,15 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
             }
             r = &mut down => return r,
             () = &mut reaper => unreachable!("the reaper never returns"),
-            _ = ctx.activity.idle_expired(idle) => return Ok(()),
+            _ = ctx.activity.idle_expired(idle) => {
+                // Nothing crossed the client stream, but an upload may still be
+                // draining into a slow destination behind `backpressure`.
+                let wrote = instant_of(st.progress.load(Ordering::Relaxed));
+                if wrote + idle <= tokio::time::Instant::now() {
+                    return Ok(());
+                }
+                ctx.activity.touch_at(wrote);
+            }
         }
     }
 }
@@ -813,7 +854,7 @@ async fn backpressure(st: &State, dl_tx: &mpsc::Sender<Msg>, id: u16, gen_id: u6
 /// is not reading is not by itself a reason to kill the client's stream.
 async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
     let now = now_ms();
-    let mut stalled: Vec<(u16, usize, usize, bool, bool)> = st
+    let stalled: Vec<(u16, usize, usize, bool, bool)> = st
         .subs
         .borrow()
         .iter()
@@ -834,16 +875,25 @@ async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
     if stalled.is_empty() {
         return;
     }
-    stalled.sort_unstable_by_key(|&(_, bytes, ..)| std::cmp::Reverse(bytes));
     let mut bytes = st.queued.load(Ordering::Relaxed);
     let mut msgs = st.msgs.load(Ordering::Relaxed);
+    // The ones that go regardless first, so what they free is counted before
+    // any open stream is shed for the session's budget.
+    let (must, mut optional): (Vec<_>, Vec<_>) = stalled.into_iter().partition(|&(.., must, _)| must);
     let mut shed = Vec::new();
-    for (id, b, m, must, ended) in stalled {
-        if must || bytes > MAX_SESSION_BACKLOG || msgs > MAX_SESSION_QUEUE {
-            bytes = bytes.saturating_sub(b);
-            msgs = msgs.saturating_sub(m);
-            shed.push((id, ended));
+    for (id, b, m, _, ended) in must {
+        bytes = bytes.saturating_sub(b);
+        msgs = msgs.saturating_sub(m);
+        shed.push((id, ended));
+    }
+    optional.sort_unstable_by_key(|&(_, bytes, ..)| std::cmp::Reverse(bytes));
+    for (id, b, m, _, ended) in optional {
+        if bytes <= MAX_SESSION_BACKLOG && msgs <= MAX_SESSION_QUEUE {
+            break;
         }
+        bytes = bytes.saturating_sub(b);
+        msgs = msgs.saturating_sub(m);
+        shed.push((id, ended));
     }
     // Removed before the first await: the periodic reaper and a waiting
     // uplink can both be in here, and each sub-session is shed only once.
@@ -1053,8 +1103,18 @@ async fn tcp_task(
                     counters: counters.clone(),
                     n: d.len(),
                 };
-                w.write_all(&d).await?;
-                counters.moved.store(now_ms(), Ordering::Relaxed);
+                // Stamped after every partial write, not once per frame: a
+                // destination taking a large frame a little at a time is slow,
+                // not stalled, and `reap` must not cut off the rest.
+                let mut rest = &d[..];
+                while !rest.is_empty() {
+                    let n = w.write(rest).await?;
+                    if n == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                    rest = &rest[n..];
+                    counters.wrote();
+                }
             }
             // Channel closed: the sub-session was ended by the client.
             w.shutdown().await
@@ -1127,8 +1187,8 @@ async fn udp_task(
                     && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
                 {
                     // Replies from this destination belong to this sub-session.
-                    let (before, after) = h.route(sa, id, reply_tx.clone());
-                    if before != seen || routed.len() >= ROUTE_CAP {
+                    let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
+                    if before != seen || evicted || routed.len() >= ROUTE_CAP {
                         routed.clear();
                     }
                     routed.insert(sa);
@@ -1957,6 +2017,93 @@ mod tests {
         );
     }
 
+    /// Streams the reaper must remove anyway are counted first: a small ended
+    /// stream that covers the whole excess spares a larger open one.
+    #[tokio::test]
+    async fn an_ended_stall_that_covers_the_excess_spares_open_streams() {
+        let st = empty_state();
+        // Eight stalled open streams fill the session budget, minus room for
+        // the small ended one; a live stream then pushes it 1 KiB over.
+        for id in 1..=7 {
+            stuck_sub(&st, id, MAX_TCP_BACKLOG, stale(), false);
+        }
+        stuck_sub(&st, 8, MAX_TCP_BACKLOG - 4096, stale(), false);
+        stuck_sub(&st, 9, 4096, stale(), true);
+        stuck_sub(&st, 10, 1024, 0, false);
+        assert!(st.over_budget());
+        // Roomy enough that over-shedding fails the asserts below instead of
+        // blocking on a full channel.
+        let (dl_tx, mut dl_rx) = mpsc::channel(32);
+        reap(&st, &dl_tx).await;
+        settle().await;
+        let subs = st.subs.borrow();
+        assert!(!subs.contains_key(&9), "the ended stall is always reaped");
+        assert!((1..=8).all(|id| subs.contains_key(&id)), "no open stream is reset");
+        drop(subs);
+        assert!(matches!(dl_rx.try_recv(), Ok(Msg::Wake)), "no End for anyone");
+        assert!(dl_rx.try_recv().is_err());
+        assert!(!st.over_budget());
+    }
+
+    /// An upload held by backpressure moves nothing across the client stream
+    /// while it drains into a slow destination. That is not idleness: the
+    /// session must outlive the idle timeout and deliver every byte.
+    #[tokio::test]
+    async fn a_draining_upload_outlives_the_idle_timeout() {
+        const TOTAL: usize = 12 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<usize>();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut b = vec![0u8; 64 * 1024];
+            let mut got = 0;
+            loop {
+                // About 2.5 MiB/s: several seconds for the whole upload.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                match s.read(&mut b).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            let _ = got_tx.send(got);
+        });
+        let mut ctx = test_ctx();
+        let mut config = ctx.shared.config.clone();
+        config.idle_timeout = Duration::from_secs(1);
+        ctx.shared = Arc::new(Shared {
+            config,
+            reality: None,
+            ktls: None,
+            local: LocalAddrs::new(),
+            xudp: Arc::new(XudpCache::new()),
+            kernel: false,
+        });
+        let started = std::time::Instant::now();
+        run_mux(&ctx, |up, _out| async move {
+            let (a, p) = v4(port);
+            // One client chunk carrying the whole upload: after it, the client
+            // stream is silent until the destination has taken everything.
+            let mut chunk = frame(1, STATUS_NEW, 0, Some((NET_TCP, a, p)), &[], None);
+            let piece = vec![7u8; 60_000];
+            let mut sent = 0;
+            while sent < TOTAL {
+                let n = piece.len().min(TOTAL - sent);
+                chunk.extend(frame(1, STATUS_KEEP, OPT_DATA, None, &[], Some(&piece[..n])));
+                sent += n;
+            }
+            chunk.extend(frame(1, STATUS_END, 0, None, &[], None));
+            up.send(chunk).unwrap();
+            let got = got_rx.recv().await.unwrap();
+            assert_eq!(got, TOTAL, "the destination must receive the whole upload");
+        })
+        .await;
+        assert!(
+            started.elapsed() > Duration::from_secs(2),
+            "the drain must outlast the idle timeout to test anything"
+        );
+    }
+
     /// The stall clock measures how long the backlog has not moved. A
     /// sub-session that sat idle for minutes is not stalled when data arrives.
     #[tokio::test]
@@ -2148,13 +2295,34 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let (a_tx, _a_rx) = mpsc::channel(1);
         let (b_tx, _b_rx) = mpsc::channel(1);
-        let (_, a_seen) = hub.route(peer, 1, a_tx.clone());
-        assert_eq!(hub.route(peer, 1, a_tx.clone()), (a_seen, a_seen), "unchanged: no bump");
-        let (before, after) = hub.route(peer, 2, b_tx);
+        let (_, a_seen, _) = hub.route(peer, 1, a_tx.clone());
+        assert_eq!(
+            hub.route(peer, 1, a_tx.clone()),
+            (a_seen, a_seen, false),
+            "unchanged: no bump"
+        );
+        let (before, after, _) = hub.route(peer, 2, b_tx);
         assert_eq!(before, a_seen);
         assert!(after > before, "another sub-session took the route");
-        let (before, _) = hub.route(peer, 1, a_tx);
+        let (before, _, _) = hub.route(peer, 1, a_tx);
         assert_ne!(before, a_seen, "so the first one sees its cache is stale");
+    }
+
+    /// Making room at the cap can evict one of the caller's own routes, so it
+    /// is told to drop its cache even though nobody else touched the hub.
+    #[tokio::test]
+    async fn an_eviction_is_reported_to_the_caller() {
+        let hub = UdpHub::start(Arc::new(DualUdp::bind().unwrap()));
+        let (tx, _rx) = mpsc::channel(1);
+        let peer = |i: usize| SocketAddr::from(([127, 0, (i >> 8) as u8, i as u8], 9));
+        for i in 0..ROUTE_CAP {
+            let (.., evicted) = hub.route(peer(i), 1, tx.clone());
+            assert!(!evicted, "room left at {i}");
+        }
+        let (before, after, evicted) = hub.route(peer(ROUTE_CAP), 1, tx.clone());
+        assert!(evicted, "a full table evicts");
+        assert_eq!(after, before + 1);
+        assert_eq!(hub.routes.lock().unwrap().by_peer.len(), ROUTE_CAP);
     }
 
     /// A peer whose lease already ended leaves a closed sender behind; its

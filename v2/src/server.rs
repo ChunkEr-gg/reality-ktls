@@ -5,7 +5,6 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 
 use crate::config::Config;
 use crate::dns::Resolver;
@@ -124,75 +123,90 @@ fn route(shared: &Shared, hello: &ClientHello) -> Route {
 
 pub type Current = Arc<RwLock<Arc<Shared>>>;
 
-/// Admission control: one semaphore for the life of the process, resized in
-/// place on reload.
+/// Admission control: one limit for the life of the process, resized in place
+/// on reload.
 ///
-/// Replacing it instead would let connections holding permits from the old one
-/// go uncounted (lowering 1000 to 500 with 1000 live would admit 500 more), and
-/// leave accept loops parked on the old, exhausted one.
+/// Replacing it instead would let connections admitted under the old one go
+/// uncounted (lowering 1000 to 500 with 1000 live would admit 500 more), and
+/// leave accept loops parked on the old, exhausted one. The limit and the count
+/// share one lock, so a connection ending while the limit shrinks cannot let a
+/// waiter in above the new limit.
 struct Limiter {
-    sem: Arc<Semaphore>,
-    max: std::sync::Mutex<usize>,
-    /// Permits still to be removed after a decrease: they were in use when the
-    /// limit dropped, so they are forgotten as their connections end.
-    debt: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<Slots>,
+    freed: tokio::sync::Notify,
+}
+
+struct Slots {
+    max: usize,
+    used: usize,
 }
 
 impl Limiter {
     fn new(max: usize) -> Arc<Self> {
         Arc::new(Limiter {
-            sem: Arc::new(Semaphore::new(max)),
-            max: std::sync::Mutex::new(max),
-            debt: std::sync::atomic::AtomicUsize::new(0),
+            state: std::sync::Mutex::new(Slots { max, used: 0 }),
+            freed: tokio::sync::Notify::new(),
         })
     }
 
-    /// Changes the limit; true if it changed.
+    fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Changes the limit; true if it changed. Connections over a lowered limit
+    /// keep running; none is admitted until the count is under it.
     fn resize(&self, new: usize) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let Ok(mut max) = self.max.lock() else { return false };
-        let old = std::mem::replace(&mut *max, new);
+        let old = std::mem::replace(&mut self.slots().max, new);
         if new > old {
-            // Cancel outstanding debt before adding anything.
-            let grow = new - old;
-            let paid = self
-                .debt
-                .try_update(AcqRel, Acquire, |d| Some(d.saturating_sub(grow)))
-                .map_or(0, |d| d.min(grow));
-            self.sem.add_permits(grow - paid);
-        } else if new < old {
-            let shrink = old - new;
-            let forgotten = self.sem.forget_permits(shrink);
-            self.debt.fetch_add(shrink - forgotten, AcqRel);
+            self.freed.notify_waiters();
         }
         new != old
     }
 
+    /// Waits for a slot. Never `None`; the `Option` keeps the call sites'
+    /// shape from when this was a closable semaphore.
     async fn admit(self: &Arc<Self>) -> Option<Admission> {
-        let permit = Arc::clone(&self.sem).acquire_owned().await.ok()?;
-        Some(Admission {
-            permit: Some(permit),
-            limiter: Arc::clone(self),
-        })
+        loop {
+            // Registered before the check, so a slot freed in between still
+            // wakes this waiter.
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            {
+                let mut s = self.slots();
+                if s.used < s.max {
+                    s.used += 1;
+                    return Some(Admission {
+                        limiter: Arc::clone(self),
+                    });
+                }
+            }
+            freed.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        let s = self.slots();
+        s.max.saturating_sub(s.used)
     }
 }
 
 /// One admitted connection's place under the limit.
 struct Admission {
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     limiter: Arc<Limiter>,
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let owed = self
-            .limiter
-            .debt
-            .try_update(AcqRel, Acquire, |d| d.checked_sub(1))
-            .is_ok();
-        if owed && let Some(p) = self.permit.take() {
-            p.forget();
+        let wake = {
+            let mut s = self.limiter.slots();
+            s.used -= 1;
+            s.used < s.max
+        };
+        if wake {
+            // A woken waiter that has gone away passes this on to the next.
+            self.limiter.freed.notify_one();
         }
     }
 }
@@ -498,15 +512,15 @@ mod tests {
         assert!(!limiter.resize(2), "an unchanged limit is not a change");
         live.pop();
         live.pop();
-        assert_eq!(limiter.sem.available_permits(), 0, "two live is the new limit");
+        assert_eq!(limiter.available(), 0, "two live is the new limit");
         live.pop();
-        assert_eq!(limiter.sem.available_permits(), 1);
+        assert_eq!(limiter.available(), 1);
         live.pop();
-        assert_eq!(limiter.sem.available_permits(), 2);
+        assert_eq!(limiter.available(), 2);
     }
 
-    /// Raising it wakes an accept loop already waiting, and first cancels
-    /// whatever a previous decrease still owed.
+    /// Raising it wakes an accept loop already waiting, and a raise after a
+    /// decrease counts from the live connections, not from the old limit.
     #[tokio::test]
     async fn raising_the_limit_admits_waiters_and_cancels_debt() {
         let limiter = Limiter::new(1);
@@ -534,7 +548,31 @@ mod tests {
         limiter.resize(2);
         limiter.resize(3);
         live.clear();
-        assert_eq!(limiter.sem.available_permits(), 3);
+        assert_eq!(limiter.available(), 3);
+    }
+
+    /// A connection ending after the limit shrinks frees no slot while the
+    /// count is still over the new limit, so a waiting accept loop stays put.
+    #[tokio::test]
+    async fn a_release_under_a_shrunk_limit_does_not_admit() {
+        let limiter = Limiter::new(8);
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            live.push(limiter.admit().await.unwrap());
+        }
+        let waiter = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            async move { limiter.admit().await }
+        });
+        tokio::task::yield_now().await;
+        limiter.resize(4);
+        live.pop();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!waiter.is_finished(), "admitted with seven live under a limit of four");
+        live.truncate(3);
+        let admitted = tokio::time::timeout(Duration::from_secs(5), waiter).await;
+        let _held = admitted.unwrap().unwrap().expect("admitted once under the limit");
+        assert_eq!(limiter.available(), 0, "three live plus the waiter is the limit");
     }
 
     #[test]

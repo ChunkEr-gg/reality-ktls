@@ -414,34 +414,63 @@ async fn builtin<R: PlainRead, W: PlainWrite>(rx: &mut R, tx: &mut W, first: Vec
         if answer.status == Status::TooLarge {
             return linger(rx, tx).await;
         }
+        buf.drain(..answer.len);
         if !answer.keep_alive {
+            // Closing with body bytes still unread makes the kernel reset the
+            // connection, which can cost the client the response. Read the
+            // body first, as nginx's lingering close does, but not for long.
+            let _ = tokio::time::timeout(LINGER_MAX, discard_body(rx, &mut buf, answer.body, Some(LINGER_IDLE))).await;
             return tx.close().await;
         }
-        buf.drain(..answer.len);
-        match answer.body {
-            Body::Fixed(mut left) => loop {
-                let take = left.min(buf.len() as u64);
-                buf.drain(..take as usize);
-                left -= take;
-                if left == 0 {
-                    break;
+        if !discard_body(rx, &mut buf, answer.body, None).await? {
+            return tx.close().await;
+        }
+    }
+}
+
+/// Reads and drops a request body, starting with what is already in `buf`.
+/// True once it has ended; false on EOF, a malformed chunked body, or a read
+/// that waited longer than `idle`.
+async fn discard_body<R: PlainRead>(
+    rx: &mut R,
+    buf: &mut Vec<u8>,
+    body: Body,
+    idle: Option<Duration>,
+) -> io::Result<bool> {
+    async fn more<R: PlainRead>(rx: &mut R, buf: &mut Vec<u8>, idle: Option<Duration>) -> io::Result<bool> {
+        let read = async {
+            Ok(match rx.read_chunk().await? {
+                Some(more) => {
+                    buf.extend_from_slice(more);
+                    true
                 }
-                match rx.read_chunk().await? {
-                    Some(more) => buf.extend_from_slice(more),
-                    None => return tx.close().await,
-                }
-            },
-            Body::Chunked => {
-                let mut state = Chunked::default();
-                loop {
-                    match state.skip(&mut buf) {
-                        Ok(true) => break,
-                        Ok(false) => match rx.read_chunk().await? {
-                            Some(more) => buf.extend_from_slice(more),
-                            None => return tx.close().await,
-                        },
-                        Err(()) => return tx.close().await,
-                    }
+                None => false,
+            })
+        };
+        match idle {
+            Some(idle) => tokio::time::timeout(idle, read).await.unwrap_or(Ok(false)),
+            None => read.await,
+        }
+    }
+    match body {
+        Body::Fixed(mut left) => loop {
+            let take = left.min(buf.len() as u64);
+            buf.drain(..take as usize);
+            left -= take;
+            if left == 0 {
+                return Ok(true);
+            }
+            if !more(rx, buf, idle).await? {
+                return Ok(false);
+            }
+        },
+        Body::Chunked => {
+            let mut state = Chunked::default();
+            loop {
+                match state.skip(buf) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) if more(rx, buf, idle).await? => {}
+                    _ => return Ok(false),
                 }
             }
         }
@@ -746,6 +775,79 @@ mod tests {
         assert_eq!(status(&mut down).await.as_deref(), Some("HTTP/1.1 405 Not Allowed"));
         assert_eq!(status(&mut down).await.as_deref(), Some("HTTP/1.1 404 Not Found"));
         assert!(down.try_recv().is_err(), "the connection stays open");
+    }
+
+    /// A `Connection: close` request still gets its body read before the
+    /// close: closing over unread bytes would reset the connection.
+    #[tokio::test]
+    async fn a_closing_request_body_is_read_before_the_close() {
+        let (up, mut down, task) =
+            decoy(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 8192\r\n\r\nxxxx");
+        assert_eq!(status(&mut down).await.as_deref(), Some("HTTP/1.1 404 Not Found"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(down.try_recv().is_err(), "not closed while the body is outstanding");
+        up.send(vec![b'x'; 4096]).unwrap();
+        up.send(vec![b'x'; 4092]).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(1), down.recv()).await;
+        assert_eq!(closed.unwrap(), Some(None), "closed once the body is in");
+        task.await.unwrap().unwrap();
+    }
+
+    /// A real socket: the client must read the whole response and a clean
+    /// end of stream, never a reset, even though the body follows the head
+    /// in a later write.
+    #[tokio::test]
+    async fn a_closing_post_over_a_real_socket_ends_without_a_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, w) = s.into_split();
+            let mut rx = SockRx(r, vec![0; 16 * 1024]);
+            let mut tx = SockTx(w);
+            let first = loop {
+                if let Some(c) = rx.read_chunk().await.unwrap() {
+                    break c.to_vec();
+                }
+            };
+            builtin(&mut rx, &mut tx, first).await
+        });
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..16 {
+            c.write_all(&[b'x'; 4096]).await.unwrap();
+        }
+        let mut got = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut got))
+            .await
+            .unwrap();
+        assert!(r.is_ok(), "the close must be clean, got {r:?}");
+        assert!(got.starts_with(b"HTTP/1.1 404 Not Found"));
+        server.await.unwrap().unwrap();
+    }
+
+    struct SockRx(tokio::net::tcp::OwnedReadHalf, Vec<u8>);
+    impl PlainRead for SockRx {
+        async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
+            use tokio::io::AsyncReadExt;
+            let n = self.0.read(&mut self.1).await?;
+            Ok((n > 0).then(|| &self.1[..n]))
+        }
+    }
+    struct SockTx(tokio::net::tcp::OwnedWriteHalf);
+    impl PlainWrite for SockTx {
+        async fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+            use tokio::io::AsyncWriteExt;
+            self.0.write_all(data).await
+        }
+        async fn close(&mut self) -> io::Result<()> {
+            use tokio::io::AsyncWriteExt;
+            self.0.shutdown().await
+        }
     }
 
     #[tokio::test]
