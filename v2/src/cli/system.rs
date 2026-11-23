@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -208,43 +208,70 @@ pub fn install_binary() -> Res<PathBuf> {
     let target = PathBuf::from(BIN_PATH);
     let same = std::fs::canonicalize(&target).is_ok_and(|t| std::fs::canonicalize(&me).is_ok_and(|m| m == t));
     if !same {
-        // Copy to a temporary name and rename: replacing a running binary in
-        // place fails with ETXTBSY.
-        let tmp = target.with_extension("new");
-        std::fs::copy(&me, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+        copy_binary(&me, &target)?;
     }
     Ok(target)
 }
 
-/// The binary the certbot hook should run, without disturbing a service that
-/// was not set up here: `BIN_PATH` when it is this executable, or when it is
-/// free (this executable is copied there); otherwise this executable where it
-/// is, since `BIN_PATH` may be another install's (a v1 unit runs it with its
-/// own config).
+/// Where the certbot hook gets its own copy when `BIN_PATH` is taken.
+pub const HOOK_BIN_PATH: &str = "/usr/local/libexec/reality-ktls/reality-ktls";
+
+/// The binary the certbot hook (run as root) should use. It is always a
+/// root-owned copy no one else can replace: `BIN_PATH` when it is free, or
+/// already this executable and safe; otherwise a dedicated copy at
+/// `HOOK_BIN_PATH`, so another install at `BIN_PATH` (a v1 unit runs it with
+/// its own config) is never replaced, and a user's checkout is never run.
 pub fn binary_for_hook() -> Res<PathBuf> {
     let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
-    match hook_binary(&me, Path::new(BIN_PATH)) {
-        HookBinary::Install => install_binary(),
+    match hook_binary(&me, Path::new(BIN_PATH), Path::new(HOOK_BIN_PATH), &root_only) {
         HookBinary::Use(p) => Ok(p),
+        HookBinary::Copy(p) => {
+            copy_binary(&me, &p)?;
+            Ok(p)
+        }
     }
+}
+
+/// Owned by root and writable by no one else.
+fn root_only(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
 #[derive(Debug, PartialEq)]
 enum HookBinary {
-    Install,
     Use(PathBuf),
+    Copy(PathBuf),
 }
 
-fn hook_binary(me: &Path, target: &Path) -> HookBinary {
+fn hook_binary(me: &Path, target: &Path, own: &Path, trusted: &dyn Fn(&Path) -> bool) -> HookBinary {
+    // Anything at `target`, a dangling symlink included, belongs to someone.
+    if std::fs::symlink_metadata(target).is_err() {
+        return HookBinary::Copy(target.to_path_buf());
+    }
     let me = std::fs::canonicalize(me).unwrap_or_else(|_| me.to_path_buf());
     match std::fs::canonicalize(target) {
-        Ok(t) if t == me => HookBinary::Use(target.to_path_buf()),
-        Ok(_) => HookBinary::Use(me),
-        Err(_) => HookBinary::Install,
+        Ok(t) if t == me && trusted(&t) => HookBinary::Use(target.to_path_buf()),
+        _ => HookBinary::Copy(own.to_path_buf()),
     }
+}
+
+/// Copies `from` to `to` (0755, parent directories created 0755) through a
+/// temporary name and a rename: replacing a running binary in place fails
+/// with ETXTBSY.
+fn copy_binary(from: &Path, to: &Path) -> Res<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = to.with_extension("new");
+    std::fs::copy(from, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
 pub fn write_unit(bin: &Path, config: &Path) -> Res<()> {
@@ -281,25 +308,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hook_never_replaces_another_binary() {
+    fn the_hook_only_runs_a_copy_no_one_else_controls() {
         let dir = std::env::temp_dir().join(format!("rk-hookbin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (me, target) = (dir.join("downloaded"), dir.join("installed"));
+        let (me, target, own) = (dir.join("checkout"), dir.join("installed"), dir.join("own"));
         std::fs::write(&me, "v2").unwrap();
-        assert_eq!(hook_binary(&me, &target), HookBinary::Install, "a free path is taken");
+        let yes = |_: &Path| true;
+        let no = |_: &Path| false;
+        let copy_own = HookBinary::Copy(own.clone());
+
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            HookBinary::Copy(target.clone()),
+            "a free path is taken"
+        );
+        std::os::unix::fs::symlink(dir.join("gone"), &target).unwrap();
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            copy_own,
+            "a dangling symlink is someone's"
+        );
+        std::fs::remove_file(&target).unwrap();
         std::fs::write(&target, "v1").unwrap();
-        let me_abs = std::fs::canonicalize(&me).unwrap();
+        assert_eq!(hook_binary(&me, &target, &own, &yes), copy_own, "another binary stays");
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&me, &target).unwrap();
         assert_eq!(
-            hook_binary(&me, &target),
-            HookBinary::Use(me_abs),
-            "another binary stays"
+            hook_binary(&me, &target, &own, &no),
+            copy_own,
+            "a link to a replaceable file is not run"
         );
         assert_eq!(
-            hook_binary(&target, &target),
+            hook_binary(&me, &target, &own, &yes),
             HookBinary::Use(target.clone()),
-            "already installed"
+            "installed and safe"
         );
+
+        copy_binary(&me, &dir.join("sub/dir/bin")).unwrap();
+        assert_eq!(std::fs::read(dir.join("sub/dir/bin")).unwrap(), b"v2");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

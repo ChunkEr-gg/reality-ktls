@@ -519,6 +519,12 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
         path.display(),
         system::BIN_PATH
     ));
+    if Path::new(system::HOOK_BIN_PATH).exists() {
+        t.note(&format!(
+            "The certbot renewal hook's copy {} is kept too.",
+            system::HOOK_BIN_PATH
+        ));
+    }
     t.note(&format!("the account can go with `userdel {}`.", system::ACCOUNT));
     Ok(())
 }

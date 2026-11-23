@@ -223,12 +223,16 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
         }
     }
     system::ensure_account()?;
-    // The hook checks each renewal with the binary, months from now, so it
-    // needs one that stays, even when the service unit was declined; but it
-    // never replaces a binary another service runs.
+    // The hook checks each renewal with the binary, months from now and as
+    // root, so it needs a root-owned copy that stays, even when the service
+    // unit was declined; another install's binary is never replaced.
     let bin = system::binary_for_hook()?;
     if bin != Path::new(system::BIN_PATH) {
-        t.note(&format!("The renewal hook runs {}; keep it there.", bin.display()));
+        t.note(&format!(
+            "{} belongs to another install; the renewal hook uses its own copy at {}.",
+            system::BIN_PATH,
+            bin.display()
+        ));
     }
     let hook = hook_for(domain, config_path, &bin);
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
