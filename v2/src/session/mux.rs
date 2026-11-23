@@ -1094,15 +1094,17 @@ async fn tcp_task(
             let mut data_rx = data_rx;
             let mut first = shared.outbound.block_bittorrent();
             while let Some(d) = data_rx.rx.recv().await {
-                if std::mem::take(&mut first) && crate::outbound::bittorrent_tcp(&d) {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
-                }
                 // Gives the charge back when this frame is written, when the
-                // write fails, or when the task is aborted mid-write.
+                // write fails or is refused, or when the task is aborted
+                // mid-write. Taken first: a frame dequeued and then dropped
+                // without it would shrink the session's budget for good.
                 let _charge = Charge {
                     counters: counters.clone(),
                     n: d.len(),
                 };
+                if std::mem::take(&mut first) && crate::outbound::bittorrent_tcp(&d) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
+                }
                 // Stamped after every partial write, not once per frame: a
                 // destination taking a large frame a little at a time is slow,
                 // not stalled, and `reap` must not cut off the rest.
@@ -1388,8 +1390,19 @@ mod tests {
     }
 
     fn test_ctx() -> Ctx {
-        let text = "allow_private_destinations = true\nidle_timeout_secs = 30\n[reality]\nprivate_key = \"B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY\"\ncovers = [\"a.example:443\"]\nserver_names = [\"a.example\"]\n[[users]]\nname = \"a\"\nuuid = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n";
-        let config = crate::config::parse(text, Path::new("/")).unwrap();
+        test_ctx_idle(30)
+    }
+
+    fn test_ctx_idle(idle_secs: u64) -> Ctx {
+        test_ctx_with(idle_secs, "")
+    }
+
+    /// `tail` is appended to the config: further tables.
+    fn test_ctx_with(idle_secs: u64, tail: &str) -> Ctx {
+        let text = format!(
+            "allow_private_destinations = true\nidle_timeout_secs = {idle_secs}\n[reality]\nprivate_key = \"B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY\"\ncovers = [\"a.example:443\"]\nserver_names = [\"a.example\"]\n[[users]]\nname = \"a\"\nuuid = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n{tail}"
+        );
+        let config = crate::config::parse(&text, Path::new("/")).unwrap();
         let outbound = crate::outbound::Outbound::new(
             config.outbound.clone(),
             Arc::new(crate::dns::Resolver::new(config.dns.clone())),
@@ -2068,17 +2081,7 @@ mod tests {
             }
             let _ = got_tx.send(got);
         });
-        let mut ctx = test_ctx();
-        let mut config = ctx.shared.config.clone();
-        config.idle_timeout = Duration::from_secs(1);
-        ctx.shared = Arc::new(Shared {
-            config,
-            reality: None,
-            ktls: None,
-            local: LocalAddrs::new(),
-            xudp: Arc::new(XudpCache::new()),
-            kernel: false,
-        });
+        let ctx = test_ctx_idle(1);
         let started = std::time::Instant::now();
         run_mux(&ctx, |up, _out| async move {
             let (a, p) = v4(port);
@@ -2102,6 +2105,45 @@ mod tests {
             started.elapsed() > Duration::from_secs(2),
             "the drain must outlast the idle timeout to test anything"
         );
+    }
+
+    /// A first frame refused as BitTorrent is dequeued and dropped; its charge
+    /// must still come back, or the session's budget shrinks for good.
+    #[tokio::test]
+    async fn a_refused_first_frame_gives_its_charge_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let ctx = test_ctx_with(30, "[outbound]\nblock = [\"bittorrent\"]\n");
+        let st = empty_state();
+        let (dl_tx, mut dl_rx) = mpsc::channel(8);
+        let mut handshake = vec![19];
+        handshake.extend_from_slice(b"BitTorrent protocol");
+        handshake.extend_from_slice(&[0; 8]);
+        let new = Frame {
+            id: 1,
+            status: STATUS_NEW,
+            option: OPT_DATA,
+            network: NET_TCP,
+            dest: Some(v4(port)),
+            global_id: None,
+            data: handshake,
+        };
+        dispatch(&ctx, &st, &dl_tx, 16 * 1024, new).await;
+        let Msg::Frame(f) = tokio::time::timeout(Duration::from_secs(5), dl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected an End frame");
+        };
+        let (end, _) = parse_frame(&f).unwrap().unwrap();
+        assert_eq!((end.id, end.status, end.option), (1, STATUS_END, OPT_ERROR));
+        assert_eq!(st.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
+        assert_eq!(st.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
     }
 
     /// The stall clock measures how long the backlog has not moved. A
