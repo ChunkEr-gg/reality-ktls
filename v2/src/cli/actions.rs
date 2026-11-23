@@ -175,13 +175,14 @@ pub fn offer_service<R: BufRead, W: Write>(t: &mut Term<R, W>, config_path: &Pat
 /// The deploy hook with this install's lineage and config path filled in: it
 /// must check the config the service runs with, and renew only its own
 /// certificate.
-fn hook_for(domain: &str, config_path: &Path) -> String {
+fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
     // Absolute: certbot runs hooks from its own working directory.
     let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-    let config = config_path.display().to_string().replace('\'', "'\\''");
+    let quote = |p: &Path| p.display().to_string().replace('\'', "'\\''");
+    let (config, bin) = (quote(&config_path), quote(bin));
     CERTBOT_HOOK.replacen(
         "set -eu\n",
-        &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\n"),
+        &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\nBIN=${{BIN:-'{bin}'}}\n"),
         1,
     )
 }
@@ -222,7 +223,10 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
         }
     }
     system::ensure_account()?;
-    let hook = hook_for(domain, config_path);
+    // The hook checks each renewal with the binary, months from now, so it
+    // needs the installed copy, even when the service unit was declined.
+    let bin = system::install_binary()?;
+    let hook = hook_for(domain, config_path, &bin);
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -276,12 +280,13 @@ mod tests {
         let config = dest.join("config.toml");
         std::fs::write(&config, "").unwrap();
 
-        let hook = hook_for("vpn.example.org", &config);
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
         assert!(hook.contains("DOMAIN=${DOMAIN:-vpn.example.org}"), "{hook}");
         assert!(
             hook.contains(&format!("CONFIG=${{CONFIG:-'{}'}}", config.display())),
             "{hook}"
         );
+        assert!(hook.contains("BIN=${BIN:-'/usr/bin/false'}"), "{hook}");
         let out = run_hook(&hook, &dest, &other);
         assert!(out.status.success(), "another lineage is skipped quietly");
 
@@ -307,8 +312,8 @@ mod tests {
         std::fs::write(live.join("privkey.pem"), "wrong").unwrap();
         let config = dest.join("config.toml");
         std::fs::write(&config, "").unwrap();
-        let hook = hook_for("vpn.example.org", &config);
-        let run = || {
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
+        let run = |bin: &str| {
             let group = std::process::Command::new("id").arg("-gn").output().unwrap();
             std::process::Command::new("sh")
                 .arg("-c")
@@ -316,7 +321,7 @@ mod tests {
                 .env("DEST", &dest)
                 .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
                 .env("RENEWED_LINEAGE", &live)
-                .env("BIN", "false")
+                .env("BIN", bin)
                 .output()
                 .unwrap()
         };
@@ -329,12 +334,21 @@ mod tests {
             v
         };
 
-        assert!(!run().status.success());
+        let out = run("/nonexistent/reality-ktls");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not found"));
+        assert_eq!(
+            names(&dest),
+            ["config.toml"],
+            "no binary to check with: nothing is touched"
+        );
+
+        assert!(!run("/usr/bin/false").status.success());
         assert_eq!(names(&dest), ["config.toml"], "a first pair that fails leaves nothing");
 
         std::fs::write(dest.join("fullchain.pem"), "ours").unwrap();
         std::fs::write(dest.join("privkey.pem"), "ours").unwrap();
-        assert!(!run().status.success());
+        assert!(!run("/usr/bin/false").status.success());
         assert_eq!(names(&dest), ["config.toml", "fullchain.pem", "privkey.pem"]);
         assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
         assert_eq!(std::fs::read_to_string(dest.join("privkey.pem")).unwrap(), "ours");

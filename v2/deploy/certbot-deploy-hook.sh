@@ -27,6 +27,11 @@ if [ -z "$DOMAIN" ]; then
   exit 1
 fi
 [ "$(basename "$RENEWED_LINEAGE")" = "$DOMAIN" ] || exit 0
+# Without the binary nothing can be checked, so nothing is touched.
+if [ ! -x "$BIN" ]; then
+  echo "reality-ktls: $BIN not found; not touching the certificate" >&2
+  exit 1
+fi
 
 # Write next to the target and rename, so the server never reads a half-written
 # file, and the key is never readable by others even for a moment. The pair in
@@ -48,7 +53,10 @@ mv -f "$DEST/privkey.pem.new" "$DEST/privkey.pem"
 # kTLS domains, so a wrong certificate is put back before any reload.
 if "$BIN" check -c "$CONFIG"; then
   rm -f "$DEST/fullchain.pem.old" "$DEST/privkey.pem.old"
-  systemctl try-reload-or-restart reality-ktls
+  # Only when the unit is installed; otherwise the next start loads the pair.
+  if systemctl cat reality-ktls >/dev/null 2>&1; then
+    systemctl try-reload-or-restart reality-ktls
+  fi
 else
   if [ -n "$had_old" ]; then
     mv -f "$DEST/fullchain.pem.old" "$DEST/fullchain.pem"

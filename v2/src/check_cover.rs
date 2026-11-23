@@ -153,6 +153,9 @@ fn load_roots() -> Option<Arc<RootCertStore>> {
 
 fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Arc<CryptoProvider>) -> Vec<Line> {
     let mut out = Vec::new();
+    // The server's cover dial spends one budget on the lookup and the
+    // connects together; so does this check.
+    let deadline = Instant::now() + crate::reality::cover::CONNECT_TIMEOUT;
     let addrs: Vec<SocketAddr> = match t.addr.to_socket_addrs() {
         Ok(a) => a.collect(),
         Err(e) => {
@@ -176,7 +179,7 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
 
     // The server tries the addresses in order too, so one that fails only
     // costs time; it is worth a warning, not a failure.
-    let Some((first, sock, rtt)) = connect_any(&addrs, crate::reality::cover::CONNECT_TIMEOUT, &mut out) else {
+    let Some((first, sock, rtt)) = connect_any(&addrs, deadline, &mut out) else {
         return out;
     };
     let ms = rtt.as_millis();
@@ -287,27 +290,30 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
 }
 
 /// Connects to the first address that answers, with the time that took,
-/// trying them in order within one `budget` as the server's cover dial does.
+/// trying them in order until `deadline` as the server's cover dial does.
 /// Addresses that fail before it are warned about; if all fail, or the
-/// budget runs out first (an address that drops SYNs uses all of it), that
-/// is the verdict.
+/// deadline passes first (a slow lookup, or an address that drops SYNs),
+/// that is the verdict.
 fn connect_any(
     addrs: &[SocketAddr],
-    budget: Duration,
+    deadline: Instant,
     out: &mut Vec<Line>,
 ) -> Option<(SocketAddr, TcpStream, Duration)> {
     let mut failed = Vec::new();
-    let deadline = Instant::now() + budget;
     for &addr in addrs {
         let started = Instant::now();
         let left = deadline.saturating_duration_since(started);
         if left.is_zero() {
+            let spent = if failed.is_empty() {
+                "the lookup".to_owned()
+            } else {
+                format!("the lookup and {}", failed.join(", "))
+            };
             out.push(line(
                 Verdict::Fail,
                 format!(
-                    "connect: the server gives a cover {} s over all its addresses, and {} used it up",
-                    budget.as_secs(),
-                    failed.join(", ")
+                    "connect: the server gives a cover {} s to resolve and connect, and {spent} used it up",
+                    crate::reality::cover::CONNECT_TIMEOUT.as_secs()
                 ),
             ));
             return None;
@@ -595,13 +601,17 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
         let dead_addr = dead.local_addr().unwrap();
         drop(dead);
         let mut out = Vec::new();
-        let (used, _, _) =
-            connect_any(&[dead_addr, live.local_addr().unwrap()], IO_TIMEOUT, &mut out).expect("second answers");
+        let (used, _, _) = connect_any(
+            &[dead_addr, live.local_addr().unwrap()],
+            Instant::now() + IO_TIMEOUT,
+            &mut out,
+        )
+        .expect("second answers");
         assert_eq!(used, live.local_addr().unwrap());
         assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Warn && l.text.contains(&dead_addr.to_string())));
 
         let mut out = Vec::new();
-        assert!(connect_any(&[dead_addr], IO_TIMEOUT, &mut out).is_none());
+        assert!(connect_any(&[dead_addr], Instant::now() + IO_TIMEOUT, &mut out).is_none());
         assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail));
     }
 
@@ -622,7 +632,7 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
         let started = Instant::now();
         let got = connect_any(
             &[silent_addr, live.local_addr().unwrap()],
-            Duration::from_millis(300),
+            Instant::now() + Duration::from_millis(300),
             &mut out,
         );
         assert!(got.is_none(), "the live address comes too late");
@@ -633,5 +643,16 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
             out.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
         drop(fillers);
+    }
+
+    /// Time already spent (on the lookup) comes out of the same budget.
+    #[test]
+    fn a_spent_budget_fails_before_connecting() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut out = Vec::new();
+        assert!(connect_any(&[live.local_addr().unwrap()], Instant::now(), &mut out).is_none());
+        assert!(
+            matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail && l.text.contains("the lookup used it up"))
+        );
     }
 }

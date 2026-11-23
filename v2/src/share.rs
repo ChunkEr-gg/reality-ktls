@@ -140,11 +140,12 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
         } else {
             concrete
         };
-        match sni {
-            Some(sni) => {
-                let host = address
-                    .clone()
-                    .ok_or("share: REALITY needs the server's address (--address, or public_address in the config)")?;
+        const NEEDS_ADDRESS: &str = "REALITY needs the server's address (--address, or public_address in the config)";
+        match (sni, address.clone()) {
+            // A kTLS link can dial its domain, so it is still worth printing.
+            (Some(_), None) if !lines.is_empty() => notes.push(format!("skipping the reality link; {NEEDS_ADDRESS}")),
+            (Some(_), None) => return Err(format!("share: {NEEDS_ADDRESS}")),
+            (Some(sni), Some(host)) => {
                 let addr = authority(&host, port);
                 lines.push(("reality", match o.format {
                     "xray" => format!(
@@ -156,7 +157,9 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
                     ),
                 }));
             }
-            None => notes.push("skipping the reality link; reality.server_names are all wildcards (pass --sni)".into()),
+            (None, _) => {
+                notes.push("skipping the reality link; reality.server_names are all wildcards (pass --sni)".into())
+            }
         }
     }
     if lines.is_empty() {
@@ -188,5 +191,42 @@ mod tests {
     fn authority_brackets_ipv6_only() {
         assert_eq!(authority("2001:db8::1", 443), "[2001:db8::1]:443");
         assert_eq!(authority("vpn.example.org", 443), "vpn.example.org:443");
+    }
+
+    /// Without an address, the REALITY link cannot be made, but the kTLS one
+    /// (which dials its domain) is still printed, with a note.
+    #[test]
+    fn a_missing_address_skips_only_the_reality_link() {
+        let text = r#"
+[reality]
+private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
+covers = ["www.example.com:443"]
+server_names = ["edge.eu.example.org"]
+
+[ktls]
+domains = ["vpn.example.org", "*.example.org"]
+cert = "c.pem"
+key = "k.pem"
+
+[[users]]
+name = "alice"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#;
+        let mut c = crate::config::parse(text, std::path::Path::new("/")).unwrap();
+        let o = Opts {
+            address: None,
+            sni: None,
+            port: None,
+            format: "uri",
+        };
+        let l = links(&c, "alice", &o).unwrap();
+        assert_eq!(l.lines.len(), 1);
+        assert_eq!(l.lines[0].0, "ktls");
+        assert!(l.lines[0].1.contains("@vpn.example.org:443?"), "{}", l.lines[0].1);
+        assert!(l.notes.iter().any(|n| n.contains("REALITY needs the server's address")));
+
+        c.ktls = None;
+        let e = links(&c, "alice", &o).err().unwrap();
+        assert!(e.contains("REALITY needs the server's address"), "{e}");
     }
 }
