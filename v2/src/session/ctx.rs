@@ -23,6 +23,12 @@ impl Activity {
     pub fn touch(&self) {
         self.last.set(Instant::now());
     }
+    /// Records activity at `at`, if that is later than what is recorded.
+    pub fn touch_at(&self, at: Instant) {
+        if at > self.last.get() {
+            self.last.set(at);
+        }
+    }
     pub fn last(&self) -> Instant {
         self.last.get()
     }

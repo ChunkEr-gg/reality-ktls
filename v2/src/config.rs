@@ -158,6 +158,35 @@ fn line_column(text: &str, at: usize) -> (usize, usize) {
     )
 }
 
+/// Replaces every double-quoted string in a parser message with `"…"`.
+///
+/// serde quotes the value it could not use (`invalid type: string "…",
+/// expected …`), and that value can be a private key that a template rendered
+/// where a table belongs. Key paths are in backticks and survive.
+fn redact_strings(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '"' {
+            continue;
+        }
+        out.push('…');
+        let mut escaped = false;
+        for c in chars.by_ref() {
+            match c {
+                '"' if !escaped => {
+                    out.push('"');
+                    break;
+                }
+                '\\' if !escaped => escaped = true,
+                _ => escaped = false,
+            }
+        }
+    }
+    out
+}
+
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
@@ -166,7 +195,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
         // Without the input, Display renders the message and the key path
         // (`in `users.uuid``) and no snippet.
         e.set_input(None);
-        let message = e.to_string().trim().replace('\n', "; ");
+        let message = redact_strings(e.to_string().trim()).replace('\n', "; ");
         match e.span() {
             Some(span) => {
                 let (line, column) = line_column(text, span.start);
@@ -492,6 +521,21 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             assert!(!e.contains(KEY), "must not quote the source: {e}");
             assert!(!e.contains('\n'), "one line for the journal: {e}");
         }
+        // A secret rendered where a table belongs: serde quotes the string it
+        // could not use, and that string must not reach the journal.
+        for text in [
+            format!("reality = \"{KEY}\"\n{users}"),
+            format!("reality = \"a\\\"{KEY}\"\n{users}"),
+            format!("max_connections = \"{KEY}\"\n{reality}{users}"),
+        ] {
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(!e.contains(KEY), "must not quote the value: {e}");
+            assert!(e.contains("line "), "still says where: {e}");
+        }
+        assert_eq!(
+            redact_strings(r#"invalid type: string "s\"ec\\ret", expected a table in `reality`"#),
+            r#"invalid type: string "…", expected a table in `reality`"#
+        );
         assert_eq!(line_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_column("é=", 2), (1, 2));
     }
