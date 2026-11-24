@@ -47,11 +47,12 @@ pub async fn serve(
                 }
                 head.extend_from_slice(&first);
                 write_all(&dest, &head).await?;
-                let r = tcp::relay(client, &mut rx, &mut tx, &dest, activity).await;
+                let totals = std::cell::Cell::default();
+                let r = tcp::relay(client, &mut rx, &mut tx, &dest, activity, false, &totals).await;
                 if r.is_err() {
                     net::set_linger_zero(&dest);
                 }
-                r.map(|_| ())
+                r
             };
             tokio::select! {
                 r = r => r,

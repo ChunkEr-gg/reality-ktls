@@ -1,0 +1,780 @@
+//! Destination name resolution with one process-wide cache.
+//!
+//! Two backends:
+//!
+//! * **system** (default): `getaddrinfo` on tokio's blocking pool, so
+//!   `nsswitch` and the system's resolver configuration apply. It reports no
+//!   TTL, so answers are kept for `system_ttl`. Names are always asked as
+//!   absolute (a trailing dot): a client's `printer` must not become
+//!   `printer.corp.example` through the host's search list after the block
+//!   and proxy rules have judged the name as given. glibc does not match an
+//!   absolute name against `/etc/hosts`, so hosts-file names do not resolve
+//!   for clients; `localhost` (RFC 6761) is answered with loopback directly.
+//! * **servers**: a small stub resolver that asks the configured servers
+//!   directly over UDP (TCP when truncated), A and AAAA in parallel, and keeps
+//!   each answer for its own TTL clamped to `[min_ttl, max_ttl]`.
+//!
+//! Callers that ask for the same name while it is being resolved wait for that
+//! one query instead of sending their own. Failures are cached briefly, so a
+//! client retrying a dead name cannot turn into a query storm.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::OnceCell;
+use tokio::time::{Instant, timeout};
+
+/// How long a name that does not exist (or has no addresses) is remembered.
+const NEGATIVE_TTL: Duration = Duration::from_secs(10);
+/// How long a timeout or server failure is remembered.
+const FAILURE_TTL: Duration = Duration::from_secs(2);
+/// Advertised EDNS(0) UDP payload size (the DNS flag day 2020 value).
+const EDNS_UDP: u16 = 1232;
+const QTYPE_A: u16 = 1;
+const QTYPE_AAAA: u16 = 28;
+const QTYPE_CNAME: u16 = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsConfig {
+    /// Empty: use the system resolver.
+    pub servers: Vec<SocketAddr>,
+    pub timeout: Duration,
+    pub cache_size: usize,
+    pub min_ttl: Duration,
+    pub max_ttl: Duration,
+    pub system_ttl: Duration,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        DnsConfig {
+            servers: Vec::new(),
+            timeout: Duration::from_secs(5),
+            cache_size: 4096,
+            min_ttl: Duration::from_secs(10),
+            max_ttl: Duration::from_secs(3600),
+            system_ttl: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    NotFound,
+    Timeout,
+    Failed,
+}
+
+impl From<Failure> for io::Error {
+    fn from(f: Failure) -> Self {
+        match f {
+            Failure::NotFound => io::Error::new(io::ErrorKind::NotFound, "no addresses"),
+            Failure::Timeout => io::Error::new(io::ErrorKind::TimedOut, "dns timeout"),
+            Failure::Failed => io::Error::other("dns failure"),
+        }
+    }
+}
+
+type Answer = Result<Arc<[IpAddr]>, Failure>;
+
+/// One cache entry: filled once, by whichever caller got there first.
+type Slot = Arc<OnceCell<(Answer, Instant)>>;
+
+pub struct Resolver {
+    cfg: DnsConfig,
+    cache: Mutex<HashMap<String, Slot>>,
+}
+
+impl Resolver {
+    pub fn new(cfg: DnsConfig) -> Self {
+        Resolver {
+            cfg,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn config(&self) -> &DnsConfig {
+        &self.cfg
+    }
+
+    /// Addresses for `host` (a name, never an IP literal), from the cache when
+    /// it has a live answer.
+    pub async fn lookup(&self, host: &str) -> io::Result<Arc<[IpAddr]>> {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        let slot = self.slot(&key);
+        let (answer, _) = slot.get_or_init(|| self.resolve(&key)).await;
+        answer.clone().map_err(io::Error::from)
+    }
+
+    fn slot(&self, key: &str) -> Slot {
+        let now = Instant::now();
+        let Ok(mut map) = self.cache.lock() else {
+            // A poisoned cache still resolves, it just stops caching.
+            return Arc::new(OnceCell::new());
+        };
+        if let Some(s) = map.get(key)
+            && s.get().is_none_or(|(_, expires)| *expires > now)
+        {
+            return Arc::clone(s);
+        }
+        if map.len() >= self.cfg.cache_size {
+            evict(&mut map, self.cfg.cache_size, now);
+        }
+        let s: Slot = Arc::new(OnceCell::new());
+        // Full of lookups still in flight: resolve this one uncached rather
+        // than grow past the limit.
+        if map.len() < self.cfg.cache_size {
+            map.insert(key.to_owned(), Arc::clone(&s));
+        }
+        s
+    }
+
+    async fn resolve(&self, host: &str) -> (Answer, Instant) {
+        let (answer, ttl, partial) = if self.cfg.servers.is_empty() {
+            let (answer, ttl) = self.resolve_system(host).await;
+            (answer, ttl, false)
+        } else {
+            self.resolve_servers(host).await
+        };
+        // Counted from the answer, not the question: a failure that took the
+        // whole timeout to arrive must still be remembered for its TTL.
+        let now = Instant::now();
+        let ttl = match answer {
+            // Partial: one family failed, so it is asked again soon; min_ttl
+            // must not stretch that.
+            Ok(_) if partial => FAILURE_TTL.min(ttl).min(self.cfg.max_ttl),
+            Ok(_) => ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl),
+            Err(Failure::NotFound) => NEGATIVE_TTL.min(self.cfg.max_ttl),
+            Err(_) => FAILURE_TTL,
+        };
+        (answer, now + ttl)
+    }
+
+    async fn resolve_system(&self, host: &str) -> (Answer, Duration) {
+        // RFC 6761: loopback, always, and never through a search list. Asked
+        // as absolute, glibc would not find it in /etc/hosts.
+        if host == "localhost" || host.ends_with(".localhost") {
+            let lo: [IpAddr; 2] = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+            return (Ok(lo.into()), self.cfg.system_ttl);
+        }
+        let absolute = format!("{host}.");
+        let answer = match timeout(self.cfg.timeout, tokio::net::lookup_host((absolute.as_str(), 0))).await {
+            Err(_) => Err(Failure::Timeout),
+            Ok(Err(_)) => Err(Failure::NotFound),
+            Ok(Ok(addrs)) => {
+                let mut ips: Vec<IpAddr> = Vec::new();
+                for a in addrs {
+                    if !ips.contains(&a.ip()) {
+                        ips.push(a.ip());
+                    }
+                }
+                if ips.is_empty() {
+                    Err(Failure::NotFound)
+                } else {
+                    Ok(ips.into())
+                }
+            }
+        };
+        (answer, self.cfg.system_ttl)
+    }
+
+    /// The answer, its TTL, and whether it is partial (see `combine`).
+    async fn resolve_servers(&self, host: &str) -> (Answer, Duration, bool) {
+        let Some(name) = encode_name(host) else {
+            return (Err(Failure::NotFound), NEGATIVE_TTL, false);
+        };
+        let deadline = Instant::now() + self.cfg.timeout;
+        let (v6, v4) = tokio::join!(
+            query(&self.cfg.servers, &name, QTYPE_AAAA, deadline),
+            query(&self.cfg.servers, &name, QTYPE_A, deadline),
+        );
+        combine(v6, v4)
+    }
+}
+
+/// Drops expired entries, and empty ones nobody is resolving any more (their
+/// caller was cancelled mid-lookup); if that is not enough, the eighth of the
+/// rest that expires soonest. Entries still being resolved are kept.
+fn evict(map: &mut HashMap<String, Slot>, cap: usize, now: Instant) {
+    map.retain(|_, s| match s.get() {
+        Some((_, e)) => *e > now,
+        None => Arc::strong_count(s) > 1,
+    });
+    if map.len() < cap {
+        return;
+    }
+    let mut by_expiry: Vec<(Instant, String)> = map
+        .iter()
+        .filter_map(|(k, s)| s.get().map(|(_, e)| (*e, k.clone())))
+        .collect();
+    by_expiry.sort_unstable();
+    let excess = map.len() + 1 - cap * 7 / 8;
+    for (_, k) in by_expiry.into_iter().take(excess) {
+        map.remove(&k);
+    }
+}
+
+/// What one query type produced.
+#[derive(Debug, PartialEq, Eq)]
+enum TypeAnswer {
+    /// Records found, with the smallest TTL among them.
+    Found(Vec<IpAddr>, u32),
+    /// The name exists but has no record of this type.
+    NoData,
+    NxDomain,
+    Failed(Failure),
+}
+
+/// The two families' answers as one, its TTL, and whether it is partial:
+/// addresses from one family while the other's query failed (rather than
+/// having no records).
+fn combine(a: TypeAnswer, b: TypeAnswer) -> (Answer, Duration, bool) {
+    use TypeAnswer::*;
+    let mut ips = Vec::new();
+    let mut ttl = u32::MAX;
+    for part in [&a, &b] {
+        if let Found(list, t) = part {
+            ips.extend_from_slice(list);
+            ttl = ttl.min(*t);
+        }
+    }
+    if !ips.is_empty() {
+        let partial = matches!((&a, &b), (Failed(_), _) | (_, Failed(_)));
+        return (Ok(ips.into()), Duration::from_secs(u64::from(ttl)), partial);
+    }
+    let answer = match (a, b) {
+        (Failed(f), _) | (_, Failed(f)) => Err(f),
+        _ => Err(Failure::NotFound),
+    };
+    (answer, NEGATIVE_TTL, false)
+}
+
+/// The name in wire format, or `None` when it is not a valid host name.
+fn encode_name(host: &str) -> Option<Vec<u8>> {
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(host.len() + 2);
+    for label in host.split('.') {
+        let ok = !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !ok {
+            return None;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    Some(out)
+}
+
+fn build_query(id: u16, name: &[u8], qtype: u16) -> Vec<u8> {
+    let mut q = Vec::with_capacity(12 + name.len() + 4 + 11);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+    q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 1]); // QD=1 AN=0 NS=0 AR=1
+    q.extend_from_slice(name);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes()); // IN
+    // EDNS(0) OPT pseudo-record: root name, type 41, class = UDP size.
+    q.push(0);
+    q.extend_from_slice(&41u16.to_be_bytes());
+    q.extend_from_slice(&EDNS_UDP.to_be_bytes());
+    q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // ext rcode, version, flags, rdlen
+    q
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    Answer(TypeAnswer),
+    /// TC set: retry over TCP.
+    Truncated,
+    /// Not a reply to our query (wrong id or question): keep waiting.
+    Foreign,
+    /// SERVFAIL, REFUSED and the like: try the next server.
+    ServerError,
+}
+
+/// Skips a possibly compressed name starting at `at`; returns the offset after it.
+fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
+    for _ in 0..128 {
+        let len = *msg.get(at)?;
+        match len & 0xc0 {
+            0x00 if len == 0 => return Some(at + 1),
+            0x00 => at += 1 + usize::from(len),
+            0xc0 => return (at + 2 <= msg.len()).then_some(at + 2),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn u16_at(msg: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(msg.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn parse_reply(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Parsed {
+    parse_reply_inner(msg, id, name, qtype).unwrap_or(Parsed::Foreign)
+}
+
+fn parse_reply_inner(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<Parsed> {
+    if u16_at(msg, 0)? != id {
+        return Some(Parsed::Foreign);
+    }
+    let flags = u16_at(msg, 2)?;
+    if flags & 0x8000 == 0 || (flags >> 11) & 0xf != 0 {
+        return Some(Parsed::Foreign);
+    }
+    // The question must be ours: a matching id alone is 16 bits of guessing.
+    if u16_at(msg, 4)? != 1 {
+        return Some(Parsed::Foreign);
+    }
+    let q_end = 12 + name.len();
+    let echoed = msg.get(12..q_end)?;
+    if !echoed.eq_ignore_ascii_case(name) || u16_at(msg, q_end)? != qtype || u16_at(msg, q_end + 2)? != 1 {
+        return Some(Parsed::Foreign);
+    }
+    if flags & 0x0200 != 0 {
+        return Some(Parsed::Truncated);
+    }
+    match flags & 0xf {
+        0 => {}
+        3 => return Some(Parsed::Answer(TypeAnswer::NxDomain)),
+        _ => return Some(Parsed::ServerError),
+    }
+    let ancount = u16_at(msg, 6)?;
+    let mut at = q_end + 4;
+    let mut ips = Vec::new();
+    let mut ttl = u32::MAX;
+    let mut alias_ttl = u32::MAX;
+    for _ in 0..ancount {
+        at = skip_name(msg, at)?;
+        let rtype = u16_at(msg, at)?;
+        let class = u16_at(msg, at + 2)?;
+        let rttl = u32::from_be_bytes(msg.get(at + 4..at + 8)?.try_into().ok()?);
+        let rdlen = usize::from(u16_at(msg, at + 8)?);
+        let rdata = msg.get(at + 10..at + 10 + rdlen)?;
+        at += 10 + rdlen;
+        if class == 1 && rtype == QTYPE_CNAME {
+            // The answer is only as fresh as every alias leading to it.
+            alias_ttl = alias_ttl.min(rttl);
+            continue;
+        }
+        if class != 1 || rtype != qtype {
+            continue;
+        }
+        let ip = match (rtype, rdlen) {
+            (QTYPE_A, 4) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(rdata).ok()?)),
+            (QTYPE_AAAA, 16) => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(rdata).ok()?)),
+            _ => continue,
+        };
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+        ttl = ttl.min(rttl);
+    }
+    Some(Parsed::Answer(if ips.is_empty() {
+        TypeAnswer::NoData
+    } else {
+        TypeAnswer::Found(ips, ttl.min(alias_ttl))
+    }))
+}
+
+/// Asks each server in turn until one answers, all within `deadline`.
+async fn query(servers: &[SocketAddr], name: &[u8], qtype: u16, deadline: Instant) -> TypeAnswer {
+    let mut last = Failure::Timeout;
+    for (i, server) in servers.iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        // An even share of what is left, so one dead server cannot use it all.
+        let share = (deadline - now) / (servers.len() - i) as u32;
+        match timeout(share, query_one(*server, name, qtype)).await {
+            Ok(Ok(answer)) => return answer,
+            Ok(Err(f)) => last = f,
+            Err(_) => last = Failure::Timeout,
+        }
+    }
+    TypeAnswer::Failed(last)
+}
+
+async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAnswer, Failure> {
+    // A fresh socket per query gives a random source port, and a random id on
+    // top: the usual stub-resolver defence against off-path spoofing.
+    let id = u16::from_le_bytes(crate::util::random_bytes::<2>());
+    let q = build_query(id, name, qtype);
+    let bind: SocketAddr = if server.is_ipv6() {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = UdpSocket::bind(bind).await.map_err(|_| Failure::Failed)?;
+    sock.connect(server).await.map_err(|_| Failure::Failed)?;
+    sock.send(&q).await.map_err(|_| Failure::Failed)?;
+    let mut buf = vec![0u8; usize::from(EDNS_UDP) + 512];
+    loop {
+        let n = sock.recv(&mut buf).await.map_err(|_| Failure::Failed)?;
+        match parse_reply(&buf[..n], id, name, qtype) {
+            Parsed::Answer(a) => return Ok(a),
+            Parsed::Foreign => continue,
+            Parsed::ServerError => return Err(Failure::Failed),
+            Parsed::Truncated => return query_tcp(server, name, qtype).await,
+        }
+    }
+}
+
+async fn query_tcp(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAnswer, Failure> {
+    let id = u16::from_le_bytes(crate::util::random_bytes::<2>());
+    let q = build_query(id, name, qtype);
+    let mut s = TcpStream::connect(server).await.map_err(|_| Failure::Failed)?;
+    let mut framed = (q.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&q);
+    s.write_all(&framed).await.map_err(|_| Failure::Failed)?;
+    let mut len = [0u8; 2];
+    s.read_exact(&mut len).await.map_err(|_| Failure::Failed)?;
+    let mut msg = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    s.read_exact(&mut msg).await.map_err(|_| Failure::Failed)?;
+    match parse_reply(&msg, id, name, qtype) {
+        Parsed::Answer(a) => Ok(a),
+        _ => Err(Failure::Failed),
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A reply to `query` carrying `records` as (type, ttl, rdata), each with a
+    /// compressed owner name pointing at the question.
+    pub fn reply(query: &[u8], rcode: u8, tc: bool, records: &[(u16, u32, Vec<u8>)]) -> Vec<u8> {
+        let qd_end = skip_name(query, 12).unwrap() + 4;
+        let mut r = query[..qd_end].to_vec();
+        r[2] = 0x81 | if tc { 0x02 } else { 0 };
+        r[3] = 0x80 | rcode;
+        r[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        r[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        for (t, ttl, data) in records {
+            r.extend_from_slice(&[0xc0, 12]);
+            r.extend_from_slice(&t.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&ttl.to_be_bytes());
+            r.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            r.extend_from_slice(data);
+        }
+        r
+    }
+
+    fn qtype_of(query: &[u8]) -> u16 {
+        let end = skip_name(query, 12).unwrap();
+        u16_at(query, end).unwrap()
+    }
+
+    /// A UDP DNS server answering every A query with 192.0.2.7 (ttl 300) and
+    /// every AAAA with NODATA, counting the queries it gets.
+    async fn fake_server(answer_a: Vec<u8>) -> (SocketAddr, Arc<AtomicUsize>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&count);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                c.fetch_add(1, Ordering::SeqCst);
+                let q = &buf[..n];
+                let records = if qtype_of(q) == QTYPE_A {
+                    vec![(QTYPE_A, 300, answer_a.clone())]
+                } else {
+                    vec![]
+                };
+                // A little delay, so concurrent lookups overlap.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = sock.send_to(&reply(q, 0, false, &records), from).await;
+            }
+        });
+        (addr, count)
+    }
+
+    #[test]
+    fn names_are_encoded_and_bad_ones_refused() {
+        assert_eq!(encode_name("a.bc").unwrap(), b"\x01a\x02bc\x00");
+        assert!(encode_name("a..b").is_none());
+        assert!(encode_name("a b").is_none());
+        assert!(encode_name(&"x".repeat(64)).is_none());
+        assert!(encode_name("").is_none());
+    }
+
+    #[test]
+    fn replies_are_parsed_and_foreign_ones_ignored() {
+        let name = encode_name("example.com").unwrap();
+        let q = build_query(0x1234, &name, QTYPE_A);
+        // The CNAME's 50 s bounds the answer, below either address's TTL.
+        let cname = (5u16, 50u32, b"\x03www\xc0\x0c".to_vec());
+        let r = reply(
+            &q,
+            0,
+            false,
+            &[cname, (QTYPE_A, 120, vec![1, 2, 3, 4]), (QTYPE_A, 60, vec![1, 2, 3, 5])],
+        );
+        assert_eq!(
+            parse_reply(&r, 0x1234, &name, QTYPE_A),
+            Parsed::Answer(TypeAnswer::Found(
+                vec!["1.2.3.4".parse().unwrap(), "1.2.3.5".parse().unwrap()],
+                50
+            ))
+        );
+        assert_eq!(parse_reply(&r, 0x1235, &name, QTYPE_A), Parsed::Foreign, "wrong id");
+        let other = encode_name("example.org").unwrap();
+        assert_eq!(
+            parse_reply(&r, 0x1234, &other, QTYPE_A),
+            Parsed::Foreign,
+            "wrong question"
+        );
+        assert_eq!(
+            parse_reply(&r, 0x1234, &name, QTYPE_AAAA),
+            Parsed::Foreign,
+            "wrong type"
+        );
+        assert_eq!(
+            parse_reply(&reply(&q, 3, false, &[]), 0x1234, &name, QTYPE_A),
+            Parsed::Answer(TypeAnswer::NxDomain)
+        );
+        assert_eq!(
+            parse_reply(&reply(&q, 2, false, &[]), 0x1234, &name, QTYPE_A),
+            Parsed::ServerError
+        );
+        assert_eq!(
+            parse_reply(&reply(&q, 0, true, &[]), 0x1234, &name, QTYPE_A),
+            Parsed::Truncated
+        );
+        assert_eq!(
+            parse_reply(&reply(&q, 0, false, &[]), 0x1234, &name, QTYPE_A),
+            Parsed::Answer(TypeAnswer::NoData)
+        );
+        // Truncated garbage never panics.
+        for cut in 0..r.len() {
+            let _ = parse_reply(&r[..cut], 0x1234, &name, QTYPE_A);
+        }
+    }
+
+    #[test]
+    fn a_and_aaaa_answers_combine() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let (a, ttl, partial) = combine(TypeAnswer::Found(vec![v6], 30), TypeAnswer::Found(vec![v4], 90));
+        assert!(!partial);
+        assert_eq!(&a.unwrap()[..], &[v6, v4]);
+        assert_eq!(ttl, Duration::from_secs(30));
+        let (a, _, partial) = combine(TypeAnswer::NoData, TypeAnswer::Found(vec![v4], 90));
+        assert_eq!(&a.unwrap()[..], &[v4]);
+        assert!(!partial, "no AAAA records is an answer");
+        let (a, _, partial) = combine(TypeAnswer::Failed(Failure::Timeout), TypeAnswer::Found(vec![v4], 90));
+        assert_eq!(&a.unwrap()[..], &[v4]);
+        assert!(partial, "a lost AAAA query is retried soon");
+        assert_eq!(
+            combine(TypeAnswer::NxDomain, TypeAnswer::NxDomain).0,
+            Err(Failure::NotFound)
+        );
+        assert_eq!(
+            combine(TypeAnswer::NoData, TypeAnswer::Failed(Failure::Timeout)).0,
+            Err(Failure::Timeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_share_one_query_and_answers_are_cached() {
+        let (server, count) = fake_server(vec![192, 0, 2, 7]).await;
+        let r = Arc::new(Resolver::new(DnsConfig {
+            servers: vec![server],
+            ..DnsConfig::default()
+        }));
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let r = Arc::clone(&r);
+            set.spawn(async move { r.lookup("Example.COM.").await.unwrap() });
+        }
+        while let Some(got) = set.join_next().await {
+            assert_eq!(&got.unwrap()[..], &["192.0.2.7".parse::<IpAddr>().unwrap()]);
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2, "one A and one AAAA query in all");
+        r.lookup("example.com").await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the second lookup is a cache hit");
+    }
+
+    #[tokio::test]
+    async fn a_dead_server_is_skipped_within_the_timeout() {
+        // Nothing listens on the first: its share of the time runs out, and
+        // the second answers.
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (live, _) = fake_server(vec![192, 0, 2, 8]).await;
+        let r = Resolver::new(DnsConfig {
+            servers: vec![dead.local_addr().unwrap(), live],
+            timeout: Duration::from_secs(2),
+            ..DnsConfig::default()
+        });
+        let got = r.lookup("a.example").await.unwrap();
+        assert_eq!(&got[..], &["192.0.2.8".parse::<IpAddr>().unwrap()]);
+    }
+
+    /// A answered, AAAA failed: the addresses are cached only for the
+    /// failure TTL, under the default ten-second min_ttl.
+    #[tokio::test]
+    async fn a_partial_answer_is_not_stretched_by_min_ttl() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                let q = &buf[..n];
+                let r = if qtype_of(q) == QTYPE_A {
+                    reply(q, 0, false, &[(QTYPE_A, 300, vec![192, 0, 2, 9])])
+                } else {
+                    reply(q, 2, false, &[]) // SERVFAIL
+                };
+                let _ = sock.send_to(&r, from).await;
+            }
+        });
+        let r = Resolver::new(DnsConfig {
+            servers: vec![server],
+            timeout: Duration::from_secs(2),
+            ..DnsConfig::default()
+        });
+        assert!(r.cfg.min_ttl > FAILURE_TTL);
+        let (answer, expires) = r.resolve("half.example").await;
+        assert_eq!(&answer.unwrap()[..], &["192.0.2.9".parse::<IpAddr>().unwrap()]);
+        assert!(expires <= Instant::now() + FAILURE_TTL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_are_remembered_briefly() {
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = Resolver::new(DnsConfig {
+            servers: vec![dead.local_addr().unwrap()],
+            timeout: Duration::from_millis(200),
+            ..DnsConfig::default()
+        });
+        assert_eq!(
+            r.lookup("gone.example").await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let before = Instant::now();
+        assert!(r.lookup("gone.example").await.is_err());
+        assert_eq!(Instant::now(), before, "answered from the cache, no new query");
+        tokio::time::advance(FAILURE_TTL).await;
+        let before = Instant::now();
+        assert!(r.lookup("gone.example").await.is_err());
+        assert!(Instant::now() > before, "expired: asked again");
+    }
+
+    /// A failure that took the whole (default, five-second) timeout is still
+    /// remembered for its TTL after it arrives.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_failure_is_still_cached() {
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = Resolver::new(DnsConfig {
+            servers: vec![dead.local_addr().unwrap()],
+            ..DnsConfig::default()
+        });
+        assert!(r.cfg.timeout > FAILURE_TTL);
+        assert!(r.lookup("gone.example").await.is_err());
+        let before = Instant::now();
+        assert!(r.lookup("gone.example").await.is_err());
+        assert_eq!(Instant::now(), before, "answered from the cache, no new query");
+    }
+
+    /// Lookups cancelled part-way leave nothing behind that outlives them,
+    /// and lookups in flight never push the cache past its size.
+    #[tokio::test]
+    async fn cancelled_and_in_flight_lookups_respect_the_cache_size() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = Arc::new(Resolver::new(DnsConfig {
+            servers: vec![silent.local_addr().unwrap()],
+            timeout: Duration::from_secs(30),
+            cache_size: 4,
+            ..DnsConfig::default()
+        }));
+        for i in 0..20 {
+            let _ = tokio::time::timeout(Duration::from_millis(5), r.lookup(&format!("n{i}.example"))).await;
+        }
+        assert!(r.cache.lock().unwrap().len() <= 4, "cancelled lookups are evicted");
+        let held: Vec<_> = (0..8)
+            .map(|i| {
+                let r = Arc::clone(&r);
+                tokio::spawn(async move { r.lookup(&format!("held{i}.example")).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            r.cache.lock().unwrap().len() <= 4,
+            "in-flight lookups stay within the size"
+        );
+        for h in held {
+            h.abort();
+        }
+    }
+
+    /// `localhost` is loopback without asking anyone (it would otherwise be
+    /// asked as `localhost.`, which glibc does not look up in /etc/hosts).
+    #[tokio::test]
+    async fn localhost_is_loopback() {
+        let r = Resolver::new(DnsConfig::default());
+        let got = r.lookup("LocalHost.").await.unwrap();
+        assert!(got.iter().all(|ip| ip.is_loopback()) && got.len() == 2);
+        assert!(
+            r.lookup("app.localhost")
+                .await
+                .unwrap()
+                .iter()
+                .all(|ip| ip.is_loopback())
+        );
+    }
+
+    /// A record reached through an alias lives no longer than the alias.
+    #[test]
+    fn an_alias_bounds_the_ttl_of_its_target() {
+        let name = encode_name("www.example").unwrap();
+        let q = build_query(7, &name, QTYPE_A);
+        let target = encode_name("cdn.example").unwrap();
+        let r = reply(
+            &q,
+            0,
+            false,
+            &[(QTYPE_CNAME, 30, target), (QTYPE_A, 300, vec![192, 0, 2, 9])],
+        );
+        assert_eq!(
+            parse_reply(&r, 7, &name, QTYPE_A),
+            Parsed::Answer(TypeAnswer::Found(vec!["192.0.2.9".parse().unwrap()], 30))
+        );
+    }
+
+    #[test]
+    fn eviction_keeps_the_cache_under_its_size() {
+        let now = Instant::now();
+        let mut map: HashMap<String, Slot> = HashMap::new();
+        for i in 0..100u64 {
+            let cell = OnceCell::new_with(Some((Err(Failure::NotFound), now + Duration::from_secs(i + 1))));
+            map.insert(format!("n{i}"), Arc::new(cell));
+        }
+        let pending: Slot = Arc::new(OnceCell::new());
+        map.insert("pending".into(), Arc::clone(&pending));
+        // Empty and owned by nobody else: its lookup was cancelled.
+        map.insert("abandoned".into(), Arc::new(OnceCell::new()));
+        evict(&mut map, 100, now);
+        assert!(map.len() < 100);
+        assert!(map.contains_key("pending"), "in-flight entries are never evicted");
+        assert!(!map.contains_key("abandoned"), "abandoned ones are");
+        assert!(map.contains_key("n99"), "the longest-lived survive");
+        assert!(!map.contains_key("n0"));
+    }
+}

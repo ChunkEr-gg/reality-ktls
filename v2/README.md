@@ -18,16 +18,52 @@ cargo build --release          # target/release/reality-ktls
 
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 
+## Quick start
+
+```sh
+sudo ./reality-ktls setup
+```
+
+The setup wizard asks a few questions and does the rest:
+- the mode (REALITY, kTLS or both), port and public address;
+- a cover site, vetted with `check-cover`;
+- users and a few options.
+
+It then generates the keys and UUIDs and writes `/etc/reality-ktls/config.toml`. As root it
+can also:
+- create the `reality-ktls` account;
+- install the binary and the systemd unit;
+- load the `tls` module;
+- for kTLS, request a Let's Encrypt certificate and install the renewal hook.
+
+It ends by printing every user's share links.
+
+Afterwards, `reality-ktls menu` (or `reality-ktls` with no arguments) opens a numbered
+management menu:
+- users: list, add, remove, share links;
+- the service: status, start, stop, restart, reload, logs, start at boot;
+- settings: check, check covers, port, public address, log level, BitTorrent, edit in `$EDITOR`;
+- install, update or uninstall the service.
+
+Every change is validated like `check` before it is saved. The previous file is kept as
+`config.toml.bak` (a change is refused if the backup cannot be written; after an
+`$EDITOR` session, which saves on its own, you are warned instead), comments in the file
+are preserved, and you are offered a reload, or a restart when `listen` changed.
+For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
+
 ## Use
 
 ```sh
+reality-ktls setup | menu | user ...
 reality-ktls generate x25519 | uuid | short-id
 reality-ktls check -c /etc/reality-ktls/config.toml
+reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
 reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--format xray]
 reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 ```
 
-- **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml).
+- **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml). `public_address`
+  is the address `share` puts in links when `--address` is not given.
 - **systemd:** [`deploy/reality-ktls.service`](deploy/reality-ktls.service). The server speaks `sd_notify`, accepts socket activation (`LISTEN_FDS`) and reloads its config on `SIGHUP` without dropping connections. Listen addresses change only on restart.
 - **Short ids:** each user gets one by default, derived from the server key and their
   UUID. On the REALITY path a UUID is accepted only behind its own short id; the kTLS
@@ -36,11 +72,51 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   configured user can be used on *either* path — subject to the short-id rule above on
   REALITY. Changing a user's short id therefore revokes their REALITY access while their
   kTLS access, which only needs the UUID, keeps working.
+  Names must be unique (they identify the user in logs and in `user remove`).
 - **The example placeholder UUID is refused** (`00000000-0000-4000-8000-…`), so a copy of
   `deploy/config.example.toml` fails `check` until you generate a real one.
+- **kTLS certificates from Let's Encrypt:** there is no built-in ACME. Use certbot with
+  [`deploy/certbot-deploy-hook.sh`](deploy/certbot-deploy-hook.sh), which copies each
+  renewed certificate where the service user can read it and reloads. Set `DOMAIN` in it
+  (the lineage name; `setup` fills it in): certbot runs every hook for every renewal, and
+  the hook refuses to run without it. It keeps the old pair if `check` rejects the new
+  one (or removes the new one if there was none), touches nothing if the
+  `reality-ktls` binary is missing (`setup` installs it), and `check` rejects a certificate that
+  is not valid for every `[ktls] domains` name. A `*.` entry there covers one label, as
+  a certificate's wildcard does.
 - **kTLS certificates:** `share` does not emit `pinnedPeerCertSha256`, so a link for a
   self-signed certificate must have that pin added by hand, or the client will reject the
   certificate.
+
+## Operations
+
+- **Choosing a cover:** `check-cover` probes each REALITY cover the way a client would
+  and reports what makes a poor one: an untrusted or soon-expiring certificate, no TLS 1.3,
+  no X25519MLKEM768, no h2, a slow connect, or an address that is this server itself.
+  It resolves the cover and tries its addresses in order within the 5 s the server allows
+  for both, so a slow lookup or an address that drops connections fails the check even
+  when a later address answers.
+  With no targets it checks every `covers` × `server_names` pair from the config. It
+  exits non-zero when a check fails.
+- **Session log:** every VLESS session ends with one info line, for example
+  `session path=reality user=alice command=tcp vision=true secs=12.4 up=5321 down=901223 detail=ok …`,
+  or `detail=failed … error=…` when it ended badly. No client addresses are logged.
+- **Log file:** `log_file` writes to a file (0600) instead of stderr and rotates by size
+  (`log_file_max_mb`, `log_file_keep`). It is reopened on reload, and its directory is
+  created if missing.
+- **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes;
+  each handshake has `handshake_timeout_ms`. Connections that find no slot are reset, so a
+  flood of slow handshakes cannot use up `max_connections`.
+- **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
+  your own servers), and `[outbound] ip` selects or prefers an address family. Through
+  the system resolver, names are looked up as absolute (no search domains, so
+  `/etc/hosts` is not consulted), and `localhost` resolves to loopback.
+  `connect_timeout_ms` bounds each dial.
+- **Rules:** `[outbound] block` refuses domains (and their subdomains), IPs/CIDRs, ports,
+  and BitTorrent. An IPv4-mapped destination or rule counts as IPv4; other IPv6 rules,
+  `::/0` included, never match IPv4. One SOCKS5 upstream (`proxy`, optional username/password) can carry the
+  TCP destinations listed in `via_proxy`. UDP to those destinations is refused rather than
+  sent directly. The private-address and own-address blocks apply before either.
 
 ## Data plane
 
@@ -64,7 +140,9 @@ The e2e suite drives a real Xray-core client against one port, with nginx as the
 - cover and fallback probes;
 - negatives: wrong short id, key or UUID, stale timestamp, Vision on kTLS, garbage;
 - plain UDP and XUDP;
-- reload.
+- reload, including turning on `log_file`;
+- block rules, the SOCKS5 upstream (`tests/e2e/socks5.py`) and BitTorrent blocking;
+- `check-cover` against the nginx cover.
 
 It needs nginx, faketime, curl, openssl and python3.
 
@@ -83,7 +161,7 @@ With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, tha
 
 - io_uring
 - BPF sockhash
-- built-in ACME
+- built-in ACME (see the certbot hook above)
 - serving h2 itself
 
 `DESIGN.md` has the module contracts.

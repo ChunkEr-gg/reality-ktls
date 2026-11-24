@@ -21,13 +21,7 @@ pub struct KtlsState {
 
 impl KtlsState {
     pub fn new(cfg: &config::Ktls) -> Result<Self, String> {
-        let certs = CertificateDer::pem_file_iter(&cfg.cert)
-            .map_err(|e| format!("{}: {e}", cfg.cert.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("{}: {e}", cfg.cert.display()))?;
-        if certs.is_empty() {
-            return Err(format!("{}: no certificates", cfg.cert.display()));
-        }
+        let certs = load_chain(&cfg.cert, &cfg.domains)?;
         let key = PrivateKeyDer::from_pem_file(&cfg.key).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
@@ -45,6 +39,47 @@ impl KtlsState {
             server_config: Arc::new(server_config),
         })
     }
+}
+
+/// Whether the leaf certificate is valid for every configured domain; a
+/// wildcard entry is tried with a name under it. Serving a certificate for
+/// some other site (a renewal hook copying the wrong lineage, a typo) would
+/// make every client fail, so it is refused at load, where a reload keeps the
+/// pair that works.
+fn covers_domains(leaf: &CertificateDer<'_>, domains: &[String]) -> Result<(), String> {
+    let parsed = rustls::server::ParsedCertificate::try_from(leaf).map_err(|e| e.to_string())?;
+    // A wildcard domain is checked with two random labels: only a wildcard
+    // SAN covers both (no certificate names a label it cannot know).
+    let probe = |parent: &str| format!("x{}.{parent}", crate::util::hex(&crate::util::random_bytes::<8>()));
+    let names = domains.iter().flat_map(|d| match d.strip_prefix("*.") {
+        Some(parent) => vec![(d, probe(parent)), (d, probe(parent))],
+        None => vec![(d, d.clone())],
+    });
+    for (d, name) in names {
+        let name =
+            rustls::pki_types::ServerName::try_from(name.as_str()).map_err(|_| format!("`{d}` is not a DNS name"))?;
+        rustls::client::verify_server_name(&parsed, &name)
+            .map_err(|_| format!("the certificate is not valid for `{d}`"))?;
+    }
+    Ok(())
+}
+
+/// The chain at `path`, its leaf checked against `domains`.
+fn load_chain(path: &std::path::Path, domains: &[String]) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if certs.is_empty() {
+        return Err(format!("{}: no certificates", path.display()));
+    }
+    covers_domains(&certs[0], domains).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(certs)
+}
+
+/// Whether the certificate chain at `path` loads and covers every domain.
+pub fn cert_covers(path: &std::path::Path, domains: &[String]) -> Result<(), String> {
+    load_chain(path, domains).map(drop)
 }
 
 pub struct KtlsEstablished {
@@ -405,4 +440,39 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         client.await.unwrap();
     }
+
+    #[test]
+    fn a_certificate_for_another_name_is_refused() {
+        let leaf = CertificateDer::pem_slice_iter(CERT.as_bytes()).next().unwrap().unwrap();
+        assert!(covers_domains(&leaf, &["test.local".into()]).is_ok());
+        let err = covers_domains(&leaf, &["test.local".into(), "vpn.example.org".into()]).unwrap_err();
+        assert!(err.contains("vpn.example.org"), "{err}");
+        assert!(covers_domains(&leaf, &["*.local".into()]).is_err());
+
+        // A wildcard domain needs a wildcard SAN; an exact name under it is
+        // not enough.
+        let leaf = CertificateDer::pem_slice_iter(WILD_CERT.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(covers_domains(&leaf, &["*.wild.test".into(), "a.wild.test".into()]).is_ok());
+        assert!(covers_domains(&leaf, &["only.exact.test".into()]).is_ok());
+        let err = covers_domains(&leaf, &["*.exact.test".into()]).unwrap_err();
+        assert!(err.contains("*.exact.test"), "{err}");
+        assert!(covers_domains(&leaf, &["a.b.wild.test".into()]).is_err(), "one label");
+    }
+
+    /// SANs `*.wild.test` and `only.exact.test`.
+    const WILD_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBnjCCAUSgAwIBAgIUCySBmNDmhyTPm/xD45zJpemHK5wwCgYIKoZIzj0EAwIw
+DzENMAsGA1UEAwwEd2lsZDAgFw0yNjExMjQwMDMyMTRaGA8yMTI2MTAzMTAwMzIx
+NFowDzENMAsGA1UEAwwEd2lsZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCVU
+z2mCfdM1McVW8fe46WdRKfQKWTHYzmz5H8CYbaQ46vr3EQJWmpsJdTxRdiOKayEv
+lsqgbV4VCf4seMgd48CjfDB6MB0GA1UdDgQWBBR1u91DSp8avfnaOJkHKzlvo4Bh
+vjAfBgNVHSMEGDAWgBR1u91DSp8avfnaOJkHKzlvo4BhvjAPBgNVHRMBAf8EBTAD
+AQH/MCcGA1UdEQQgMB6CCyoud2lsZC50ZXN0gg9vbmx5LmV4YWN0LnRlc3QwCgYI
+KoZIzj0EAwIDSAAwRQIgNtpzqcHupvoVrLBJLJgHE3UEf07mr7zr6mLyEE3oGg0C
+IQDJjSV3r4P81Srig6BjYDQjDZGoRXNuURnMD3TdlBR0Nw==
+-----END CERTIFICATE-----
+";
 }

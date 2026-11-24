@@ -1,0 +1,587 @@
+//! The host side of setup and the menu: systemd, files and permissions.
+
+use std::ffi::CString;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::term::Res;
+
+pub const SERVICE: &str = "reality-ktls";
+pub const ACCOUNT: &str = "reality-ktls";
+pub const UNIT_PATH: &str = "/etc/systemd/system/reality-ktls.service";
+pub const BIN_PATH: &str = "/usr/local/bin/reality-ktls";
+pub const DEFAULT_CONFIG: &str = "/etc/reality-ktls/config.toml";
+const UNIT: &str = include_str!("../../deploy/reality-ktls.service");
+const MODULES_LOAD: &str = "/etc/modules-load.d/reality-ktls.conf";
+
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Whether `cmd` is on PATH.
+pub fn have(cmd: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+}
+
+/// Runs a command to completion and returns its stdout; stderr becomes the
+/// error.
+pub fn run(cmd: &str, args: &[&str]) -> Res<String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if err.is_empty() {
+            format!("{cmd} {}: {}", args.join(" "), out.status)
+        } else {
+            err
+        })
+    }
+}
+
+/// Runs a command on this terminal. Ctrl+C stops the command and returns to
+/// the caller instead of ending it too.
+pub fn run_foreground(cmd: &str, args: &[&str]) -> Res<()> {
+    // SAFETY: changing a signal disposition; restored below.
+    let old = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let mut c = Command::new(cmd);
+    c.args(args);
+    // SAFETY: only async-signal-safe calls between fork and exec. An ignored
+    // signal stays ignored across exec, so the child gets the default back.
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let r = c.status();
+    // SAFETY: restores the disposition saved above.
+    unsafe { libc::signal(libc::SIGINT, old) };
+    match r {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("{cmd}: {e}")),
+    }
+}
+
+pub struct Status {
+    /// active, inactive, failed, activating, ...
+    pub active: String,
+    /// enabled, disabled, or empty when the unit is not installed.
+    pub enabled: String,
+    pub since: String,
+}
+
+/// The service's state, or `None` without systemd.
+pub fn status() -> Option<Status> {
+    if !have("systemctl") || !Path::new("/run/systemd/system").exists() {
+        return None;
+    }
+    let out = Command::new("systemctl")
+        .args(["show", SERVICE, "-p", "ActiveState,UnitFileState,ActiveEnterTimestamp"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Some(Status {
+        active: get("ActiveState"),
+        enabled: get("UnitFileState"),
+        since: get("ActiveEnterTimestamp"),
+    })
+}
+
+pub fn systemctl(args: &[&str]) -> Res<()> {
+    run("systemctl", args).map(drop)
+}
+
+/// The shipped unit, pointed at `bin` and `config`.
+pub fn unit_text(bin: &Path, config: &Path) -> String {
+    UNIT.replace(BIN_PATH, &unit_word(bin))
+        .replace(DEFAULT_CONFIG, &unit_word(config))
+}
+
+/// `p` as one word of a systemd command line: `%` and `$` would expand as
+/// specifiers and variables, and whitespace or quotes would split the word,
+/// so those are escaped, and the word quoted when it needs to be.
+fn unit_word(p: &Path) -> String {
+    let s = p.display().to_string().replace('%', "%%").replace('$', "$$");
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,=%$".contains(c);
+    if s.chars().all(plain) {
+        return s;
+    }
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn cstr(p: &Path) -> Res<CString> {
+    CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| format!("{}: bad path", p.display()))
+}
+
+pub fn group_id(name: &str) -> Option<libc::gid_t> {
+    let n = CString::new(name).ok()?;
+    // SAFETY: getgrnam returns a pointer into static storage or null; it is
+    // read immediately.
+    let g = unsafe { libc::getgrnam(n.as_ptr()) };
+    // SAFETY: non-null pointers from getgrnam point to a valid group.
+    (!g.is_null()).then(|| unsafe { (*g).gr_gid })
+}
+
+/// `chgrp group path`, the owner unchanged (only as root; a no-op otherwise).
+pub fn give_group(path: &Path, group: &str) -> Res<()> {
+    let (true, Some(gid)) = (is_root(), group_id(group)) else {
+        return Ok(());
+    };
+    let p = cstr(path)?;
+    // SAFETY: a valid C string; chown does not keep the pointer.
+    if unsafe { libc::chown(p.as_ptr(), libc::uid_t::MAX, gid) } != 0 {
+        return Err(format!("chown {}: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Writes the config: a new file is created 0640 (directory 0750); an
+/// existing one is backed up to `.bak` first and rewritten in place, so its
+/// owner and mode stay as they were. Nothing is changed unless the backup
+/// was made: it is a new file renamed into place, so the directory must let
+/// us add one.
+pub fn write_config(path: &Path, text: &str) -> Res<()> {
+    let show = |e: std::io::Error| format!("{}: {e}", path.display());
+    if path.exists() {
+        if !dir_writable(path) {
+            return Err(format!(
+                "{}: its directory does not let this user add the backup; nothing was changed",
+                path.display()
+            ));
+        }
+        write_backup(path, &std::fs::read_to_string(path).map_err(show)?)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(show)?;
+        return f.write_all(text.as_bytes()).map_err(show);
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
+        give_group(dir, ACCOUNT)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(path)
+        .map_err(show)?;
+    // The umask may have taken the group bit; the service group must read it.
+    f.set_permissions(std::fs::Permissions::from_mode(0o640))
+        .map_err(show)?;
+    f.write_all(text.as_bytes()).map_err(show)?;
+    give_group(path, ACCOUNT)
+}
+
+/// Whether we may add files next to `path`.
+fn dir_writable(path: &Path) -> bool {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // SAFETY: a valid C string; access does not keep the pointer.
+    cstr(dir).is_ok_and(|d| unsafe { libc::access(d.as_ptr(), libc::W_OK | libc::X_OK) } == 0)
+}
+
+/// Writes `text` to `path`'s backup with `path`'s permissions (a config may
+/// hold a private key). The backup is a new file renamed into place, so
+/// whatever `.bak` was (a symlink setup's Replace moved there, a hard link)
+/// is replaced, never written through.
+pub fn write_backup(path: &Path, text: &str) -> Res<()> {
+    let bak = backup_path(path);
+    let mut tmp = bak.clone().into_os_string();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let show = |e: std::io::Error| format!("{}: {e}", bak.display());
+    let mode = std::fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    let _ = std::fs::remove_file(&tmp);
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode & 0o600)
+        .open(&tmp);
+    let mut f = created.map_err(show)?;
+    let written = (|| {
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        f.write_all(text.as_bytes())?;
+        std::fs::rename(&tmp, &bak)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(show)
+}
+
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".bak");
+    PathBuf::from(s)
+}
+
+/// Creates the service account when it is missing; true when created.
+pub fn ensure_account() -> Res<bool> {
+    if group_id(ACCOUNT).is_some() && run("id", &["-u", ACCOUNT]).is_ok() {
+        return Ok(false);
+    }
+    let nologin = ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("/bin/false");
+    run(
+        "useradd",
+        &[
+            "--system",
+            "--no-create-home",
+            "--user-group",
+            "--shell",
+            nologin,
+            ACCOUNT,
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Copies this executable to `BIN_PATH` unless it already is that file.
+/// Returns where the service will run it from. A dedicated copy kept for the
+/// certbot hook is updated too, so renewals check with the same build. Both
+/// copies are staged before either is put in place, so a hook copy that
+/// cannot be written leaves the service binary untouched.
+pub fn install_binary() -> Res<PathBuf> {
+    let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
+    let target = PathBuf::from(BIN_PATH);
+    let same = std::fs::canonicalize(&target).is_ok_and(|t| std::fs::canonicalize(&me).is_ok_and(|m| m == t));
+    let hook_copy = Path::new(HOOK_BIN_PATH);
+    let mut staged = Vec::new();
+    let mut stage_all = || -> Res<()> {
+        if hook_copy.exists() {
+            staged.push((stage_binary(&me, hook_copy, &root_only)?, hook_copy.to_path_buf()));
+        }
+        if !same {
+            staged.push((stage_binary(&me, &target, &|_| true)?, target.clone()));
+        }
+        Ok(())
+    };
+    if let Err(e) = stage_all() {
+        for (tmp, _) in &staged {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    // The service binary last: if it cannot move, the hook already checks
+    // with the new build, which is harmless.
+    for (i, (tmp, to)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, to) {
+            for (left, _) in &staged[i..] {
+                let _ = std::fs::remove_file(left);
+            }
+            return Err(format!("{}: {e}", to.display()));
+        }
+    }
+    Ok(target)
+}
+
+/// Where the certbot hook gets its own copy when `BIN_PATH` will not do.
+pub const HOOK_BIN_PATH: &str = "/usr/local/libexec/reality-ktls/reality-ktls";
+
+/// The binary the certbot hook (run as root) should use. It is always an
+/// executable copy that only root can replace: `BIN_PATH` when it is free in
+/// a root-controlled directory, or already this build and safe; otherwise a
+/// dedicated copy at `HOOK_BIN_PATH`, so another install at `BIN_PATH` (a v1
+/// unit runs it with its own config) is never replaced, and a user's
+/// checkout is never run.
+pub fn binary_for_hook() -> Res<PathBuf> {
+    let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
+    match hook_binary(&me, Path::new(BIN_PATH), Path::new(HOOK_BIN_PATH), &root_only) {
+        HookBinary::Use(p) => Ok(p),
+        HookBinary::Copy(p) => {
+            let tmp = stage_binary(&me, &p, &root_only)?;
+            std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok(p)
+        }
+    }
+}
+
+/// Owned by root and writable by no one else.
+fn root_only(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+/// Every existing directory from `dir` up passes `ok`. Missing ones are
+/// created by root, 0755.
+fn dirs_ok(dir: &Path, ok: &dyn Fn(&Path) -> bool) -> bool {
+    dir.ancestors().filter(|d| d.exists()).all(ok)
+}
+
+#[derive(Debug, PartialEq)]
+enum HookBinary {
+    Use(PathBuf),
+    Copy(PathBuf),
+}
+
+/// `ok` says whether only root controls a file or directory.
+fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool) -> HookBinary {
+    let in_safe_dir = |p: &Path| p.parent().is_none_or(|d| dirs_ok(d, ok));
+    // Anything at `target`, a dangling symlink included, belongs to someone.
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
+        return HookBinary::Copy(if in_safe_dir(target) { target } else { own }.to_path_buf());
+    };
+    // A symlinked install points at a file updates do not maintain (a
+    // versioned copy, removed after an upgrade): the hook gets its own copy,
+    // which `install_binary` keeps current.
+    if meta.file_type().is_symlink() {
+        return HookBinary::Copy(own.to_path_buf());
+    }
+    let me = std::fs::canonicalize(me).unwrap_or_else(|_| me.to_path_buf());
+    // The same build: this file, or a copy of it (setup installed the
+    // service from a download a moment ago).
+    let same_build = |t: &Path| t == me || std::fs::read(t).is_ok_and(|a| std::fs::read(&me).is_ok_and(|b| a == b));
+    let runnable = |t: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(t).is_ok_and(|m| m.is_file() && m.mode() & 0o100 != 0)
+    };
+    match std::fs::canonicalize(target) {
+        // The resolved path (a directory above may be a link) is what was
+        // checked, so it is what the hook records and runs.
+        Ok(t) if same_build(&t) && runnable(&t) && ok(&t) && in_safe_dir(&t) => HookBinary::Use(t),
+        _ => HookBinary::Copy(own.to_path_buf()),
+    }
+}
+
+/// Copies `from` next to `to` under a temporary name (0755, parent
+/// directories created 0755) and returns that name, for a rename into place:
+/// replacing a running binary in place fails with ETXTBSY. Every directory
+/// above `to` must pass `dir_ok`, so a copy a root hook will run cannot sit
+/// where someone else could swap it.
+fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<PathBuf> {
+    if let Some(dir) = to.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        if let Some(bad) = dir.ancestors().find(|d| !dir_ok(d)) {
+            return Err(format!(
+                "{}: must be owned by root and writable by no one else",
+                bad.display()
+            ));
+        }
+    }
+    let tmp = to.with_extension("new");
+    std::fs::copy(from, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    Ok(tmp)
+}
+
+pub fn write_unit(bin: &Path, config: &Path) -> Res<()> {
+    std::fs::write(UNIT_PATH, unit_text(bin, config)).map_err(|e| format!("{UNIT_PATH}: {e}"))?;
+    systemctl(&["daemon-reload"])
+}
+
+pub fn unit_installed() -> bool {
+    Path::new(UNIT_PATH).exists()
+}
+
+/// Whether the kernel TLS module is loaded.
+pub fn tls_module_loaded() -> bool {
+    Path::new("/proc/net/tls_stat").exists() || Path::new("/sys/module/tls").exists()
+}
+
+/// Loads the tls module now and at every boot.
+pub fn load_tls_module() -> Res<()> {
+    run("modprobe", &["tls"])?;
+    std::fs::write(MODULES_LOAD, "tls\n").map_err(|e| format!("{MODULES_LOAD}: {e}"))
+}
+
+pub fn remove_unit() -> Res<()> {
+    let _ = systemctl(&["disable", "--now", SERVICE]);
+    if unit_installed() {
+        std::fs::remove_file(UNIT_PATH).map_err(|e| format!("{UNIT_PATH}: {e}"))?;
+    }
+    let _ = std::fs::remove_file(MODULES_LOAD);
+    systemctl(&["daemon-reload"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hook_only_runs_a_copy_no_one_else_controls() {
+        let dir = std::env::temp_dir().join(format!("rk-hookbin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me, target, own) = (dir.join("checkout"), dir.join("installed"), dir.join("own"));
+        std::fs::write(&me, "v2").unwrap();
+        let yes = |_: &Path| true;
+        let copy_own = HookBinary::Copy(own.clone());
+        let exec = |p: &Path, on: bool| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(if on { 0o755 } else { 0o644 })).unwrap()
+        };
+
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            HookBinary::Copy(target.clone()),
+            "a free path is taken"
+        );
+        // ... but not in a directory others control.
+        let shared = |p: &Path| p != dir.as_path();
+        assert_eq!(
+            hook_binary(&me, &target, &own, &shared),
+            copy_own,
+            "a free path in a shared directory"
+        );
+        std::os::unix::fs::symlink(dir.join("gone"), &target).unwrap();
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            copy_own,
+            "a dangling symlink is someone's"
+        );
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "v1").unwrap();
+        exec(&target, true);
+        assert_eq!(hook_binary(&me, &target, &own, &yes), copy_own, "another binary stays");
+        std::fs::remove_file(&target).unwrap();
+        exec(&me, true);
+        std::os::unix::fs::symlink(&me, &target).unwrap();
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            copy_own,
+            "a symlinked install, even to this build"
+        );
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "v2").unwrap();
+        exec(&target, false);
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            copy_own,
+            "the same build, not executable"
+        );
+        exec(&target, true);
+        assert_eq!(
+            hook_binary(&me, &target, &own, &yes),
+            HookBinary::Use(std::fs::canonicalize(&target).unwrap()),
+            "a copy of this build"
+        );
+        assert_eq!(
+            hook_binary(&me, &target, &own, &shared),
+            copy_own,
+            "but not in a shared directory"
+        );
+
+        let tmp = stage_binary(&me, &dir.join("sub/dir/bin"), &yes).unwrap();
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"v2");
+        assert!(!dir.join("sub/dir/bin").exists(), "only staged");
+        let e = stage_binary(&me, &dir.join("other/bin"), &|d| !d.ends_with("other")).unwrap_err();
+        assert!(e.contains("other: must be owned by root"), "{e}");
+        assert!(
+            std::fs::read_dir(dir.join("other")).unwrap().next().is_none(),
+            "nothing is copied there"
+        );
+
+        // A group-writable directory is never root-controlled, whoever owns it.
+        let group = dir.join("group");
+        std::fs::create_dir(&group).unwrap();
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!root_only(&group) && !dirs_ok(&group, &root_only));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_unit_follows_the_paths() {
+        let u = unit_text(Path::new("/opt/rk/bin"), Path::new("/srv/rk.toml"));
+        assert!(u.contains("ExecStart=/opt/rk/bin run -c /srv/rk.toml"), "{u}");
+        assert!(u.contains("ExecStartPre=/opt/rk/bin check -c /srv/rk.toml"), "{u}");
+        assert!(!u.contains(DEFAULT_CONFIG));
+        assert_eq!(unit_text(Path::new(BIN_PATH), Path::new(DEFAULT_CONFIG)), UNIT);
+
+        // One word each, with nothing systemd would expand.
+        let u = unit_text(Path::new("/opt/my rk/bin"), Path::new("/srv/a\"b%i$X.toml"));
+        assert!(
+            u.contains(r#"ExecStart="/opt/my rk/bin" run -c "/srv/a\"b%%i$$X.toml""#),
+            "{u}"
+        );
+        assert_eq!(unit_word(Path::new("/a\\b")), r#""/a\\b""#);
+    }
+
+    #[test]
+    fn a_backup_keeps_the_configs_mode() {
+        let dir = std::env::temp_dir().join(format!("rk-bak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.toml");
+        std::fs::write(&path, "new").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(backup_path(&path), "stale").unwrap();
+        std::fs::set_permissions(backup_path(&path), std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_backup(&path, "old").unwrap();
+        let bak = backup_path(&path);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "old");
+        assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o640);
+
+        // A `.bak` that is a symlink (setup's Replace of a linked config) is
+        // replaced, not written through.
+        let original = dir.join("original.toml");
+        std::fs::write(&original, "keep me").unwrap();
+        std::fs::remove_file(&bak).unwrap();
+        std::os::unix::fs::symlink(&original, &bak).unwrap();
+        write_backup(&path, "older").unwrap();
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
+        assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file left");
+
+        // A directory we cannot add to: nothing is saved without a backup,
+        // and the old `.bak` is left alone. (Root ignores the mode.)
+        if !is_root() {
+            let before = std::fs::read_to_string(&path).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let r = write_config(&path, "saved");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(r.unwrap_err().contains("nothing was changed"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_config_is_private_and_an_old_one_is_backed_up() {
+        let dir = std::env::temp_dir().join(format!("rk-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("sub/config.toml");
+        write_config(&path, "a = 1\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_config(&path, "a = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 2\n");
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "a = 1\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "rewritten in place, mode kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

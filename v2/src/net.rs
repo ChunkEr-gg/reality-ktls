@@ -34,7 +34,6 @@ impl LocalAddrs {
     }
 
     /// A fixed address list (no interface lookup); used by tests and tools.
-    #[cfg(test)]
     pub fn with_addrs(addrs: Vec<IpAddr>) -> Self {
         Self {
             addrs: RwLock::new(addrs),
@@ -50,6 +49,14 @@ impl LocalAddrs {
                 Err(p) => p.into_inner(),
             };
             *g = list;
+        }
+    }
+
+    /// The current list.
+    pub fn addrs(&self) -> Vec<IpAddr> {
+        match self.addrs.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
         }
     }
 
@@ -208,41 +215,6 @@ pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
 // Dialing
 // ---------------------------------------------------------------------------
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-const HE_DELAY: Duration = Duration::from_millis(250);
-
-/// Resolves `host` (no DNS for IP literals) and filters blocked addresses.
-async fn resolve_allowed(
-    host: &str,
-    port: u16,
-    allow_private: bool,
-    local: &LocalAddrs,
-) -> io::Result<Vec<SocketAddr>> {
-    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    let all: Vec<SocketAddr> = if let Ok(ip) = bare.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        tokio::time::timeout(DIAL_TIMEOUT, tokio::net::lookup_host((bare, port)))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??
-            .collect()
-    };
-    if all.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses"));
-    }
-    let ok: Vec<SocketAddr> = all
-        .into_iter()
-        .filter(|a| !is_blocked(a.ip(), allow_private, local))
-        .collect();
-    if ok.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "destination not permitted",
-        ));
-    }
-    Ok(ok)
-}
-
 /// Interleaves address families, starting with the family of the first address.
 fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let first_v6 = addrs.first().is_some_and(|a| a.is_ipv6());
@@ -263,7 +235,7 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 /// Happy-Eyeballs connect over already-vetted addresses.
-async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
+pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
     let addrs = interleave(addrs);
     let deadline = Instant::now() + overall;
     let mut set: JoinSet<io::Result<TcpStream>> = JoinSet::new();
@@ -295,35 +267,6 @@ async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Durat
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no addresses")))
-}
-
-/// Resolves (if needed) and connects with a short Happy-Eyeballs race.
-/// Every candidate address passes `is_blocked` first; a fully blocked
-/// destination is `PermissionDenied`. Sets TCP_NODELAY.
-pub async fn dial_tcp(host: &str, port: u16, allow_private: bool, local: &LocalAddrs) -> io::Result<TcpStream> {
-    let addrs = resolve_allowed(host, port, allow_private, local).await?;
-    race_connect(addrs, HE_DELAY, DIAL_TIMEOUT).await
-}
-
-/// Resolves a UDP destination to one permitted address (prefers the family
-/// of `prefer` when given).
-pub async fn resolve_udp(
-    host: &str,
-    port: u16,
-    allow_private: bool,
-    local: &LocalAddrs,
-    prefer: Option<SocketAddr>,
-) -> io::Result<SocketAddr> {
-    let addrs = resolve_allowed(host, port, allow_private, local).await?;
-    if let Some(p) = prefer
-        && let Some(a) = addrs.iter().find(|a| a.is_ipv6() == p.is_ipv6())
-    {
-        return Ok(*a);
-    }
-    addrs
-        .into_iter()
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no addresses"))
 }
 
 /// An unconnected dual-stack UDP socket bound to [::]:0 (falls back to
@@ -739,40 +682,6 @@ mod tests {
         assert_eq!(&m[16..32], &Ipv4Addr::new(1, 2, 3, 4).to_ipv6_mapped().octets());
     }
 
-    #[tokio::test]
-    async fn dial_loopback_allowed() {
-        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = lis.local_addr().unwrap().port();
-        let local = LocalAddrs::new();
-        let accept = tokio::spawn(async move { lis.accept().await.map(|_| ()) });
-        let s = dial_tcp("127.0.0.1", port, true, &local).await.unwrap();
-        assert!(s.nodelay().unwrap());
-        accept.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn dial_loopback_refused_without_allow_private() {
-        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = lis.local_addr().unwrap().port();
-        let e = dial_tcp("127.0.0.1", port, false, &LocalAddrs::new())
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-        let e = dial_tcp("::ffff:127.0.0.1", port, false, &LocalAddrs::new())
-            .await
-            .unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-    }
-
-    #[tokio::test]
-    async fn dial_own_address_refused_even_if_private_allowed() {
-        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = lis.local_addr().unwrap().port();
-        let local = LocalAddrs::with_addrs(vec![ip("10.0.0.5")]);
-        let e = dial_tcp("10.0.0.5", port, true, &local).await.unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-    }
-
     #[test]
     fn interleave_alternates_families() {
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
@@ -826,17 +735,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
-    }
-
-    #[tokio::test]
-    async fn resolve_udp_prefers_family() {
-        let l = none();
-        let a = resolve_udp("1.1.1.1", 53, false, &l, Some("[::1]:1".parse().unwrap()))
-            .await
-            .unwrap();
-        assert_eq!(a, "1.1.1.1:53".parse().unwrap());
-        let e = resolve_udp("10.0.0.1", 53, false, &l, None).await.unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]

@@ -1,0 +1,400 @@
+//! Steps shared by `setup` and `menu`.
+
+use std::io::{BufRead, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use super::doc::Doc;
+use super::system::{self, SERVICE};
+use super::term::{Color, Res, Term};
+use crate::config::Config;
+
+const CERTBOT_HOOK: &str = include_str!("../../deploy/certbot-deploy-hook.sh");
+const HOOK_PATH: &str = "/etc/letsencrypt/renewal-hooks/deploy/reality-ktls.sh";
+const CERT_DIR: &str = "/etc/reality-ktls";
+
+/// Prints a user's links, coloured and labelled.
+pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, name: &str, address: Option<&str>) {
+    let opts = crate::share::Opts {
+        address,
+        sni: None,
+        port: None,
+        format: "uri",
+    };
+    match crate::share::links(config, name, &opts) {
+        Ok(links) => {
+            for n in &links.notes {
+                t.warn(n);
+            }
+            for (label, link) in &links.lines {
+                let head = t.paint(Color::Bold, &format!("{name} ({label})"));
+                t.say(&head);
+                let link = t.paint(Color::Green, link);
+                t.say(&format!("  {link}"));
+            }
+        }
+        Err(e) => t.err(&e),
+    }
+}
+
+/// Validates `doc` like `check` does and writes it. False when the user
+/// chose not to save a config that fails the full check.
+pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
+    let text = doc.text();
+    let base = path.parent().unwrap_or(Path::new("."));
+    let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
+    if let Err(e) = crate::server::Shared::build(config, true, None) {
+        t.warn(&format!("the server would refuse this config: {e}"));
+        if !t.confirm("Save anyway?", false)? {
+            return Ok(false);
+        }
+    }
+    system::write_config(path, &text)?;
+    t.ok(&format!("saved {} (the previous version is in .bak)", path.display()));
+    Ok(true)
+}
+
+/// Offers to apply a saved change to the running service. Listen addresses
+/// change only on restart; everything else reloads without dropping
+/// connections.
+pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, restart: bool) -> Res<()> {
+    let running = system::status().is_some_and(|s| s.active == "active");
+    if !running {
+        t.note("The service is not running; the change applies when it starts.");
+        return Ok(());
+    }
+    let (q, verb) = if restart {
+        ("Restart the service now (open connections are closed)?", "restart")
+    } else {
+        ("Reload the service now (connections stay up)?", "reload")
+    };
+    if t.confirm(q, true)? {
+        match system::systemctl(&[verb, SERVICE]) {
+            Ok(()) => t.ok(&format!("{verb}ed")),
+            Err(e) => t.err(&e),
+        }
+    }
+    Ok(())
+}
+
+/// Makes a key or certificate readable by the service group (root:group 0640).
+fn share_file<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let r = system::give_group(path, system::ACCOUNT).and_then(|()| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).map_err(|e| e.to_string())
+    });
+    if let Err(e) = r {
+        t.warn(&format!("{}: {e}", path.display()));
+    }
+}
+
+/// Installs the account, binary and unit and enables the service; does not
+/// start it. Needs root. `own_dir`: setup just created the config's
+/// directory (perhaps before the service group existed), so it is ours to
+/// regroup.
+pub fn install_service<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config_path: &Path,
+    config: Option<&Config>,
+    own_dir: bool,
+) -> Res<()> {
+    if !system::is_root() {
+        return Err("installing the service needs root (sudo)".into());
+    }
+    if system::status().is_none() {
+        return Err("systemd is not running on this host; start the server with `reality-ktls run`".into());
+    }
+    if system::ensure_account()? {
+        t.ok(&format!("created the system account {}", system::ACCOUNT));
+    }
+    let bin = system::install_binary()?;
+    t.ok(&format!("binary at {}", bin.display()));
+    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let _ = system::give_group(&config_path, system::ACCOUNT);
+    // Only our own directory is regrouped; a directory shared with other
+    // files keeps its group.
+    if let Some(dir) = config_path.parent() {
+        if own_dir || Path::new(system::DEFAULT_CONFIG).parent() == Some(dir) {
+            let _ = system::give_group(dir, system::ACCOUNT);
+        } else if std::fs::metadata(dir).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            let ours = system::group_id(system::ACCOUNT) == Some(m.gid());
+            m.mode() & 0o001 == 0 && !(ours && m.mode() & 0o010 != 0)
+        }) {
+            t.warn(&format!(
+                "{} is not searchable by the {} account; the service cannot read its config",
+                dir.display(),
+                system::ACCOUNT
+            ));
+        }
+    }
+    if let Some(f) = config
+        .and_then(|c| c.reality.as_ref())
+        .and_then(|r| r.private_key_file.as_ref())
+    {
+        share_file(t, f);
+    }
+    if let Some(k) = config.and_then(|c| c.ktls.as_ref()) {
+        share_file(t, &k.cert);
+        share_file(t, &k.key);
+    }
+    system::write_unit(&bin, &config_path)?;
+    t.ok(&format!("installed {}", system::UNIT_PATH));
+    if !system::tls_module_loaded() {
+        t.note("Kernel TLS needs the `tls` module; without it TLS runs in userspace (slower).");
+        if t.confirm("Load the tls module now and at every boot?", true)? {
+            match system::load_tls_module() {
+                Ok(()) => t.ok("tls module loaded"),
+                Err(e) => t.warn(&format!("could not load it: {e}")),
+            }
+        }
+    }
+    system::systemctl(&["enable", SERVICE])?;
+    t.ok("enabled at boot");
+    Ok(())
+}
+
+/// Starts (or restarts) the service and reports whether it came up.
+pub fn start_service<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
+    let running = system::status().is_some_and(|s| s.active == "active");
+    system::systemctl(&[if running { "restart" } else { "start" }, SERVICE])
+        .map_err(|e| format!("{e}\n  see: journalctl -u {SERVICE} -n 30"))?;
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    match system::status() {
+        Some(s) if s.active == "active" => {
+            t.ok("the service is running");
+            Ok(())
+        }
+        _ => {
+            let log =
+                system::run("journalctl", &["-u", SERVICE, "-n", "15", "--no-pager", "-o", "cat"]).unwrap_or_default();
+            Err(format!("the service did not stay up. Last log lines:\n{log}"))
+        }
+    }
+}
+
+/// After setup: install and start the service when possible, else explain.
+/// `own_dir`: the config's directory was created by this setup.
+pub fn offer_service<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config_path: &Path,
+    config: &Config,
+    own_dir: bool,
+) -> Res<bool> {
+    t.heading("Service");
+    if !system::is_root() || system::status().is_none() {
+        t.note("Start the server with:");
+        t.note(&format!("  reality-ktls run -c {}", config_path.display()));
+        if system::status().is_some() {
+            t.note("or rerun `sudo reality-ktls setup` to install it as a systemd service.");
+        }
+        return Ok(false);
+    }
+    if !t.confirm("Install reality-ktls as a systemd service?", true)? {
+        return Ok(false);
+    }
+    install_service(t, config_path, Some(config), own_dir)?;
+    Ok(true)
+}
+
+/// For kTLS: get a certificate with certbot when it is missing, and install
+/// the renewal hook that copies it where the service can read it.
+/// The deploy hook with this install's lineage and config path filled in: it
+/// must check the config the service runs with, and renew only its own
+/// certificate.
+fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
+    // Absolute: certbot runs hooks from its own working directory.
+    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let quote = |p: &Path| p.display().to_string().replace('\'', "'\\''");
+    let (config, bin) = (quote(&config_path), quote(bin));
+    CERTBOT_HOOK.replacen(
+        "set -eu\n",
+        &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\nBIN=${{BIN:-'{bin}'}}\n"),
+        1,
+    )
+}
+
+pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, config_path: &Path) -> Res<()> {
+    let Some(k) = &config.ktls else { return Ok(()) };
+    let Some(domain) = k.domains.iter().find(|d| !d.starts_with("*.")) else {
+        return Ok(());
+    };
+    let default_paths =
+        k.cert == Path::new(CERT_DIR).join("fullchain.pem") && k.key == Path::new(CERT_DIR).join("privkey.pem");
+    // A pair that is there and covers the domains needs nothing; one for
+    // other names (the domains changed) is replaced like a missing one.
+    if k.key.exists() {
+        match crate::ktls::accept::cert_covers(&k.cert, &k.domains) {
+            Ok(()) => return Ok(()),
+            Err(e) if k.cert.exists() => t.warn(&e),
+            Err(_) => {}
+        }
+    }
+    t.heading(&format!("Certificate for {domain}"));
+    if !system::is_root() || !default_paths {
+        t.note("Put the certificate chain and key at the configured paths, then start the server.");
+        t.note("deploy/certbot-deploy-hook.sh automates this for certbot.");
+        return Ok(());
+    }
+    let live = Path::new("/etc/letsencrypt/live").join(domain);
+    if !live.exists() {
+        if !system::have("certbot") {
+            t.note("certbot is not installed (e.g. `apt install certbot`). Then run:");
+            t.note(&format!("  certbot certonly --standalone -d {domain}"));
+            t.note("and `sudo reality-ktls setup` again, or copy the files by hand.");
+            return Ok(());
+        }
+        t.note(&format!(
+            "{domain} must point to this server, and port 80 must be free for a moment."
+        ));
+        if !t.confirm("Request a Let's Encrypt certificate with certbot now?", true)? {
+            return Ok(());
+        }
+        system::run_foreground("certbot", &["certonly", "--standalone", "-d", domain])?;
+        if !live.exists() {
+            return Err("certbot did not produce a certificate".into());
+        }
+    }
+    system::ensure_account()?;
+    // The hook checks each renewal with the binary, months from now and as
+    // root, so it needs a root-owned copy that stays, even when the service
+    // unit was declined; another install's binary is never replaced.
+    let bin = system::binary_for_hook()?;
+    if bin != Path::new(system::BIN_PATH) {
+        t.note(&format!(
+            "{} belongs to another install; the renewal hook uses its own copy at {}.",
+            system::BIN_PATH,
+            bin.display()
+        ));
+    }
+    let hook = hook_for(domain, config_path, &bin);
+    if let Some(dir) = Path::new(HOOK_PATH).parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(HOOK_PATH, hook).map_err(|e| format!("{HOOK_PATH}: {e}"))?;
+    std::fs::set_permissions(HOOK_PATH, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    t.ok(&format!("installed the renewal hook {HOOK_PATH}"));
+    // Run it once now to copy the current certificate.
+    let out = std::process::Command::new(HOOK_PATH)
+        .env("RENEWED_LINEAGE", &live)
+        .output()
+        .map_err(|e| format!("{HOOK_PATH}: {e}"))?;
+    if out.status.success() {
+        t.ok(&format!("copied the certificate to {CERT_DIR}"));
+        Ok(())
+    } else {
+        Err(format!(
+            "the hook failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_hook(script: &str, dest: &Path, lineage: &Path) -> std::process::Output {
+        let group = std::process::Command::new("id").arg("-gn").output().unwrap();
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("DEST", dest)
+            .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
+            .env("RENEWED_LINEAGE", lineage)
+            .output()
+            .unwrap()
+    }
+
+    /// The installed hook names its lineage and config, and the hook leaves
+    /// the certificate alone for any other lineage, or with no DOMAIN at all.
+    #[test]
+    fn the_hook_renews_only_its_own_lineage() {
+        let dir = std::env::temp_dir().join(format!("rk-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dest, other) = (dir.join("dest"), dir.join("live/web.example.org"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("fullchain.pem"), "web").unwrap();
+        std::fs::write(other.join("privkey.pem"), "web").unwrap();
+        std::fs::write(dest.join("fullchain.pem"), "ours").unwrap();
+        let config = dest.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
+        assert!(hook.contains("DOMAIN=${DOMAIN:-vpn.example.org}"), "{hook}");
+        assert!(
+            hook.contains(&format!("CONFIG=${{CONFIG:-'{}'}}", config.display())),
+            "{hook}"
+        );
+        assert!(hook.contains("BIN=${BIN:-'/usr/bin/false'}"), "{hook}");
+        let out = run_hook(&hook, &dest, &other);
+        assert!(out.status.success(), "another lineage is skipped quietly");
+
+        let out = run_hook(CERTBOT_HOOK, &dest, &other);
+        assert!(!out.status.success(), "no DOMAIN is an error");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("DOMAIN is not set"));
+
+        assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
+        assert!(!dest.join("fullchain.pem.new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pair that `check` rejects is never left in place: the previous pair
+    /// comes back, and with none, nothing stays (so setup copies again later).
+    #[test]
+    fn a_rejected_certificate_is_rolled_back() {
+        let dir = std::env::temp_dir().join(format!("rk-hook-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dest, live) = (dir.join("dest"), dir.join("live/vpn.example.org"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("fullchain.pem"), "wrong").unwrap();
+        std::fs::write(live.join("privkey.pem"), "wrong").unwrap();
+        let config = dest.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
+        let run = |bin: &str| {
+            let group = std::process::Command::new("id").arg("-gn").output().unwrap();
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&hook)
+                .env("DEST", &dest)
+                .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
+                .env("RENEWED_LINEAGE", &live)
+                .env("BIN", bin)
+                .output()
+                .unwrap()
+        };
+        let names = |d: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+
+        let out = run("/nonexistent/reality-ktls");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not found"));
+        assert_eq!(
+            names(&dest),
+            ["config.toml"],
+            "no binary to check with: nothing is touched"
+        );
+
+        assert!(!run("/usr/bin/false").status.success());
+        assert_eq!(names(&dest), ["config.toml"], "a first pair that fails leaves nothing");
+
+        std::fs::write(dest.join("fullchain.pem"), "ours").unwrap();
+        std::fs::write(dest.join("privkey.pem"), "ours").unwrap();
+        assert!(!run("/usr/bin/false").status.success());
+        assert_eq!(names(&dest), ["config.toml", "fullchain.pem", "privkey.pem"]);
+        assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
+        assert_eq!(std::fs::read_to_string(dest.join("privkey.pem")).unwrap(), "ours");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -7,7 +7,9 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::crypto;
-use crate::util::{base64_decode, parse_uuid, unhex};
+use crate::dns::DnsConfig;
+use crate::outbound::{IpPolicy, OutboundConfig, Proxy, Rules};
+use crate::util::{LogFile, base64_decode, parse_uuid, unhex};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +19,8 @@ struct RawConfig {
     #[serde(default)]
     log_level: Option<String>,
     #[serde(default)]
+    public_address: Option<String>,
+    #[serde(default)]
     client_hello_timeout_ms: Option<u64>,
     #[serde(default)]
     idle_timeout_secs: Option<u64>,
@@ -24,6 +28,22 @@ struct RawConfig {
     allow_private_destinations: bool,
     #[serde(default)]
     max_connections: Option<usize>,
+    #[serde(default)]
+    handshake_timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_handshakes: Option<usize>,
+    #[serde(default)]
+    connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    log_file: Option<PathBuf>,
+    #[serde(default)]
+    log_file_max_mb: Option<u64>,
+    #[serde(default)]
+    log_file_keep: Option<u16>,
+    #[serde(default)]
+    dns: Option<RawDns>,
+    #[serde(default)]
+    outbound: Option<RawOutbound>,
     #[serde(default)]
     reality: Option<RawReality>,
     #[serde(default)]
@@ -34,6 +54,31 @@ struct RawConfig {
 
 fn default_listen() -> Vec<String> {
     vec!["[::]:443".to_owned()]
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawDns {
+    #[serde(default)]
+    servers: Vec<String>,
+    timeout_ms: Option<u64>,
+    cache_size: Option<usize>,
+    min_ttl_secs: Option<u64>,
+    max_ttl_secs: Option<u64>,
+    system_ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawOutbound {
+    ip: Option<String>,
+    #[serde(default)]
+    block: Vec<String>,
+    proxy: Option<String>,
+    proxy_username: Option<String>,
+    proxy_password: Option<String>,
+    #[serde(default)]
+    via_proxy: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +138,9 @@ pub struct User {
 #[derive(Clone, Debug)]
 pub struct Reality {
     pub private_key: [u8; 32],
+    /// Where the key was read from (`private_key_file`, resolved), so setup
+    /// can make it readable by the service account.
+    pub private_key_file: Option<PathBuf>,
     pub covers: Vec<String>,
     pub server_names: Vec<String>,
     pub max_time_diff: Duration,
@@ -129,10 +177,18 @@ pub struct Ktls {
 pub struct Config {
     pub listen: Vec<SocketAddr>,
     pub log_level: u8,
+    /// The address clients dial (IP or name); only `share` uses it.
+    pub public_address: Option<String>,
     pub client_hello_timeout: Duration,
     pub idle_timeout: Duration,
-    pub allow_private_destinations: bool,
     pub max_connections: usize,
+    /// Per-stage deadline for the REALITY or kTLS server handshake.
+    pub handshake_timeout: Duration,
+    /// Handshakes in progress at once; more wait for a slot.
+    pub max_handshakes: usize,
+    pub log_file: Option<LogFile>,
+    pub dns: DnsConfig,
+    pub outbound: OutboundConfig,
     pub reality: Option<Reality>,
     pub ktls: Option<Ktls>,
     pub users: Vec<User>,
@@ -187,6 +243,20 @@ fn redact_strings(message: &str) -> String {
     out
 }
 
+/// Whether two listening sockets would collide on bind: the same port and
+/// the same address, or a wildcard covering the other. `[::]` is bound
+/// dual-stack, so it covers IPv4 too; `0.0.0.0` covers only IPv4.
+fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    let covers = |w: SocketAddr, o: SocketAddr| match w.ip() {
+        std::net::IpAddr::V6(ip) => ip.is_unspecified(),
+        std::net::IpAddr::V4(ip) => ip.is_unspecified() && o.is_ipv4(),
+    };
+    a.ip() == b.ip() || covers(a, b) || covers(b, a)
+}
+
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
@@ -214,6 +284,11 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     if listen.is_empty() {
         return Err("listen: at least one address is required".into());
     }
+    for (i, a) in listen.iter().enumerate() {
+        if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
+            return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
+        }
+    }
     let log_level = match raw.log_level.as_deref().unwrap_or("info") {
         "error" => 0,
         "warn" => 1,
@@ -225,9 +300,10 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     let reality = match raw.reality {
         None => None,
         Some(r) => {
-            let encoded = match (r.private_key, r.private_key_file) {
+            let key_file = r.private_key_file.clone().map(resolve);
+            let encoded = match (r.private_key, &key_file) {
                 (Some(k), None) => k,
-                (None, Some(f)) => std::fs::read_to_string(resolve(f.clone()))
+                (None, Some(f)) => std::fs::read_to_string(f)
                     .map_err(|e| format!("reality.private_key_file {}: {e}", f.display()))?
                     .trim()
                     .to_owned(),
@@ -255,6 +331,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             }
             Some(Reality {
                 private_key,
+                private_key_file: key_file,
                 covers: r.covers,
                 server_names: r.server_names.iter().map(|s| s.to_ascii_lowercase()).collect(),
                 max_time_diff: Duration::from_millis(ms),
@@ -333,6 +410,11 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             (None, Some(r)) => derive_short_id(&r.private_key, &uuid),
             (None, None) => [0; 8],
         };
+        // Names identify users to the operator (logs, share links, the menu
+        // and `user remove`), so two of one name would be ambiguous there.
+        if users.iter().any(|o: &User| o.name == u.name) {
+            return Err(format!("user `{}`: duplicate name", u.name));
+        }
         if users.iter().any(|o: &User| o.uuid == uuid) {
             return Err(format!("user `{}`: duplicate uuid", u.name));
         }
@@ -358,17 +440,119 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     if raw.client_hello_timeout_ms == Some(0) {
         return Err("client_hello_timeout_ms: must be at least 1".into());
     }
+    for (key, value) in [
+        ("handshake_timeout_ms", raw.handshake_timeout_ms),
+        ("connect_timeout_ms", raw.connect_timeout_ms),
+        ("max_handshakes", raw.max_handshakes.map(|n| n as u64)),
+        ("log_file_max_mb", raw.log_file_max_mb),
+        ("log_file_keep", raw.log_file_keep.map(u64::from)),
+    ] {
+        if value == Some(0) {
+            return Err(format!("{key}: must be at least 1"));
+        }
+    }
+    let log_file = raw.log_file.map(|path| LogFile {
+        path: resolve(path),
+        max_bytes: raw.log_file_max_mb.unwrap_or(16).saturating_mul(1024 * 1024),
+        keep: raw.log_file_keep.unwrap_or(5),
+    });
+    let dns = parse_dns(raw.dns.unwrap_or_default())?;
+    let mut outbound = parse_outbound(raw.outbound.unwrap_or_default())?;
+    outbound.allow_private = raw.allow_private_destinations;
+    outbound.connect_timeout = Duration::from_millis(raw.connect_timeout_ms.unwrap_or(10_000));
+
+    let public_address = match raw.public_address {
+        Some(a) if a.is_empty() || a.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c)) => {
+            return Err(format!("public_address: `{a}` is not a host name or IP address"));
+        }
+        a => a,
+    };
 
     Ok(Config {
         listen,
         log_level,
+        public_address,
         client_hello_timeout: Duration::from_millis(raw.client_hello_timeout_ms.unwrap_or(10_000)),
         idle_timeout: Duration::from_secs(raw.idle_timeout_secs.unwrap_or(300)),
-        allow_private_destinations: raw.allow_private_destinations,
         max_connections: raw.max_connections.unwrap_or(16_384),
+        handshake_timeout: Duration::from_millis(raw.handshake_timeout_ms.unwrap_or(10_000)),
+        max_handshakes: raw.max_handshakes.unwrap_or(1024),
+        log_file,
+        dns,
+        outbound,
         reality,
         ktls,
         users,
+    })
+}
+
+fn parse_dns(raw: RawDns) -> Result<DnsConfig, String> {
+    let d = DnsConfig::default();
+    let mut servers = Vec::with_capacity(raw.servers.len());
+    for s in &raw.servers {
+        let addr = s
+            .parse::<SocketAddr>()
+            .or_else(|_| s.parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+            .map_err(|_| format!("dns.servers: `{s}` is not an IP address (with an optional :port)"))?;
+        servers.push(addr);
+    }
+    let secs = |v: Option<u64>, default: Duration| v.map_or(default, Duration::from_secs);
+    let cfg = DnsConfig {
+        servers,
+        timeout: raw.timeout_ms.map_or(d.timeout, Duration::from_millis),
+        cache_size: raw.cache_size.unwrap_or(d.cache_size),
+        min_ttl: secs(raw.min_ttl_secs, d.min_ttl),
+        max_ttl: secs(raw.max_ttl_secs, d.max_ttl),
+        system_ttl: secs(raw.system_ttl_secs, d.system_ttl),
+    };
+    if cfg.timeout.is_zero() {
+        return Err("dns.timeout_ms: must be at least 1".into());
+    }
+    if cfg.cache_size == 0 {
+        return Err("dns.cache_size: must be at least 1".into());
+    }
+    if cfg.min_ttl > cfg.max_ttl {
+        return Err("dns.min_ttl_secs: must not exceed dns.max_ttl_secs".into());
+    }
+    Ok(cfg)
+}
+
+fn parse_outbound(raw: RawOutbound) -> Result<OutboundConfig, String> {
+    let ip = match raw.ip.as_deref() {
+        None => IpPolicy::Auto,
+        Some(s) => IpPolicy::parse(s).ok_or(format!(
+            "outbound.ip: `{s}` is not one of auto, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only"
+        ))?,
+    };
+    let block = Rules::parse(&raw.block, "outbound.block", true)?;
+    let via_proxy = Rules::parse(&raw.via_proxy, "outbound.via_proxy", false)?;
+    let auth = match (raw.proxy_username, raw.proxy_password) {
+        (None, None) => None,
+        (Some(u), Some(p)) => {
+            if u.is_empty() || u.len() > 255 || p.is_empty() || p.len() > 255 {
+                return Err("outbound.proxy_username/proxy_password: each must be 1 to 255 bytes".into());
+            }
+            Some((u, p))
+        }
+        _ => return Err("outbound: set both proxy_username and proxy_password, or neither".into()),
+    };
+    let proxy = match raw.proxy {
+        Some(addr) => {
+            if split_host_port(&addr).is_none() {
+                return Err(format!("outbound.proxy: `{addr}` is not host:port"));
+            }
+            Some(Proxy { addr, auth })
+        }
+        None if auth.is_some() => return Err("outbound.proxy_username: set outbound.proxy too".into()),
+        None if !via_proxy.is_empty() => return Err("outbound.via_proxy: set outbound.proxy too".into()),
+        None => None,
+    };
+    Ok(OutboundConfig {
+        ip,
+        block,
+        proxy,
+        via_proxy,
+        ..OutboundConfig::default()
     })
 }
 
@@ -538,6 +722,32 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         );
         assert_eq!(line_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_column("é=", 2), (1, 2));
+    }
+
+    #[test]
+    fn duplicate_names_and_colliding_listeners_are_refused() {
+        let reality = format!("[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n");
+        let user = |uuid: &str| format!("[[users]]\nname=\"alex\"\nuuid=\"{uuid}\"\n");
+        let two = format!(
+            "{reality}{}{}",
+            user("b831381d-6324-4d53-ad4f-8cda48b30811"),
+            user("c831381d-6324-4d53-ad4f-8cda48b30811")
+        );
+        let e = parse(&two, Path::new("/")).unwrap_err();
+        assert!(e.contains("duplicate name"), "{e}");
+        let one = user("b831381d-6324-4d53-ad4f-8cda48b30811");
+        for (listen, ok) in [
+            (r#"["192.0.2.1:443", "192.0.2.1:8443"]"#, true),
+            (r#"["192.0.2.1:443", "192.0.2.2:443"]"#, true),
+            (r#"["0.0.0.0:443", "[2001:db8::1]:443"]"#, true),
+            (r#"["192.0.2.1:9443", "192.0.2.1:9443"]"#, false),
+            (r#"["0.0.0.0:443", "192.0.2.1:443"]"#, false),
+            (r#"["[::]:443", "192.0.2.1:443"]"#, false),
+            (r#"["[2001:db8::1]:443", "[::]:443"]"#, false),
+        ] {
+            let r = parse(&format!("listen = {listen}\n{reality}{one}"), Path::new("/"));
+            assert_eq!(r.is_ok(), ok, "{listen}: {:?}", r.err());
+        }
     }
 
     #[test]

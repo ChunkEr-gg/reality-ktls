@@ -1,0 +1,637 @@
+//! `reality-ktls menu`: a numbered management menu.
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use super::doc::{Doc, string, strings};
+use super::system::{self, SERVICE};
+use super::term::{Color, Res, Term};
+use super::{actions, show_cover_report, valid_address, valid_user_name};
+use crate::config::Config;
+use crate::util;
+
+const ITEMS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Users",
+        &[
+            ("1", "List users"),
+            ("2", "Show share links"),
+            ("3", "Add a user"),
+            ("4", "Remove a user"),
+        ],
+    ),
+    (
+        "Service",
+        &[
+            ("5", "Status"),
+            ("6", "Start"),
+            ("7", "Stop"),
+            ("8", "Restart"),
+            ("9", "Reload the config (connections stay up)"),
+            ("10", "Follow the logs (Ctrl+C to return)"),
+            ("11", "Start at boot: on/off"),
+        ],
+    ),
+    (
+        "Settings",
+        &[
+            ("12", "Check the configuration"),
+            ("13", "Check the cover sites"),
+            ("14", "Change the port"),
+            ("15", "Change the public address (share links)"),
+            ("16", "Change the log level"),
+            ("17", "Block or allow BitTorrent"),
+            ("18", "Edit the config file"),
+        ],
+    ),
+    (
+        "Install",
+        &[
+            ("19", "Run the setup wizard"),
+            ("20", "Install or update the service"),
+            ("21", "Uninstall the service"),
+        ],
+    ),
+];
+
+fn load(path: &Path) -> Res<(Doc, Config)> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config = crate::config::parse(&text, path.parent().unwrap_or(Path::new(".")))?;
+    Ok((Doc::new(&text), config))
+}
+
+fn header<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
+    t.blank();
+    t.banner(&[&format!("reality-ktls {}  ·  management", env!("CARGO_PKG_VERSION"))]);
+    let row = |t: &mut Term<R, W>, k: &str, v: &str| {
+        let k = t.paint(Color::Dim, &format!("{k:<9}"));
+        t.say(&format!("  {k} {v}"));
+    };
+    let service = match system::status() {
+        None => t.paint(Color::Dim, "no systemd"),
+        Some(s) if !system::unit_installed() && s.active != "active" => t.paint(Color::Yellow, "not installed"),
+        Some(s) => {
+            let dot = match s.active.as_str() {
+                "active" => t.paint(Color::Green, "● running"),
+                "failed" => t.paint(Color::Red, "● failed"),
+                other => t.paint(Color::Yellow, &format!("● {other}")),
+            };
+            let since = if s.active == "active" && !s.since.is_empty() {
+                format!(" since {}", s.since)
+            } else {
+                String::new()
+            };
+            let boot = if s.enabled == "enabled" {
+                "starts at boot"
+            } else {
+                "manual start"
+            };
+            format!("{dot}{since} · {boot}")
+        }
+    };
+    row(t, "Service", &service);
+    match load(path) {
+        Ok((_, c)) => {
+            let ok = t.paint(Color::Green, "valid");
+            row(t, "Config", &format!("{} ({ok})", path.display()));
+            let mut paths = Vec::new();
+            if let Some(r) = &c.reality {
+                paths.push(format!("REALITY as {}", r.server_names.join(", ")));
+            }
+            if let Some(k) = &c.ktls {
+                paths.push(format!("kTLS on {}", k.domains.join(", ")));
+            }
+            row(t, "Serves", &paths.join(" · "));
+            let listen: Vec<String> = c.listen.iter().map(|a| a.to_string()).collect();
+            let kernel = if system::tls_module_loaded() {
+                "kernel TLS ready"
+            } else {
+                "kernel TLS off (no tls module)"
+            };
+            row(
+                t,
+                "Listen",
+                &format!("{} · {} user(s) · {kernel}", listen.join(", "), c.users.len()),
+            );
+        }
+        Err(e) => {
+            let bad = t.paint(Color::Red, &e);
+            row(t, "Config", &format!("{} — {bad}", path.display()));
+        }
+    }
+    for (title, items) in ITEMS {
+        let title = t.paint(Color::Cyan, title);
+        t.say(&format!(" {title}"));
+        for (n, label) in *items {
+            let n = t.paint(Color::Green, &format!("{n:>3}."));
+            t.say(&format!(" {n} {label}"));
+        }
+    }
+    let n = t.paint(Color::Green, "  0.");
+    t.say(&format!(" {n} Exit"));
+}
+
+/// Opens the menu, offering setup when there is no config yet.
+pub fn command(path: &Path) -> Res<()> {
+    if !super::term::stdin_is_tty() {
+        return Err("the menu is interactive; run it in a terminal".into());
+    }
+    let mut t = super::term::std_term();
+    if !path.exists() {
+        t.warn(&format!("There is no config at {}.", path.display()));
+        if t.confirm("Run the setup wizard now?", true)? {
+            return super::setup::command(path);
+        }
+        return Ok(());
+    }
+    run(&mut t, path)
+}
+
+pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    loop {
+        header(t, path);
+        let Ok(choice) = t.ask("Choose", None) else {
+            return Ok(());
+        };
+        let r = match choice.as_str() {
+            "0" | "q" | "exit" => return Ok(()),
+            "" => continue,
+            "1" => list_users(t, path),
+            "2" => share(t, path),
+            "3" => add_user(t, path),
+            "4" => remove_user(t, path),
+            "5" => system::run_foreground("systemctl", &["status", SERVICE, "--no-pager"]),
+            "6" => actions::start_service(t),
+            "7" => service(t, "stop"),
+            "8" => service(t, "restart"),
+            "9" => service(t, "reload"),
+            "10" => logs(path),
+            "11" => toggle_boot(t),
+            "12" => check(t, path),
+            "13" => check_covers(t, path),
+            "14" => change_port(t, path),
+            "15" => change_address(t, path),
+            "16" => change_log_level(t, path),
+            "17" => toggle_bittorrent(t, path),
+            "18" => edit(t, path),
+            "19" => {
+                if !system::is_root() {
+                    t.warn("Without root, setup cannot install the service.");
+                }
+                return super::setup::command(path);
+            }
+            "20" => install(t, path),
+            "21" => uninstall(t, path),
+            other => Err(format!("no item `{other}`")),
+        };
+        if let Err(e) = r {
+            t.err(&e);
+        }
+        t.pause();
+    }
+}
+
+fn service<R: BufRead, W: Write>(t: &mut Term<R, W>, verb: &str) -> Res<()> {
+    system::systemctl(&[verb, SERVICE])?;
+    t.ok(&format!("{verb}: done"));
+    Ok(())
+}
+
+fn logs(path: &Path) -> Res<()> {
+    match load(path).ok().and_then(|(_, c)| c.log_file) {
+        Some(f) => system::run_foreground("tail", &["-n", "50", "-F", &f.path.display().to_string()]),
+        None => system::run_foreground("journalctl", &["-u", SERVICE, "-n", "50", "-f", "-o", "cat"]),
+    }
+}
+
+fn toggle_boot<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
+    let enabled = system::status().is_some_and(|s| s.enabled == "enabled");
+    let verb = if enabled { "disable" } else { "enable" };
+    system::systemctl(&[verb, SERVICE])?;
+    t.ok(if enabled {
+        "the service no longer starts at boot"
+    } else {
+        "the service starts at boot"
+    });
+    Ok(())
+}
+
+fn users(c: &Config) -> Vec<String> {
+    c.users.iter().map(|u| u.name.clone()).collect()
+}
+
+fn pick_user<R: BufRead, W: Write>(t: &mut Term<R, W>, c: &Config, q: &str) -> Res<String> {
+    let names = users(c);
+    if names.len() == 1 {
+        return Ok(names[0].clone());
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    Ok(names[t.choose(q, &refs, 0)?].clone())
+}
+
+fn list_users<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (_, c) = load(path)?;
+    let head = t.paint(Color::Dim, &format!("  {:<20} {:<36}  {}", "name", "uuid", "short id"));
+    t.say(&head);
+    for u in &c.users {
+        let sid = if c.reality.is_some() {
+            util::hex(&u.short_id)
+        } else {
+            "-".into()
+        };
+        t.say(&format!("  {:<20} {}  {sid}", u.name, util::format_uuid(&u.uuid)));
+    }
+    Ok(())
+}
+
+/// The address for links: the config's, or asked for (and optionally saved).
+fn link_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, c: &Config) -> Res<Option<String>> {
+    if c.public_address.is_some() || c.reality.is_none() {
+        return Ok(None);
+    }
+    t.note("REALITY links need the server's public address.");
+    let a = t.ask_valid("Public address", None, |s| valid_address(s).map(|()| s.to_owned()))?;
+    if t.confirm("Save it as public_address?", true)? {
+        let (mut doc, _) = load(path)?;
+        doc.set(None, "public_address", &string(&a));
+        actions::save(t, path, &doc)?;
+    }
+    Ok(Some(a))
+}
+
+fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (_, c) = load(path)?;
+    let mut names = users(&c);
+    if names.len() > 1 {
+        let mut refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        refs.push("Everyone");
+        let i = t.choose("Links for", &refs, 0)?;
+        if i < names.len() {
+            names = vec![names[i].clone()];
+        }
+    }
+    let address = link_address(t, path, &c)?;
+    for n in &names {
+        actions::print_links(t, &c, n, address.as_deref());
+    }
+    Ok(())
+}
+
+fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (mut doc, c) = load(path)?;
+    let taken = users(&c);
+    let name = t.ask_valid("Name", Some(&format!("user{}", taken.len() + 1)), |s| {
+        valid_user_name(s)?;
+        if taken.iter().any(|n| n == s) {
+            return Err(format!("`{s}` already exists"));
+        }
+        Ok(s.to_owned())
+    })?;
+    let generated = util::format_uuid(&util::random_uuid());
+    let uuid = t.ask_valid("UUID", Some(&generated), |s| {
+        util::parse_uuid(s)
+            .map(|u| util::format_uuid(&u))
+            .ok_or_else(|| "not a UUID".to_owned())
+    })?;
+    doc.add_user(&name, &uuid);
+    if !actions::save(t, path, &doc)? {
+        return Ok(());
+    }
+    actions::apply(t, false)?;
+    let (_, c) = load(path)?;
+    let address = link_address(t, path, &c)?;
+    actions::print_links(t, &c, &name, address.as_deref());
+    Ok(())
+}
+
+fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (mut doc, c) = load(path)?;
+    if c.users.len() == 1 {
+        return Err("this is the only user; add another first".into());
+    }
+    let name = pick_user(t, &c, "Remove which user")?;
+    if !t.confirm(&format!("Remove {name}? Their links stop working"), false)? {
+        return Ok(());
+    }
+    if !doc.remove_user(&name) {
+        return Err(format!("could not find `{name}` in the file"));
+    }
+    if actions::save(t, path, &doc)? {
+        actions::apply(t, false)?;
+    }
+    Ok(())
+}
+
+fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let config = crate::config::load(path)?;
+    crate::server::Shared::build(config, true, None)?;
+    t.ok("the configuration is valid");
+    Ok(())
+}
+
+fn check_covers<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (_, c) = load(path)?;
+    let r = c.reality.as_ref().ok_or("there is no [reality] section")?;
+    let targets = crate::check_cover::targets_from_config(r, None);
+    let addrs = crate::net::LocalAddrs::new();
+    let own = crate::check_cover::Own {
+        addrs: &addrs,
+        listen: &c.listen,
+    };
+    t.say("Probing ...");
+    let (trusted, reports) = crate::check_cover::check(&targets, &own);
+    if !trusted {
+        t.warn("no system CA bundle found; certificates are not checked for trust");
+    }
+    for (target, lines) in targets.iter().zip(&reports) {
+        let head = t.paint(Color::Bold, &format!("{} (sni {})", target.addr, target.sni));
+        t.say(&head);
+        show_cover_report(t, lines);
+    }
+    Ok(())
+}
+
+fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (mut doc, c) = load(path)?;
+    // One port for every listener is the usual case, and they move together.
+    // Listeners on different ports are changed one at a time: moving them all
+    // to one port would bind the same address twice.
+    let one_port = c.listen.windows(2).all(|w| w[0].port() == w[1].port());
+    let which = if one_port {
+        None
+    } else {
+        let labels: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        Some(t.choose("Change which listener", &refs, 0)?)
+    };
+    let current = c.listen[which.unwrap_or(0)].port().to_string();
+    let port = t.ask_valid("New port", Some(&current), |s| match s.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p),
+        _ => Err("enter a port from 1 to 65535".into()),
+    })?;
+    let listen: Vec<String> = c
+        .listen
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let p = if which.is_none_or(|w| w == i) { port } else { a.port() };
+            std::net::SocketAddr::new(a.ip(), p).to_string()
+        })
+        .collect();
+    doc.set(None, "listen", &strings(&listen));
+    if actions::save(t, path, &doc)? {
+        t.note("Remember to open the new port in the firewall.");
+        actions::apply(t, true)?;
+    }
+    Ok(())
+}
+
+fn change_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (mut doc, c) = load(path)?;
+    let current = c.public_address.clone().unwrap_or_default();
+    let a = t.ask_valid("Public address (empty to remove)", Some(&current), |s| {
+        if s.is_empty() {
+            Ok(String::new())
+        } else {
+            valid_address(s).map(|()| s.to_owned())
+        }
+    })?;
+    if a.is_empty() {
+        doc.unset(None, "public_address");
+    } else {
+        doc.set(None, "public_address", &string(&a));
+    }
+    // Only share links use it; nothing to reload.
+    actions::save(t, path, &doc).map(drop)
+}
+
+fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (mut doc, c) = load(path)?;
+    let levels = ["error", "warn", "info", "debug"];
+    let i = t.choose(
+        "Log level",
+        &["error", "warn", "info (one line per session)", "debug"],
+        usize::from(c.log_level),
+    )?;
+    doc.set(None, "log_level", &string(levels[i]));
+    if actions::save(t, path, &doc)? {
+        actions::apply(t, false)?;
+    }
+    Ok(())
+}
+
+fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (mut doc, c) = load(path)?;
+    let table = doc.table()?;
+    let mut block: Vec<String> = table
+        .get("outbound")
+        .and_then(|o| o.get("block"))
+        .and_then(|b| b.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let on = c.outbound.block.bittorrent;
+    let q = if on {
+        "BitTorrent is blocked. Allow it?"
+    } else {
+        "BitTorrent is allowed. Block it?"
+    };
+    if !t.confirm(q, true)? {
+        return Ok(());
+    }
+    if on {
+        block.retain(|b| !b.eq_ignore_ascii_case("bittorrent"));
+    } else {
+        block.push("bittorrent".into());
+    }
+    if block.is_empty() {
+        doc.unset(Some("outbound"), "block");
+    } else {
+        doc.set(Some("outbound"), "block", &strings(&block));
+    }
+    if actions::save(t, path, &doc)? {
+        actions::apply(t, false)?;
+    }
+    Ok(())
+}
+
+fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .ok()
+        .filter(|e| !e.is_empty())
+        .or_else(|| {
+            ["nano", "vim", "vi"]
+                .into_iter()
+                .find(|e| system::have(e))
+                .map(str::to_owned)
+        })
+        .ok_or("no editor found; set EDITOR")?;
+    let before = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // EDITOR may carry arguments ("code --wait").
+    let mut parts = editor.split_whitespace();
+    let cmd = parts.next().unwrap_or("vi");
+    let mut args: Vec<String> = parts.map(str::to_owned).collect();
+    args.push(path.display().to_string());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    system::run_foreground(cmd, &refs)?;
+    let after = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if after == before {
+        t.note("No changes.");
+        return Ok(());
+    }
+    let result = crate::config::load(path).and_then(|c| crate::server::Shared::build(c, true, None).map(drop));
+    match result {
+        Ok(()) => {
+            t.ok("the edited config is valid");
+            // The previous version stays at `.bak`, as menu changes keep it.
+            if let Err(e) = system::write_backup(path, &before) {
+                t.warn(&format!(
+                    "the previous version could not be kept (.bak is unchanged): {e}"
+                ));
+            }
+            // A reload keeps the bound sockets, so a new `listen` needs a
+            // restart (as does a previous version that no longer parses).
+            let base = path.parent().unwrap_or(Path::new("/"));
+            let listen = |text: &str| crate::config::parse(text, base).map(|c| c.listen).ok();
+            let rebind = listen(&before).is_none() || listen(&before) != listen(&after);
+            actions::apply(t, rebind)
+        }
+        Err(e) => {
+            t.err(&format!("the edited config is invalid: {e}"));
+            if t.confirm("Restore the previous version?", true)? {
+                std::fs::write(path, before).map_err(|e| format!("{}: {e}", path.display()))?;
+                t.ok("restored");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn install<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let config = load(path).map(|(_, c)| c).ok();
+    actions::install_service(t, path, config.as_ref(), false)?;
+    if t.confirm("Start (or restart) it now?", true)? {
+        actions::start_service(t)?;
+    }
+    Ok(())
+}
+
+fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    if !system::is_root() {
+        return Err("uninstalling needs root (sudo)".into());
+    }
+    if !t.confirm("Stop the service and remove its systemd unit?", false)? {
+        return Ok(());
+    }
+    system::remove_unit()?;
+    t.ok("the service is stopped and removed");
+    t.note(&format!(
+        "Kept: {} (keys, users) and {}. Delete them by hand if you no longer need them;",
+        path.display(),
+        system::BIN_PATH
+    ));
+    if Path::new(system::HOOK_BIN_PATH).exists() {
+        t.note(&format!(
+            "The certbot renewal hook's copy {} is kept too.",
+            system::HOOK_BIN_PATH
+        ));
+    }
+    t.note(&format!("the account can go with `userdel {}`.", system::ACCOUNT));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::term::tests::{output, scripted};
+
+    fn temp_config(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rk-menu-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (private, _) = crate::crypto::generate_x25519();
+        let text = format!(
+            "listen = [\"[::]:443\"]\npublic_address = \"203.0.113.7\"\n\n[reality]\nprivate_key = \"{}\"\ncovers = [\"127.0.0.1:1\"]\nserver_names = [\"cover.test\"]\n\n[[users]]\nname = \"alice\"\nuuid = \"{}\"\n",
+            util::base64url_encode(&private),
+            util::format_uuid(&util::random_uuid())
+        );
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn users_are_added_listed_and_removed_through_the_menu() {
+        let path = temp_config("users");
+        // Add bob with the generated uuid, list, remove alice (confirm), exit.
+        let mut t = scripted("3\nbob\n\n\n1\n\n4\n1\ny\n\n0\n");
+        run(&mut t, &path).unwrap();
+        let out = output(&t);
+        assert!(out.contains("vless://"), "links shown after adding: {out}");
+        assert!(out.contains("bob (reality)"), "{out}");
+        let c = crate::config::load(&path).unwrap();
+        let names: Vec<&str> = c.users.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["bob"]);
+        assert!(system::backup_path(&path).exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn settings_change_through_the_menu() {
+        let path = temp_config("settings");
+        // Port 8443, log level debug, block BitTorrent, remove the address,
+        // an unknown item, then exit at end of input.
+        let mut t = scripted("14\n8443\n\n16\n4\n\n17\ny\n\n15\n\n\nzz\n\n");
+        run(&mut t, &path).unwrap();
+        let out = output(&t);
+        assert!(out.contains("no item `zz`"), "{out}");
+        let c = crate::config::load(&path).unwrap();
+        assert_eq!(c.listen[0].port(), 8443);
+        assert_eq!(c.log_level, 3);
+        assert!(c.outbound.block.bittorrent);
+        // Enter at the address prompt keeps the current one.
+        assert_eq!(c.public_address.as_deref(), Some("203.0.113.7"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Listeners on different ports are changed one at a time, and a change
+    /// that would collide with another listener is not saved.
+    #[test]
+    fn listeners_on_different_ports_change_one_at_a_time() {
+        let path = temp_config("ports");
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            r#"listen = ["[::]:443"]"#,
+            r#"listen = ["192.0.2.10:443", "192.0.2.10:8443"]"#,
+        );
+        std::fs::write(&path, text).unwrap();
+        // Move the second to 9443; then try moving the first onto 9443 too.
+        let mut t = scripted(
+            "14
+2
+9443
+
+14
+1
+9443
+
+0
+",
+        );
+        run(&mut t, &path).unwrap();
+        let out = output(&t);
+        assert!(out.contains("cannot both be bound"), "{out}");
+        let c = crate::config::load(&path).unwrap();
+        let ports: Vec<u16> = c.listen.iter().map(|a| a.port()).collect();
+        assert_eq!(ports, [443, 9443]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_last_user_cannot_be_removed() {
+        let path = temp_config("last");
+        let mut t = scripted("4\n\n0\n");
+        run(&mut t, &path).unwrap();
+        assert!(output(&t).contains("only user"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

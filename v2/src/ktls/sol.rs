@@ -386,6 +386,17 @@ fn splice_raw(fd_in: RawFd, fd_out: RawFd, len: usize, flags: libc::c_uint) -> i
 /// `to` may have TLS_TX installed. Pipes come from a thread-local pool and
 /// are returned only when empty.
 pub async fn splice(from: &TcpStream, to: &TcpStream, activity: &Activity) -> io::Result<u64> {
+    splice_counted(from, to, activity, &|_| {}).await
+}
+
+/// `splice`, reporting each write to `moved` as it lands, so a caller that is
+/// cut off mid-way (an error, a timeout) still knows what was carried.
+pub async fn splice_counted(
+    from: &TcpStream,
+    to: &TcpStream,
+    activity: &Activity,
+    moved: &dyn Fn(usize),
+) -> io::Result<u64> {
     let mut lease = Lease::get()?;
     let (pr, pw, cap) = {
         let p = lease.pipe();
@@ -411,6 +422,7 @@ pub async fn splice(from: &TcpStream, to: &TcpStream, activity: &Activity) -> io
                 Ok(m) => {
                     left -= m;
                     total += m as u64;
+                    moved(m);
                     activity.touch();
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

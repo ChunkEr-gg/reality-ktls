@@ -1,0 +1,232 @@
+//! Client share links (vless:// URIs or Xray outbound JSON) for a user.
+
+use crate::config::Config;
+use crate::{crypto, util};
+
+fn percent(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Whether `s` is served by any of `names`, wildcards included.
+fn sni_in(names: &[String], s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    names.iter().any(|n| crate::server::name_matches(n, &s))
+}
+
+/// `sni_in` for `[ktls] domains`, whose wildcards cover one label, as
+/// `route()` matches them.
+fn ktls_sni_in(domains: &[String], s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    domains.iter().any(|n| crate::server::cert_name_matches(n, &s))
+}
+
+/// `host:port`, bracketing an IPv6 literal. A bare `2001:db8::1:443` in a URI
+/// authority parses as a host, not as host plus port.
+fn authority(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// What a share link should point at; everything defaults from the config.
+pub struct Opts<'a> {
+    pub address: Option<&'a str>,
+    pub sni: Option<&'a str>,
+    pub port: Option<u16>,
+    /// `uri` (vless://) or `xray` (an outbound JSON object).
+    pub format: &'a str,
+}
+
+/// Client links for one user, labelled `ktls` or `reality`, plus notes about
+/// links that could not be made.
+pub struct Links {
+    pub lines: Vec<(&'static str, String)>,
+    pub notes: Vec<String>,
+}
+
+pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
+    let user = config
+        .users
+        .iter()
+        .find(|u| u.name == name)
+        .ok_or(format!("share: no user `{name}`"))?;
+    let port = o
+        .port
+        .unwrap_or_else(|| config.listen.first().map_or(443, |a| a.port()));
+    let uuid = util::format_uuid(&user.uuid);
+    let mut lines = Vec::new();
+    let mut notes = Vec::new();
+    // --address, else the config's public_address.
+    let address = o.address.map(str::to_owned).or_else(|| config.public_address.clone());
+    // `--sni` can only serve one SNI namespace: route() checks the ktls domains
+    // first, so a REALITY link carrying a ktls name is handed to rustls and can
+    // never authenticate, and a ktls link carrying a REALITY name is spliced to
+    // the cover.
+    let sni_hits_ktls = config
+        .ktls
+        .as_ref()
+        .zip(o.sni)
+        .is_some_and(|(k, s)| ktls_sni_in(&k.domains, s));
+    // ktls wins in `route()`, so a name both namespaces claim can never
+    // authenticate as REALITY and must not be exported as one.
+    let sni_hits_reality = !sni_hits_ktls
+        && config
+            .reality
+            .as_ref()
+            .zip(o.sni)
+            .is_some_and(|(r, s)| sni_in(&r.server_names, s));
+    if o.sni.is_some() && !sni_hits_ktls && !sni_hits_reality {
+        return Err("share: --sni matches neither ktls.domains nor reality.server_names".into());
+    }
+    if let Some(k) = &config.ktls {
+        // A wildcard is not a usable SNI (`name_matches` rejects the bare
+        // suffix) and stripping one gives a name the config never declares, so
+        // both the SNI and the dial host come from a concrete entry.
+        let concrete = k.domains.iter().find(|d| !d.starts_with("*.")).cloned();
+        let sni = if sni_hits_ktls {
+            o.sni.map(str::to_owned)
+        } else {
+            concrete.clone()
+        };
+        match sni {
+            Some(sni) => {
+                let host = address
+                    .clone()
+                    .or_else(|| concrete.clone())
+                    .unwrap_or_else(|| sni.clone());
+                let addr = authority(&host, port);
+                let alpn: Vec<String> = k.alpn.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+                lines.push(("ktls", match o.format {
+                    "xray" => format!(
+                        r#"{{"tag":"ktls","protocol":"vless","settings":{{"vnext":[{{"address":"{host}","port":{port},"users":[{{"id":"{uuid}","encryption":"none","flow":""}}]}}]}},"streamSettings":{{"network":"tcp","security":"tls","tlsSettings":{{"serverName":"{sni}","fingerprint":"chrome","alpn":[{}]}}}}}}"#,
+                        alpn.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(",")
+                    ),
+                    _ => format!(
+                        "vless://{uuid}@{addr}?encryption=none&security=tls&sni={sni}&fp=chrome&alpn={}&type=tcp#{}",
+                        percent(&alpn.join(",")),
+                        percent(&format!("{name}-ktls"))
+                    ),
+                }));
+            }
+            None => notes.push("skipping the ktls link; ktls.domains are all wildcards (pass --sni)".into()),
+        }
+    }
+    if let Some(r) = &config.reality {
+        let public = crypto::StaticX25519::new(&r.private_key)
+            .ok_or("bad private key")?
+            .public_key();
+        let pbk = util::base64url_encode(&public);
+        let sid = util::hex(&user.short_id);
+        // A wildcard is not a usable SNI: `name_matches` rejects the bare
+        // suffix, so exporting `*.example.com` would produce a dead link.
+        let shadowed = |name: &str| config.ktls.as_ref().is_some_and(|k| ktls_sni_in(&k.domains, name));
+        let concrete = r
+            .server_names
+            .iter()
+            .find(|s| !s.starts_with("*.") && !shadowed(s))
+            .cloned();
+        let sni = if sni_hits_reality {
+            o.sni.map(str::to_owned)
+        } else {
+            concrete
+        };
+        const NEEDS_ADDRESS: &str = "REALITY needs the server's address (--address, or public_address in the config)";
+        match (sni, address.clone()) {
+            // A kTLS link can dial its domain, so it is still worth printing.
+            (Some(_), None) if !lines.is_empty() => notes.push(format!("skipping the reality link; {NEEDS_ADDRESS}")),
+            (Some(_), None) => return Err(format!("share: {NEEDS_ADDRESS}")),
+            (Some(sni), Some(host)) => {
+                let addr = authority(&host, port);
+                lines.push(("reality", match o.format {
+                    "xray" => format!(
+                        r#"{{"tag":"reality","protocol":"vless","settings":{{"vnext":[{{"address":"{host}","port":{port},"users":[{{"id":"{uuid}","encryption":"none","flow":"xtls-rprx-vision"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"serverName":"{sni}","fingerprint":"chrome","publicKey":"{pbk}","shortId":"{sid}"}}}}}}"#
+                    ),
+                    _ => format!(
+                        "vless://{uuid}@{addr}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={sni}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp#{}",
+                        percent(&format!("{name}-reality"))
+                    ),
+                }));
+            }
+            (None, _) => {
+                notes.push("skipping the reality link; reality.server_names are all wildcards (pass --sni)".into())
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Err("share: no usable server name; pass --sni with a concrete name".into());
+    }
+    Ok(Links { lines, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sni_in_respects_wildcards() {
+        let names = vec!["*.example.com".to_string(), "vpn.example.org".to_string()];
+        assert!(sni_in(&names, "a.example.com"));
+        // The bare suffix is not covered by its own wildcard.
+        assert!(!sni_in(&names, "example.com"));
+        assert!(sni_in(&names, "VPN.example.org"));
+        assert!(!sni_in(&names, "other.example.org"));
+        assert!(ktls_sni_in(&names, "a.example.com"));
+        assert!(
+            !ktls_sni_in(&names, "a.b.example.com"),
+            "a certificate wildcard is one label"
+        );
+    }
+
+    #[test]
+    fn authority_brackets_ipv6_only() {
+        assert_eq!(authority("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(authority("vpn.example.org", 443), "vpn.example.org:443");
+    }
+
+    /// Without an address, the REALITY link cannot be made, but the kTLS one
+    /// (which dials its domain) is still printed, with a note.
+    #[test]
+    fn a_missing_address_skips_only_the_reality_link() {
+        let text = r#"
+[reality]
+private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
+covers = ["www.example.com:443"]
+server_names = ["edge.eu.example.org"]
+
+[ktls]
+domains = ["vpn.example.org", "*.example.org"]
+cert = "c.pem"
+key = "k.pem"
+
+[[users]]
+name = "alice"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#;
+        let mut c = crate::config::parse(text, std::path::Path::new("/")).unwrap();
+        let o = Opts {
+            address: None,
+            sni: None,
+            port: None,
+            format: "uri",
+        };
+        let l = links(&c, "alice", &o).unwrap();
+        assert_eq!(l.lines.len(), 1);
+        assert_eq!(l.lines[0].0, "ktls");
+        assert!(l.lines[0].1.contains("@vpn.example.org:443?"), "{}", l.lines[0].1);
+        assert!(l.notes.iter().any(|n| n.contains("REALITY needs the server's address")));
+
+        c.ktls = None;
+        let e = links(&c, "alice", &o).err().unwrap();
+        assert!(e.contains("REALITY needs the server's address"), "{e}");
+    }
+}

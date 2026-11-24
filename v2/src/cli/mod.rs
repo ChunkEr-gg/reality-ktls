@@ -1,0 +1,104 @@
+//! The interactive side: `setup`, `menu` and `user`.
+
+mod actions;
+mod doc;
+mod menu;
+mod setup;
+mod system;
+mod term;
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use crate::check_cover::{Line, Verdict};
+use term::{Color, Res, Term};
+
+pub use menu::command as menu;
+pub use setup::command as setup;
+pub use term::stdin_is_tty;
+
+/// Names end up in share-link fragments and in `key=value` log lines.
+fn valid_user_name(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 64 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return Err("use 1 to 64 letters, digits, dots, dashes or underscores".into());
+    }
+    Ok(())
+}
+
+/// The same rule `public_address` has in the config.
+fn valid_address(s: &str) -> Result<(), String> {
+    let bad = s.is_empty() || s.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c));
+    // A typo such as `1` is neither an IP nor a usable name.
+    if bad || (s.parse::<std::net::IpAddr>().is_err() && !s.contains('.')) {
+        return Err("enter an IP address or a DNS name".into());
+    }
+    Ok(())
+}
+
+/// Prints check-cover lines in colour; true when nothing failed.
+fn show_cover_report<R: BufRead, W: Write>(t: &mut Term<R, W>, lines: &[Line]) -> bool {
+    for l in lines {
+        match l.verdict {
+            Verdict::Ok => t.ok(&l.text),
+            Verdict::Warn => t.warn(&l.text),
+            Verdict::Fail => t.err(&l.text),
+        }
+    }
+    let failed = lines.iter().any(|l| l.verdict == Verdict::Fail);
+    if failed {
+        let s = t.paint(Color::Red, "This site is not a good cover.");
+        t.say(&s);
+    }
+    !failed
+}
+
+/// `reality-ktls user list | add NAME [UUID] | remove NAME`, for scripts.
+/// A running service is reloaded after a change when this runs as root.
+pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
+    let mut t = Term::new(std::io::empty(), std::io::stdout(), term::want_color());
+    let text = std::fs::read_to_string(config_path).map_err(|e| format!("{}: {e}", config_path.display()))?;
+    let base = config_path.parent().unwrap_or(Path::new("."));
+    let config = crate::config::parse(&text, base)?;
+    let mut d = doc::Doc::new(&text);
+    let exists = |n: &str| config.users.iter().any(|u| u.name == n);
+    match (args.first().map(String::as_str), args.get(1), args.get(2)) {
+        (Some("list") | None, None, None) => {
+            for u in &config.users {
+                println!("{}\t{}", u.name, crate::util::format_uuid(&u.uuid));
+            }
+            return Ok(());
+        }
+        (Some("add"), Some(name), uuid) => {
+            valid_user_name(name)?;
+            if exists(name) {
+                return Err(format!("user `{name}` already exists"));
+            }
+            let uuid = match uuid {
+                Some(u) => crate::util::parse_uuid(u).ok_or(format!("`{u}` is not a UUID"))?,
+                None => crate::util::random_uuid(),
+            };
+            d.add_user(name, &crate::util::format_uuid(&uuid));
+        }
+        (Some("remove"), Some(name), None) => {
+            if !d.remove_user(name) {
+                return Err(format!("no user `{name}`"));
+            }
+        }
+        _ => return Err("user: list | add NAME [UUID] | remove NAME".into()),
+    }
+    let new = crate::config::parse(&d.text(), base)?;
+    crate::server::Shared::build(new.clone(), true, None)?;
+    system::write_config(config_path, &d.text())?;
+    if args[0] == "add" {
+        actions::print_links(&mut t, &new, &args[1], None);
+    } else {
+        t.ok(&format!("removed {}", args[1]));
+    }
+    if system::is_root() && system::status().is_some_and(|s| s.active == "active") {
+        system::systemctl(&["reload", system::SERVICE])?;
+        t.ok("reloaded the running service");
+    } else {
+        t.note("Reload the server to apply: systemctl reload reality-ktls");
+    }
+    Ok(())
+}
