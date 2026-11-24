@@ -16,6 +16,8 @@ pub const BIN_PATH: &str = "/usr/local/bin/reality-ktls";
 pub const DEFAULT_CONFIG: &str = "/etc/reality-ktls/config.toml";
 const UNIT: &str = include_str!("../../deploy/reality-ktls.service");
 const MODULES_LOAD: &str = "/etc/modules-load.d/reality-ktls.conf";
+pub const SYSCTL_PATH: &str = "/etc/sysctl.d/90-reality-ktls.conf";
+const SYSCTL: &str = include_str!("../../deploy/sysctl.conf");
 
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
@@ -416,12 +418,35 @@ pub fn load_tls_module() -> Res<()> {
     std::fs::write(MODULES_LOAD, "tls\n").map_err(|e| format!("{MODULES_LOAD}: {e}"))
 }
 
+/// Whether the network tuning is installed.
+pub fn tuning_installed() -> bool {
+    Path::new(SYSCTL_PATH).exists()
+}
+
+/// Installs the network tuning and applies it now. The file stays even when
+/// some key cannot be applied (a kernel without BBR, say): the error says
+/// which, and the rest is in effect.
+pub fn install_tuning() -> Res<()> {
+    std::fs::write(SYSCTL_PATH, SYSCTL).map_err(|e| format!("{SYSCTL_PATH}: {e}"))?;
+    run("sysctl", &["-p", SYSCTL_PATH]).map(drop)
+}
+
+/// Whether `certbot --version` output names a release that has `--key-type`
+/// (1.10 and later).
+pub fn certbot_has_key_type(version: &str) -> bool {
+    let v = version.split_whitespace().last().unwrap_or("");
+    let mut parts = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    (major, minor) >= (1, 10)
+}
+
 pub fn remove_unit() -> Res<()> {
     let _ = systemctl(&["disable", "--now", SERVICE]);
     if unit_installed() {
         std::fs::remove_file(UNIT_PATH).map_err(|e| format!("{UNIT_PATH}: {e}"))?;
     }
     let _ = std::fs::remove_file(MODULES_LOAD);
+    let _ = std::fs::remove_file(SYSCTL_PATH);
     systemctl(&["daemon-reload"])
 }
 
@@ -508,6 +533,30 @@ mod tests {
         std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o775)).unwrap();
         assert!(!root_only(&group) && !dirs_ok(&group, &root_only));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ecdsa_is_asked_for_only_where_certbot_knows_the_flag() {
+        assert!(certbot_has_key_type("certbot 2.9.0"));
+        assert!(certbot_has_key_type("certbot 1.21.0"));
+        assert!(certbot_has_key_type("certbot 1.10.1"));
+        assert!(!certbot_has_key_type("certbot 1.9.0"));
+        assert!(!certbot_has_key_type("certbot 0.40.0"));
+        assert!(!certbot_has_key_type(""));
+    }
+
+    #[test]
+    fn the_tuning_file_only_sets_known_keys() {
+        for line in SYSCTL
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let (key, value) = line.split_once(" = ").unwrap_or_else(|| panic!("`{line}`"));
+            assert!(key.starts_with("net.core.") || key.starts_with("net.ipv4."), "{key}");
+            assert!(!value.is_empty(), "{key}");
+        }
+        assert!(SYSCTL.contains("net.ipv4.tcp_congestion_control = bbr"));
     }
 
     #[test]

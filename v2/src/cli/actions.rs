@@ -151,6 +151,16 @@ pub fn install_service<R: BufRead, W: Write>(
             }
         }
     }
+    if !system::tuning_installed() {
+        t.note("Network tuning for a proxy: BBR congestion control, larger socket buffers,");
+        t.note(&format!("longer accept queues ({}; system-wide).", system::SYSCTL_PATH));
+        if t.confirm("Install the network tuning now?", true)? {
+            match system::install_tuning() {
+                Ok(()) => t.ok("network tuning applied"),
+                Err(e) => t.warn(&format!("installed, but not every setting applied: {e}")),
+            }
+        }
+    }
     system::systemctl(&["enable", SERVICE])?;
     t.ok("enabled at boot");
     Ok(())
@@ -252,7 +262,13 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
         if !t.confirm("Request a Let's Encrypt certificate with certbot now?", true)? {
             return Ok(());
         }
-        system::run_foreground("certbot", &["certonly", "--standalone", "-d", domain])?;
+        // ECDSA P-256: signing a handshake costs a fraction of RSA-2048.
+        // certbot 2.0+ defaults to it; older releases are asked when they can.
+        let mut args = vec!["certonly", "--standalone", "-d", domain];
+        if system::run("certbot", &["--version"]).is_ok_and(|v| system::certbot_has_key_type(&v)) {
+            args.extend(["--key-type", "ecdsa"]);
+        }
+        system::run_foreground("certbot", &args)?;
         if !live.exists() {
             return Err("certbot did not produce a certificate".into());
         }

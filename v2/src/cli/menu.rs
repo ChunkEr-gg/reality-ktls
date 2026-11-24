@@ -523,8 +523,15 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     if !t.confirm("Stop the service and remove its systemd unit?", false)? {
         return Ok(());
     }
+    let tuned = system::tuning_installed();
     system::remove_unit()?;
     t.ok("the service is stopped and removed");
+    if tuned {
+        t.note(&format!(
+            "{} is removed; its settings stay in effect until a reboot (or `sysctl --system`).",
+            system::SYSCTL_PATH
+        ));
+    }
     t.note(&format!(
         "Kept: {} (keys, users) and {}. Delete them by hand if you no longer need them;",
         path.display(),

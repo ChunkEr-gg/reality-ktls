@@ -14,6 +14,11 @@ pub const SOL_TLS: libc::c_int = 282;
 pub const TCP_ULP: libc::c_int = 31;
 pub const TLS_TX: libc::c_int = 1;
 pub const TLS_RX: libc::c_int = 2;
+/// Linux 6.0+: the peer does not pad TLS 1.3 records, so the kernel can
+/// decrypt straight into the reader's buffer (a padded record is still
+/// handled, by decrypting it again; /proc/net/tls_stat counts those as
+/// TlsRxNoPadViolation).
+pub const TLS_RX_EXPECT_NO_PAD: libc::c_int = 4;
 pub const TLS_SET_RECORD_TYPE: libc::c_int = 1;
 pub const TLS_GET_RECORD_TYPE: libc::c_int = 2;
 pub const TLS_1_3_VERSION: u16 = 0x0304;
@@ -124,7 +129,13 @@ pub fn install(sock: &impl AsRawFd, dir: Direction, keys: &DirectionKeys) -> io:
         Direction::Tx => TLS_TX,
         Direction::Rx => TLS_RX,
     };
-    setsockopt(fd, SOL_TLS, name, &info)
+    setsockopt(fd, SOL_TLS, name, &info)?;
+    // Xray's clients (Go crypto/tls, uTLS) never pad records. Best effort:
+    // older kernels refuse the option and decrypt as before.
+    if dir == Direction::Rx {
+        let _ = setsockopt(fd, SOL_TLS, TLS_RX_EXPECT_NO_PAD, &1u32.to_ne_bytes());
+    }
+    Ok(())
 }
 
 pub enum KernelRead {

@@ -234,6 +234,25 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
+/// Unsent bytes a relayed socket may hold before it stops being writable.
+/// Data waits in the sender (the pipe or the peer's socket) instead of
+/// piling up in this socket's queue: less memory per connection and less
+/// buffering delay, at full throughput (in-flight data is not limited).
+pub const NOTSENT_LOWAT: i32 = 128 * 1024;
+
+/// Seconds a new connection may stay silent before the kernel hands it to
+/// `accept`. Clients speak first (a ClientHello), so the server is woken
+/// only once there is something to read; silent connections and scans cost
+/// no task.
+pub const DEFER_ACCEPT_SECS: i32 = 10;
+
+/// Socket options for every relayed TCP connection, client or destination:
+/// TCP_NODELAY and TCP_NOTSENT_LOWAT. Best effort.
+pub fn tune_stream(s: &TcpStream) {
+    let _ = s.set_nodelay(true);
+    let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, NOTSENT_LOWAT);
+}
+
 /// Happy-Eyeballs connect over already-vetted addresses.
 pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
     let addrs = interleave(addrs);
@@ -253,7 +272,7 @@ pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: D
         tokio::select! {
             r = set.join_next(), if !set.is_empty() => match r {
                 Some(Ok(Ok(s))) => {
-                    let _ = s.set_nodelay(true);
+                    tune_stream(&s);
                     return Ok(s);
                 }
                 Some(Ok(Err(e))) => last_err = Some(e),
@@ -488,10 +507,20 @@ fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
 pub fn bind_listeners(addrs: &[SocketAddr]) -> io::Result<Vec<std::net::TcpListener>> {
     let pid = std::env::var("LISTEN_PID").ok();
     let fds = std::env::var("LISTEN_FDS").ok();
-    if let Some(n) = parse_listen_fds(pid.as_deref(), fds.as_deref(), std::process::id()) {
-        return inherit_listeners(n);
+    let listeners = match parse_listen_fds(pid.as_deref(), fds.as_deref(), std::process::id()) {
+        Some(n) => inherit_listeners(n)?,
+        None => addrs.iter().map(|a| bind_listener(*a)).collect::<io::Result<_>>()?,
+    };
+    for l in &listeners {
+        // Best effort; without it, clients are accepted on connect as before.
+        let _ = setsockopt_int(
+            l.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_DEFER_ACCEPT,
+            DEFER_ACCEPT_SECS,
+        );
     }
-    addrs.iter().map(|a| bind_listener(*a)).collect()
+    Ok(listeners)
 }
 
 // ---------------------------------------------------------------------------
@@ -523,6 +552,33 @@ pub fn sd_notify(state: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn getsockopt_int(fd: RawFd, level: i32, name: i32) -> i32 {
+        let mut v: i32 = 0;
+        let mut len = mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: `v` and `len` are valid for the call.
+        let r = unsafe { libc::getsockopt(fd, level, name, (&raw mut v).cast(), &raw mut len) };
+        assert_eq!(r, 0, "{}", io::Error::last_os_error());
+        v
+    }
+
+    /// Listeners defer accept until data arrives; relayed streams get
+    /// TCP_NODELAY and TCP_NOTSENT_LOWAT.
+    #[tokio::test]
+    async fn sockets_are_tuned() {
+        let ls = bind_listeners(&["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let fd = ls[0].as_raw_fd();
+        // The kernel keeps a retransmit count and reports it back rounded up.
+        assert!(getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT) >= DEFER_ACCEPT_SECS);
+        let addr = ls[0].local_addr().unwrap();
+        let s = TcpStream::connect(addr).await.unwrap();
+        tune_stream(&s);
+        assert_eq!(
+            getsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT),
+            NOTSENT_LOWAT
+        );
+        assert!(s.nodelay().unwrap());
+    }
     use std::os::unix::net::UnixDatagram;
 
     fn ip(s: &str) -> IpAddr {

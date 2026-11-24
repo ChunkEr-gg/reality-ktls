@@ -40,7 +40,7 @@ pub async fn serve(
                 let dest = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr.as_str()))
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fallback connect"))??;
-                let _ = dest.set_nodelay(true);
+                crate::net::tune_stream(&dest);
                 let mut head = Vec::with_capacity(first.len() + 28);
                 if k.fallback.proxy_protocol {
                     head.extend_from_slice(&net::proxy_v2_header(peer, local));

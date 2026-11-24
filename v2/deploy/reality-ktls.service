@@ -20,6 +20,10 @@ Group=reality-ktls
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 LimitNOFILE=1048576
+# glibc gives each thread pool its own heap arena and is slow to hand memory
+# back; two arenas keep the footprint flat under connection churn, at no
+# measurable cost for this workload.
+Environment=MALLOC_ARENA_MAX=2
 NoNewPrivileges=yes
 ProtectSystem=strict
 # The only writable place under ProtectSystem=strict: /var/log/reality-ktls,

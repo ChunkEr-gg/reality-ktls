@@ -83,7 +83,9 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   one (or removes the new one if there was none), touches nothing if the
   `reality-ktls` binary is missing (`setup` installs it), and `check` rejects a certificate that
   is not valid for every `[ktls] domains` name. A `*.` entry there covers one label, as
-  a certificate's wildcard does.
+  a certificate's wildcard does. Prefer an ECDSA P-256 key: each handshake's signature
+  costs a fraction of RSA-2048's. `setup` asks certbot for one (`--key-type ecdsa`, the
+  default from certbot 2.0); an existing RSA lineage keeps its key type on renewal.
 - **kTLS certificates:** `share` does not emit `pinnedPeerCertSha256`, so a link for a
   self-signed certificate must have that pin added by hand, or the client will reject the
   certificate.
@@ -125,6 +127,20 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 - Once Vision reaches Direct, or both TLS directions are in the kernel, the relay switches to `splice(2)`.
 - Aborts are RSTs (`SO_LINGER 0`), never a FIN followed by an RST.
 - Kernel TLS needs `modprobe tls`. Without it the server logs `kernel_tls_unavailable` and stays in userspace.
+- On Linux 6.0+ the receive side sets `TLS_RX_EXPECT_NO_PAD`: clients do not pad TLS 1.3
+  records, so the kernel decrypts straight into the reader's buffer.
+- Listeners use `TCP_DEFER_ACCEPT` (a connection reaches the server once its ClientHello
+  has), and relayed sockets `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` (128 KiB).
+
+## Tuning the host
+
+The shipped unit sets `MALLOC_ARENA_MAX=2`, which keeps glibc's memory use flat under
+connection churn. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide network
+settings for a proxy server: BBR with the fq qdisc, socket buffers up to 16 MiB,
+`tcp_notsent_lowat`, no slow start after idle, MTU probing and longer accept queues.
+Installing the service offers to put it in `/etc/sysctl.d/90-reality-ktls.conf` and apply
+it; uninstalling removes the file (the values last until a reboot). In a container whose
+network settings are read-only, the install reports the keys it could not set.
 
 ## Tests
 

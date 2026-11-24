@@ -182,6 +182,9 @@ output (NewSessionTickets) and call `dangerous_extract_secrets()`, mapping into
 (key 32, iv 12, salt 0, rec_seq 8). crypto_info iv = `keys.iv[4..12]` with salt =
 `keys.iv[0..4]` for GCM, and the full 12-byte iv for ChaCha. rec_seq = `keys.seq` BE.
 `probe()` builds a loopback pair and tries ULP plus TX/RX installs with dummy keys.
+After an RX install, `TLS_RX_EXPECT_NO_PAD` (4) is set, best effort (Linux 6.0+): Xray's
+clients never pad, and a padded record is still decrypted correctly, a second time
+(`TlsRxNoPadViolation` in /proc/net/tls_stat; the UML e2e asserts it stays 0).
 **This devbox's kernel has no CONFIG_TLS** (ULP returns ENOENT), so `probe()` must
 return false cleanly. Unit-test the struct layouts and the ENOENT path. `splice`:
 thread-local pool of non-blocking pipes (`pipe2(O_NONBLOCK|O_CLOEXEC)`, try
@@ -207,7 +210,9 @@ only when `allow_private` is false, so tests on loopback can work). `dial_tcp` (
 interleave families starting with the first returned address, start the next attempt
 after 250 ms or when the previous one fails, 10 s overall timeout, first success wins.
 `bind_listeners`: use `libc` socket/setsockopt/bind/listen(4096) for exact control, and
-honour `LISTEN_FDS`/`LISTEN_PID` (fds from 3). `sd_notify`: `std::os::unix::net::UnixDatagram`;
+honour `LISTEN_FDS`/`LISTEN_PID` (fds from 3). Every listener gets `TCP_DEFER_ACCEPT`
+(10 s), and `tune_stream` gives every relayed socket (client, destination, cover,
+fallback, proxy) `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` = 128 KiB; all best effort. `sd_notify`: `std::os::unix::net::UnixDatagram`;
 abstract sockets start with `@`. Tests: a table of blocked/allowed addresses for each
 range, a PROXY v2 header byte check against the spec, dial_tcp to a loopback listener
 (allow_private = true), and dial_tcp refusing 127.0.0.1 when allow_private = false.
