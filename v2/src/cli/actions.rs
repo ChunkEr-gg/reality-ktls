@@ -49,8 +49,12 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
             return Ok(false);
         }
     }
-    system::write_config(path, &text)?;
-    t.ok(&format!("saved {} (the previous version is in .bak)", path.display()));
+    if system::write_config(path, &text)? {
+        t.ok(&format!("saved {} (the previous version is in .bak)", path.display()));
+    } else {
+        t.ok(&format!("saved {}", path.display()));
+        t.warn("no backup was made: its directory does not let this user add a file");
+    }
     Ok(true)
 }
 

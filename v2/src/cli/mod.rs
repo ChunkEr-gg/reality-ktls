@@ -88,7 +88,9 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     }
     let new = crate::config::parse(&d.text(), base)?;
     crate::server::Shared::build(new.clone(), true, None)?;
-    system::write_config(config_path, &d.text())?;
+    if !system::write_config(config_path, &d.text())? {
+        t.warn("no backup was made: its directory does not let this user add a file");
+    }
     if args[0] == "add" {
         actions::print_links(&mut t, &new, &args[1], None);
     } else {

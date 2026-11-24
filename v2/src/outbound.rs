@@ -342,15 +342,18 @@ impl Outbound {
 /// Attempts are staggered, not cut off: one still pending after its equal
 /// share of the time left keeps running while the next starts, so a proxy
 /// that never answers cannot starve the next address, and a slow one can
-/// still finish; the first to succeed wins and the rest are dropped.
+/// still finish; the first to succeed wins and the rest are dropped. When the
+/// newest attempt fails, the next address starts at once. (A slow proxy may
+/// thus open two destination connections, of which one is kept.)
 async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
     let mut pending = tokio::task::JoinSet::new();
     let mut rest = targets.iter().copied();
+    let mut newest = None;
     loop {
         if let Some(t) = rest.next() {
             let p = proxy.clone();
-            pending.spawn(async move { socks5_connect(&p, t).await });
+            newest = Some(pending.spawn(async move { socks5_connect(&p, t).await }).id());
         }
         if pending.is_empty() {
             return Err(last);
@@ -360,14 +363,22 @@ async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Ins
         let unstarted = u32::try_from(rest.len()).unwrap_or(u32::MAX);
         let wake = Instant::now() + if unstarted == 0 { left } else { left / (unstarted + 1) };
         loop {
-            match tokio::time::timeout_at(wake, pending.join_next()).await {
-                Ok(Some(Ok(Ok(s)))) => return Ok(s),
-                Ok(Some(Ok(Err(e)))) => last = e,
-                Ok(Some(Err(e))) => last = io::Error::other(e),
+            let failed = match tokio::time::timeout_at(wake, pending.join_next_with_id()).await {
+                Ok(Some(Ok((_, Ok(s))))) => return Ok(s),
+                Ok(Some(Ok((id, Err(e))))) => {
+                    last = e;
+                    id
+                }
+                Ok(Some(Err(e))) => {
+                    let id = e.id();
+                    last = io::Error::other(e);
+                    id
+                }
                 Ok(None) | Err(_) => break,
-            }
-            // A failure starts the next address at once.
-            if pending.is_empty() {
+            };
+            // The newest attempt failed: the next address starts now, while
+            // older ones still pending keep running.
+            if Some(failed) == newest {
                 break;
             }
         }
@@ -764,6 +775,50 @@ mod tests {
         let mut atyp = [0u8; 1];
         s.read_exact(&mut atyp).await.unwrap();
         assert_eq!(atyp, [4], "the first (IPv6) attempt, at 700 ms of a 1 s budget");
+    }
+
+    /// Silent first address, refused second: the third starts on the
+    /// refusal, not at the end of the second's share, and fits the budget.
+    #[tokio::test]
+    async fn a_refusal_starts_the_next_address_at_once() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Proxy {
+            addr: l.local_addr().unwrap().to_string(),
+            auth: None,
+        };
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    s.read_exact(&mut g).await?;
+                    s.write_all(&[5, 0]).await?;
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await?;
+                    let mut a = [0u8; 6];
+                    s.read_exact(&mut a).await?;
+                    match a[3] {
+                        1 => std::future::pending::<()>().await,                  // silent
+                        2 => s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?, // refused
+                        _ => {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                            s.write_all(&[a[3]]).await?;
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    io::Result::Ok(())
+                });
+            }
+        });
+        // Shares: 300 ms, then 300 ms; waiting out the second would start the
+        // third at 600 ms, too late for its 400 ms.
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let targets = [sa("192.0.2.1:443"), sa("192.0.2.2:443"), sa("192.0.2.3:443")];
+        let mut s = socks5_connect_any(&proxy, &targets, deadline).await.unwrap();
+        let mut b = [0u8; 1];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(b, [3]);
     }
 
     /// A CONNECT the proxy never answers takes only its share of the time.

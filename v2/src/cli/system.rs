@@ -153,17 +153,22 @@ pub fn give_group(path: &Path, group: &str) -> Res<()> {
 
 /// Writes the config: a new file is created 0640 (directory 0750); an
 /// existing one is backed up to `.bak` first and rewritten in place, so its
-/// owner and mode stay as they were.
-pub fn write_config(path: &Path, text: &str) -> Res<()> {
+/// owner and mode stay as they were. False when there was a previous version
+/// but no backup could be made: the backup is a new file renamed into place,
+/// and the directory does not let us add one (the old `.bak` is untouched).
+pub fn write_config(path: &Path, text: &str) -> Res<bool> {
     let show = |e: std::io::Error| format!("{}: {e}", path.display());
     if path.exists() {
-        write_backup(path, &std::fs::read_to_string(path).map_err(show)?)?;
+        let backed_up = dir_writable(path);
+        if backed_up {
+            write_backup(path, &std::fs::read_to_string(path).map_err(show)?)?;
+        }
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(path)
             .map_err(show)?;
-        return f.write_all(text.as_bytes()).map_err(show);
+        return f.write_all(text.as_bytes()).map(|()| backed_up).map_err(show);
     }
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -180,7 +185,17 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
     f.set_permissions(std::fs::Permissions::from_mode(0o640))
         .map_err(show)?;
     f.write_all(text.as_bytes()).map_err(show)?;
-    give_group(path, ACCOUNT)
+    give_group(path, ACCOUNT).map(|()| true)
+}
+
+/// Whether we may add files next to `path`.
+fn dir_writable(path: &Path) -> bool {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // SAFETY: a valid C string; access does not keep the pointer.
+    cstr(dir).is_ok_and(|d| unsafe { libc::access(d.as_ptr(), libc::W_OK | libc::X_OK) } == 0)
 }
 
 /// Writes `text` to `path`'s backup with `path`'s permissions (a config may
@@ -204,32 +219,7 @@ pub fn write_backup(path: &Path, text: &str) -> Res<()> {
         .create_new(true)
         .mode(mode & 0o600)
         .open(&tmp);
-    let mut f = match created {
-        Ok(f) => f,
-        // A directory we cannot add to (the config and its backup were made
-        // writable for us, the directory not): rewrite the backup in place,
-        // but only a plain file with one name (never through a symlink or
-        // into a hard-linked file).
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            use std::os::unix::fs::MetadataExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&bak)
-                .map_err(|_| show(e))?;
-            let m = f.metadata().map_err(show)?;
-            if !m.is_file() || m.nlink() != 1 {
-                return Err(format!("{}: not a plain file; not overwritten", bak.display()));
-            }
-            let r = (|| {
-                f.set_len(0)?;
-                f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-                f.write_all(text.as_bytes())
-            })();
-            return r.map_err(show);
-        }
-        Err(e) => return Err(show(e)),
-    };
+    let mut f = created.map_err(show)?;
     let written = (|| {
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(text.as_bytes())?;
@@ -560,22 +550,15 @@ mod tests {
         assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file left");
 
-        // A directory we cannot add to: a plain backup is rewritten in place,
-        // a symlinked one is refused. (Root ignores the directory's mode.)
+        // A directory we cannot add to: the config is still saved, without a
+        // backup, and the old `.bak` is left alone. (Root ignores the mode.)
         if !is_root() {
-            std::fs::remove_file(&bak).unwrap();
-            std::fs::write(&bak, "stale").unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let r = write_backup(&path, "in place");
+            let r = write_config(&path, "saved");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-            r.unwrap();
-            assert_eq!(std::fs::read_to_string(&bak).unwrap(), "in place");
-            std::fs::remove_file(&bak).unwrap();
-            std::os::unix::fs::symlink(&original, &bak).unwrap();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let r = write_backup(&path, "never");
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(r.is_err());
+            assert!(!r.unwrap(), "no backup");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved");
+            assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
             assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
         }
         std::fs::remove_dir_all(&dir).unwrap();
