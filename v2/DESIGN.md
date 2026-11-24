@@ -325,7 +325,8 @@ eviction of idle entries, and session id ≠ 0.
   slot whose lookup was abandoned is evicted. With no servers, the system resolver is used
   with `system_ttl`, on the absolute name (`host.`), and `localhost` is loopback. The stub resolver uses a random ID and a fresh socket per query,
   checks the question, sends EDNS(0) at 1232, falls back to TCP on TC, and queries A and
-  AAAA in parallel.
+  AAAA in parallel; when one of them fails (not merely empty), the other's addresses are
+  cached only for the failure TTL, so the lost family is asked again soon.
 - Handshake limit (`server.rs`): a resizable `Limiter` of `max_handshakes`. A slot
   is held from the ClientHello to the end of the REALITY/kTLS handshake (never during a
   cover splice or a session). Each handshake runs under `handshake_timeout`.

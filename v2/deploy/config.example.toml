@@ -13,7 +13,7 @@ log_level = "info"            # error | warn | info | debug; client IPs are neve
 # connect_timeout_ms = 10000    # dialling a destination, all addresses together
 
 # Logs go to stderr (the journal under systemd) unless log_file is set. The file
-# is created 0600 (its directory too, if missing) and rotated by size:
+# is kept 0600 (its directory is created 0750 if missing) and rotated by size:
 # log_file.1 ... log_file.<keep>. With the shipped unit, /var/log/reality-ktls is
 # writable (LogsDirectory=).
 # log_file = "/var/log/reality-ktls/server.log"

@@ -210,7 +210,8 @@ fn blocked(why: &'static str) -> io::Error {
 
 enum Plan {
     Direct(Vec<SocketAddr>),
-    Proxy(SocketAddr),
+    /// The permitted addresses the proxy may be asked for, in order.
+    Proxy(Vec<SocketAddr>),
 }
 
 pub struct Outbound {
@@ -272,13 +273,15 @@ impl Outbound {
 
     /// Whether `host:port`, resolved to `addrs`, goes through the proxy; if so,
     /// the address the proxy is asked for.
-    fn via_proxy(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    /// The addresses to hand the proxy, or `None` to go direct.
+    fn via_proxy(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Option<Vec<SocketAddr>> {
         self.cfg.proxy.as_ref()?;
         let rules = &self.cfg.via_proxy;
         if rules.is_empty() || rules.domain_hit(host) || rules.port_hit(port) {
-            return addrs.first().copied();
+            return Some(addrs.to_vec());
         }
-        addrs.iter().find(|a| rules.ip_hit(a.ip())).copied()
+        let hits: Vec<SocketAddr> = addrs.iter().copied().filter(|a| rules.ip_hit(a.ip())).collect();
+        (!hits.is_empty()).then_some(hits)
     }
 
     async fn plan(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<Plan> {
@@ -297,11 +300,11 @@ impl Outbound {
     pub async fn dial_tcp(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<TcpStream> {
         match self.plan(host, port, local).await? {
             Plan::Direct(addrs) => net::race_connect(addrs, HE_DELAY, self.cfg.connect_timeout).await,
-            Plan::Proxy(target) => {
+            Plan::Proxy(targets) => {
                 let Some(proxy) = &self.cfg.proxy else {
                     return Err(io::Error::other("no proxy"));
                 };
-                timeout(self.cfg.connect_timeout, socks5_connect(proxy, target))
+                timeout(self.cfg.connect_timeout, socks5_connect_any(proxy, &targets))
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy timeout"))?
             }
@@ -333,6 +336,20 @@ impl Outbound {
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no addresses"))
     }
+}
+
+/// SOCKS5 CONNECT through `proxy` to each of `targets` in turn until one
+/// succeeds (a proxy with IPv4-only egress refuses the AAAA address of a
+/// dual-stack site, but reaches its A address). The caller bounds the time.
+async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
+    for &t in targets {
+        match socks5_connect(proxy, t).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// SOCKS5 CONNECT to `target` through `proxy`. The caller bounds the time.
@@ -646,6 +663,44 @@ mod tests {
                 "unmatched: direct"
             );
         }
+    }
+
+    /// A proxy that cannot reach the first address is asked for the next.
+    #[tokio::test]
+    async fn the_proxy_is_asked_for_each_address_in_turn() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Proxy {
+            addr: l.local_addr().unwrap().to_string(),
+            auth: None,
+        };
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut g = [0u8; 3];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[5, 0]).await.unwrap();
+                let mut h = [0u8; 4];
+                s.read_exact(&mut h).await.unwrap();
+                let mut a = vec![0u8; if h[3] == 4 { 16 } else { 4 } + 2];
+                s.read_exact(&mut a).await.unwrap();
+                asked.push(h[3]);
+                // IPv4-only egress: "network unreachable" for IPv6.
+                let code = if h[3] == 4 { 3 } else { 0 };
+                s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                if code == 0 {
+                    s.write_all(b"ok").await.unwrap();
+                }
+            }
+            asked
+        });
+        let mut s = socks5_connect_any(&proxy, &[sa("[2001:db8::1]:443"), sa("192.0.2.1:443")])
+            .await
+            .unwrap();
+        let mut b = [0u8; 2];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ok");
+        assert_eq!(server.await.unwrap(), [4, 1], "IPv6 refused, then IPv4");
     }
 
     fn allow_private(allow: bool) -> Outbound {

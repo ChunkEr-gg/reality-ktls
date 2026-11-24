@@ -42,11 +42,19 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::DirBuilder::new().recursive(true).mode(0o750).create(dir)?;
     }
-    std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(path)
+        .open(path)?;
+    // The mode only applies to a new file; an existing one (made by hand or
+    // by logrotate's `create`) must not show client addresses to others.
+    // Best effort: a file someone else owns cannot be changed.
+    use std::os::unix::fs::PermissionsExt;
+    if f.metadata().is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(f)
 }
 
 /// Sends log lines to `file`, or back to stderr with `None`. Re-opening the
@@ -323,6 +331,10 @@ mod tests {
         assert!(read(&dir.join("server.log.1")).starts_with(&format!("{:0>39}", 6)));
         assert!(read(&dir.join("server.log.2")).starts_with(&format!("{:0>39}", 4)));
         assert!(!dir.join("server.log.3").exists());
+        // An existing file others can read is made private when opened.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(open_log(&path).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

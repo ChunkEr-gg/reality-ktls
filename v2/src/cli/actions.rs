@@ -110,8 +110,28 @@ pub fn install_service<R: BufRead, W: Write>(
     t.ok(&format!("binary at {}", bin.display()));
     let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let _ = system::give_group(&config_path, system::ACCOUNT);
+    // Only our own directory is regrouped (setup gives one it creates its
+    // group too); a directory shared with other files keeps its group.
     if let Some(dir) = config_path.parent() {
-        let _ = system::give_group(dir, system::ACCOUNT);
+        if Path::new(system::DEFAULT_CONFIG).parent() == Some(dir) {
+            let _ = system::give_group(dir, system::ACCOUNT);
+        } else if std::fs::metadata(dir).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            let ours = system::group_id(system::ACCOUNT) == Some(m.gid());
+            m.mode() & 0o001 == 0 && !(ours && m.mode() & 0o010 != 0)
+        }) {
+            t.warn(&format!(
+                "{} is not searchable by the {} account; the service cannot read its config",
+                dir.display(),
+                system::ACCOUNT
+            ));
+        }
+    }
+    if let Some(f) = config
+        .and_then(|c| c.reality.as_ref())
+        .and_then(|r| r.private_key_file.as_ref())
+    {
+        share_file(t, f);
     }
     if let Some(k) = config.and_then(|c| c.ktls.as_ref()) {
         share_file(t, &k.cert);
@@ -194,8 +214,14 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
     };
     let default_paths =
         k.cert == Path::new(CERT_DIR).join("fullchain.pem") && k.key == Path::new(CERT_DIR).join("privkey.pem");
-    if k.cert.exists() && k.key.exists() {
-        return Ok(());
+    // A pair that is there and covers the domains needs nothing; one for
+    // other names (the domains changed) is replaced like a missing one.
+    if k.key.exists() {
+        match crate::ktls::accept::cert_covers(&k.cert, &k.domains) {
+            Ok(()) => return Ok(()),
+            Err(e) if k.cert.exists() => t.warn(&e),
+            Err(_) => {}
+        }
     }
     t.heading(&format!("Certificate for {domain}"));
     if !system::is_root() || !default_paths {

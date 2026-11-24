@@ -138,6 +138,9 @@ pub struct User {
 #[derive(Clone, Debug)]
 pub struct Reality {
     pub private_key: [u8; 32],
+    /// Where the key was read from (`private_key_file`, resolved), so setup
+    /// can make it readable by the service account.
+    pub private_key_file: Option<PathBuf>,
     pub covers: Vec<String>,
     pub server_names: Vec<String>,
     pub max_time_diff: Duration,
@@ -297,9 +300,10 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     let reality = match raw.reality {
         None => None,
         Some(r) => {
-            let encoded = match (r.private_key, r.private_key_file) {
+            let key_file = r.private_key_file.clone().map(resolve);
+            let encoded = match (r.private_key, &key_file) {
                 (Some(k), None) => k,
-                (None, Some(f)) => std::fs::read_to_string(resolve(f.clone()))
+                (None, Some(f)) => std::fs::read_to_string(f)
                     .map_err(|e| format!("reality.private_key_file {}: {e}", f.display()))?
                     .trim()
                     .to_owned(),
@@ -327,6 +331,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             }
             Some(Reality {
                 private_key,
+                private_key_file: key_file,
                 covers: r.covers,
                 server_names: r.server_names.iter().map(|s| s.to_ascii_lowercase()).collect(),
                 max_time_diff: Duration::from_millis(ms),

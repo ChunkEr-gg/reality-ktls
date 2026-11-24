@@ -109,8 +109,20 @@ pub fn systemctl(args: &[&str]) -> Res<()> {
 
 /// The shipped unit, pointed at `bin` and `config`.
 pub fn unit_text(bin: &Path, config: &Path) -> String {
-    UNIT.replace(BIN_PATH, &bin.display().to_string())
-        .replace(DEFAULT_CONFIG, &config.display().to_string())
+    UNIT.replace(BIN_PATH, &unit_word(bin))
+        .replace(DEFAULT_CONFIG, &unit_word(config))
+}
+
+/// `p` as one word of a systemd command line: `%` and `$` would expand as
+/// specifiers and variables, and whitespace or quotes would split the word,
+/// so those are escaped, and the word quoted when it needs to be.
+fn unit_word(p: &Path) -> String {
+    let s = p.display().to_string().replace('%', "%%").replace('$', "$$");
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,=%$".contains(c);
+    if s.chars().all(plain) {
+        return s;
+    }
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn cstr(p: &Path) -> Res<CString> {
@@ -126,14 +138,14 @@ pub fn group_id(name: &str) -> Option<libc::gid_t> {
     (!g.is_null()).then(|| unsafe { (*g).gr_gid })
 }
 
-/// `chown root:group path` (only as root; a no-op otherwise).
+/// `chgrp group path`, the owner unchanged (only as root; a no-op otherwise).
 pub fn give_group(path: &Path, group: &str) -> Res<()> {
     let (true, Some(gid)) = (is_root(), group_id(group)) else {
         return Ok(());
     };
     let p = cstr(path)?;
     // SAFETY: a valid C string; chown does not keep the pointer.
-    if unsafe { libc::chown(p.as_ptr(), 0, gid) } != 0 {
+    if unsafe { libc::chown(p.as_ptr(), libc::uid_t::MAX, gid) } != 0 {
         return Err(format!("chown {}: {}", path.display(), std::io::Error::last_os_error()));
     }
     Ok(())
@@ -170,6 +182,27 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
         .map_err(show)?;
     f.write_all(text.as_bytes()).map_err(show)?;
     give_group(path, ACCOUNT)
+}
+
+/// Writes `text` to `path`'s backup with `path`'s permissions (a config may
+/// hold a private key).
+pub fn write_backup(path: &Path, text: &str) -> Res<()> {
+    let bak = backup_path(path);
+    let show = |e: std::io::Error| format!("{}: {e}", bak.display());
+    let mode = std::fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode & 0o600)
+        .open(&bak)
+        .map_err(show)?;
+    f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(show)?;
+    f.write_all(text.as_bytes()).map_err(show)
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -295,7 +328,9 @@ fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool)
         std::fs::metadata(t).is_ok_and(|m| m.is_file() && m.mode() & 0o100 != 0)
     };
     match std::fs::canonicalize(target) {
-        Ok(t) if same_build(&t) && runnable(&t) && ok(&t) && in_safe_dir(&t) => HookBinary::Use(target.to_path_buf()),
+        // The resolved file is what the hook records and runs, so a symlink
+        // swapped later (from wherever it lives) changes nothing.
+        Ok(t) if same_build(&t) && runnable(&t) && ok(&t) && in_safe_dir(&t) => HookBinary::Use(t),
         _ => HookBinary::Copy(own.to_path_buf()),
     }
 }
@@ -404,8 +439,8 @@ mod tests {
         );
         assert_eq!(
             hook_binary(&me, &target, &own, &yes),
-            HookBinary::Use(target.clone()),
-            "installed and safe"
+            HookBinary::Use(std::fs::canonicalize(&me).unwrap()),
+            "installed and safe: the file the link resolves to"
         );
         std::fs::remove_file(&target).unwrap();
         std::fs::write(&target, "v2").unwrap();
@@ -418,7 +453,7 @@ mod tests {
         exec(&target, true);
         assert_eq!(
             hook_binary(&me, &target, &own, &yes),
-            HookBinary::Use(target.clone()),
+            HookBinary::Use(std::fs::canonicalize(&target).unwrap()),
             "a copy of this build"
         );
         assert_eq!(
@@ -451,6 +486,31 @@ mod tests {
         assert!(u.contains("ExecStart=/opt/rk/bin run -c /srv/rk.toml"), "{u}");
         assert!(u.contains("ExecStartPre=/opt/rk/bin check -c /srv/rk.toml"), "{u}");
         assert!(!u.contains(DEFAULT_CONFIG));
+        assert_eq!(unit_text(Path::new(BIN_PATH), Path::new(DEFAULT_CONFIG)), UNIT);
+
+        // One word each, with nothing systemd would expand.
+        let u = unit_text(Path::new("/opt/my rk/bin"), Path::new("/srv/a\"b%i$X.toml"));
+        assert!(
+            u.contains(r#"ExecStart="/opt/my rk/bin" run -c "/srv/a\"b%%i$$X.toml""#),
+            "{u}"
+        );
+        assert_eq!(unit_word(Path::new("/a\\b")), r#""/a\\b""#);
+    }
+
+    #[test]
+    fn a_backup_keeps_the_configs_mode() {
+        let dir = std::env::temp_dir().join(format!("rk-bak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.toml");
+        std::fs::write(&path, "new").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(backup_path(&path), "stale").unwrap();
+        std::fs::set_permissions(backup_path(&path), std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_backup(&path, "old").unwrap();
+        let bak = backup_path(&path);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "old");
+        assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o640);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

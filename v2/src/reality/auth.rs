@@ -183,6 +183,7 @@ pub(crate) mod tests {
     pub fn config(max_diff_ms: u64) -> (config::Reality, Vec<config::User>) {
         let cfg = config::Reality {
             private_key: SERVER_SECRET,
+            private_key_file: None,
             covers: vec!["cover.example:443".into()],
             server_names: vec!["www.example.com".into(), "*.wild.test".into()],
             max_time_diff: Duration::from_millis(max_diff_ms),

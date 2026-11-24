@@ -236,7 +236,13 @@ fn combine(a: TypeAnswer, b: TypeAnswer) -> (Answer, Duration) {
         }
     }
     if !ips.is_empty() {
-        return (Ok(ips.into()), Duration::from_secs(u64::from(ttl)));
+        let mut ttl = Duration::from_secs(u64::from(ttl));
+        // A family that failed (rather than having no records) is asked
+        // again soon, not kept missing for the other family's whole TTL.
+        if matches!((&a, &b), (Failed(_), _) | (_, Failed(_))) {
+            ttl = ttl.min(FAILURE_TTL);
+        }
+        return (Ok(ips.into()), ttl);
     }
     let answer = match (a, b) {
         (Failed(f), _) | (_, Failed(f)) => Err(f),
@@ -565,8 +571,12 @@ pub mod tests {
         let (a, ttl) = combine(TypeAnswer::Found(vec![v6], 30), TypeAnswer::Found(vec![v4], 90));
         assert_eq!(&a.unwrap()[..], &[v6, v4]);
         assert_eq!(ttl, Duration::from_secs(30));
-        let (a, _) = combine(TypeAnswer::NoData, TypeAnswer::Found(vec![v4], 90));
+        let (a, ttl) = combine(TypeAnswer::NoData, TypeAnswer::Found(vec![v4], 90));
         assert_eq!(&a.unwrap()[..], &[v4]);
+        assert_eq!(ttl, Duration::from_secs(90), "no AAAA records is an answer");
+        let (a, ttl) = combine(TypeAnswer::Failed(Failure::Timeout), TypeAnswer::Found(vec![v4], 90));
+        assert_eq!(&a.unwrap()[..], &[v4]);
+        assert_eq!(ttl, FAILURE_TTL, "a lost AAAA query is retried soon");
         assert_eq!(
             combine(TypeAnswer::NxDomain, TypeAnswer::NxDomain).0,
             Err(Failure::NotFound)

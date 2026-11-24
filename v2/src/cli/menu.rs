@@ -483,7 +483,16 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     match result {
         Ok(()) => {
             t.ok("the edited config is valid");
-            actions::apply(t, false)
+            // The previous version stays at `.bak`, as menu changes keep it.
+            if let Err(e) = system::write_backup(path, &before) {
+                t.warn(&e);
+            }
+            // A reload keeps the bound sockets, so a new `listen` needs a
+            // restart (as does a previous version that no longer parses).
+            let base = path.parent().unwrap_or(Path::new("/"));
+            let listen = |text: &str| crate::config::parse(text, base).map(|c| c.listen).ok();
+            let rebind = listen(&before).is_none() || listen(&before) != listen(&after);
+            actions::apply(t, rebind)
         }
         Err(e) => {
             t.err(&format!("the edited config is invalid: {e}"));

@@ -33,12 +33,21 @@ pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-pub async fn write_all(sock: &TcpStream, mut data: &[u8]) -> io::Result<()> {
+pub async fn write_all(sock: &TcpStream, data: &[u8]) -> io::Result<()> {
+    write_all_counted(sock, data, |_| {}).await
+}
+
+/// `write_all`, reporting each write's bytes as they go, so a write that
+/// fails part-way still accounts for what was sent.
+pub async fn write_all_counted(sock: &TcpStream, mut data: &[u8], sent: impl Fn(u64)) -> io::Result<()> {
     while !data.is_empty() {
         sock.writable().await?;
         match sock.try_write(data) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => data = &data[n..],
+            Ok(n) => {
+                sent(n as u64);
+                data = &data[n..];
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e),
         }

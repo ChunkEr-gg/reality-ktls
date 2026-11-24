@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 
 use super::ctx::Activity;
 use super::io::{PlainRead, PlainWrite};
-use super::stream::{Rx, Tx, read_some, shutdown_write, write_all};
+use super::stream::{Rx, Tx, read_some, shutdown_write, write_all_counted};
 use crate::ktls::sol;
 
 const DOWNLINK_READ: usize = 16 * 1024;
@@ -64,9 +64,7 @@ pub async fn relay(
                     if sniff.blocks(data) {
                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
                     }
-                    let n = data.len() as u64;
-                    write_all(dest, data).await?;
-                    add(&|t| t.up += n);
+                    write_all_counted(dest, data, |n| add(&|t| t.up += n)).await?;
                     activity.touch();
                 }
                 None => break,
