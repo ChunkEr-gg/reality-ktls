@@ -46,7 +46,9 @@ management menu:
 - install, update or uninstall the service.
 
 Every change is validated like `check` before it is saved. The previous file is kept as
-`config.toml.bak`, comments in the file are preserved, and you are offered a reload.
+`config.toml.bak` (a change is refused if the backup cannot be written; after an
+`$EDITOR` session, which saves on its own, you are warned instead), comments in the file
+are preserved, and you are offered a reload, or a restart when `listen` changed.
 For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
 
 ## Use

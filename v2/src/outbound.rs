@@ -801,7 +801,7 @@ mod tests {
                         1 => std::future::pending::<()>().await,                  // silent
                         2 => s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?, // refused
                         _ => {
-                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            tokio::time::sleep(Duration::from_millis(600)).await;
                             s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
                             s.write_all(&[a[3]]).await?;
                             std::future::pending::<()>().await;
@@ -811,9 +811,10 @@ mod tests {
                 });
             }
         });
-        // Shares: 300 ms, then 300 ms; waiting out the second would start the
-        // third at 600 ms, too late for its 400 ms.
-        let deadline = Instant::now() + Duration::from_millis(900);
+        // Shares: 500 ms, then 500 ms. Started on the refusal (~500 ms), the
+        // third answers at ~1100 ms; waiting out the second's share would
+        // start it at 1000 ms, too late for its 600 ms.
+        let deadline = Instant::now() + Duration::from_millis(1500);
         let targets = [sa("192.0.2.1:443"), sa("192.0.2.2:443"), sa("192.0.2.3:443")];
         let mut s = socks5_connect_any(&proxy, &targets, deadline).await.unwrap();
         let mut b = [0u8; 1];

@@ -485,7 +485,9 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             t.ok("the edited config is valid");
             // The previous version stays at `.bak`, as menu changes keep it.
             if let Err(e) = system::write_backup(path, &before) {
-                t.warn(&e);
+                t.warn(&format!(
+                    "the previous version could not be kept (.bak is unchanged): {e}"
+                ));
             }
             // A reload keeps the bound sockets, so a new `listen` needs a
             // restart (as does a previous version that no longer parses).
