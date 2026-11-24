@@ -260,18 +260,25 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   Responses go back as `Keep|Data` frames **with** `network=2 + port/addr` of the
   source (metadata len > 4) so the client knows the sender.
 - `KeepAlive`: no-op (drain any data). Unknown session on Keep: send `End` for it.
-  Multiple concurrent session ids (0..=65535) must work. Uplink parsing must never wait
-  on a destination (drop UDP datagrams when the queue is full).
-  Mux.Cool has no per-stream flow control, so "backpressure on one sub-session only" is
-  not implementable: the uplink is shared, and blocking it for one stream blocks them
-  all. The policy instead is to charge every queued frame to its sub-session *and* to
-  the session as a whole, and to shed:
-    - immediately when a session-wide bound is exceeded (bytes or messages), since that
-      is what bounds total memory; and
-    - otherwise only once the sub-session has made no write progress for a grace period,
-      so a slow destination that is still draining is never killed.
-  The message bounds matter as much as the byte bounds: a 9-byte frame costs ~57 bytes of
-  allocator bookkeeping, so a byte-only cap lets one session pin gigabytes.
+  Multiple concurrent session ids (0..=65535) must work. UDP never waits on a
+  destination: datagrams are dropped when the queue is full.
+  TCP is charged per queued frame to its sub-session *and* to the session as a whole
+  (bytes and messages; a 9-byte frame costs ~57 bytes of allocator bookkeeping, so a
+  byte-only cap would let one session pin gigabytes). Over either budget the uplink
+  **waits** for the destination: Mux.Cool has no per-stream flow control, so not
+  reading the stream is the only way to slow the client, and it is what Xray's own
+  server does. The cost is head-of-line blocking: while it waits, the other
+  sub-sessions' uplink waits too. A fast upload to a slow destination is slowed to its
+  pace, never killed. A destination whose backlog has not *moved* for `STALL_GRACE`
+  (measured from the last write, or from when the queue last went from empty to
+  non-empty) is shed, with `End|Error`, when it costs something: it is over its own
+  budget, the session is over budget (largest stalled backlog first, only as many as
+  it takes), or the client already ended it, since nothing else would ever reap a
+  half-closed sub-session. A periodic reaper covers the last case while the uplink is
+  not waiting.
+- UDP replies larger than 8192 bytes (Xray's `buf.Size`) are dropped. Xray's client
+  rejects a larger packet frame with an error that ends its whole Mux connection. The
+  writer's chunk size is not the limit: frames are split across chunks.
   All downlink frames go through one `mpsc` to a single writer loop calling
   `tx.write_chunk`, batching to `tx.max_chunk()` (splitting a batch at any byte offset is
   legal: the reader re-buffers across reads).

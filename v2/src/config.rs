@@ -148,12 +148,61 @@ pub fn load(path: &Path) -> Result<Config, String> {
 /// comparison.
 const EXAMPLE_UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
 
+/// 1-based line and column (in characters) of byte `at` in `text`.
+fn line_column(text: &str, at: usize) -> (usize, usize) {
+    let before = &text[..text.floor_char_boundary(at.min(text.len()))];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+    )
+}
+
+/// Replaces every double-quoted string in a parser message with `"…"`.
+///
+/// serde quotes the value it could not use (`invalid type: string "…",
+/// expected …`), and that value can be a private key that a template rendered
+/// where a table belongs. Key paths are in backticks and survive.
+fn redact_strings(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '"' {
+            continue;
+        }
+        out.push('…');
+        let mut escaped = false;
+        for c in chars.by_ref() {
+            match c {
+                '"' if !escaped => {
+                    out.push('"');
+                    break;
+                }
+                '\\' if !escaped => escaped = true,
+                _ => escaped = false,
+            }
+        }
+    }
+    out
+}
+
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
-    // Keep the location and drop the snippet: the default rendering quotes the
-    // offending source line, and a reload failure is written to the journal.
-    let raw: RawConfig = toml::from_str(text).map_err(|e| match e.span() {
-        Some(span) => format!("config: TOML syntax error at byte {}", span.start),
-        None => format!("config: {}", e.message()),
+    // The message and its location, but not the default rendering's snippet:
+    // that quotes the offending source line, which can be the private key, and
+    // a reload failure is written to the journal.
+    let raw: RawConfig = toml::from_str(text).map_err(|mut e| {
+        // Without the input, Display renders the message and the key path
+        // (`in `users.uuid``) and no snippet.
+        e.set_input(None);
+        let message = redact_strings(e.to_string().trim()).replace('\n', "; ");
+        match e.span() {
+            Some(span) => {
+                let (line, column) = line_column(text, span.start);
+                format!("config: line {line}, column {column}: {message}")
+            }
+            None => format!("config: {message}"),
+        }
     })?;
     let resolve = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
 
@@ -448,6 +497,47 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
              max_time_diff_ms=0\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
         );
         assert!(parse(&text, Path::new("/")).unwrap_err().contains("max_time_diff_ms"));
+    }
+
+    /// A field error names the field and where it is, but never echoes the
+    /// source line: that could be the private key, and it goes to the journal.
+    #[test]
+    fn errors_name_the_problem_and_its_line_without_quoting_the_source() {
+        let users = "[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n";
+        let reality = format!("[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n");
+        let cases = [
+            (
+                format!("max_connections = \"100\"\n{reality}{users}"),
+                "max_connections",
+                "line 1",
+            ),
+            (format!("{reality}[[users]]\nname=\"a\"\n"), "uuid", "line 5"),
+            (format!("{reality}private_key2 = {KEY}\n{users}"), "", "line 5"),
+        ];
+        for (text, names, at) in cases {
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(e.contains(names), "must name `{names}`: {e}");
+            assert!(e.contains(at), "must say {at}: {e}");
+            assert!(!e.contains(KEY), "must not quote the source: {e}");
+            assert!(!e.contains('\n'), "one line for the journal: {e}");
+        }
+        // A secret rendered where a table belongs: serde quotes the string it
+        // could not use, and that string must not reach the journal.
+        for text in [
+            format!("reality = \"{KEY}\"\n{users}"),
+            format!("reality = \"a\\\"{KEY}\"\n{users}"),
+            format!("max_connections = \"{KEY}\"\n{reality}{users}"),
+        ] {
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(!e.contains(KEY), "must not quote the value: {e}");
+            assert!(e.contains("line "), "still says where: {e}");
+        }
+        assert_eq!(
+            redact_strings(r#"invalid type: string "s\"ec\\ret", expected a table in `reality`"#),
+            r#"invalid type: string "…", expected a table in `reality`"#
+        );
+        assert_eq!(line_column("ab\ncd", 4), (2, 2));
+        assert_eq!(line_column("é=", 2), (1, 2));
     }
 
     #[test]

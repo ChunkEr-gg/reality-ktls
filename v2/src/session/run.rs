@@ -305,7 +305,12 @@ async fn dispatch(
                 activity: Activity::new(),
             };
             let r = async {
-                tx.flush_prefix().await?;
+                // Bounded here, since neither handler is running yet to
+                // enforce idleness: a client that never reads would hold the
+                // slot.
+                tokio::time::timeout(idle, tx.flush_prefix())
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle"))??;
                 tx.kernel_now();
                 if request.command == Command::Mux {
                     mux::serve_mux(&ctx, &mut rx, &mut tx).await
@@ -317,10 +322,10 @@ async fn dispatch(
                     mux::serve_udp(&ctx, &mut rx, &mut tx, dest).await
                 }
             };
-            let r = tokio::select! {
-                r = r => r,
-                _ = activity.idle_expired(idle) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
-            };
+            // No transport idle timer here: both handlers enforce idleness
+            // themselves, and only they can see an upload still draining into
+            // a destination while nothing crosses the client stream.
+            let r = r.await;
             if r.is_ok() {
                 let _ = super::io::PlainWrite::close(&mut tx).await;
             }
