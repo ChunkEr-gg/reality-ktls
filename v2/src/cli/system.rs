@@ -152,13 +152,12 @@ pub fn give_group(path: &Path, group: &str) -> Res<()> {
 }
 
 /// Writes the config: a new file is created 0640 (directory 0750); an
-/// existing one is copied to `.bak` first and rewritten in place, so its
+/// existing one is backed up to `.bak` first and rewritten in place, so its
 /// owner and mode stay as they were.
 pub fn write_config(path: &Path, text: &str) -> Res<()> {
     let show = |e: std::io::Error| format!("{}: {e}", path.display());
     if path.exists() {
-        let bak = backup_path(path);
-        std::fs::copy(path, &bak).map_err(|e| format!("{}: {e}", bak.display()))?;
+        write_backup(path, &std::fs::read_to_string(path).map_err(show)?)?;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -185,24 +184,35 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
 }
 
 /// Writes `text` to `path`'s backup with `path`'s permissions (a config may
-/// hold a private key).
+/// hold a private key). The backup is a new file renamed into place, so
+/// whatever `.bak` was (a symlink setup's Replace moved there, a hard link)
+/// is replaced, never written through.
 pub fn write_backup(path: &Path, text: &str) -> Res<()> {
     let bak = backup_path(path);
+    let mut tmp = bak.clone().into_os_string();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
     let show = |e: std::io::Error| format!("{}: {e}", bak.display());
     let mode = std::fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .permissions()
         .mode()
         & 0o777;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode & 0o600)
-        .open(&bak)
-        .map_err(show)?;
-    f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(show)?;
-    f.write_all(text.as_bytes()).map_err(show)
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode & 0o600)
+            .open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        f.write_all(text.as_bytes())?;
+        std::fs::rename(&tmp, &bak)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(show)
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -316,8 +326,14 @@ enum HookBinary {
 fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool) -> HookBinary {
     let in_safe_dir = |p: &Path| p.parent().is_none_or(|d| dirs_ok(d, ok));
     // Anything at `target`, a dangling symlink included, belongs to someone.
-    if std::fs::symlink_metadata(target).is_err() {
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
         return HookBinary::Copy(if in_safe_dir(target) { target } else { own }.to_path_buf());
+    };
+    // A symlinked install points at a file updates do not maintain (a
+    // versioned copy, removed after an upgrade): the hook gets its own copy,
+    // which `install_binary` keeps current.
+    if meta.file_type().is_symlink() {
+        return HookBinary::Copy(own.to_path_buf());
     }
     let me = std::fs::canonicalize(me).unwrap_or_else(|_| me.to_path_buf());
     // The same build: this file, or a copy of it (setup installed the
@@ -328,8 +344,8 @@ fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool)
         std::fs::metadata(t).is_ok_and(|m| m.is_file() && m.mode() & 0o100 != 0)
     };
     match std::fs::canonicalize(target) {
-        // The resolved file is what the hook records and runs, so a symlink
-        // swapped later (from wherever it lives) changes nothing.
+        // The resolved path (a directory above may be a link) is what was
+        // checked, so it is what the hook records and runs.
         Ok(t) if same_build(&t) && runnable(&t) && ok(&t) && in_safe_dir(&t) => HookBinary::Use(t),
         _ => HookBinary::Copy(own.to_path_buf()),
     }
@@ -433,14 +449,9 @@ mod tests {
         exec(&me, true);
         std::os::unix::fs::symlink(&me, &target).unwrap();
         assert_eq!(
-            hook_binary(&me, &target, &own, &|p| p != me.as_path()),
-            copy_own,
-            "a link to a replaceable file"
-        );
-        assert_eq!(
             hook_binary(&me, &target, &own, &yes),
-            HookBinary::Use(std::fs::canonicalize(&me).unwrap()),
-            "installed and safe: the file the link resolves to"
+            copy_own,
+            "a symlinked install, even to this build"
         );
         std::fs::remove_file(&target).unwrap();
         std::fs::write(&target, "v2").unwrap();
@@ -510,6 +521,18 @@ mod tests {
         let bak = backup_path(&path);
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "old");
         assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o640);
+
+        // A `.bak` that is a symlink (setup's Replace of a linked config) is
+        // replaced, not written through.
+        let original = dir.join("original.toml");
+        std::fs::write(&original, "keep me").unwrap();
+        std::fs::remove_file(&bak).unwrap();
+        std::os::unix::fs::symlink(&original, &bak).unwrap();
+        write_backup(&path, "older").unwrap();
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
+        assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file left");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

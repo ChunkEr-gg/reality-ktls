@@ -135,8 +135,9 @@ impl Resolver {
     }
 
     async fn resolve(&self, host: &str) -> (Answer, Instant) {
-        let (answer, ttl) = if self.cfg.servers.is_empty() {
-            self.resolve_system(host).await
+        let (answer, ttl, partial) = if self.cfg.servers.is_empty() {
+            let (answer, ttl) = self.resolve_system(host).await;
+            (answer, ttl, false)
         } else {
             self.resolve_servers(host).await
         };
@@ -144,6 +145,9 @@ impl Resolver {
         // whole timeout to arrive must still be remembered for its TTL.
         let now = Instant::now();
         let ttl = match answer {
+            // Partial: one family failed, so it is asked again soon; min_ttl
+            // must not stretch that.
+            Ok(_) if partial => FAILURE_TTL.min(ttl).min(self.cfg.max_ttl),
             Ok(_) => ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl),
             Err(Failure::NotFound) => NEGATIVE_TTL.min(self.cfg.max_ttl),
             Err(_) => FAILURE_TTL,
@@ -179,9 +183,10 @@ impl Resolver {
         (answer, self.cfg.system_ttl)
     }
 
-    async fn resolve_servers(&self, host: &str) -> (Answer, Duration) {
+    /// The answer, its TTL, and whether it is partial (see `combine`).
+    async fn resolve_servers(&self, host: &str) -> (Answer, Duration, bool) {
         let Some(name) = encode_name(host) else {
-            return (Err(Failure::NotFound), NEGATIVE_TTL);
+            return (Err(Failure::NotFound), NEGATIVE_TTL, false);
         };
         let deadline = Instant::now() + self.cfg.timeout;
         let (v6, v4) = tokio::join!(
@@ -225,7 +230,10 @@ enum TypeAnswer {
     Failed(Failure),
 }
 
-fn combine(a: TypeAnswer, b: TypeAnswer) -> (Answer, Duration) {
+/// The two families' answers as one, its TTL, and whether it is partial:
+/// addresses from one family while the other's query failed (rather than
+/// having no records).
+fn combine(a: TypeAnswer, b: TypeAnswer) -> (Answer, Duration, bool) {
     use TypeAnswer::*;
     let mut ips = Vec::new();
     let mut ttl = u32::MAX;
@@ -236,19 +244,14 @@ fn combine(a: TypeAnswer, b: TypeAnswer) -> (Answer, Duration) {
         }
     }
     if !ips.is_empty() {
-        let mut ttl = Duration::from_secs(u64::from(ttl));
-        // A family that failed (rather than having no records) is asked
-        // again soon, not kept missing for the other family's whole TTL.
-        if matches!((&a, &b), (Failed(_), _) | (_, Failed(_))) {
-            ttl = ttl.min(FAILURE_TTL);
-        }
-        return (Ok(ips.into()), ttl);
+        let partial = matches!((&a, &b), (Failed(_), _) | (_, Failed(_)));
+        return (Ok(ips.into()), Duration::from_secs(u64::from(ttl)), partial);
     }
     let answer = match (a, b) {
         (Failed(f), _) | (_, Failed(f)) => Err(f),
         _ => Err(Failure::NotFound),
     };
-    (answer, NEGATIVE_TTL)
+    (answer, NEGATIVE_TTL, false)
 }
 
 /// The name in wire format, or `None` when it is not a valid host name.
@@ -568,15 +571,16 @@ pub mod tests {
     fn a_and_aaaa_answers_combine() {
         let v4: IpAddr = "192.0.2.1".parse().unwrap();
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
-        let (a, ttl) = combine(TypeAnswer::Found(vec![v6], 30), TypeAnswer::Found(vec![v4], 90));
+        let (a, ttl, partial) = combine(TypeAnswer::Found(vec![v6], 30), TypeAnswer::Found(vec![v4], 90));
+        assert!(!partial);
         assert_eq!(&a.unwrap()[..], &[v6, v4]);
         assert_eq!(ttl, Duration::from_secs(30));
-        let (a, ttl) = combine(TypeAnswer::NoData, TypeAnswer::Found(vec![v4], 90));
+        let (a, _, partial) = combine(TypeAnswer::NoData, TypeAnswer::Found(vec![v4], 90));
         assert_eq!(&a.unwrap()[..], &[v4]);
-        assert_eq!(ttl, Duration::from_secs(90), "no AAAA records is an answer");
-        let (a, ttl) = combine(TypeAnswer::Failed(Failure::Timeout), TypeAnswer::Found(vec![v4], 90));
+        assert!(!partial, "no AAAA records is an answer");
+        let (a, _, partial) = combine(TypeAnswer::Failed(Failure::Timeout), TypeAnswer::Found(vec![v4], 90));
         assert_eq!(&a.unwrap()[..], &[v4]);
-        assert_eq!(ttl, FAILURE_TTL, "a lost AAAA query is retried soon");
+        assert!(partial, "a lost AAAA query is retried soon");
         assert_eq!(
             combine(TypeAnswer::NxDomain, TypeAnswer::NxDomain).0,
             Err(Failure::NotFound)
@@ -620,6 +624,36 @@ pub mod tests {
         });
         let got = r.lookup("a.example").await.unwrap();
         assert_eq!(&got[..], &["192.0.2.8".parse::<IpAddr>().unwrap()]);
+    }
+
+    /// A answered, AAAA failed: the addresses are cached only for the
+    /// failure TTL, under the default ten-second min_ttl.
+    #[tokio::test]
+    async fn a_partial_answer_is_not_stretched_by_min_ttl() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                let q = &buf[..n];
+                let r = if qtype_of(q) == QTYPE_A {
+                    reply(q, 0, false, &[(QTYPE_A, 300, vec![192, 0, 2, 9])])
+                } else {
+                    reply(q, 2, false, &[]) // SERVFAIL
+                };
+                let _ = sock.send_to(&r, from).await;
+            }
+        });
+        let r = Resolver::new(DnsConfig {
+            servers: vec![server],
+            timeout: Duration::from_secs(2),
+            ..DnsConfig::default()
+        });
+        assert!(r.cfg.min_ttl > FAILURE_TTL);
+        let (answer, expires) = r.resolve("half.example").await;
+        assert_eq!(&answer.unwrap()[..], &["192.0.2.9".parse::<IpAddr>().unwrap()]);
+        assert!(expires <= Instant::now() + FAILURE_TTL);
     }
 
     #[tokio::test(start_paused = true)]

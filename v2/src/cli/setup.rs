@@ -434,6 +434,9 @@ pub fn command(config_path: &Path) -> Res<()> {
     let base = config_path.parent().unwrap_or(Path::new("."));
     let config =
         crate::config::parse(&text, base).map_err(|e| format!("setup produced an invalid config (a bug): {e}"))?;
+    let new_dir = config_path
+        .parent()
+        .is_some_and(|d| !d.as_os_str().is_empty() && !d.exists());
     if config_path.exists() {
         // Replace means a fresh file with fresh permissions, after a backup.
         let bak = system::backup_path(config_path);
@@ -443,7 +446,7 @@ pub fn command(config_path: &Path) -> Res<()> {
     t.ok(&format!("wrote {}", config_path.display()));
 
     // The service account first: the certificate hook hands files to its group.
-    let installed = match actions::offer_service(&mut t, config_path, &config) {
+    let installed = match actions::offer_service(&mut t, config_path, &config, new_dir) {
         Ok(i) => i,
         Err(e) => {
             t.err(&e);

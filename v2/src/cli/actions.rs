@@ -91,11 +91,14 @@ fn share_file<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
 }
 
 /// Installs the account, binary and unit and enables the service; does not
-/// start it. Needs root.
+/// start it. Needs root. `own_dir`: setup just created the config's
+/// directory (perhaps before the service group existed), so it is ours to
+/// regroup.
 pub fn install_service<R: BufRead, W: Write>(
     t: &mut Term<R, W>,
     config_path: &Path,
     config: Option<&Config>,
+    own_dir: bool,
 ) -> Res<()> {
     if !system::is_root() {
         return Err("installing the service needs root (sudo)".into());
@@ -110,10 +113,10 @@ pub fn install_service<R: BufRead, W: Write>(
     t.ok(&format!("binary at {}", bin.display()));
     let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let _ = system::give_group(&config_path, system::ACCOUNT);
-    // Only our own directory is regrouped (setup gives one it creates its
-    // group too); a directory shared with other files keeps its group.
+    // Only our own directory is regrouped; a directory shared with other
+    // files keeps its group.
     if let Some(dir) = config_path.parent() {
-        if Path::new(system::DEFAULT_CONFIG).parent() == Some(dir) {
+        if own_dir || Path::new(system::DEFAULT_CONFIG).parent() == Some(dir) {
             let _ = system::give_group(dir, system::ACCOUNT);
         } else if std::fs::metadata(dir).is_ok_and(|m| {
             use std::os::unix::fs::MetadataExt;
@@ -173,7 +176,13 @@ pub fn start_service<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
 }
 
 /// After setup: install and start the service when possible, else explain.
-pub fn offer_service<R: BufRead, W: Write>(t: &mut Term<R, W>, config_path: &Path, config: &Config) -> Res<bool> {
+/// `own_dir`: the config's directory was created by this setup.
+pub fn offer_service<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config_path: &Path,
+    config: &Config,
+    own_dir: bool,
+) -> Res<bool> {
     t.heading("Service");
     if !system::is_root() || system::status().is_none() {
         t.note("Start the server with:");
@@ -186,7 +195,7 @@ pub fn offer_service<R: BufRead, W: Write>(t: &mut Term<R, W>, config_path: &Pat
     if !t.confirm("Install reality-ktls as a systemd service?", true)? {
         return Ok(false);
     }
-    install_service(t, config_path, Some(config))?;
+    install_service(t, config_path, Some(config), own_dir)?;
     Ok(true)
 }
 

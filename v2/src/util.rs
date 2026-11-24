@@ -51,7 +51,10 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     // by logrotate's `create`) must not show client addresses to others.
     // Best effort: a file someone else owns cannot be changed.
     use std::os::unix::fs::PermissionsExt;
-    if f.metadata().is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+    // Only a regular file: a device such as /dev/null is shared.
+    if f.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 != 0)
+    {
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(f)

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::dns::Resolver;
 use crate::net::{self, LocalAddrs};
@@ -304,9 +304,7 @@ impl Outbound {
                 let Some(proxy) = &self.cfg.proxy else {
                     return Err(io::Error::other("no proxy"));
                 };
-                timeout(self.cfg.connect_timeout, socks5_connect_any(proxy, &targets))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy timeout"))?
+                socks5_connect_any(proxy, &targets, Instant::now() + self.cfg.connect_timeout).await
             }
         }
     }
@@ -340,13 +338,18 @@ impl Outbound {
 
 /// SOCKS5 CONNECT through `proxy` to each of `targets` in turn until one
 /// succeeds (a proxy with IPv4-only egress refuses the AAAA address of a
-/// dual-stack site, but reaches its A address). The caller bounds the time.
-async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr]) -> io::Result<TcpStream> {
+/// dual-stack site, but reaches its A address). Each attempt gets an equal
+/// share of what is left before `deadline`, so one the proxy never answers
+/// cannot use up the time the next address needs.
+async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
-    for &t in targets {
-        match socks5_connect(proxy, t).await {
-            Ok(s) => return Ok(s),
-            Err(e) => last = e,
+    for (i, &t) in targets.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = left / u32::try_from(targets.len() - i).unwrap_or(u32::MAX);
+        match timeout(share, socks5_connect(proxy, t)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "proxy timeout"),
         }
     }
     Err(last)
@@ -694,13 +697,57 @@ mod tests {
             }
             asked
         });
-        let mut s = socks5_connect_any(&proxy, &[sa("[2001:db8::1]:443"), sa("192.0.2.1:443")])
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut s = socks5_connect_any(&proxy, &[sa("[2001:db8::1]:443"), sa("192.0.2.1:443")], deadline)
             .await
             .unwrap();
         let mut b = [0u8; 2];
         s.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ok");
         assert_eq!(server.await.unwrap(), [4, 1], "IPv6 refused, then IPv4");
+    }
+
+    /// A CONNECT the proxy never answers takes only its share of the time.
+    #[tokio::test]
+    async fn an_unanswered_proxy_attempt_leaves_time_for_the_next() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Proxy {
+            addr: l.local_addr().unwrap().to_string(),
+            auth: None,
+        };
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut g = [0u8; 3];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[5, 0]).await.unwrap();
+                let mut h = [0u8; 4];
+                s.read_exact(&mut h).await.unwrap();
+                let mut a = vec![0u8; if h[3] == 4 { 16 } else { 4 } + 2];
+                s.read_exact(&mut a).await.unwrap();
+                if h[3] == 4 {
+                    held.push(s); // IPv6: silence
+                } else {
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    s.write_all(b"ok").await.unwrap();
+                    held.push(s);
+                }
+            }
+        });
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1200);
+        let mut s = socks5_connect_any(&proxy, &[sa("[2001:db8::1]:443"), sa("192.0.2.1:443")], deadline)
+            .await
+            .unwrap();
+        let mut b = [0u8; 2];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ok");
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(550) && took < Duration::from_millis(1200),
+            "{took:?}"
+        );
     }
 
     fn allow_private(allow: bool) -> Outbound {

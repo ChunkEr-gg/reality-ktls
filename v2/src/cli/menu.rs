@@ -507,7 +507,7 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 
 fn install<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let config = load(path).map(|(_, c)| c).ok();
-    actions::install_service(t, path, config.as_ref())?;
+    actions::install_service(t, path, config.as_ref(), false)?;
     if t.confirm("Start (or restart) it now?", true)? {
         actions::start_service(t)?;
     }
