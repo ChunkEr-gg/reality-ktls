@@ -708,18 +708,20 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
             _ = ctx.activity.idle_expired(idle) => {
                 // Nothing crossed the client stream, but an upload may still be
                 // draining into a slow destination behind `backpressure`, and
-                // that destination may pause for longer than `idle`. While
-                // anything is queued the session lives: ending it would close
-                // the destinations with the backlog unsent. One that stops
-                // moving altogether is shed by the reaper after STALL_GRACE.
-                if st.msgs.load(Ordering::Relaxed) > 0 {
-                    ctx.activity.touch();
-                } else {
-                    let wrote = instant_of(st.progress.load(Ordering::Relaxed));
-                    if wrote + idle <= tokio::time::Instant::now() {
-                        return Ok(());
-                    }
+                // that destination may pause for longer than `idle`: ending
+                // the session would close it with the backlog unsent. So a
+                // queued upload holds the session open, but only while it
+                // still moves: one stuck for STALL_GRACE does not (the reaper
+                // leaves a stuck stream that fits the budgets in place).
+                let wrote = instant_of(st.progress.load(Ordering::Relaxed));
+                let now = tokio::time::Instant::now();
+                if wrote + idle > now {
                     ctx.activity.touch_at(wrote);
+                } else if st.msgs.load(Ordering::Relaxed) == 0 || wrote + STALL_GRACE <= now {
+                    return Ok(());
+                } else {
+                    // Not `touch_at(wrote)`: that is already past, a busy loop.
+                    ctx.activity.touch();
                 }
             }
         }
@@ -2126,7 +2128,7 @@ mod tests {
     #[tokio::test]
     async fn a_destination_pause_longer_than_idle_loses_nothing() {
         const TOTAL: usize = 12 * 1024 * 1024;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = small_buffer_listener();
         let port = listener.local_addr().unwrap().port();
         let (got_tx, mut got_rx) = mpsc::unbounded_channel::<usize>();
         tokio::spawn(async move {
@@ -2164,6 +2166,57 @@ mod tests {
             assert_eq!(got, TOTAL, "the destination must receive the whole upload");
         })
         .await;
+    }
+
+    /// A loopback listener whose connections have a small receive buffer, so
+    /// what a paused reader has not taken stays queued in the proxy, however
+    /// large the host lets socket buffers grow.
+    fn small_buffer_listener() -> TcpListener {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_recv_buffer_size(64 * 1024).unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        s.listen(16).unwrap()
+    }
+
+    /// A destination that stops reading for good while the client, silent,
+    /// keeps its stream open: the stuck backlog fits the budgets, so the
+    /// reaper leaves it alone, and the idle timeout must still end the
+    /// session once nothing has moved for STALL_GRACE.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_upload_within_budget_does_not_hold_the_session_forever() {
+        const TOTAL: usize = 1024 * 1024; // under MAX_TCP_BACKLOG
+        let listener = small_buffer_listener();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            // Holds the connection open and never reads.
+            std::future::pending::<()>().await;
+            drop(s);
+        });
+        let ctx = test_ctx_idle(1);
+        let (up, up_rx) = unbounded_channel::<Vec<u8>>();
+        let (down_tx, _down_rx) = unbounded_channel();
+        let mut rx = MockRx { rx: up_rx, cur: vec![] };
+        let mut tx = MockTx(down_tx);
+        let (a, p) = v4(port);
+        let mut chunk = frame(1, STATUS_NEW, 0, Some((NET_TCP, a, p)), &[], None);
+        let piece = vec![7u8; 60_000];
+        let mut sent = 0;
+        while sent < TOTAL {
+            let n = piece.len().min(TOTAL - sent);
+            chunk.extend(frame(1, STATUS_KEEP, OPT_DATA, None, &[], Some(&piece[..n])));
+            sent += n;
+        }
+        up.send(chunk).unwrap(); // no End: the stream stays open
+        let started = tokio::time::Instant::now();
+        let r = tokio::time::timeout(STALL_GRACE * 3, serve_mux(&ctx, &mut rx, &mut tx)).await;
+        assert!(r.expect("a stuck upload must not hold the session forever").is_ok());
+        let took = started.elapsed();
+        assert!(
+            took >= STALL_GRACE - Duration::from_secs(1) && took < STALL_GRACE + Duration::from_secs(10),
+            "ends once nothing has moved for STALL_GRACE, took {took:?}"
+        );
+        drop(up);
     }
 
     /// With nothing queued, a silent client's session still ends at the idle

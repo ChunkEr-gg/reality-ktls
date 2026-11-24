@@ -210,8 +210,8 @@ only when `allow_private` is false, so tests on loopback can work). `dial_tcp` (
 interleave families starting with the first returned address, start the next attempt
 after 250 ms or when the previous one fails, 10 s overall timeout, first success wins.
 `bind_listeners`: use `libc` socket/setsockopt/bind/listen(4096) for exact control, and
-honour `LISTEN_FDS`/`LISTEN_PID` (fds from 3). Every listener gets `TCP_DEFER_ACCEPT`
-(10 s), and `tune_stream` gives every relayed socket (client, destination, cover,
+honour `LISTEN_FDS`/`LISTEN_PID` (fds from 3). No `TCP_DEFER_ACCEPT` (it delays silent
+connections on their way to the cover, which changes their timing), and `tune_stream` gives every relayed socket (client, destination, cover,
 fallback, proxy) `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` = 128 KiB; all best effort. `sd_notify`: `std::os::unix::net::UnixDatagram`;
 abstract sockets start with `@`. Tests: a table of blocked/allowed addresses for each
 range, a PROXY v2 header byte check against the spec, dial_tcp to a loopback listener

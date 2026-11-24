@@ -528,7 +528,7 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     t.ok("the service is stopped and removed");
     if tuned {
         t.note(&format!(
-            "{} is removed; its settings stay in effect until a reboot (or `sysctl --system`).",
+            "{} is removed; its settings stay in effect until a reboot.",
             system::SYSCTL_PATH
         ));
     }

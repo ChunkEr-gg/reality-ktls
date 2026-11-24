@@ -129,8 +129,9 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 - Kernel TLS needs `modprobe tls`. Without it the server logs `kernel_tls_unavailable` and stays in userspace.
 - On Linux 6.0+ the receive side sets `TLS_RX_EXPECT_NO_PAD`: clients do not pad TLS 1.3
   records, so the kernel decrypts straight into the reader's buffer.
-- Listeners use `TCP_DEFER_ACCEPT` (a connection reaches the server once its ClientHello
-  has), and relayed sockets `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` (128 KiB).
+- Relayed sockets (client, destination, cover, fallback) use `TCP_NODELAY` and
+  `TCP_NOTSENT_LOWAT` (128 KiB). Listeners do not use `TCP_DEFER_ACCEPT`: it would delay
+  silent connections on their way to the cover, a timing difference probes can see.
 
 ## Tuning the host
 
@@ -141,6 +142,9 @@ settings for a proxy server: BBR with the fq qdisc, socket buffers up to 16 MiB,
 Installing the service offers to put it in `/etc/sysctl.d/90-reality-ktls.conf` and apply
 it; uninstalling removes the file (the values last until a reboot). In a container whose
 network settings are read-only, the install reports the keys it could not set.
+BBR applies to new connections at once. The fq qdisc applies to interfaces brought up
+later, so a running uplink keeps its old qdisc until a reboot (or
+`tc qdisc replace dev <iface> root fq`); BBR paces on its own until then.
 
 ## Tests
 
