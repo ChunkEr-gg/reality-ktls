@@ -393,7 +393,7 @@ async fn socks5_connect(proxy: &Proxy, target: SocketAddr) -> io::Result<TcpStre
     let (host, port) = crate::config::split_host_port(&proxy.addr)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad proxy address"))?;
     let mut s = TcpStream::connect((host, port)).await?;
-    let _ = s.set_nodelay(true);
+    crate::net::tune_stream(&s);
     let methods: &[u8] = if proxy.auth.is_some() {
         &[5, 2, 0, 2]
     } else {

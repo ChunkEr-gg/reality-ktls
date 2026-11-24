@@ -437,7 +437,7 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
 }
 
 async fn handle(shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr, handshakes: &Arc<Limiter>) {
-    let _ = sock.set_nodelay(true);
+    crate::net::tune_stream(&sock);
     let local = sock.local_addr().unwrap_or(peer);
     let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
         Ok(ReadHello::Hello(h)) => h,

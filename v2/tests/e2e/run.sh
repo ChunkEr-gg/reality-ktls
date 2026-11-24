@@ -105,7 +105,7 @@ xray_client() { # name socks-port outbound-json [env...]
 }
 C() { curl -sS --max-time 600 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
 count() { grep -c "$1" server.log; }
-tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
+tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError|TlsRxNoPadViolation/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
 tls_stat_val() { awk -v k="$1" '$1==k {print $2}' /proc/net/tls_stat 2>/dev/null || echo 0; }
 
 for port in 18080 18081 18082 11095 18446 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092); do
@@ -177,6 +177,12 @@ if [ "${EXPECT_KTLS:-0}" = 1 ]; then
   [ "$(tls_stat_val TlsTxSw)" -gt "${DL0_TX:-0}" ] && [ "$(tls_stat_val TlsRxSw)" -gt "${DL0_RX:-0}" ] \
     && pass "kernel TLS carried the download section (TlsTxSw/TlsRxSw grew)" \
     || fail "kernel TLS counters did not grow while downloading"
+  # TLS_RX_EXPECT_NO_PAD (6.0+): the clients do not pad, so no record was
+  # decrypted twice.
+  if grep -q '^TlsRxNoPadViolation' /proc/net/tls_stat; then
+    [ "$(tls_stat_val TlsRxNoPadViolation)" = 0 ] && pass "no padded record undid the no-pad receive path" \
+      || fail "TlsRxNoPadViolation=$(tls_stat_val TlsRxNoPadViolation)"
+  fi
 fi
 
 # --- 4. probes see the cover -------------------------------------------------------
