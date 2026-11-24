@@ -707,12 +707,20 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
             () = &mut reaper => unreachable!("the reaper never returns"),
             _ = ctx.activity.idle_expired(idle) => {
                 // Nothing crossed the client stream, but an upload may still be
-                // draining into a slow destination behind `backpressure`.
-                let wrote = instant_of(st.progress.load(Ordering::Relaxed));
-                if wrote + idle <= tokio::time::Instant::now() {
-                    return Ok(());
+                // draining into a slow destination behind `backpressure`, and
+                // that destination may pause for longer than `idle`. While
+                // anything is queued the session lives: ending it would close
+                // the destinations with the backlog unsent. One that stops
+                // moving altogether is shed by the reaper after STALL_GRACE.
+                if st.msgs.load(Ordering::Relaxed) > 0 {
+                    ctx.activity.touch();
+                } else {
+                    let wrote = instant_of(st.progress.load(Ordering::Relaxed));
+                    if wrote + idle <= tokio::time::Instant::now() {
+                        return Ok(());
+                    }
+                    ctx.activity.touch_at(wrote);
                 }
-                ctx.activity.touch_at(wrote);
             }
         }
     }
@@ -2109,6 +2117,71 @@ mod tests {
         assert!(
             started.elapsed() > Duration::from_secs(2),
             "the drain must outlast the idle timeout to test anything"
+        );
+    }
+
+    /// A destination that pauses for longer than the idle timeout while an
+    /// upload is queued for it (the deterministic form of the load-dependent
+    /// write gaps above): nothing may be dropped.
+    #[tokio::test]
+    async fn a_destination_pause_longer_than_idle_loses_nothing() {
+        const TOTAL: usize = 12 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<usize>();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut b = vec![0u8; 64 * 1024];
+            let mut got = 0;
+            let mut paused = false;
+            loop {
+                // Once, with megabytes still queued behind backpressure.
+                if !paused && got >= 1024 * 1024 {
+                    paused = true;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                match s.read(&mut b).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            let _ = got_tx.send(got);
+        });
+        let ctx = test_ctx_idle(1);
+        run_mux(&ctx, |up, _out| async move {
+            let (a, p) = v4(port);
+            let mut chunk = frame(1, STATUS_NEW, 0, Some((NET_TCP, a, p)), &[], None);
+            let piece = vec![7u8; 60_000];
+            let mut sent = 0;
+            while sent < TOTAL {
+                let n = piece.len().min(TOTAL - sent);
+                chunk.extend(frame(1, STATUS_KEEP, OPT_DATA, None, &[], Some(&piece[..n])));
+                sent += n;
+            }
+            chunk.extend(frame(1, STATUS_END, 0, None, &[], None));
+            up.send(chunk).unwrap();
+            let got = got_rx.recv().await.unwrap();
+            assert_eq!(got, TOTAL, "the destination must receive the whole upload");
+        })
+        .await;
+    }
+
+    /// With nothing queued, a silent client's session still ends at the idle
+    /// timeout.
+    #[tokio::test]
+    async fn an_idle_session_with_nothing_queued_still_ends() {
+        let ctx = test_ctx_idle(1);
+        let (_up, up_rx) = unbounded_channel::<Vec<u8>>();
+        let (down_tx, _down_rx) = unbounded_channel();
+        let mut rx = MockRx { rx: up_rx, cur: vec![] };
+        let mut tx = MockTx(down_tx);
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(5), serve_mux(&ctx, &mut rx, &mut tx)).await;
+        assert!(r.expect("it ends at the idle timeout").is_ok());
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(900) && took < Duration::from_secs(3),
+            "{took:?}"
         );
     }
 
