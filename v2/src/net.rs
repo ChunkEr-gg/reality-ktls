@@ -240,12 +240,6 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// buffering delay, at full throughput (in-flight data is not limited).
 pub const NOTSENT_LOWAT: i32 = 128 * 1024;
 
-/// Seconds a new connection may stay silent before the kernel hands it to
-/// `accept`. Clients speak first (a ClientHello), so the server is woken
-/// only once there is something to read; silent connections and scans cost
-/// no task.
-pub const DEFER_ACCEPT_SECS: i32 = 10;
-
 /// Socket options for every relayed TCP connection, client or destination:
 /// TCP_NODELAY and TCP_NOTSENT_LOWAT. Best effort.
 pub fn tune_stream(s: &TcpStream) {
@@ -511,15 +505,9 @@ pub fn bind_listeners(addrs: &[SocketAddr]) -> io::Result<Vec<std::net::TcpListe
         Some(n) => inherit_listeners(n)?,
         None => addrs.iter().map(|a| bind_listener(*a)).collect::<io::Result<_>>()?,
     };
-    for l in &listeners {
-        // Best effort; without it, clients are accepted on connect as before.
-        let _ = setsockopt_int(
-            l.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_DEFER_ACCEPT,
-            DEFER_ACCEPT_SECS,
-        );
-    }
+    // No TCP_DEFER_ACCEPT: it would hold a silent connection back from
+    // `accept`, so it would reach the cover later than the cover's own
+    // timing, a difference a prober can measure.
     Ok(listeners)
 }
 
@@ -562,14 +550,13 @@ mod tests {
         v
     }
 
-    /// Listeners defer accept until data arrives; relayed streams get
-    /// TCP_NODELAY and TCP_NOTSENT_LOWAT.
+    /// Listeners accept on connect (no TCP_DEFER_ACCEPT); relayed streams
+    /// get TCP_NODELAY and TCP_NOTSENT_LOWAT.
     #[tokio::test]
     async fn sockets_are_tuned() {
         let ls = bind_listeners(&["127.0.0.1:0".parse().unwrap()]).unwrap();
         let fd = ls[0].as_raw_fd();
-        // The kernel keeps a retransmit count and reports it back rounded up.
-        assert!(getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT) >= DEFER_ACCEPT_SECS);
+        assert_eq!(getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT), 0);
         let addr = ls[0].local_addr().unwrap();
         let s = TcpStream::connect(addr).await.unwrap();
         tune_stream(&s);

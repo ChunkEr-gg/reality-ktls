@@ -156,7 +156,10 @@ pub fn install_service<R: BufRead, W: Write>(
         t.note(&format!("longer accept queues ({}; system-wide).", system::SYSCTL_PATH));
         if t.confirm("Install the network tuning now?", true)? {
             match system::install_tuning() {
-                Ok(()) => t.ok("network tuning applied"),
+                Ok(()) => {
+                    t.ok("network tuning applied");
+                    t.note("The fq qdisc reaches network interfaces at the next reboot; BBR is on now.");
+                }
                 Err(e) => t.warn(&format!("installed, but not every setting applied: {e}")),
             }
         }

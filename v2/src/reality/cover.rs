@@ -318,7 +318,7 @@ async fn connect_to(addr: &str) -> Option<TcpStream> {
         .await
         .ok()?
         .ok()?;
-    let _ = s.set_nodelay(true);
+    crate::net::tune_stream(&s);
     Some(s)
 }
 

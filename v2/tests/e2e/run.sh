@@ -177,9 +177,11 @@ if [ "${EXPECT_KTLS:-0}" = 1 ]; then
   [ "$(tls_stat_val TlsTxSw)" -gt "${DL0_TX:-0}" ] && [ "$(tls_stat_val TlsRxSw)" -gt "${DL0_RX:-0}" ] \
     && pass "kernel TLS carried the download section (TlsTxSw/TlsRxSw grew)" \
     || fail "kernel TLS counters did not grow while downloading"
-  # TLS_RX_EXPECT_NO_PAD (6.0+): the clients do not pad, so no record was
-  # decrypted twice.
+  # TLS_RX_EXPECT_NO_PAD (6.0+): the kernel took the option, and the clients
+  # do not pad, so no record was decrypted twice.
   if grep -q '^TlsRxNoPadViolation' /proc/net/tls_stat; then
+    ! grep -qs ktls_rx_no_pad_unavailable server.log server-file.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
+      || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -hs ktls_rx_no_pad_unavailable server.log server-file.log | head -1)"
     [ "$(tls_stat_val TlsRxNoPadViolation)" = 0 ] && pass "no padded record undid the no-pad receive path" \
       || fail "TlsRxNoPadViolation=$(tls_stat_val TlsRxNoPadViolation)"
   fi

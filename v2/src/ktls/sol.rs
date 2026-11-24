@@ -132,8 +132,13 @@ pub fn install(sock: &impl AsRawFd, dir: Direction, keys: &DirectionKeys) -> io:
     setsockopt(fd, SOL_TLS, name, &info)?;
     // Xray's clients (Go crypto/tls, uTLS) never pad records. Best effort:
     // older kernels refuse the option and decrypt as before.
-    if dir == Direction::Rx {
-        let _ = setsockopt(fd, SOL_TLS, TLS_RX_EXPECT_NO_PAD, &1u32.to_ne_bytes());
+    if dir == Direction::Rx
+        && let Err(e) = setsockopt(fd, SOL_TLS, TLS_RX_EXPECT_NO_PAD, &1u32.to_ne_bytes())
+    {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::log!(2, "ktls_rx_no_pad_unavailable", error = e);
+        }
     }
     Ok(())
 }
