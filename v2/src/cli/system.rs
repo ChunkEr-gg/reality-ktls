@@ -199,12 +199,38 @@ pub fn write_backup(path: &Path, text: &str) -> Res<()> {
         .mode()
         & 0o777;
     let _ = std::fs::remove_file(&tmp);
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode & 0o600)
+        .open(&tmp);
+    let mut f = match created {
+        Ok(f) => f,
+        // A directory we cannot add to (the config and its backup were made
+        // writable for us, the directory not): rewrite the backup in place,
+        // but only a plain file with one name (never through a symlink or
+        // into a hard-linked file).
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::MetadataExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&bak)
+                .map_err(|_| show(e))?;
+            let m = f.metadata().map_err(show)?;
+            if !m.is_file() || m.nlink() != 1 {
+                return Err(format!("{}: not a plain file; not overwritten", bak.display()));
+            }
+            let r = (|| {
+                f.set_len(0)?;
+                f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                f.write_all(text.as_bytes())
+            })();
+            return r.map_err(show);
+        }
+        Err(e) => return Err(show(e)),
+    };
     let written = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode & 0o600)
-            .open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(text.as_bytes())?;
         std::fs::rename(&tmp, &bak)
@@ -533,6 +559,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
         assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file left");
+
+        // A directory we cannot add to: a plain backup is rewritten in place,
+        // a symlinked one is refused. (Root ignores the directory's mode.)
+        if !is_root() {
+            std::fs::remove_file(&bak).unwrap();
+            std::fs::write(&bak, "stale").unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let r = write_backup(&path, "in place");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            r.unwrap();
+            assert_eq!(std::fs::read_to_string(&bak).unwrap(), "in place");
+            std::fs::remove_file(&bak).unwrap();
+            std::os::unix::fs::symlink(&original, &bak).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let r = write_backup(&path, "never");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(r.is_err());
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

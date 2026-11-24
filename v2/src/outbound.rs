@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, timeout};
+use tokio::time::Instant;
 
 use crate::dns::Resolver;
 use crate::net::{self, LocalAddrs};
@@ -338,21 +338,43 @@ impl Outbound {
 
 /// SOCKS5 CONNECT through `proxy` to each of `targets` in turn until one
 /// succeeds (a proxy with IPv4-only egress refuses the AAAA address of a
-/// dual-stack site, but reaches its A address). Each attempt gets an equal
-/// share of what is left before `deadline`, so one the proxy never answers
-/// cannot use up the time the next address needs.
+/// dual-stack site, but reaches its A address), all before `deadline`.
+/// Attempts are staggered, not cut off: one still pending after its equal
+/// share of the time left keeps running while the next starts, so a proxy
+/// that never answers cannot starve the next address, and a slow one can
+/// still finish; the first to succeed wins and the rest are dropped.
 async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
-    for (i, &t) in targets.iter().enumerate() {
+    let mut pending = tokio::task::JoinSet::new();
+    let mut rest = targets.iter().copied();
+    loop {
+        if let Some(t) = rest.next() {
+            let p = proxy.clone();
+            pending.spawn(async move { socks5_connect(&p, t).await });
+        }
+        if pending.is_empty() {
+            return Err(last);
+        }
+        // Until the next start (or the deadline, once all have started).
         let left = deadline.saturating_duration_since(Instant::now());
-        let share = left / u32::try_from(targets.len() - i).unwrap_or(u32::MAX);
-        match timeout(share, socks5_connect(proxy, t)).await {
-            Ok(Ok(s)) => return Ok(s),
-            Ok(Err(e)) => last = e,
-            Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "proxy timeout"),
+        let unstarted = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+        let wake = Instant::now() + if unstarted == 0 { left } else { left / (unstarted + 1) };
+        loop {
+            match tokio::time::timeout_at(wake, pending.join_next()).await {
+                Ok(Some(Ok(Ok(s)))) => return Ok(s),
+                Ok(Some(Ok(Err(e)))) => last = e,
+                Ok(Some(Err(e))) => last = io::Error::other(e),
+                Ok(None) | Err(_) => break,
+            }
+            // A failure starts the next address at once.
+            if pending.is_empty() {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "proxy timeout"));
         }
     }
-    Err(last)
 }
 
 /// SOCKS5 CONNECT to `target` through `proxy`. The caller bounds the time.
@@ -705,6 +727,43 @@ mod tests {
         s.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ok");
         assert_eq!(server.await.unwrap(), [4, 1], "IPv6 refused, then IPv4");
+    }
+
+    /// A proxy that answers every CONNECT, slowly: the first attempt runs on
+    /// past its share and still wins.
+    #[tokio::test]
+    async fn a_slow_proxy_attempt_is_not_cut_off() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Proxy {
+            addr: l.local_addr().unwrap().to_string(),
+            auth: None,
+        };
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    s.read_exact(&mut g).await?;
+                    s.write_all(&[5, 0]).await?;
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await?;
+                    let mut a = vec![0u8; if h[3] == 4 { 16 } else { 4 } + 2];
+                    s.read_exact(&mut a).await?;
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                    s.write_all(&[h[3]]).await?;
+                    std::future::pending::<()>().await;
+                    io::Result::Ok(())
+                });
+            }
+        });
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let mut s = socks5_connect_any(&proxy, &[sa("[2001:db8::1]:443"), sa("192.0.2.1:443")], deadline)
+            .await
+            .unwrap();
+        let mut atyp = [0u8; 1];
+        s.read_exact(&mut atyp).await.unwrap();
+        assert_eq!(atyp, [4], "the first (IPv6) attempt, at 700 ms of a 1 s budget");
     }
 
     /// A CONNECT the proxy never answers takes only its share of the time.
