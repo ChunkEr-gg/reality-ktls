@@ -299,11 +299,16 @@ fn renew_args(lineage: &str, conf: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = ["certonly", "--manual", "--cert-name", lineage]
         .map(String::from)
         .to_vec();
-    if let Some(p) = conf_value(conf, "pref_challs")
-        .map(|p| p.trim_end_matches(',').trim())
-        .filter(|p| !p.is_empty())
-    {
-        args.extend(["--preferred-challenges".into(), p.into()]);
+    // Saved as "dns-01, http-01,"; joined without spaces it stays one word
+    // when the command is printed for pasting.
+    let challenges: Vec<&str> = conf_value(conf, "pref_challs")
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    if !challenges.is_empty() {
+        args.extend(["--preferred-challenges".into(), challenges.join(",")]);
     }
     if conf_value(conf, "reuse_key").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
         args.push("--reuse-key".into());
@@ -469,11 +474,23 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     }
     // The hook installs into CERT_DIR; the config may live elsewhere, so it
     // need not exist yet.
+    // The service reads the pair through it, so its group must be able to
+    // enter it; the hook only sets the files' own group and mode.
     let cert_dir = Path::new(CERT_DIR);
     if !cert_dir.exists() {
         std::fs::create_dir_all(cert_dir).map_err(|e| format!("{CERT_DIR}: {e}"))?;
         std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
         system::give_group(cert_dir, system::ACCOUNT)?;
+    } else if let Ok(m) = std::fs::metadata(cert_dir) {
+        use std::os::unix::fs::MetadataExt;
+        let gid = system::group_id(system::ACCOUNT);
+        let enterable = m.mode() & 0o001 != 0 || (Some(m.gid()) == gid && m.mode() & 0o010 != 0);
+        if !enterable {
+            system::give_group(cert_dir, system::ACCOUNT)?;
+            std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode((m.mode() & 0o7777) | 0o050))
+                .map_err(|e| format!("{CERT_DIR}: {e}"))?;
+            t.note(&format!("gave the {} group access to {CERT_DIR}", system::ACCOUNT));
+        }
     }
     let hook = hook_for(domain, config_path, &bin);
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
@@ -570,11 +587,10 @@ mod tests {
             renew_args("v", Some(dns)).join(" "),
             "certonly --manual --cert-name v --preferred-challenges dns-01 --reuse-key --key-type ecdsa --elliptic-curve secp384r1"
         );
-        let http =
-            "[renewalparams]\nauthenticator = manual\npref_challs = http-01,\nkey_type = rsa\nrsa_key_size = 4096\n";
+        let http = "[renewalparams]\nauthenticator = manual\npref_challs = http-01, dns-01,\nkey_type = rsa\nrsa_key_size = 4096\n";
         assert_eq!(
             renew_args("v", Some(http)).join(" "),
-            "certonly --manual --cert-name v --preferred-challenges http-01 --key-type rsa --rsa-key-size 4096"
+            "certonly --manual --cert-name v --preferred-challenges http-01,dns-01 --key-type rsa --rsa-key-size 4096"
         );
         let old = "[renewalparams]\nauthenticator = manual\nmanual_auth_hook = None\n";
         assert_eq!(renew_args("v", Some(old)).join(" "), "certonly --manual --cert-name v");
