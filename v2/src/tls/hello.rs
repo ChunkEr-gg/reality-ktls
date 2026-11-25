@@ -22,9 +22,9 @@ pub struct ClientHello {
     /// Every byte read from the socket (all TLS records, headers included),
     /// in order. Forwarded verbatim to a cover or fed to rustls.
     pub wire: Vec<u8>,
-    /// The handshake message: 4-byte handshake header + body. This is what
-    /// goes into a TLS 1.3 transcript hash.
-    pub raw: Vec<u8>,
+    /// Reassembled handshake message if it spanned multiple TLS records.
+    /// For a single record the transcript is borrowed from `wire`.
+    pub reassembled: Option<Vec<u8>>,
     pub legacy_version: u16,
     pub random: [u8; 32],
     pub session_id: Vec<u8>,
@@ -48,9 +48,14 @@ impl ClientHello {
     pub fn into_wire(self) -> Vec<u8> {
         self.wire
     }
-}
 
-impl ClientHello {
+    /// The handshake header and body, without TLS record headers.
+    pub fn raw(&self) -> &[u8] {
+        self.reassembled
+            .as_deref()
+            .unwrap_or_else(|| self.wire.get(5..).unwrap_or_default())
+    }
+
     pub fn offers_tls13(&self) -> bool {
         self.supported_versions.contains(&0x0304)
     }
@@ -81,7 +86,7 @@ impl ClientHello {
             return None;
         }
         let end = self.session_id_offset.checked_add(32)?;
-        let mut aad = self.raw.clone();
+        let mut aad = self.raw().to_vec();
         aad.get_mut(self.session_id_offset..end)?.fill(0);
         Some(aad)
     }
@@ -145,25 +150,39 @@ async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant)
             return Err(Stop::Not);
         }
         fill(sock, wire, pos + 5 + len, deadline).await?;
-        hs.extend_from_slice(&wire[pos + 5..pos + 5 + len]);
-        if hs[0] != 1 {
+        let record = &wire[pos + 5..pos + 5 + len];
+        // Most hellos fit in one record. Parse that record directly and
+        // allocate a reassembly buffer only if more records are needed.
+        let message = if pos == 0 {
+            record
+        } else {
+            hs.extend_from_slice(record);
+            &hs
+        };
+        if message[0] != 1 {
             return Err(Stop::Not);
         }
-        if hs.len() >= 4 {
-            let total = 4 + (((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | hs[3] as usize);
+        if message.len() >= 4 {
+            let total = 4 + (((message[1] as usize) << 16) | ((message[2] as usize) << 8) | message[3] as usize);
             if total > MAX_HELLO_BYTES {
                 return Err(Stop::Not);
             }
-            if hs.len() == total {
-                let mut hello = parse_client_hello(&hs).ok_or(Stop::Not)?;
+            if message.len() == total {
+                let mut hello = parse_hello_fields(message).ok_or(Stop::Not)?;
+                if pos != 0 {
+                    hello.reassembled = Some(hs);
+                }
                 hello.wire = std::mem::take(wire);
                 return Ok(hello);
             }
-            if hs.len() > total {
+            if message.len() > total {
                 // Extra handshake bytes after the hello: not something we
                 // handle (and reading further would be over-reading anyway).
                 return Err(Stop::Not);
             }
+        }
+        if pos == 0 {
+            hs.extend_from_slice(record);
         }
     }
 }
@@ -232,7 +251,15 @@ fn u16_list(b: &[u8]) -> Option<Vec<u16>> {
 }
 
 /// Parses a handshake message (header included). Fills every field but `wire`.
+#[cfg(test)]
 pub fn parse_client_hello(raw: &[u8]) -> Option<ClientHello> {
+    let mut hello = parse_hello_fields(raw)?;
+    hello.reassembled = Some(raw.to_vec());
+    Some(hello)
+}
+
+/// Parses the fields without copying the transcript.
+fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
     let mut r = Rd::new(raw);
     if r.u8()? != 1 {
         return None;
@@ -241,10 +268,7 @@ pub fn parse_client_hello(raw: &[u8]) -> Option<ClientHello> {
     if body_len != r.left() {
         return None;
     }
-    let mut h = ClientHello {
-        raw: raw.to_vec(),
-        ..Default::default()
-    };
+    let mut h = ClientHello::default();
     h.legacy_version = r.u16()?;
     h.random.copy_from_slice(r.take(32)?);
     let sid_len = r.u8()? as usize;
@@ -666,7 +690,8 @@ mod tests {
         let r = read_client_hello(&mut s, Duration::from_secs(5)).await.unwrap();
         let ReadHello::Hello(h) = r else { panic!("not hello") };
         assert_eq!(h.wire, wire);
-        assert_eq!(h.raw, wire[5..]);
+        assert_eq!(h.raw(), &wire[5..]);
+        assert!(h.reassembled.is_none());
         let mut rest = [0u8; 16];
         s.read_exact(&mut rest).await.unwrap();
         assert_eq!(&rest, b"TRAILING-APPDATA");
@@ -682,7 +707,8 @@ mod tests {
                 panic!("not hello for {sizes:?}")
             };
             assert_eq!(h.wire, wire);
-            assert_eq!(h.raw, hs);
+            assert_eq!(h.raw(), hs);
+            assert!(h.reassembled.is_some());
             assert_eq!(h.server_name.as_deref(), Some("example.com"));
         }
     }

@@ -172,11 +172,17 @@ impl UdpHub {
         // The task holds `routes` and the socket, never the hub itself: a
         // self-reference would keep the hub alive and its abort unreachable.
         let task = handle.spawn(async move {
-            let mut buf = vec![0u8; 65535];
+            // Leave one byte beyond the wire limit so a truncated oversized
+            // datagram cannot be mistaken for a complete, maximum-size one.
+            let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
             loop {
                 let Ok((n, src)) = sock.recv_from(&mut buf).await else {
                     return;
                 };
+                if n > MAX_UDP_PAYLOAD {
+                    crate::log!(3, "mux_udp_reply_dropped", len_at_least = n, max = MAX_UDP_PAYLOAD);
+                    continue;
+                }
                 let sink = routes.lock().ok().and_then(|r| {
                     // A lease that already ended leaves a closed sender behind:
                     // skip it and fall through to the live default, or a peer
@@ -185,10 +191,12 @@ impl UdpHub {
                     live.or_else(|| r.default.as_ref().filter(|(_, tx)| !tx.is_closed()))
                         .map(|(_, tx)| tx.clone())
                 });
-                if let Some(tx) = sink {
+                if let Some(tx) = sink
+                    && let Ok(permit) = tx.try_reserve()
+                {
                     // Bounded and non-blocking: one stalled lease must not stall
-                    // the association. UDP may drop.
-                    let _ = tx.try_send((src, buf[..n].to_vec()));
+                    // the association. Copy only if its queue has space.
+                    permit.send((src, buf[..n].to_vec()));
                 }
             }
         });
@@ -1354,7 +1362,7 @@ async fn udp_task(
                 _ => {
                     let r = shared
                         .outbound
-                        .resolve_udp(&addr.host(), port, &shared.local, prefer)
+                        .resolve_udp(&addr, port, &shared.local, prefer)
                         .await;
                     last = r.as_ref().ok().map(|sa| (addr, port, *sa, now));
                     r
@@ -1481,9 +1489,8 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     // The lookup is part of the session: it must not hold the connection's
     // slot past the idle deadline, which nothing else enforces before the
     // relay below starts.
-    let host = dest.0.host();
     let target = tokio::select! {
-        t = outbound.resolve_udp(&host, dest.1, &ctx.shared.local, prefer) => t?,
+        t = outbound.resolve_udp(&dest.0, dest.1, &ctx.shared.local, prefer) => t?,
         _ = ctx.activity.idle_expired(idle) => return Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
     };
     let sock = &sock;
@@ -2808,6 +2815,28 @@ mod tests {
             .expect("a closed route must fall back, not blackhole")
             .unwrap();
         assert_eq!(data, b"after-close");
+    }
+
+    #[tokio::test]
+    async fn shared_udp_socket_drops_oversized_datagrams_without_truncating_them() {
+        let sock = Arc::new(DualUdp::bind().unwrap());
+        let port = sock.sock.local_addr().unwrap().port();
+        let hub = UdpHub::start(sock);
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        hub.route(peer.local_addr().unwrap(), 1, tx);
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+
+        peer.send_to(&vec![1; MAX_UDP_PAYLOAD + 1], target).await.unwrap();
+        peer.send_to(&vec![2; 32 * 1024], target).await.unwrap();
+        let valid = vec![3; MAX_UDP_PAYLOAD];
+        peer.send_to(&valid, target).await.unwrap();
+
+        let (_, data) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the valid datagram must reach its route")
+            .unwrap();
+        assert_eq!(data, valid);
     }
 
     /// #12: a peer may answer from an address the association never sent to.

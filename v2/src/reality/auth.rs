@@ -284,7 +284,7 @@ pub(crate) mod tests {
         let (msg, _) = hello_message(spec.random, &sealed, spec.sni, &client_pub);
         let hello = ClientHello {
             wire: Vec::new(),
-            raw: msg,
+            reassembled: Some(msg),
             legacy_version: 0x0303,
             random: spec.random,
             session_id: sealed.to_vec(),
@@ -351,8 +351,7 @@ pub(crate) mod tests {
     fn tampered_aad_is_rejected() {
         let a = auth();
         let (mut h, _) = transcript(&Spec::default());
-        let last = h.raw.len() - 1;
-        h.raw[last] ^= 1;
+        *h.reassembled.as_mut().unwrap().last_mut().unwrap() ^= 1;
         assert!(a.check_at(&h, NOW, Instant::now()).is_none());
     }
 
