@@ -43,7 +43,7 @@ management menu:
 - users: list, add, remove, share links;
 - the service: status, start, stop, restart, reload, logs, start at boot;
 - settings: check, check covers, port, public address, log level, BitTorrent, edit in `$EDITOR`;
-- install, update or uninstall the service.
+- install, update or uninstall the service; install or renew the kTLS certificate alone.
 
 Every change is validated like `check` before it is saved. The previous file is kept as
 `config.toml.bak` (a change is refused if the backup cannot be written; after an

@@ -50,6 +50,7 @@ const ITEMS: &[(&str, &[(&str, &str)])] = &[
             ("19", "Run the setup wizard"),
             ("20", "Install or update the service"),
             ("21", "Uninstall the service"),
+            ("22", "Install or renew the kTLS certificate"),
         ],
     ),
 ];
@@ -182,6 +183,7 @@ pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             }
             "20" => install(t, path),
             "21" => uninstall(t, path),
+            "22" => certificate(t, path),
             other => Err(format!("no item `{other}`")),
         };
         if let Err(e) = r {
@@ -488,16 +490,8 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
     match result {
         Ok(()) => {
             t.ok("the edited config is valid");
-            // The previous version stays at `.bak`, as menu changes keep it,
-            // unless it was an invalid draft kept earlier: then the good copy
-            // already there stays.
-            if valid_config(path, &before)
-                && let Err(e) = system::write_backup(path, &before)
-            {
-                t.warn(&format!(
-                    "the previous version could not be kept (.bak is unchanged): {e}"
-                ));
-            }
+            // The previous version stays at `.bak`, as menu changes keep it.
+            keep_previous(t, path, &before);
             // A reload keeps the bound sockets, so a new `listen` needs a
             // restart (as does a previous version that no longer parses).
             let base = path.parent().unwrap_or(Path::new("/"));
@@ -512,21 +506,8 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
                 t.ok("restored");
             } else {
                 // Kept for a later fix, but the last good version must not be
-                // lost with it. Only a version that was itself valid replaces
-                // the backup: a second invalid edit must not overwrite the
-                // good copy the first one left there.
-                let bak = system::backup_path(path);
-                if valid_config(path, &before) {
-                    match system::write_backup(path, &before) {
-                        Ok(()) => t.note(&format!("The previous version is kept at {}.", bak.display())),
-                        Err(e) => t.warn(&format!("the previous version could not be kept: {e}")),
-                    }
-                } else if bak.exists() {
-                    t.note(&format!(
-                        "The previous version was not valid either; {} is unchanged.",
-                        bak.display()
-                    ));
-                }
+                // lost with it.
+                keep_previous(t, path, &before);
             }
             Ok(())
         }
@@ -571,6 +552,44 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     }
     t.note(&format!("the account can go with `userdel {}`.", system::ACCOUNT));
     Ok(())
+}
+
+/// Puts the version an edit replaced at `.bak`, except over a backup that is
+/// valid when the replaced version is not: a draft kept invalid earlier must
+/// not push out the good copy. Anything else is kept, even a version that
+/// fails only because files it names have moved (a backup that names them
+/// fails the same way), so there is always a previous version.
+fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: &str) {
+    let bak = system::backup_path(path);
+    let bak_valid = std::fs::read_to_string(&bak).is_ok_and(|b| valid_config(path, &b));
+    if bak_valid && !valid_config(path, before) {
+        t.note(&format!(
+            "The previous version was not valid; {} still holds the last valid one.",
+            bak.display()
+        ));
+        return;
+    }
+    match system::write_backup(path, before) {
+        Ok(()) => t.note(&format!("The previous version is kept at {}.", bak.display())),
+        Err(e) => t.warn(&format!(
+            "the previous version could not be kept (.bak is unchanged): {e}"
+        )),
+    }
+}
+
+/// Installs or renews the kTLS certificate, alone: the rest of the config
+/// stays as it is.
+fn certificate<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (_, c) = load(path)?;
+    let Some(k) = &c.ktls else {
+        t.note("There is no [ktls] section; REALITY needs no certificate.");
+        return Ok(());
+    };
+    if k.key.exists() && crate::ktls::accept::cert_covers(&k.cert, &k.domains).is_ok() {
+        t.ok("the certificate is in place, valid for every domain and not expired");
+        return Ok(());
+    }
+    actions::offer_certbot_hook(t, &c, path)
 }
 
 /// Whether `text` would pass `check` as the config at `path`.
@@ -668,6 +687,28 @@ mod tests {
         assert!(output(&t).contains("the edited config is valid"), "{}", output(&t));
         assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With no backup yet, the replaced version is kept even if it no longer
+    /// passes `check` (its certificate moved, say): there is always a
+    /// previous version.
+    #[test]
+    fn the_first_backup_is_kept_even_when_it_no_longer_checks() {
+        let path = temp_config("firstbak");
+        let stale = "listen = [\"[::]:443\"]\n[ktls]\ncert = \"/moved/away.pem\"\n";
+        let mut t = scripted("");
+        keep_previous(&mut t, &path, stale);
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), stale);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_certificate_item_without_ktls_says_so() {
+        let path = temp_config("cert");
+        let mut t = scripted("22\n\n0\n");
+        run(&mut t, &path).unwrap();
+        assert!(output(&t).contains("REALITY needs no certificate"), "{}", output(&t));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// Listeners on different ports are changed one at a time, and a change
