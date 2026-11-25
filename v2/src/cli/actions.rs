@@ -270,40 +270,70 @@ fn request_names(domains: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// A `key = value` from a certbot renewal config.
+fn conf_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
+    conf.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key)
+            .then(|| v.trim())
+            .filter(|v| !v.is_empty() && *v != "None")
+    })
+}
+
 /// Whether a certbot renewal config is for a lineage validated by hand
 /// (`--manual` with no auth hook), which `certbot renew` cannot renew.
 fn manual_without_hook(conf: &str) -> bool {
-    let value = |key: &str| {
-        conf.lines().find_map(|l| {
-            let (k, v) = l.split_once('=')?;
-            (k.trim() == key).then(|| v.trim().to_owned())
-        })
-    };
-    value("authenticator").as_deref() == Some("manual") && value("manual_auth_hook").is_none_or(|h| h.is_empty())
+    conf_value(conf, "authenticator") == Some("manual") && conf_value(conf, "manual_auth_hook").is_none()
 }
 
-/// Renews the lineage: `certbot renew`, which decides whether it is due, or
-/// for a lineage validated by hand over DNS, `certonly` again in the
-/// foreground so certbot can ask for the records.
-fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str, domains: &[String]) -> Res<()> {
-    let conf = Path::new("/etc/letsencrypt/renewal").join(format!("{lineage}.conf"));
-    if std::fs::read_to_string(&conf).is_ok_and(|c| manual_without_hook(&c)) {
-        t.note("It was validated by hand over DNS, which `certbot renew` cannot repeat;");
-        t.note("certbot will ask for the DNS records again.");
-        let mut args = vec![
-            "certonly",
-            "--manual",
-            "--preferred-challenges",
-            "dns",
-            "--cert-name",
-            lineage,
-        ];
-        for d in request_names(domains) {
-            args.extend(["-d", d]);
-        }
-        return system::run_foreground("certbot", &args);
+/// The certbot arguments that renew `lineage`, given its renewal config:
+/// `renew`, which decides whether it is due, or for a lineage validated by
+/// hand, `certonly` in the foreground so certbot can ask for the challenge.
+/// No `-d`: certbot takes the lineage's own names (which may include ones
+/// other services use), and the saved challenge and key settings are passed
+/// on, since `certonly` does not read them back as `renew` does.
+fn renew_args(lineage: &str, conf: Option<&str>) -> Vec<String> {
+    let Some(conf) = conf.filter(|c| manual_without_hook(c)) else {
+        return ["renew", "--cert-name", lineage].map(String::from).to_vec();
+    };
+    let mut args: Vec<String> = ["certonly", "--manual", "--cert-name", lineage]
+        .map(String::from)
+        .to_vec();
+    if let Some(p) = conf_value(conf, "pref_challs")
+        .map(|p| p.trim_end_matches(',').trim())
+        .filter(|p| !p.is_empty())
+    {
+        args.extend(["--preferred-challenges".into(), p.into()]);
     }
-    system::run_foreground("certbot", &["renew", "--cert-name", lineage])
+    if conf_value(conf, "reuse_key").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+        args.push("--reuse-key".into());
+    }
+    let key_type = conf_value(conf, "key_type");
+    if let Some(k) = key_type {
+        args.extend(["--key-type".into(), k.into()]);
+    }
+    let size = match key_type {
+        Some("ecdsa") => ("elliptic_curve", "--elliptic-curve"),
+        _ => ("rsa_key_size", "--rsa-key-size"),
+    };
+    if let Some(v) = conf_value(conf, size.0) {
+        args.extend([size.1.into(), v.into()]);
+    }
+    args
+}
+
+fn renewal_conf(lineage: &str) -> Option<String> {
+    std::fs::read_to_string(Path::new("/etc/letsencrypt/renewal").join(format!("{lineage}.conf"))).ok()
+}
+
+fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res<()> {
+    let args = renew_args(lineage, renewal_conf(lineage).as_deref());
+    if args[0] == "certonly" {
+        t.note("It was validated by hand, which `certbot renew` cannot repeat;");
+        t.note("certbot will ask for the challenge again.");
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    system::run_foreground("certbot", &refs)
 }
 
 fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
@@ -398,7 +428,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
             // certbot decides whether it is due, so this renews only when it
             // should; the copy below deploys whatever the lineage holds.
             Ok(()) if renew => {
-                renew_lineage(t, domain, &k.domains)?;
+                renew_lineage(t, domain)?;
                 cert_covers(&chain, &k.domains).map_err(|e| format!("not usable after renewal: {e}"))?;
             }
             Ok(()) => {}
@@ -407,12 +437,11 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
             Err(CertIssue::Expired(e)) => {
                 t.warn(&format!("the certbot lineage has expired: {e}"));
                 if !t.confirm("Renew it with certbot now?", true)? {
-                    t.note(&format!(
-                        "Renew it (certbot renew --cert-name {domain}), then run this again."
-                    ));
+                    let args = renew_args(domain, renewal_conf(domain).as_deref());
+                    t.note(&format!("Renew it (certbot {}), then run this again.", args.join(" ")));
                     return Ok(());
                 }
-                renew_lineage(t, domain, &k.domains)?;
+                renew_lineage(t, domain)?;
                 cert_covers(&chain, &k.domains).map_err(|e| format!("still not usable after renewal: {e}"))?;
             }
             // Renewal keeps the lineage's names, so it cannot add a missing
@@ -461,7 +490,15 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
             (Ok(a), Ok(b)) if a == b
         )
     };
-    if same("fullchain.pem") && same("privkey.pem") && check_pair(k).is_ok() {
+    // The hook also gives the files to the service group (0640): a copy made
+    // by hand that root alone can read still needs it.
+    let gid = system::group_id(system::ACCOUNT);
+    let shared = |name: &str| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(cert_dir.join(name)).is_ok_and(|m| Some(m.gid()) == gid && m.mode() & 0o040 != 0)
+    };
+    let in_place = ["fullchain.pem", "privkey.pem"].iter().all(|n| same(n) && shared(n));
+    if in_place && check_pair(k).is_ok() {
         t.ok(&format!("{CERT_DIR} already holds the lineage's current certificate"));
         return Ok(());
     }
@@ -516,6 +553,31 @@ mod tests {
             request_command("vpn.example.org", &mixed),
             "certbot certonly --manual --preferred-challenges dns --cert-name vpn.example.org -d '*.example.org' -d 'a.b.example.org' -d 'example.org'"
         );
+    }
+
+    /// A lineage validated by hand is renewed with its own names (no `-d`),
+    /// challenge and key settings; any other with `certbot renew`.
+    #[test]
+    fn renewal_keeps_the_lineage_settings() {
+        assert_eq!(
+            renew_args("vpn.example.org", None),
+            ["renew", "--cert-name", "vpn.example.org"]
+        );
+        let auto = "[renewalparams]\nauthenticator = standalone\nreuse_key = True\n";
+        assert_eq!(renew_args("v", Some(auto)), ["renew", "--cert-name", "v"]);
+        let dns = "[renewalparams]\nauthenticator = manual\npref_challs = dns-01,\nreuse_key = True\nkey_type = ecdsa\nelliptic_curve = secp384r1\nrsa_key_size = 2048\n";
+        assert_eq!(
+            renew_args("v", Some(dns)).join(" "),
+            "certonly --manual --cert-name v --preferred-challenges dns-01 --reuse-key --key-type ecdsa --elliptic-curve secp384r1"
+        );
+        let http =
+            "[renewalparams]\nauthenticator = manual\npref_challs = http-01,\nkey_type = rsa\nrsa_key_size = 4096\n";
+        assert_eq!(
+            renew_args("v", Some(http)).join(" "),
+            "certonly --manual --cert-name v --preferred-challenges http-01 --key-type rsa --rsa-key-size 4096"
+        );
+        let old = "[renewalparams]\nauthenticator = manual\nmanual_auth_hook = None\n";
+        assert_eq!(renew_args("v", Some(old)).join(" "), "certonly --manual --cert-name v");
     }
 
     #[test]

@@ -92,8 +92,9 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   for every name, leaving out names a wildcard already covers, as Let's Encrypt requires.
   A `*.` name can only be validated over DNS, so it prints the certbot command instead.
   For an existing lineage, item 22 runs `certbot renew` (certbot decides whether it is
-  due; one validated by hand over DNS is requested again in the foreground) and copies
-  the result through the hook unless it is already in place.
+  due; one validated by hand is requested again in the foreground, with its own names
+  and saved challenge and key settings) and copies
+  the result through the hook unless it is already in place and readable by the service.
   An expired certificate is not refused (that would take REALITY down on the next
   restart too), but `run`, `check` and every reload log `ktls_certificate_expired`, and
   `setup` treats it like a missing one.
