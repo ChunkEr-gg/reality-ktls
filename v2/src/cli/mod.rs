@@ -27,9 +27,9 @@ fn valid_user_name(s: &str) -> Result<(), String> {
 
 /// The same rule `public_address` has in the config.
 fn valid_address(s: &str) -> Result<(), String> {
-    let bad = s.is_empty() || s.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c));
+    crate::config::check_public_address(s)?;
     // A typo such as `1` is neither an IP nor a usable name.
-    if bad || (s.parse::<std::net::IpAddr>().is_err() && !s.contains('.')) {
+    if s.parse::<std::net::IpAddr>().is_err() && !s.contains('.') {
         return Err("enter an IP address or a DNS name".into());
     }
     Ok(())
@@ -105,4 +105,28 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
         t.note("Reload the server to apply: systemctl reload reality-ktls");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The prompts take exactly what the config takes, so setup cannot
+    /// finish on an address `check` then refuses.
+    #[test]
+    fn address_prompts_follow_the_config_rule() {
+        for ok in ["vpn.example.org", "203.0.113.7", "2001:db8::1"] {
+            assert!(valid_address(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "vpn.example.org:8443",
+            "203.0.113.7:443",
+            "[2001:db8::1]:443",
+            "1",
+            "a b.c",
+            "",
+        ] {
+            assert!(valid_address(bad).is_err(), "{bad}");
+        }
+    }
 }

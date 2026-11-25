@@ -506,12 +506,19 @@ async fn handle(
             let Some(slot) = handshake_slot(&shared, handshakes).await else {
                 return net::set_linger_zero(&sock);
             };
-            let outcome = reality::accept(&r, &mut sock, &hello, timeout).await;
+            // A client that fails authentication takes its relay slot before
+            // the cover is dialled, not after.
+            let mut relay = None;
+            let outcome = reality::accept_with(&r, &mut sock, &hello, timeout, || {
+                relay = cover_slot(covers);
+                relay.is_some()
+            })
+            .await;
             drop(slot);
             drop(hello);
             match outcome {
                 Outcome::Established(est) => run::run_reality(Arc::clone(&shared), sock, est).await,
-                Outcome::Fallback(cover) => match cover_slot(covers) {
+                Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
                     Some(slot) => splice_cover(&shared, sock, cover, slot).await,
                     None => {
                         net::set_linger_zero(&sock);

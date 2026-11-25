@@ -289,6 +289,22 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
         if !live.exists() {
             return Err("certbot did not produce a certificate".into());
         }
+    } else if let Err(e) = crate::ktls::accept::cert_covers(&live.join("fullchain.pem"), &k.domains) {
+        // An existing lineage is copied as it is, and `check` only warns
+        // about an expired one: renew it first, or the copy fixes nothing.
+        t.warn(&format!("the certbot lineage is not usable: {e}"));
+        if !t.confirm(
+            &format!("Renew it with `certbot renew --cert-name {domain}` now?"),
+            true,
+        )? {
+            t.note(&format!(
+                "Renew it (certbot renew --cert-name {domain}), then run setup again."
+            ));
+            return Ok(());
+        }
+        system::run_foreground("certbot", &["renew", "--cert-name", domain])?;
+        crate::ktls::accept::cert_covers(&live.join("fullchain.pem"), &k.domains)
+            .map_err(|e| format!("still not usable after renewal: {e}"))?;
     }
     system::ensure_account()?;
     // The hook checks each renewal with the binary, months from now and as

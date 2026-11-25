@@ -371,7 +371,9 @@ fn handshake(
     let name = ServerName::try_from(sni.to_owned()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
     let deadline = Instant::now() + HANDSHAKE_DEADLINE;
-    while conn.is_handshaking() {
+    // Every socket operation gets what is left of the deadline (at most
+    // IO_TIMEOUT), re-armed before each one, so no step can run past it.
+    let arm = |sock: &TcpStream| -> io::Result<Duration> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::Error::new(
@@ -379,23 +381,35 @@ fn handshake(
                 format!("not finished within {} s", HANDSHAKE_DEADLINE.as_secs()),
             ));
         }
-        sock.set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
-        sock.set_write_timeout(Some(left.min(IO_TIMEOUT)))?;
-        // A socket timeout reads as EAGAIN; say what it is.
-        let timed_out = |e: io::Error| match e.kind() {
+        let t = left.min(IO_TIMEOUT);
+        sock.set_read_timeout(Some(t))?;
+        sock.set_write_timeout(Some(t))?;
+        Ok(t)
+    };
+    // A socket timeout reads as EAGAIN; say what it is.
+    let timed_out = |t: Duration| {
+        move |e: io::Error| match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("no progress within {} s", left.min(IO_TIMEOUT).as_secs_f32()),
+                format!("no progress within {} s", t.as_secs_f32()),
             ),
             _ => e,
-        };
-        // One step at a time: `complete_io` loops on its own until the
-        // handshake moves, which a trickle never lets it do.
-        while conn.wants_write() {
-            conn.write_tls(&mut sock).map_err(timed_out)?;
         }
+    };
+    let flush = |conn: &mut ClientConnection, sock: &mut TcpStream| -> io::Result<()> {
+        while conn.wants_write() {
+            let t = arm(sock)?;
+            conn.write_tls(sock).map_err(timed_out(t))?;
+        }
+        Ok(())
+    };
+    // One step at a time: `complete_io` loops on its own until the handshake
+    // moves, which a trickle never lets it do.
+    while conn.is_handshaking() {
+        flush(&mut conn, &mut sock)?;
         if conn.is_handshaking() && conn.wants_read() {
-            if conn.read_tls(&mut sock).map_err(timed_out)? == 0 {
+            let t = arm(&sock)?;
+            if conn.read_tls(&mut sock).map_err(timed_out(t))? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             conn.process_new_packets().map_err(|e| {
@@ -405,9 +419,7 @@ fn handshake(
             })?;
         }
     }
-    while conn.wants_write() {
-        conn.write_tls(&mut sock)?;
-    }
+    flush(&mut conn, &mut sock)?;
     Ok(conn)
 }
 

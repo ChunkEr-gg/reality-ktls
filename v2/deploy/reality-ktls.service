@@ -2,10 +2,9 @@
 Description=reality-ktls VLESS server (REALITY + kernel TLS)
 After=network-online.target
 Wants=network-online.target
-# A crash loop backs off instead of hitting the default 5-starts-in-10s limit
-# and leaving the unit failed for good.
-StartLimitIntervalSec=300
-StartLimitBurst=20
+# No start limit: a unit that hits one stays failed even after the cause
+# clears (systemd never retries it). Restarts are spaced by RestartSec instead.
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -14,6 +13,10 @@ ExecStart=/usr/local/bin/reality-ktls run -c /etc/reality-ktls/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
+# systemd 254+: back off from 2 s to a minute over repeated failures. Older
+# versions ignore these lines (with a notice) and keep the fixed 2 s.
+RestartSteps=10
+RestartMaxDelaySec=60s
 # A static account, so it can read the private key. A DynamicUser gets a
 # transient uid that cannot open root-owned key material without making that
 # material world-readable. Create it once:

@@ -1344,7 +1344,13 @@ async fn udp_task(
         while let Some((addr, port, data, _charge)) = data_rx.recv().await {
             let now = tokio::time::Instant::now();
             let resolved = match &last {
-                Some((a, p, sa, at)) if *a == addr && *p == port && now < *at + UDP_RESOLVE_REUSE => Ok(*sa),
+                // The own-address list may have been refreshed since: an
+                // address that became ours is resolved (and refused) again.
+                Some((a, p, sa, at))
+                    if *a == addr && *p == port && now < *at + UDP_RESOLVE_REUSE && !shared.local.contains(sa.ip()) =>
+                {
+                    Ok(*sa)
+                }
                 _ => {
                     let r = shared
                         .outbound

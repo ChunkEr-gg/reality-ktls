@@ -218,14 +218,16 @@ fn rewrite(f: &mut std::fs::File, text: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// fsyncs `path`'s directory, so a rename into it survives a crash.
-fn sync_dir(path: &Path) {
+/// fsyncs `path`'s directory, so a rename into it survives a crash. A
+/// filesystem that cannot sync a directory (EINVAL) is not an error.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
+    match std::fs::File::open(dir)?.sync_all() {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        r => r,
     }
 }
 
@@ -271,8 +273,8 @@ pub fn write_backup(path: &Path, text: &str) -> Res<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     written.map_err(show)?;
-    sync_dir(&bak);
-    Ok(())
+    // The live file is rewritten next; the backup must be durable first.
+    sync_dir(&bak).map_err(show)
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {

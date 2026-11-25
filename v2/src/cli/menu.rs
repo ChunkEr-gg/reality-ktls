@@ -467,6 +467,10 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
                 .map(str::to_owned)
         })
         .ok_or("no editor found; set EDITOR")?;
+    edit_with(t, path, &editor)
+}
+
+fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str) -> Res<()> {
     let before = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // EDITOR may carry arguments ("code --wait").
     let mut parts = editor.split_whitespace();
@@ -504,13 +508,20 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
                 t.ok("restored");
             } else {
                 // Kept for a later fix, but the last good version must not be
-                // lost with it.
-                match system::write_backup(path, &before) {
-                    Ok(()) => t.note(&format!(
-                        "The previous version is kept at {}.",
-                        system::backup_path(path).display()
-                    )),
-                    Err(e) => t.warn(&format!("the previous version could not be kept: {e}")),
+                // lost with it. Only a version that was itself valid replaces
+                // the backup: a second invalid edit must not overwrite the
+                // good copy the first one left there.
+                let bak = system::backup_path(path);
+                if valid_config(path, &before) {
+                    match system::write_backup(path, &before) {
+                        Ok(()) => t.note(&format!("The previous version is kept at {}.", bak.display())),
+                        Err(e) => t.warn(&format!("the previous version could not be kept: {e}")),
+                    }
+                } else if bak.exists() {
+                    t.note(&format!(
+                        "The previous version was not valid either; {} is unchanged.",
+                        bak.display()
+                    ));
                 }
             }
             Ok(())
@@ -556,6 +567,12 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     }
     t.note(&format!("the account can go with `userdel {}`.", system::ACCOUNT));
     Ok(())
+}
+
+/// Whether `text` would pass `check` as the config at `path`.
+fn valid_config(path: &Path, text: &str) -> bool {
+    let base = path.parent().unwrap_or(Path::new("/"));
+    crate::config::parse(text, base).is_ok_and(|c| crate::server::Shared::build(c, true, None).is_ok())
 }
 
 #[cfg(test)]
@@ -614,6 +631,27 @@ mod tests {
         run(&mut t, &path).unwrap();
         assert_eq!(crate::config::load(&path).unwrap().public_address, None);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Two invalid edits kept in a row: the backup still holds the last
+    /// valid version, not the first invalid one.
+    #[test]
+    fn a_second_invalid_edit_keeps_the_good_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_config("edit");
+        let good = std::fs::read_to_string(&path).unwrap();
+        let dir = path.parent().unwrap();
+        let editor = dir.join("break.sh");
+        std::fs::write(&editor, "#!/bin/sh\necho \"listen = [\\\"[::]:$$\\\"]\" > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..2 {
+            // Decline the restore both times.
+            let mut t = scripted("n\n");
+            edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
+            assert!(output(&t).contains("the edited config is invalid"), "{}", output(&t));
+        }
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Listeners on different ports are changed one at a time, and a change

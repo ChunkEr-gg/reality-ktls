@@ -82,6 +82,14 @@ pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
 
 impl Sink {
     fn rotate(&mut self) -> std::io::Result<()> {
+        if !self.cfg.path.exists() {
+            // Deleted under us (by hand, to free space): writing on would go
+            // to an unlinked inode no one can read. Start a fresh file, with
+            // nothing to shift.
+            self.file = open_log(&self.cfg.path)?;
+            self.size = 0;
+            return Ok(());
+        }
         let name = |n: u16| {
             let mut p = self.cfg.path.clone().into_os_string();
             p.push(format!(".{n}"));
@@ -100,6 +108,11 @@ impl Sink {
     fn write(&mut self, line: &str) -> std::io::Result<()> {
         let len = line.len() as u64;
         if self.size > 0 && self.size + len > self.cfg.max_bytes && self.rotate().is_err() {
+            if !self.cfg.path.exists() {
+                // Gone and cannot be recreated: the line goes to stderr, and
+                // the next one tries to reopen again (which shifts nothing).
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
             // Keep writing where we are, and try again only after another
             // `max_bytes`: retrying on every line would shift (and so delete)
             // one kept rotation per line while nothing is gained.
@@ -308,15 +321,40 @@ mod tests {
             cfg: LogFile {
                 path: path.clone(),
                 max_bytes: 10,
+                keep: 1,
+            },
+            file: open_log(&path).unwrap(),
+            size: 0,
+        };
+        sink.write("0123456789\n").unwrap();
+        // A non-empty directory where the rotation goes: the rename fails.
+        std::fs::create_dir_all(dir.join("log.1/x")).unwrap();
+        sink.write("again\n").unwrap();
+        assert_eq!(sink.size, 6, "counted from the failed rotation, not retried");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_log_is_recreated_at_the_next_rotation() {
+        let dir = std::env::temp_dir().join(format!("rk-rotate-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let mut sink = Sink {
+            cfg: LogFile {
+                path: path.clone(),
+                max_bytes: 10,
                 keep: 3,
             },
             file: open_log(&path).unwrap(),
             size: 0,
         };
         sink.write("0123456789\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        sink.write("after\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        assert!(!dir.join("log.1").exists(), "nothing to shift");
         std::fs::remove_dir_all(&dir).unwrap();
-        sink.write("again\n").unwrap();
-        assert_eq!(sink.size, 6, "counted from the failed rotation, not retried");
     }
 
     #[test]

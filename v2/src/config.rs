@@ -257,6 +257,21 @@ fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 
+/// `public_address`: a host name or IP address, without a port. Shared with
+/// the setup prompts, so an answer they take is one the config takes.
+pub fn check_public_address(a: &str) -> Result<(), String> {
+    if a.is_empty() || a.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c)) {
+        return Err(format!("`{a}` is not a host name or IP address"));
+    }
+    // Links add the port themselves (the listen port, or `share --port`).
+    if a.contains(':') && a.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!(
+            "`{a}` carries a port; give the host only (links use the listen port, or share --port)"
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
@@ -477,16 +492,11 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     outbound.connect_timeout = Duration::from_millis(raw.connect_timeout_ms.unwrap_or(10_000));
 
     let public_address = match raw.public_address {
-        Some(a) if a.is_empty() || a.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c)) => {
-            return Err(format!("public_address: `{a}` is not a host name or IP address"));
+        Some(a) => {
+            check_public_address(&a).map_err(|e| format!("public_address: {e}"))?;
+            Some(a)
         }
-        // Links add the port themselves (the listen port, or `share --port`).
-        Some(a) if a.contains(':') && a.parse::<std::net::Ipv6Addr>().is_err() => {
-            return Err(format!(
-                "public_address: `{a}` carries a port; give the host only (links use the listen port, or share --port)"
-            ));
-        }
-        a => a,
+        None => None,
     };
 
     Ok(Config {
