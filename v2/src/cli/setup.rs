@@ -466,10 +466,15 @@ pub fn command(config_path: &Path) -> Res<()> {
             false
         }
     };
-    if let Err(e) = actions::offer_certbot_hook(&mut t, &config, config_path, false) {
-        t.err(&e);
+    // The unit's start check loads the kTLS pair, so a certificate step that
+    // failed would only fail the start too.
+    let certificate = actions::offer_certbot_hook(&mut t, &config, config_path, false);
+    if let Err(e) = &certificate {
+        t.err(e);
     }
-    if installed && let Err(e) = actions::start_service(&mut t) {
+    if installed && certificate.is_err() {
+        t.note("Not starting the service; fix the certificate, then `systemctl start reality-ktls`.");
+    } else if installed && let Err(e) = actions::start_service(&mut t) {
         t.err(&e);
     }
 

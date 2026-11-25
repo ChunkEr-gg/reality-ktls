@@ -474,29 +474,11 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     }
     // The hook installs into CERT_DIR; the config may live elsewhere, so it
     // need not exist yet.
-    // The service reads the pair through it, so its group must be able to
-    // enter it; the hook only sets the files' own group and mode.
     let cert_dir = Path::new(CERT_DIR);
     if !cert_dir.exists() {
         std::fs::create_dir_all(cert_dir).map_err(|e| format!("{CERT_DIR}: {e}"))?;
         std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
         system::give_group(cert_dir, system::ACCOUNT)?;
-    } else if let Ok(m) = std::fs::metadata(cert_dir) {
-        use std::os::unix::fs::MetadataExt;
-        let gid = system::group_id(system::ACCOUNT);
-        let enterable = m.mode() & 0o001 != 0 || (Some(m.gid()) == gid && m.mode() & 0o010 != 0);
-        // Not changed here: its group and mode may be what others rely on
-        // (and a group's write bit must not pass to the service group).
-        if !enterable {
-            t.warn(&format!(
-                "the {} group cannot enter {CERT_DIR}, so the service cannot read the certificate",
-                system::ACCOUNT
-            ));
-            t.note(&format!(
-                "Grant it search access, e.g. `setfacl -m g:{}:x {CERT_DIR}`.",
-                system::ACCOUNT
-            ));
-        }
     }
     let hook = hook_for(domain, config_path, &bin);
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
@@ -515,13 +497,8 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     };
     // The hook also gives the files to the service group (0640): a copy made
     // by hand that root alone can read still needs it.
-    let gid = system::group_id(system::ACCOUNT);
-    let shared = |name: &str| {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(cert_dir.join(name)).is_ok_and(|m| Some(m.gid()) == gid && m.mode() & 0o040 != 0)
-    };
-    let in_place = ["fullchain.pem", "privkey.pem"].iter().all(|n| same(n) && shared(n));
-    if in_place && check_pair(k).is_ok() {
+    let in_place = same("fullchain.pem") && same("privkey.pem") && check_pair(k).is_ok();
+    if in_place && service_can_read(k) {
         t.ok(&format!("{CERT_DIR} already holds the lineage's current certificate"));
         return Ok(());
     }
@@ -530,15 +507,39 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         .env("RENEWED_LINEAGE", &live)
         .output()
         .map_err(|e| format!("{HOOK_PATH}: {e}"))?;
-    if out.status.success() {
-        t.ok(&format!("copied the certificate to {CERT_DIR}"));
-        Ok(())
-    } else {
-        Err(format!(
+    if !out.status.success() {
+        return Err(format!(
             "the hook failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        ));
     }
+    t.ok(&format!("copied the certificate to {CERT_DIR}"));
+    // The hook checks the pair as root; the service opens it as its account.
+    if !service_can_read(k) {
+        return Err(unreadable_by_service(k));
+    }
+    Ok(())
+}
+
+/// Whether the service account can open the configured pair. Directories
+/// and their modes are not changed here: other users may rely on them, and
+/// a group's write bit must not pass to the service group.
+fn service_can_read(k: &crate::config::Ktls) -> bool {
+    system::readable_by(system::ACCOUNT, &[&k.cert, &k.key])
+}
+
+fn unreadable_by_service(k: &crate::config::Ktls) -> String {
+    let dir = k.key.parent().unwrap_or(Path::new("/"));
+    format!(
+        "the {acct} account cannot read {} or {}, so the service cannot start with them. \
+         Let it search {} (and every directory above), e.g. `setfacl -n -m g:{acct}:x {}`: \
+         -n keeps the ACL mask, which must then allow x",
+        k.cert.display(),
+        k.key.display(),
+        dir.display(),
+        dir.display(),
+        acct = system::ACCOUNT
+    )
 }
 
 #[cfg(test)]

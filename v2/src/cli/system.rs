@@ -131,6 +131,37 @@ fn cstr(p: &Path) -> Res<CString> {
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| format!("{}: bad path", p.display()))
 }
 
+/// The uid and primary gid of the user `name`.
+pub fn user_ids(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
+    let n = CString::new(name).ok()?;
+    // SAFETY: getpwnam returns a pointer into static storage or null; it is
+    // read immediately.
+    let p = unsafe { libc::getpwnam(n.as_ptr()) };
+    // SAFETY: non-null pointers from getpwnam point to a valid passwd.
+    (!p.is_null()).then(|| unsafe { ((*p).pw_uid, (*p).pw_gid) })
+}
+
+/// Whether the user `name` can read every one of `files`, as the kernel
+/// decides it (directory search, ACLs and modes included): `test -r` run as
+/// that user. Needs root; false if the check cannot run.
+pub fn readable_by(name: &str, files: &[&Path]) -> bool {
+    use std::os::unix::process::CommandExt;
+    let Some((uid, gid)) = user_ids(name) else { return false };
+    let mut c = Command::new("test");
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            c.arg("-a");
+        }
+        c.arg("-r").arg(f);
+    }
+    // std drops the supplementary groups when root sets the uid.
+    c.uid(uid)
+        .gid(gid)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn group_id(name: &str) -> Option<libc::gid_t> {
     let n = CString::new(name).ok()?;
     // SAFETY: getgrnam returns a pointer into static storage or null; it is
@@ -499,6 +530,33 @@ pub fn remove_unit() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check runs as the named user, so a directory it cannot search
+    /// hides a file whose own mode allows reading (not meaningful as root).
+    #[test]
+    fn readable_by_honours_directory_search() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        // SAFETY: getpwuid returns static storage or null; read at once.
+        let me = unsafe {
+            let p = libc::getpwuid(libc::getuid());
+            assert!(!p.is_null());
+            std::ffi::CStr::from_ptr((*p).pw_name).to_string_lossy().into_owned()
+        };
+        let dir = std::env::temp_dir().join(format!("rk-readable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("f.pem");
+        std::fs::write(&f, "x").unwrap();
+        assert!(readable_by(&me, &[&f, &f]));
+        assert!(!readable_by(&me, &[&f, &dir.join("missing")]));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!readable_by(&me, &[&f]));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!readable_by("no-such-user-rk", &[&f]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_hook_only_runs_a_copy_no_one_else_controls() {
