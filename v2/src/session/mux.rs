@@ -303,13 +303,44 @@ impl XudpCache {
             e.last_used = now;
             return Ok((e.sock.clone(), Some(Arc::clone(&e.hub))));
         }
-        map.retain(|_, e| e.leases > 0 || now.saturating_duration_since(e.last_used) < XUDP_IDLE_TTL);
-        let user_count = map.keys().filter(|k| k.0 == key.0).count();
-        if user_count >= XUDP_MAX_PER_USER && !evict_lru(&mut map, |k| k.0 == key.0) {
-            return Ok((sock, None));
-        }
-        if map.len() >= XUDP_MAX_TOTAL && !evict_lru(&mut map, |_| true) {
-            return Ok((sock, None));
+        // One pass under the lock: purge expired entries, count this user's,
+        // and find the least recently used unleased entry, the user's and
+        // overall.
+        let mut user_count = 0;
+        let mut user_lru: Option<(Instant, CacheKey)> = None;
+        let mut any_lru: Option<(Instant, CacheKey)> = None;
+        map.retain(|k, e| {
+            if e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL {
+                return false;
+            }
+            let mine = k.0 == key.0;
+            user_count += usize::from(mine);
+            if e.leases == 0 {
+                let older = |lru: &Option<(Instant, CacheKey)>| lru.is_none_or(|(t, _)| e.last_used < t);
+                if mine && older(&user_lru) {
+                    user_lru = Some((e.last_used, *k));
+                }
+                if older(&any_lru) {
+                    any_lru = Some((e.last_used, *k));
+                }
+            }
+            true
+        });
+        let victim = if user_count >= XUDP_MAX_PER_USER {
+            // Evicting one of the user's also makes room overall.
+            user_lru
+        } else if map.len() >= XUDP_MAX_TOTAL {
+            any_lru
+        } else {
+            None
+        };
+        if user_count >= XUDP_MAX_PER_USER || map.len() >= XUDP_MAX_TOTAL {
+            match victim {
+                Some((_, k)) => {
+                    map.remove(&k);
+                }
+                None => return Ok((sock, None)),
+            }
         }
         let hub = UdpHub::start(Arc::clone(&sock));
         map.insert(
@@ -350,22 +381,6 @@ impl XudpCache {
 impl Default for XudpCache {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Removes the least recently used unleased entry matching `pred`.
-fn evict_lru(map: &mut HashMap<CacheKey, CacheEntry>, pred: impl Fn(&CacheKey) -> bool) -> bool {
-    let victim = map
-        .iter()
-        .filter(|(k, e)| e.leases == 0 && pred(k))
-        .min_by_key(|(_, e)| e.last_used)
-        .map(|(k, _)| *k);
-    match victim {
-        Some(k) => {
-            map.remove(&k);
-            true
-        }
-        None => false,
     }
 }
 
