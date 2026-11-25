@@ -413,8 +413,11 @@ fn handshake(
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             conn.process_new_packets().map_err(|e| {
-                // Send the alert rustls queued, as complete_io would.
-                let _ = conn.write_tls(&mut sock);
+                // Send the alert rustls queued, as complete_io would, within
+                // what is left of the deadline (none left: no alert).
+                if arm(&sock).is_ok() {
+                    let _ = conn.write_tls(&mut sock);
+                }
                 io::Error::new(io::ErrorKind::InvalidData, e)
             })?;
         }

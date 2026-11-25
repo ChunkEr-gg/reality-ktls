@@ -218,14 +218,19 @@ fn rewrite(f: &mut std::fs::File, text: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// fsyncs `path`'s directory, so a rename into it survives a crash. A
-/// filesystem that cannot sync a directory (EINVAL) is not an error.
+/// fsyncs `path`'s directory, so a rename into it survives a crash. Best
+/// effort where it cannot be done: a directory this user may write but not
+/// read (no fd to sync), or a filesystem that cannot sync one (EINVAL). A
+/// sync that is attempted and fails (EIO) is an error.
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    match std::fs::File::open(dir)?.sync_all() {
+    let Ok(d) = std::fs::File::open(dir) else {
+        return Ok(());
+    };
+    match d.sync_all() {
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
         r => r,
     }

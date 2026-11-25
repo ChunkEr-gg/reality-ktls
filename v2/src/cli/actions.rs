@@ -289,22 +289,38 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
         if !live.exists() {
             return Err("certbot did not produce a certificate".into());
         }
-    } else if let Err(e) = crate::ktls::accept::cert_covers(&live.join("fullchain.pem"), &k.domains) {
-        // An existing lineage is copied as it is, and `check` only warns
-        // about an expired one: renew it first, or the copy fixes nothing.
-        t.warn(&format!("the certbot lineage is not usable: {e}"));
-        if !t.confirm(
-            &format!("Renew it with `certbot renew --cert-name {domain}` now?"),
-            true,
-        )? {
-            t.note(&format!(
-                "Renew it (certbot renew --cert-name {domain}), then run setup again."
-            ));
-            return Ok(());
+    } else {
+        use crate::ktls::accept::{CertIssue, cert_covers, check_cert};
+        let chain = live.join("fullchain.pem");
+        match check_cert(&chain, &k.domains) {
+            Ok(()) => {}
+            // An existing lineage is copied as it is, and `check` only warns
+            // about an expired one: renew it first, or the copy fixes nothing.
+            Err(CertIssue::Expired(e)) => {
+                t.warn(&format!("the certbot lineage has expired: {e}"));
+                if !t.confirm(
+                    &format!("Renew it with `certbot renew --cert-name {domain}` now?"),
+                    true,
+                )? {
+                    t.note(&format!(
+                        "Renew it (certbot renew --cert-name {domain}), then run setup again."
+                    ));
+                    return Ok(());
+                }
+                system::run_foreground("certbot", &["renew", "--cert-name", domain])?;
+                cert_covers(&chain, &k.domains).map_err(|e| format!("still not usable after renewal: {e}"))?;
+            }
+            // Renewal keeps the lineage's names, so it cannot add a missing
+            // one: the certificate has to be requested again for them all.
+            Err(CertIssue::Unusable(e)) => {
+                t.warn(&format!("the certbot lineage cannot be used: {e}"));
+                let names: Vec<String> = k.domains.iter().map(|d| format!("-d {d}")).collect();
+                t.note("Renewal keeps the names it has. Request it again for every [ktls] domain:");
+                t.note(&format!("  certbot certonly --cert-name {domain} {}", names.join(" ")));
+                t.note("then run setup again.");
+                return Ok(());
+            }
         }
-        system::run_foreground("certbot", &["renew", "--cert-name", domain])?;
-        crate::ktls::accept::cert_covers(&live.join("fullchain.pem"), &k.domains)
-            .map_err(|e| format!("still not usable after renewal: {e}"))?;
     }
     system::ensure_account()?;
     // The hook checks each renewal with the binary, months from now and as

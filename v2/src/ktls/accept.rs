@@ -90,8 +90,21 @@ fn load_chain(path: &std::path::Path, domains: &[String]) -> Result<Vec<Certific
 /// Whether the certificate chain at `path` loads, covers every domain and
 /// has not expired.
 pub fn cert_covers(path: &std::path::Path, domains: &[String]) -> Result<(), String> {
-    let certs = load_chain(path, domains)?;
-    still_valid(&certs[0], unix_now()).map_err(|e| format!("{}: {e}", path.display()))
+    check_cert(path, domains).map_err(|e| match e {
+        CertIssue::Unusable(e) | CertIssue::Expired(e) => e,
+    })
+}
+
+/// Why a certificate chain cannot be served: renewal fixes `Expired`, not
+/// `Unusable` (missing, unreadable, or not valid for every domain).
+pub enum CertIssue {
+    Unusable(String),
+    Expired(String),
+}
+
+pub fn check_cert(path: &std::path::Path, domains: &[String]) -> Result<(), CertIssue> {
+    let certs = load_chain(path, domains).map_err(CertIssue::Unusable)?;
+    still_valid(&certs[0], unix_now()).map_err(|e| CertIssue::Expired(format!("{}: {e}", path.display())))
 }
 
 fn unix_now() -> i64 {

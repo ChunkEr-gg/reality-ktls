@@ -488,8 +488,12 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
     match result {
         Ok(()) => {
             t.ok("the edited config is valid");
-            // The previous version stays at `.bak`, as menu changes keep it.
-            if let Err(e) = system::write_backup(path, &before) {
+            // The previous version stays at `.bak`, as menu changes keep it,
+            // unless it was an invalid draft kept earlier: then the good copy
+            // already there stays.
+            if valid_config(path, &before)
+                && let Err(e) = system::write_backup(path, &before)
+            {
                 t.warn(&format!(
                     "the previous version could not be kept (.bak is unchanged): {e}"
                 ));
@@ -650,6 +654,18 @@ mod tests {
             edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
             assert!(output(&t).contains("the edited config is invalid"), "{}", output(&t));
         }
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        // A valid repair next: the invalid draft it replaces is not backed up
+        // over the good copy either.
+        let fixed = dir.join("good.toml");
+        std::fs::write(&fixed, format!("{good}# repaired\n")).unwrap();
+        let repair = dir.join("repair.sh");
+        std::fs::write(&repair, format!("#!/bin/sh\ncp {} \"$1\"\n", fixed.display())).unwrap();
+        std::fs::set_permissions(&repair, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // "n": never reload a real service from a test.
+        let mut t = scripted("n\n");
+        edit_with(&mut t, &path, repair.to_str().unwrap()).unwrap();
+        assert!(output(&t).contains("the edited config is valid"), "{}", output(&t));
         assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(dir).unwrap();
     }
