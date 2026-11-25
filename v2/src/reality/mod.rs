@@ -183,7 +183,7 @@ mod tests {
             .unwrap()
             .agree(key.try_into().unwrap())
             .unwrap();
-        let mut transcript = hello.raw.clone();
+        let mut transcript = hello.raw().to_vec();
         transcript.extend_from_slice(&sh_body);
         let sched = handshake::Schedule::new(Hash::Sha256, &shared, &crypto::digest(Hash::Sha256, &transcript));
         let mut o = Opener::new(DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &sched.server_hs)).unwrap();
