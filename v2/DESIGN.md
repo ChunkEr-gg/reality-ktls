@@ -266,12 +266,12 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   source (metadata len > 4) so the client knows the sender.
 - `KeepAlive`: no-op (drain any data). Unknown session on Keep: send `End` for it.
   Multiple concurrent session ids (0..=65535) must work, up to `MAX_SUBS` (1024) per
-  session and, process-wide, half the `RLIMIT_NOFILE` soft limit (at least 1024); a New
+  session and, process-wide, half the `RLIMIT_NOFILE` soft limit; a New
   past either is answered `End|Error` and logged `mux_subs_exhausted`. UDP never waits on
   a destination: datagrams are dropped when the queue is full, larger than 8192 bytes, or
   past the session's 1 MiB UDP backlog (each queued datagram is charged until sent). The
-  downlink queue is 64 frames. A UDP sub-session reuses its last destination's
-  resolution for 5 s instead of resolving every datagram.
+  downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
+  destination for 5 s. Named destinations honor the shared DNS cache TTL.
   TCP is charged per queued frame to its sub-session *and* to the session as a whole
   (bytes and messages; a 9-byte frame costs ~57 bytes of allocator bookkeeping, so a
   byte-only cap would let one session pin gigabytes). Over either budget the uplink

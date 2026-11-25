@@ -52,6 +52,19 @@ pub fn run(cmd: &str, args: &[&str]) -> Res<String> {
 /// Runs a command on this terminal. Ctrl+C stops the command and returns to
 /// the caller instead of ending it too.
 pub fn run_foreground(cmd: &str, args: &[&str]) -> Res<()> {
+    foreground_status(cmd, args).map(drop)
+}
+
+pub fn run_foreground_checked(cmd: &str, args: &[&str]) -> Res<()> {
+    let status = foreground_status(cmd, args)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd}: {status}"))
+    }
+}
+
+fn foreground_status(cmd: &str, args: &[&str]) -> Res<std::process::ExitStatus> {
     // SAFETY: changing a signal disposition; restored below.
     let old = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let mut c = Command::new(cmd);
@@ -67,10 +80,7 @@ pub fn run_foreground(cmd: &str, args: &[&str]) -> Res<()> {
     let r = c.status();
     // SAFETY: restores the disposition saved above.
     unsafe { libc::signal(libc::SIGINT, old) };
-    match r {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("{cmd}: {e}")),
-    }
+    r.map_err(|e| format!("{cmd}: {e}"))
 }
 
 pub struct Status {
@@ -127,15 +137,57 @@ fn unit_word(p: &Path) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Paths masked by ProtectHome=yes or PrivateTmp=yes in the shipped unit.
-pub fn shipped_unit_hides(path: &Path) -> bool {
-    let hidden = |path: &Path| {
-        ["/home", "/root", "/run/user", "/tmp", "/var/tmp"]
-            .iter()
-            .any(|p| path.starts_with(p))
-    };
-    path.ancestors()
-        .any(|p| hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved)))
+#[derive(Default)]
+pub struct ServicePathMask {
+    home: bool,
+    tmp: bool,
+}
+
+impl ServicePathMask {
+    pub fn effective() -> Self {
+        let properties = run(
+            "systemctl",
+            &[
+                "show",
+                SERVICE,
+                "--property=ProtectHome,PrivateTmp,BindPaths,BindReadOnlyPaths",
+            ],
+        )
+        .unwrap_or_default();
+        Self::from_properties(&properties)
+    }
+
+    fn from_properties(properties: &str) -> Self {
+        // A bind mount can expose a path otherwise hidden by the sandbox.
+        // Let systemd check custom mounts at startup.
+        if properties.lines().any(|line| {
+            line.strip_prefix("BindPaths=")
+                .or_else(|| line.strip_prefix("BindReadOnlyPaths="))
+                .is_some_and(|paths| !paths.is_empty())
+        }) {
+            return Self::default();
+        }
+        Self {
+            home: properties
+                .lines()
+                .any(|line| line == "ProtectHome=yes" || line == "ProtectHome=tmpfs"),
+            tmp: properties
+                .lines()
+                .any(|line| line == "PrivateTmp=yes" || line == "PrivateTmp=disconnected"),
+        }
+    }
+
+    pub fn hides(&self, path: &Path) -> bool {
+        if !self.home && !self.tmp {
+            return false;
+        }
+        let hidden = |path: &Path| {
+            (self.home && ["/home", "/root", "/run/user"].iter().any(|p| path.starts_with(p)))
+                || (self.tmp && ["/tmp", "/var/tmp"].iter().any(|p| path.starts_with(p)))
+        };
+        path.ancestors()
+            .any(|p| hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved)))
+    }
 }
 
 fn cstr(p: &Path) -> Res<CString> {
@@ -581,7 +633,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shipped_unit_masks_certificate_paths_by_component() {
+    fn effective_unit_masks_certificate_paths_by_component() {
+        let mask = ServicePathMask::from_properties("ProtectHome=yes\nPrivateTmp=yes\n");
         for path in [
             "/home/service/cert.pem",
             "/root/cert.pem",
@@ -589,10 +642,22 @@ mod tests {
             "/tmp/cert.pem",
             "/var/tmp/key.pem",
         ] {
-            assert!(shipped_unit_hides(Path::new(path)), "{path}");
+            assert!(mask.hides(Path::new(path)), "{path}");
         }
-        assert!(!shipped_unit_hides(Path::new("/etc/reality-ktls/cert.pem")));
-        assert!(!shipped_unit_hides(Path::new("/home-certs/cert.pem")));
+        assert!(!mask.hides(Path::new("/etc/reality-ktls/cert.pem")));
+        assert!(!mask.hides(Path::new("/home-certs/cert.pem")));
+        let override_mask = ServicePathMask::from_properties("ProtectHome=no\nPrivateTmp=yes\n");
+        assert!(!override_mask.hides(Path::new("/home/service/cert.pem")));
+        assert!(override_mask.hides(Path::new("/tmp/cert.pem")));
+        let bind_mask =
+            ServicePathMask::from_properties("ProtectHome=tmpfs\nPrivateTmp=no\nBindReadOnlyPaths=/home/service\n");
+        assert!(!bind_mask.hides(Path::new("/home/service/cert.pem")));
+    }
+
+    #[test]
+    fn checked_foreground_command_reports_failed_exit() {
+        assert!(run_foreground_checked("/bin/true", &[]).is_ok());
+        assert!(run_foreground_checked("/bin/false", &[]).is_err());
     }
 
     /// A fresh directory as root: `create_dir` refuses an existing path

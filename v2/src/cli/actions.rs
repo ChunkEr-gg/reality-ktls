@@ -338,7 +338,7 @@ fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res
         t.note("certbot will ask for the challenge again.");
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    system::run_foreground("certbot", &refs)
+    system::run_foreground_checked("certbot", &refs)
 }
 
 fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
@@ -423,7 +423,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         if system::run("certbot", &["--version"]).is_ok_and(|v| system::certbot_has_key_type(&v)) {
             args.extend(["--key-type", "ecdsa"]);
         }
-        system::run_foreground("certbot", &args)?;
+        system::run_foreground_checked("certbot", &args)?;
         if !live.exists() {
             return Err("certbot did not produce a certificate".into());
         }
@@ -539,10 +539,11 @@ pub fn ktls_ready(config: &Config) -> Result<(), String> {
         Ok(()) | Err(CertIssue::Expired(_)) => {}
         Err(CertIssue::Unusable(e)) => return Err(e),
     }
+    let mask = system::ServicePathMask::effective();
     for path in [&k.cert, &k.key] {
-        if system::shipped_unit_hides(path) {
+        if mask.hides(path) {
             return Err(format!(
-                "{} is hidden by the shipped systemd unit; move it to a service-visible directory",
+                "{} is hidden by the effective systemd unit; move it to a service-visible directory",
                 path.display()
             ));
         }
@@ -557,9 +558,7 @@ pub fn ktls_ready(config: &Config) -> Result<(), String> {
 /// and their modes are not changed here: other users may rely on them, and
 /// a group's write bit must not pass to the service group.
 fn service_can_read(k: &crate::config::Ktls) -> bool {
-    !system::shipped_unit_hides(&k.cert)
-        && !system::shipped_unit_hides(&k.key)
-        && system::readable_by(system::ACCOUNT, &[&k.cert, &k.key])
+    system::readable_by(system::ACCOUNT, &[&k.cert, &k.key])
 }
 
 fn unreadable_by_service(k: &crate::config::Ktls) -> String {
