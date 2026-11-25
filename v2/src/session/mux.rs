@@ -1189,7 +1189,7 @@ async fn udp_task(
         while let Some((addr, port, data)) = data_rx.recv().await {
             if let Ok(sa) = shared
                 .outbound
-                .resolve_udp(&addr.host(), port, &shared.local, prefer)
+                .resolve_udp(&addr, port, &shared.local, prefer)
                 .await
             {
                 if bt.blocks(sa, &data) {
@@ -1310,9 +1310,8 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     // The lookup is part of the session: it must not hold the connection's
     // slot past the idle deadline, which nothing else enforces before the
     // relay below starts.
-    let host = dest.0.host();
     let target = tokio::select! {
-        t = outbound.resolve_udp(&host, dest.1, &ctx.shared.local, prefer) => t?,
+        t = outbound.resolve_udp(&dest.0, dest.1, &ctx.shared.local, prefer) => t?,
         _ = ctx.activity.idle_expired(idle) => return Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
     };
     let sock = &sock;
