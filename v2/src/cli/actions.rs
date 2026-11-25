@@ -433,8 +433,16 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
             // certbot decides whether it is due, so this renews only when it
             // should; the copy below deploys whatever the lineage holds.
             Ok(()) if renew => {
-                renew_lineage(t, domain)?;
-                cert_covers(&chain, &k.domains).map_err(|e| format!("not usable after renewal: {e}"))?;
+                let mut lineage = k.clone();
+                lineage.cert = chain;
+                lineage.key = live.join("privkey.pem");
+                let renewal = renew_lineage(t, domain);
+                check_pair(&lineage).map_err(|e| match e {
+                    CertIssue::Expired(e) | CertIssue::Unusable(e) => format!("not usable after renewal: {e}"),
+                })?;
+                if let Err(e) = renewal {
+                    t.warn(&format!("certbot renewal failed: {e}. Using the valid lineage pair."));
+                }
             }
             Ok(()) => {}
             // An existing lineage is copied as it is, and `check` only warns
@@ -531,6 +539,14 @@ pub fn ktls_ready(config: &Config) -> Result<(), String> {
         Ok(()) | Err(CertIssue::Expired(_)) => {}
         Err(CertIssue::Unusable(e)) => return Err(e),
     }
+    for path in [&k.cert, &k.key] {
+        if system::shipped_unit_hides(path) {
+            return Err(format!(
+                "{} is hidden by the shipped systemd unit; move it to a service-visible directory",
+                path.display()
+            ));
+        }
+    }
     if system::is_root() && !service_can_read(k) {
         return Err(unreadable_by_service(k));
     }
@@ -541,7 +557,9 @@ pub fn ktls_ready(config: &Config) -> Result<(), String> {
 /// and their modes are not changed here: other users may rely on them, and
 /// a group's write bit must not pass to the service group.
 fn service_can_read(k: &crate::config::Ktls) -> bool {
-    system::readable_by(system::ACCOUNT, &[&k.cert, &k.key])
+    !system::shipped_unit_hides(&k.cert)
+        && !system::shipped_unit_hides(&k.key)
+        && system::readable_by(system::ACCOUNT, &[&k.cert, &k.key])
 }
 
 fn unreadable_by_service(k: &crate::config::Ktls) -> String {

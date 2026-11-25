@@ -623,7 +623,8 @@ fn max_live_subs() -> usize {
         } else {
             1024
         };
-        (fds / 2).max(MAX_SUBS)
+        // Leave half the limit for client sockets, listeners, and other work.
+        fds / 2
     })
 }
 
@@ -1345,9 +1346,8 @@ async fn udp_task(
         let mut routed: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
         let mut seen = u64::MAX;
         let mut bt = BtFilter::new(shared.outbound.block_bittorrent());
-        // The last destination's resolution, reused for a short while: a
-        // stream of datagrams to one peer would otherwise pay a policy check
-        // and a DNS cache lookup (global lock, allocations) per datagram.
+        // Reuse the last IPv4 literal briefly. Names honor the shared DNS TTL,
+        // and IPv6 literals go through the full embedded-address policy.
         let mut last: Option<(Address, u16, SocketAddr, tokio::time::Instant)> = None;
         while let Some((addr, port, data, _charge)) = data_rx.recv().await {
             let now = tokio::time::Instant::now();
@@ -1360,11 +1360,10 @@ async fn udp_task(
                     Ok(*sa)
                 }
                 _ => {
-                    let r = shared
-                        .outbound
-                        .resolve_udp(&addr, port, &shared.local, prefer)
-                        .await;
-                    last = r.as_ref().ok().map(|sa| (addr, port, *sa, now));
+                    let r = shared.outbound.resolve_udp(&addr, port, &shared.local, prefer).await;
+                    if matches!(&addr, Address::V4(_)) {
+                        last = r.as_ref().ok().map(|sa| (addr, port, *sa, now));
+                    }
                     r
                 }
             };
@@ -2500,6 +2499,65 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mux_udp_uses_the_replacement_address_after_dns_expiry() {
+        let first = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = UdpSocket::bind(("127.0.0.3", port)).await.unwrap();
+        for (socket, label) in [(first, b"old"), (second, b"new")] {
+            tokio::spawn(async move {
+                let mut buf = [0; 16];
+                loop {
+                    let (_, peer) = socket.recv_from(&mut buf).await.unwrap();
+                    socket.send_to(label, peer).await.unwrap();
+                }
+            });
+        }
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctx = test_ctx_with(
+            30,
+            &format!(
+                "[dns]\nservers = [\"{}\"]\nmin_ttl_secs = 1\n",
+                dns.local_addr().unwrap()
+            ),
+        );
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            let mut last_octet = 2;
+            loop {
+                let (n, peer) = dns.recv_from(&mut buf).await.unwrap();
+                let records = if crate::dns::tests::qtype_of(&buf[..n]) == 1 {
+                    let answer = vec![(1, 1, vec![127, 0, 0, last_octet])];
+                    last_octet = 3;
+                    answer
+                } else {
+                    Vec::new()
+                };
+                let reply = crate::dns::tests::reply(&buf[..n], 0, false, &records);
+                dns.send_to(&reply, peer).await.unwrap();
+            }
+        });
+        run_mux(&ctx, |up, mut out| async move {
+            let destination = (NET_UDP, Address::Domain("change.test".into()), port);
+            up.send(frame(
+                1,
+                STATUS_NEW,
+                OPT_DATA,
+                Some(destination.clone()),
+                &[],
+                Some(b"go"),
+            ))
+            .unwrap();
+            assert_eq!(out.next().await.data, b"old");
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            up.send(frame(1, STATUS_KEEP, OPT_DATA, Some(destination), &[], Some(b"go")))
+                .unwrap();
+            assert_eq!(out.next().await.data, b"new");
+            up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
+        })
+        .await;
+    }
+
     /// A plain UDP session whose destination lookup hangs ends at the idle
     /// deadline: nothing else bounds it before the relay starts.
     #[tokio::test]
@@ -2660,6 +2718,16 @@ mod tests {
             Arc::ptr_eq(&first.xudp, &second.xudp),
             "a reload must carry the XUDP cache over"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reload_refreshes_addresses_for_both_generations() {
+        let ctx = test_ctx();
+        let mut first = Shared::build(ctx.shared.config.clone(), true, None).unwrap();
+        first.local = Arc::new(LocalAddrs::with_addrs(Vec::new()));
+        let second = Shared::build(ctx.shared.config.clone(), true, Some(&first)).unwrap();
+        assert!(Arc::ptr_eq(&first.local, &second.local));
+        assert!(first.local.contains(std::net::Ipv4Addr::LOCALHOST.into()));
     }
 
     /// The opening payload counts against the session budget like any other,

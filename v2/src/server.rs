@@ -74,13 +74,18 @@ impl Shared {
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::new(Resolver::new(config.dns.clone())));
         let outbound = Outbound::new(config.outbound.clone(), resolver);
+        let local = match previous {
+            Some(old) => {
+                old.local.refresh();
+                Arc::clone(&old.local)
+            }
+            None => Arc::new(LocalAddrs::new()),
+        };
         Ok(Shared {
             config,
             reality,
             ktls,
-            local: previous
-                .map(|p| Arc::clone(&p.local))
-                .unwrap_or_else(|| Arc::new(LocalAddrs::new())),
+            local,
             outbound,
             xudp: previous
                 .map(|p| Arc::clone(&p.xudp))

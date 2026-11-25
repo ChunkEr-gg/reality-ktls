@@ -542,7 +542,7 @@ pub mod tests {
         r
     }
 
-    fn qtype_of(query: &[u8]) -> u16 {
+    pub(crate) fn qtype_of(query: &[u8]) -> u16 {
         let end = skip_name(query, 12).unwrap();
         u16_at(query, end).unwrap()
     }

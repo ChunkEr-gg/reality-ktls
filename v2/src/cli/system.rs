@@ -127,6 +127,17 @@ fn unit_word(p: &Path) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Paths masked by ProtectHome=yes or PrivateTmp=yes in the shipped unit.
+pub fn shipped_unit_hides(path: &Path) -> bool {
+    let hidden = |path: &Path| {
+        ["/home", "/root", "/run/user", "/tmp", "/var/tmp"]
+            .iter()
+            .any(|p| path.starts_with(p))
+    };
+    path.ancestors()
+        .any(|p| hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved)))
+}
+
 fn cstr(p: &Path) -> Res<CString> {
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| format!("{}: bad path", p.display()))
 }
@@ -568,6 +579,21 @@ pub fn remove_unit() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shipped_unit_masks_certificate_paths_by_component() {
+        for path in [
+            "/home/service/cert.pem",
+            "/root/cert.pem",
+            "/run/user/1000/key.pem",
+            "/tmp/cert.pem",
+            "/var/tmp/key.pem",
+        ] {
+            assert!(shipped_unit_hides(Path::new(path)), "{path}");
+        }
+        assert!(!shipped_unit_hides(Path::new("/etc/reality-ktls/cert.pem")));
+        assert!(!shipped_unit_hides(Path::new("/home-certs/cert.pem")));
+    }
 
     /// A fresh directory as root: `create_dir` refuses an existing path
     /// (a symlink included), and the random name is not guessable ahead.
