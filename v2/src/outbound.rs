@@ -279,28 +279,27 @@ impl Outbound {
         Ok(ok)
     }
 
-    /// Whether `host:port`, resolved to `addrs`, goes through the proxy; if so,
-    /// the address the proxy is asked for.
-    /// The addresses to hand the proxy, or `None` to go direct.
-    fn via_proxy(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Option<Vec<SocketAddr>> {
-        self.cfg.proxy.as_ref()?;
-        let rules = &self.cfg.via_proxy;
-        if rules.is_empty() || rules.domain_hit(host) || rules.port_hit(port) {
-            return Some(addrs.to_vec());
-        }
-        let hits: Vec<SocketAddr> = addrs.iter().copied().filter(|a| rules.ip_hit(a.ip())).collect();
-        (!hits.is_empty()).then_some(hits)
-    }
-
     async fn plan(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<Plan> {
         let addrs = self.resolve(host, port, local).await?;
+        Ok(self.route_resolved(host, port, addrs))
+    }
+
+    fn route_resolved(&self, host: &str, port: u16, mut addrs: Vec<SocketAddr>) -> Plan {
         // The proxy is handed the address resolved and vetted here, never the
         // name: a proxy on this host resolving a name to 127.0.0.1 would
         // otherwise reach the server's own services.
-        Ok(match self.via_proxy(host, port, &addrs) {
-            Some(a) => Plan::Proxy(a),
-            None => Plan::Direct(addrs),
-        })
+        if self.cfg.proxy.is_none() {
+            return Plan::Direct(addrs);
+        }
+        let rules = &self.cfg.via_proxy;
+        if rules.is_empty() || rules.domain_hit(host) || rules.port_hit(port) {
+            return Plan::Proxy(addrs);
+        }
+        if addrs.iter().any(|a| rules.ip_hit(a.ip())) {
+            addrs.retain(|a| rules.ip_hit(a.ip()));
+            return Plan::Proxy(addrs);
+        }
+        Plan::Direct(addrs)
     }
 
     /// Connects to `host:port` directly or through the proxy, as the rules say.
@@ -700,6 +699,36 @@ mod tests {
             target
         });
         (addr, task)
+    }
+
+    #[test]
+    fn proxy_routing_reuses_the_address_list() {
+        let outbound = outbound(OutboundConfig {
+            proxy: Some(Proxy {
+                addr: "127.0.0.1:1080".into(),
+                auth: None,
+            }),
+            via_proxy: rules(&["192.0.2.0/24", "port:443"]),
+            ..OutboundConfig::default()
+        });
+        let direct = sa("198.51.100.1:443");
+        let first = sa("192.0.2.2:443");
+        let second = sa("192.0.2.1:443");
+        for (port, input, expected) in [
+            (443, vec![direct, first], vec![direct, first]),
+            (80, vec![direct, first, second], vec![first, second]),
+        ] {
+            let storage = input.as_ptr();
+            let Plan::Proxy(targets) = outbound.route_resolved("example.test", port, input) else {
+                panic!("expected proxy route");
+            };
+            assert_eq!(targets, expected);
+            assert_eq!(targets.as_ptr(), storage);
+        }
+        let Plan::Direct(targets) = outbound.route_resolved("example.test", 80, vec![direct]) else {
+            panic!("expected direct route");
+        };
+        assert_eq!(targets, [direct]);
     }
 
     #[tokio::test]
