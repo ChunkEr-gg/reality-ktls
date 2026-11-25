@@ -249,6 +249,13 @@ pub fn tune_stream(s: &TcpStream) {
 
 /// Happy-Eyeballs connect over already-vetted addresses.
 pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
+    if let [addr] = addrs.as_slice() {
+        let stream = tokio::time::timeout(overall, TcpStream::connect(*addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
+        tune_stream(&stream);
+        return Ok(stream);
+    }
     let addrs = interleave(addrs);
     let deadline = Instant::now() + overall;
     let mut set: JoinSet<io::Result<TcpStream>> = JoinSet::new();
