@@ -143,7 +143,9 @@ pub fn user_ids(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
 
 /// Whether the user `name` can read every one of `files`, as the kernel
 /// decides it (directory search, ACLs and modes included): `test -r` run as
-/// that user. Needs root; false if the check cannot run.
+/// that user with its supplementary groups, as systemd's `User=` runs it.
+/// As anyone but root it can only check its own user; false otherwise, or if
+/// the check cannot run.
 pub fn readable_by(name: &str, files: &[&Path]) -> bool {
     use std::os::unix::process::CommandExt;
     let Some((uid, gid)) = user_ids(name) else { return false };
@@ -154,12 +156,48 @@ pub fn readable_by(name: &str, files: &[&Path]) -> bool {
         }
         c.arg("-r").arg(f);
     }
-    // std drops the supplementary groups when root sets the uid.
-    c.uid(uid)
-        .gid(gid)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    if is_root() {
+        let Some(groups) = CString::new(name).ok().and_then(|n| group_list(&n, gid)) else {
+            return false;
+        };
+        // SAFETY: only async-signal-safe syscalls between fork and exec; the
+        // group list was built before the fork.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::setgroups(groups.len(), groups.as_ptr()) != 0
+                    || libc::setgid(gid) != 0
+                    || libc::setuid(uid) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        // SAFETY: getuid has no preconditions.
+        if uid != unsafe { libc::getuid() } {
+            return false;
+        }
+    }
+    c.stdin(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// The groups `name` belongs to (primary `gid` included), as initgroups
+/// would set them.
+fn group_list(name: &CString, gid: libc::gid_t) -> Option<Vec<libc::gid_t>> {
+    let mut n: libc::c_int = 32;
+    for _ in 0..8 {
+        let mut v: Vec<libc::gid_t> = vec![0; n as usize];
+        let mut m = n;
+        // SAFETY: `v` has room for `m` entries; getgrouplist writes at most
+        // that many and sets `m` to the count (or the size it needs).
+        if unsafe { libc::getgrouplist(name.as_ptr(), gid, v.as_mut_ptr(), &mut m) } >= 0 {
+            v.truncate(m as usize);
+            return Some(v);
+        }
+        n = m.max(n * 2);
+    }
+    None
 }
 
 pub fn group_id(name: &str) -> Option<libc::gid_t> {
@@ -530,6 +568,29 @@ pub fn remove_unit() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As root the check switches to the user and its groups: `nobody` gets
+    /// in through its group's search bit only (run with sudo to exercise).
+    #[test]
+    fn readable_by_as_root_takes_the_users_groups() {
+        use std::os::unix::fs::PermissionsExt;
+        let (true, Some(_), Some(nogroup)) = (is_root(), user_ids("nobody"), group_id("nogroup")) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rk-readable-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("f.pem");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c = cstr(&dir).unwrap();
+        // SAFETY: a valid C string; chown does not keep the pointer.
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), 0, nogroup) }, 0);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o710)).unwrap();
+        assert!(readable_by("nobody", &[&f]));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!readable_by("nobody", &[&f]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The check runs as the named user, so a directory it cannot search
     /// hides a file whose own mode allows reading (not meaningful as root).

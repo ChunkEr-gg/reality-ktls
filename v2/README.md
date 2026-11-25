@@ -95,8 +95,10 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   due; one validated by hand is requested again in the foreground, with its own names
   and saved challenge and key settings) and copies
   the result through the hook unless it is already in place. Both then check that the
-  `reality-ktls` account can read the pair (directories and ACLs included); setup does not
-  start the service when it cannot, and directory permissions are never changed for it.
+  `reality-ktls` account, with its supplementary groups, can read the pair (directories and
+  ACLs included). Setup starts the service only when the pair is one it can load and read
+  (an expired pair still loads, so a failed renewal does not keep REALITY down), and
+  directory permissions are never changed for it.
   An expired certificate is not refused (that would take REALITY down on the next
   restart too), but `run`, `check` and every reload log `ktls_certificate_expired`, and
   `setup` treats it like a missing one.

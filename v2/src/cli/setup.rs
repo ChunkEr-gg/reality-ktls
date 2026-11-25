@@ -466,16 +466,27 @@ pub fn command(config_path: &Path) -> Res<()> {
             false
         }
     };
-    // The unit's start check loads the kTLS pair, so a certificate step that
-    // failed would only fail the start too.
+    // Certificate maintenance and readiness are separate: a failed renewal
+    // still leaves a pair the unit loads (expired, REALITY up), while a pair
+    // that was already in place may be one the service cannot read.
     let certificate = actions::offer_certbot_hook(&mut t, &config, config_path, false);
     if let Err(e) = &certificate {
         t.err(e);
     }
-    if installed && certificate.is_err() {
-        t.note("Not starting the service; fix the certificate, then `systemctl start reality-ktls`.");
-    } else if installed && let Err(e) = actions::start_service(&mut t) {
-        t.err(&e);
+    if installed {
+        match actions::ktls_ready(&config) {
+            Ok(()) => {
+                if let Err(e) = actions::start_service(&mut t) {
+                    t.err(&e);
+                }
+            }
+            Err(e) => {
+                if certificate.is_ok() {
+                    t.err(&e);
+                }
+                t.note("Not starting the service; fix the certificate, then `systemctl start reality-ktls`.");
+            }
+        }
     }
 
     t.heading("Share links");

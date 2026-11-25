@@ -521,6 +521,22 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Whether the service could start with the kTLS pair as it is now, by the
+/// unit's own criteria: it loads (an expired one still does, and keeps
+/// REALITY up) and, as root, the service account can read it.
+pub fn ktls_ready(config: &Config) -> Result<(), String> {
+    use crate::ktls::accept::{CertIssue, check_pair};
+    let Some(k) = &config.ktls else { return Ok(()) };
+    match check_pair(k) {
+        Ok(()) | Err(CertIssue::Expired(_)) => {}
+        Err(CertIssue::Unusable(e)) => return Err(e),
+    }
+    if system::is_root() && !service_can_read(k) {
+        return Err(unreadable_by_service(k));
+    }
+    Ok(())
+}
+
 /// Whether the service account can open the configured pair. Directories
 /// and their modes are not changed here: other users may rely on them, and
 /// a group's write bit must not pass to the service group.
