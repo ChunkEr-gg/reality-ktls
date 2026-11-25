@@ -125,7 +125,7 @@ struct CacheEntry {
 /// would be encoded into whichever sub-session won — the wrong one as often as
 /// not. Replies are routed by remote address to the sub-session that last sent
 /// there.
-type Sink = (u16, mpsc::Sender<(SocketAddr, Vec<u8>)>);
+type Sink = (u16, mpsc::Sender<Vec<u8>>);
 
 struct Routes {
     by_peer: HashMap<SocketAddr, Sink>,
@@ -178,14 +178,14 @@ impl UdpHub {
                     // keeps blackholing its datagrams.
                     let live = r.by_peer.get(&src).filter(|(_, tx)| !tx.is_closed());
                     live.or_else(|| r.default.as_ref().filter(|(_, tx)| !tx.is_closed()))
-                        .map(|(_, tx)| tx.clone())
+                        .cloned()
                 });
-                if let Some(tx) = sink
+                if let Some((id, tx)) = sink
                     && let Ok(permit) = tx.try_reserve()
                 {
                     // Bounded and non-blocking: one stalled lease must not stall
                     // the association. Copy only if its queue has space.
-                    permit.send((src, buf[..n].to_vec()));
+                    permit.send(encode_udp_reply(id, src, &buf[..n]));
                 }
             }
         });
@@ -202,7 +202,7 @@ impl UdpHub {
     /// make room. A caller whose last-seen epoch is not `before` has lost
     /// routes to another sub-session since; one told of an eviction may have
     /// lost one of its own, even though it made the only change.
-    fn route(&self, peer: SocketAddr, id: u16, tx: mpsc::Sender<(SocketAddr, Vec<u8>)>) -> (u64, u64, bool) {
+    fn route(&self, peer: SocketAddr, id: u16, tx: mpsc::Sender<Vec<u8>>) -> (u64, u64, bool) {
         let Ok(mut r) = self.routes.lock() else {
             return (u64::MAX, u64::MAX, true);
         };
@@ -1221,8 +1221,8 @@ async fn udp_task(
     let down = async {
         match &hub {
             Some(_) => {
-                while let Some((src, data)) = reply_rx.recv().await {
-                    if reply(&dl_tx, id, src, &data).await.is_err() {
+                while let Some(frame) = reply_rx.recv().await {
+                    if dl_tx.send(Msg::Frame(frame)).await.is_err() {
                         return;
                     }
                 }
@@ -1296,10 +1296,17 @@ async fn reply(dl_tx: &mpsc::Sender<Msg>, id: u16, src: SocketAddr, data: &[u8])
         crate::log!(3, "mux_udp_reply_dropped", len = data.len(), max = MAX_UDP_PAYLOAD);
         return Ok(());
     }
+    dl_tx
+        .send(Msg::Frame(encode_udp_reply(id, src, data)))
+        .await
+        .map_err(|_| ())
+}
+
+fn encode_udp_reply(id: u16, src: SocketAddr, data: &[u8]) -> Vec<u8> {
     let (a, p) = socket_address(src);
     let mut f = Vec::with_capacity(data.len() + 32);
     encode_frame(&mut f, id, STATUS_KEEP, OPT_DATA, Some((&a, p)), Some(data));
-    dl_tx.send(Msg::Frame(f)).await.map_err(|_| ())
+    f
 }
 
 // ------------------------------------------------------------ plain UDP
@@ -2554,7 +2561,7 @@ mod tests {
         // Register the sender's own address as the dead peer: the datagram's
         // source has to match a closed route for this to test the fallback.
         let peer = sender.local_addr().unwrap();
-        let (dead_tx, dead_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
+        let (dead_tx, dead_rx) = mpsc::channel(4);
         hub.route(peer, 1, dead_tx);
         // The lease that owned that peer ended, closing its receiver.
         drop(dead_rx);
@@ -2563,11 +2570,13 @@ mod tests {
             .send_to(b"after-close", SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
-        let (_, data) = tokio::time::timeout(Duration::from_secs(2), live_rx.recv())
+        let wire = tokio::time::timeout(Duration::from_secs(2), live_rx.recv())
             .await
             .expect("a closed route must fall back, not blackhole")
             .unwrap();
-        assert_eq!(data, b"after-close");
+        let (frame, _) = parse_frame(&wire).unwrap().unwrap();
+        assert_eq!(frame.id, 2);
+        assert_eq!(frame.data, b"after-close");
     }
 
     #[tokio::test]
@@ -2585,11 +2594,13 @@ mod tests {
         let valid = vec![3; MAX_UDP_PAYLOAD];
         peer.send_to(&valid, target).await.unwrap();
 
-        let (_, data) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("the valid datagram must reach its route")
             .unwrap();
-        assert_eq!(data, valid);
+        let (frame, _) = parse_frame(&wire).unwrap().unwrap();
+        assert_eq!(frame.id, 1);
+        assert_eq!(frame.data, valid);
     }
 
     /// #12: a peer may answer from an address the association never sent to.
@@ -2606,11 +2617,13 @@ mod tests {
         peer.send_to(b"hello", SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
-        let (src, data) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("an unregistered peer must not be dropped")
             .unwrap();
-        assert_eq!(data, b"hello");
-        assert_eq!(src.port(), peer.local_addr().unwrap().port());
+        let (frame, _) = parse_frame(&wire).unwrap().unwrap();
+        assert_eq!(frame.id, 3);
+        assert_eq!(frame.data, b"hello");
+        assert_eq!(frame.dest, Some(socket_address(peer.local_addr().unwrap())));
     }
 }
