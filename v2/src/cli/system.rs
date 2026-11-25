@@ -569,26 +569,57 @@ pub fn remove_unit() -> Res<()> {
 mod tests {
     use super::*;
 
-    /// As root the check switches to the user and its groups: `nobody` gets
-    /// in through its group's search bit only (run with sudo to exercise).
+    /// A fresh directory as root: `create_dir` refuses an existing path
+    /// (a symlink included), and the random name is not guessable ahead.
+    fn private_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "rk-{tag}-{}",
+            crate::util::hex(&crate::util::random_bytes::<8>())
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    /// A user with a supplementary group that is not its primary one, from
+    /// /etc/group.
+    fn user_with_supplementary_group() -> Option<(String, libc::gid_t)> {
+        let groups = std::fs::read_to_string("/etc/group").ok()?;
+        groups.lines().find_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            let gid: libc::gid_t = f.get(2)?.parse().ok()?;
+            f.get(3)?.split(',').find_map(|u| {
+                let (_, primary) = user_ids(u)?;
+                (primary != gid).then(|| (u.to_owned(), gid))
+            })
+        })
+    }
+
+    /// As root the check switches to the user with its supplementary
+    /// groups: a directory only such a group may search lets it in, as
+    /// systemd's `User=` would (run with sudo to exercise).
     #[test]
-    fn readable_by_as_root_takes_the_users_groups() {
-        use std::os::unix::fs::PermissionsExt;
-        let (true, Some(_), Some(nogroup)) = (is_root(), user_ids("nobody"), group_id("nogroup")) else {
+    fn readable_by_as_root_keeps_supplementary_groups() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let (true, Some((user, gid))) = (is_root(), user_with_supplementary_group()) else {
             return;
         };
-        let dir = std::env::temp_dir().join(format!("rk-readable-root-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = private_dir("readable-root");
         let f = dir.join("f.pem");
-        std::fs::write(&f, "x").unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&f)
+            .unwrap();
         let c = cstr(&dir).unwrap();
-        // SAFETY: a valid C string; chown does not keep the pointer.
-        assert_eq!(unsafe { libc::chown(c.as_ptr(), 0, nogroup) }, 0);
+        // SAFETY: a valid C string; lchown does not keep the pointer, and
+        // does not follow a symlink.
+        assert_eq!(unsafe { libc::lchown(c.as_ptr(), 0, gid) }, 0);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o710)).unwrap();
-        assert!(readable_by("nobody", &[&f]));
+        assert!(readable_by(&user, &[&f]), "{user} through group {gid}");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!readable_by("nobody", &[&f]));
+        assert!(!readable_by(&user, &[&f]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
