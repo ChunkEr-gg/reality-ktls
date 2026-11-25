@@ -87,10 +87,13 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   a certificate's wildcard does. Prefer an ECDSA P-256 key: each handshake's signature
   costs a fraction of RSA-2048's. `setup` asks certbot for one (`--key-type ecdsa`, the
   default from certbot 2.0); an existing RSA lineage keeps its key type on renewal.
-  `setup` requests one certificate (named after the first domain) for every `[ktls]
-  domains` name; a `*.` name can only be validated over DNS, so it prints the certbot
-  command instead. Menu item 22 runs `certbot renew` for that lineage (certbot decides
-  whether it is due) and copies the result through the hook.
+  `setup` asks for one domain; for more, or a `*.` name, add them to `[ktls] domains`
+  and use menu item 22. It requests one certificate (named after the first exact domain)
+  for every name, leaving out names a wildcard already covers, as Let's Encrypt requires.
+  A `*.` name can only be validated over DNS, so it prints the certbot command instead.
+  For an existing lineage, item 22 runs `certbot renew` (certbot decides whether it is
+  due; one validated by hand over DNS is requested again in the foreground) and copies
+  the result through the hook unless it is already in place.
   An expired certificate is not refused (that would take REALITY down on the next
   restart too), but `run`, `check` and every reload log `ktls_certificate_expired`, and
   `setup` treats it like a missing one.
