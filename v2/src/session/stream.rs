@@ -155,6 +155,15 @@ impl<'a> Rx<'a> {
         matches!(self.mode, RxMode::Raw) && self.start == self.end && !self.pending
     }
 
+    /// The TCP relay has drained the record buffer and will read via splice.
+    pub fn release_splice_buffers(&mut self) {
+        debug_assert!(self.raw_drained());
+        self.buf = Vec::new();
+        self.start = 0;
+        self.end = 0;
+        self.plain = Vec::new();
+    }
+
     fn vision_framed(&self) -> bool {
         self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed)
     }
@@ -392,6 +401,12 @@ impl<'a> Tx<'a> {
     /// Splice-able: the outer TLS is gone (Raw) or in the kernel.
     pub fn bypasses_userspace(&self) -> bool {
         matches!(self.mode, TxMode::Raw | TxMode::Kernel) && self.prefix.is_none()
+    }
+
+    /// Splice and shutdown no longer need a userspace record buffer.
+    pub fn release_splice_buffers(&mut self) {
+        debug_assert!(self.bypasses_userspace() && self.out.is_empty());
+        self.out = Vec::new();
     }
 
     /// Largest plaintext chunk `write_chunk` takes: Vision reshapes chunks
