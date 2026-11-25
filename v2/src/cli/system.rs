@@ -601,8 +601,20 @@ mod tests {
     #[test]
     fn readable_by_as_root_keeps_supplementary_groups() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let (true, Some((user, gid))) = (is_root(), user_with_supplementary_group()) else {
+        if !is_root() {
             return;
+        }
+        // Without such a user the switch is still checked through a primary
+        // group, and the gap is said out loud.
+        let (user, gid) = match user_with_supplementary_group() {
+            Some(found) => found,
+            None => {
+                eprintln!("note: no user with a supplementary group; checking a primary group only");
+                match (user_ids("nobody"), group_id("nogroup")) {
+                    (Some(_), Some(g)) => ("nobody".to_owned(), g),
+                    _ => panic!("no user to check readable_by with as root"),
+                }
+            }
         };
         let dir = private_dir("readable-root");
         let f = dir.join("f.pem");
@@ -612,6 +624,8 @@ mod tests {
             .mode(0o644)
             .open(&f)
             .unwrap();
+        // The creation mode is masked by the umask (077 would hide the file).
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
         let c = cstr(&dir).unwrap();
         // SAFETY: a valid C string; lchown does not keep the pointer, and
         // does not follow a symlink.
