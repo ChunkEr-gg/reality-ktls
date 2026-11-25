@@ -171,7 +171,6 @@ pub fn aes_256_gcm_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut
     plain.try_into().ok()
 }
 
-#[cfg(test)]
 pub fn aes_256_gcm_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[u8; 16]) -> [u8; 32] {
     use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).unwrap());

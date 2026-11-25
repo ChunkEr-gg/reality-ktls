@@ -106,6 +106,69 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   self-signed certificate must have that pin added by hand, or the client will reject the
   certificate.
 
+## Built-in VLESS client
+
+### Linux desktop
+
+```sh
+./desktop-core/build.sh
+cargo build --release --features desktop --locked
+./target/release/reality-ktls client gui
+```
+
+The desktop build script requires Go 1.25.5 or newer, curl, tar and patch. It builds the pinned, patched sing-box core beside the Rust executable. A graphical session and an OpenGL driver are required. On minimal X11 systems,
+install the xkbcommon X11 runtime library (`libxkbcommon-x11-0` on Debian/Ubuntu).
+
+Choose **Import links**, paste one or more links from `share` on separate lines,
+and select a profile. **Start proxy** opens the loopback listener. Copy the
+SOCKS5 address to the application that should use it. The desktop app supports
+REALITY and TLS profiles, including an optional TLS certificate pin. **Activity**
+shows core logs and live upload/download rates. Use **Edit profile** in the profile menu to change connection fields. **Settings** controls startup, connection timeout, routing exceptions and DNS. Closing the window stops the proxy.
+
+While the proxy is listening, open **Connection tests** to measure HTTPS latency,
+download a 5 MB speed sample, check an HTTP(S) URL’s status, or look up the exit
+country code. These checks use the system `curl` executable and send hostnames
+through SOCKS5. Ping, speed and country checks contact Cloudflare. The URL test
+sends a HEAD request to the address you enter. Closing the dialog cancels a running test.
+
+Profiles and the listener address are saved to
+`$XDG_CONFIG_HOME/reality-ktls/client.toml` (defaults to
+`~/.config/reality-ktls/client.toml`). The file is private to the current user.
+The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Test results appear beside the profile name and are saved locally.
+
+### Command line
+
+The same binary accepts the `vless://` links printed by `share`. Save **one** link
+to a file on the client machine. If the server offers both paths, select the link
+with `security=reality` or `security=tls`. The link contains the user's credentials.
+
+```sh
+# On the server, export the REALITY link for alice using its public address.
+( umask 077; reality-ktls share -c /etc/reality-ktls/config.toml alice \
+    --address proxy.example.com | grep 'security=reality' > alice.link )
+
+# On the client machine, after transferring alice.link.
+reality-ktls client --link-file alice.link
+curl --socks5-hostname 127.0.0.1:1080 https://example.com/
+```
+
+The client listens on `127.0.0.1:1080` by default. Use `--listen [::1]:1080`
+for IPv6 loopback or `--link-file -` to read the link from stdin. Configure
+applications to resolve destination names through SOCKS5 so that the backend
+performs the DNS lookup. SOCKS5 supports TCP CONNECT and UDP ASSOCIATE. TCP can
+use Vision on REALITY, including Direct for compatible inner TLS sessions.
+The backend sends its TCP response header with the destination's first bytes,
+so a destination dial failure closes the stream after the SOCKS5 CONNECT reply.
+UDP uses plain VLESS datagrams with one tunnel per destination. XUDP
+multiplexing is currently available through external clients such as Xray-core.
+
+The TLS path uses the system trust store and verifies the link's server name.
+For a self-signed certificate, supply the leaf certificate's SHA-256
+fingerprint as 64 hex digits with `--tls-pin` or `pinnedPeerCertSha256` in the link.
+The pin becomes the server's identity for that profile. REALITY uses the
+public key and short ID from the link. The built-in client uses its own TLS
+ClientHello. The `fp` field is for clients that emulate browser fingerprints.
+
 ## Operations
 
 - **Choosing a cover:** `check-cover` probes each REALITY cover the way a client would
@@ -169,10 +232,12 @@ later, so a running uplink keeps its old qdisc until a reboot (or
 
 ```sh
 cargo test
+NATIVE_ONLY=1 BIN=target/release/reality-ktls tests/e2e/run.sh
 XRAY=/usr/local/bin/xray BIN=target/release/reality-ktls tests/e2e/run.sh
 ```
 
-The e2e suite drives a real Xray-core client against one port, with nginx as the cover. It covers:
+The e2e suite drives the built-in client and Xray-core against one port, with
+nginx as the cover. It covers:
 - REALITY with and without Vision, and kTLS;
 - 256 MiB downloads, both plain and HTTPS-in-tunnel (Vision Direct/splice);
 - large first writes;

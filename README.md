@@ -2,7 +2,8 @@
 
 > **v2 is a rewrite of this server.** It lives in [`v2/`](v2/) with its own
 > [README](v2/README.md) and [design notes](v2/DESIGN.md): one public port routed
-> by SNI to REALITY or kTLS, TOML configuration, and a built-in fallback.
+> by SNI to REALITY or kTLS, TOML configuration, a built-in fallback, and a
+> [SOCKS5 client](v2/README.md#built-in-vless-client).
 > Everything below documents the **v1** tree at the repository root, which still
 > builds and runs.
 

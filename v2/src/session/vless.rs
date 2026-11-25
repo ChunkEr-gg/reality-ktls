@@ -20,7 +20,7 @@ pub enum Flow {
     Vision,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Address {
     V4(Ipv4Addr),
     V6(Ipv6Addr),

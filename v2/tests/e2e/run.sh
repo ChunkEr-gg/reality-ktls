@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# reality-ktls v2 end-to-end checks against a real Xray-core client.
+# reality-ktls v2 end-to-end checks against the built-in and Xray-core clients.
 # One public port carries REALITY (SNI cover.test), kTLS (SNI test.vless.local)
 # and the cover fallback (anything else).
 #   XRAY    Xray-core binary (default: xray on PATH)
 #   BIN     server binary (default: target/release/reality-ktls)
 #   ARGS    extra `run` flags, e.g. --no-kernel-tls
 #   BIG_MB  size of the large download (default 256)
+#   NATIVE_ONLY  run only the built-in client checks (no Xray needed)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 # Resolve a relative BIN against the caller's directory: this harness cd's into
@@ -13,7 +14,9 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 if [ -n "${BIN:-}" ] && [ "${BIN#/}" = "$BIN" ]; then BIN="$(pwd)/$BIN"; fi
 W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover" "$W/nginx-tmp"; cd "$W"
 BIN=${BIN:-$ROOT/target/release/reality-ktls}; ARGS=${ARGS:-}
-XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
+if [ "${NATIVE_ONLY:-0}" != 1 ]; then
+  XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
+fi
 RUUID=11111111-1111-4111-8111-111111111111 KUUID=2b1d4c3e-5f60-4781-92a3-b4c5d6e7f809 SID=0123456789abcdef
 # Added to server.toml only at the reload step, so it proves the reload installed
 # the new generation rather than just logging that it did.
@@ -108,7 +111,7 @@ count() { grep -c "$1" server.log; }
 tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError|TlsRxNoPadViolation/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
 tls_stat_val() { awk -v k="$1" '$1==k {print $2}' /proc/net/tls_stat 2>/dev/null || echo 0; }
 
-for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092); do
+for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092) $(seq 11100 11104); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use"; exit 2; fi
 done
 
@@ -124,6 +127,53 @@ server_toml $PORT 90000 1 > server.toml
 "$BIN" check -c server.toml && pass "config check" || fail "config check"
 "$BIN" run -c server.toml $ARGS > server.log 2>&1 & PIDS+=($!)
 wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 18447 && wait_port 11095 && wait_port $COVER_PORT && wait_port $PORT || exit 2
+
+# Feed the emitted links directly to the client and keep the stock Xray tests
+# below as an independent implementation of the same wire protocols.
+native_client() { # name socks-port link-file [client flags]
+  local name=$1 port=$2 link=$3; shift 3
+  "$BIN" client --listen "127.0.0.1:$port" --link-file "$link" "$@" > "native-$name.log" 2>&1 & PIDS+=($!)
+  wait_port "$port"
+}
+(
+  umask 077
+  "$BIN" share -c server.toml alice --address 127.0.0.1 | grep 'security=reality' > native-reality.link
+  "$BIN" share -c server.toml bob --address 127.0.0.1 | grep 'security=tls' > native-tls.link
+  sed 's/&flow=xtls-rprx-vision//' native-reality.link > native-no-vision.link
+  sed 's/sid=0123456789abcdef/sid=fedcba9876543210/' native-reality.link > native-wrong-id.link
+)
+native_client reality 11100 native-reality.link || exit 2
+native_client tls 11101 native-tls.link --tls-pin "$PIN" || exit 2
+native_client no-vision 11102 native-no-vision.link || exit 2
+native_client wrong-id 11103 native-wrong-id.link || exit 2
+native_client wrong-pin 11104 native-tls.link --tls-pin "$(printf '%064d' 0)" || exit 2
+want=$(cat www/small.txt)
+for m in reality:11100 tls:11101 no-vision:11102; do n=${m%%:*} p=${m##*:}
+  [ "$(C "$p" http://localhost:18080/small.txt)" = "$want" ] \
+    && pass "native $n domain TCP" || fail "native $n domain TCP"
+  python3 -I "$HERE/tcp_echo.py" check "$p" 18081 70000 \
+    && pass "native $n large TCP first write" || fail "native $n large TCP first write"
+  UDP_SIZES=0,1400,16384 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
+    && pass "native $n plain UDP" || fail "native $n plain UDP: $(tail -2 "native-udp-$n.log")"
+done
+want=$(cat www/big.sha256)
+got=$(C 11100 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1)
+[ "$got" = "$want" ] && pass "native Vision HTTPS download integrity" || fail "native Vision HTTPS download integrity"
+sleep 0.3
+grep -q "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true" server.log \
+  && pass "native Vision Direct reached in both directions" || fail "native Vision Direct transition"
+# Remove native Vision session logs from the stock assertion's search range by
+# recording its starting count. The stock check must see its own Direct relay.
+native_direct=$(count "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true")
+for m in wrong-id:11103 wrong-pin:11104; do n=${m%%:*} p=${m##*:}
+  if C "$p" --max-time 15 -o /dev/null http://127.0.0.1:18080/small.txt 2>/dev/null; then
+    fail "native $n accepted"
+  else
+    pass "native $n refused"
+  fi
+done
+if [ "${NATIVE_ONLY:-0}" = 1 ]; then exit "$(( FAILS != 0 ))"; fi
+
 echo "server: $("$BIN" version)  xray: $("$XRAY" version | head -1)"
 grep -E "ready|kernel_tls" server.log | sed 's/^/  log: /'
 echo "tls_stat before: $(tls_stat)"

@@ -53,15 +53,19 @@ impl CertTemplate {
     /// CertificateVerify body: scheme 0x0807 and an Ed25519 signature over the
     /// RFC 8446 section 4.4.3 content for `transcript_hash`.
     pub fn certificate_verify_body(&self, transcript_hash: &[u8]) -> Vec<u8> {
-        let mut signed = vec![0x20_u8; 64];
-        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
-        signed.push(0);
-        signed.extend_from_slice(transcript_hash);
-        let sig = self.key.sign(&signed);
+        let sig = self.key.sign(&certificate_verify_input(transcript_hash));
         let mut body = vec![0x08, 0x07, 0x00, SIG_LEN as u8];
         body.extend_from_slice(sig.as_ref());
         body
     }
+}
+
+pub fn certificate_verify_input(transcript_hash: &[u8]) -> Vec<u8> {
+    let mut signed = vec![0x20_u8; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.push(0);
+    signed.extend_from_slice(transcript_hash);
+    signed
 }
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
