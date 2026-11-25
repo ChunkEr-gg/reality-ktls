@@ -180,8 +180,10 @@ if [ "${EXPECT_KTLS:-0}" = 1 ]; then
   # TLS_RX_EXPECT_NO_PAD (6.0+): the kernel took the option, and the clients
   # do not pad, so no record was decrypted twice.
   if grep -q '^TlsRxNoPadViolation' /proc/net/tls_stat; then
-    ! grep -qs ktls_rx_no_pad_unavailable server.log server-file.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
-      || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -hs ktls_rx_no_pad_unavailable server.log server-file.log | head -1)"
+    # server.log only: this run's, while server-file.log may be an earlier
+    # run's until the reload test below clears it.
+    ! grep -qs ktls_rx_no_pad_unavailable server.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
+      || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -s ktls_rx_no_pad_unavailable server.log | head -1)"
     [ "$(tls_stat_val TlsRxNoPadViolation)" = 0 ] && pass "no padded record undid the no-pad receive path" \
       || fail "TlsRxNoPadViolation=$(tls_stat_val TlsRxNoPadViolation)"
   fi
@@ -194,8 +196,14 @@ subj=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername cover.test 2
 [ "$subj" = "$(openssl x509 -in cover.pem -noout -subject)" ] && pass "TLS probe gets the cover certificate" || fail "cover cert: '$subj'"
 body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve other.example:$PORT:127.0.0.1 https://other.example:$PORT/)
 [ "$body" = "COVER-SITE-OK" ] && pass "unknown SNI goes to the cover" || fail "unknown SNI: '$body'"
-r=$(printf 'GET / HTTP/1.0\r\n\r\n' | timeout 5 openssl s_client -connect 127.0.0.1:$COVER_PORT -quiet 2>/dev/null | head -c 0; printf 'GET / HTTP/1.0\r\n\r\n' | timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; cat >&3; cat <&3" | head -1)
-[ -n "$r" ] && pass "plain HTTP to the port is spliced to the cover ($(echo "$r" | tr -d '\r'))" || fail "plain HTTP probe: no answer"
+# The reply through the server must be the cover's own (nginx's "plain HTTP
+# request was sent to HTTPS port" page), not just any answer: the local decoy
+# or a kTLS fallback would answer too. Date differs; nothing else may.
+plain_get() { printf 'GET / HTTP/1.0\r\n\r\n' | timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1; cat >&3; cat <&3" | tr -d '\r' | grep -v '^Date:'; }
+direct=$(plain_get $COVER_PORT); r=$(plain_get $PORT)
+[ -n "$r" ] && [ "$r" = "$direct" ] && echo "$r" | grep -q 'plain HTTP request was sent to HTTPS port' \
+  && pass "plain HTTP to the port is spliced to the cover ($(echo "$r" | head -1))" \
+  || fail "plain HTTP probe: '$(echo "$r" | head -1)' vs the cover's '$(echo "$direct" | head -1)'"
 r=$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_version}' --http2 -k --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/ 2>&1)
 [ "$r" = 2 ] && pass "cover negotiates h2 through the REALITY port" || fail "cover h2: $r"
 

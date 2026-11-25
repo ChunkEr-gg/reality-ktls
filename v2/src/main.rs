@@ -115,10 +115,15 @@ fn real_main(args: &[String]) -> Result<(), String> {
         }
         "check-cover" => {
             let targets = cover_targets(&opts)?;
-            // The listen addresses come from the config when there is one.
-            let listen = config::load(&opts.config)
-                .map(|c| c.listen)
-                .unwrap_or_else(|_| vec![std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 443))]);
+            // The listen addresses come from the config when there is one. A
+            // config that exists but does not load is an error: guessing :443
+            // would let a cover pointing back at this server on its real port
+            // pass the self-reference check.
+            let listen = if opts.config.exists() {
+                config::load(&opts.config)?.listen
+            } else {
+                vec![std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 443))]
+            };
             let addrs = net::LocalAddrs::new();
             let own = check_cover::Own {
                 addrs: &addrs,

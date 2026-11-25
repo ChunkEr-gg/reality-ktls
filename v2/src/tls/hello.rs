@@ -44,6 +44,13 @@ pub struct ClientHello {
 }
 
 impl ClientHello {
+    /// The record bytes as received, without the rest of the parse.
+    pub fn into_wire(self) -> Vec<u8> {
+        self.wire
+    }
+}
+
+impl ClientHello {
     pub fn offers_tls13(&self) -> bool {
         self.supported_versions.contains(&0x0304)
     }
@@ -263,12 +270,17 @@ pub fn parse_client_hello(raw: &[u8]) -> Option<ClientHello> {
         return None;
     }
     let mut e = Rd::new(ext_block);
+    // One bit per extension type: a 64 KiB block of 4-byte filler extensions
+    // must cost linear time, not a `contains` scan per extension.
+    let mut seen = [0u64; 1024];
     while e.left() > 0 {
         let ty = e.u16()?;
         let body = e.vec16()?;
-        if h.extension_types.contains(&ty) {
+        let (word, bit) = (usize::from(ty >> 6), 1u64 << (ty & 63));
+        if seen[word] & bit != 0 {
             return None;
         }
+        seen[word] |= bit;
         h.extension_types.push(ty);
         match ty {
             0 => parse_sni(body, &mut h)?,
@@ -768,6 +780,29 @@ mod tests {
         hs2.extend([0, 0, 0, 0]);
         let r = read_bytes(&records(&hs2, &[4096]), true, Duration::from_secs(2)).await;
         assert!(matches!(r, ReadHello::NotHello(_)));
+    }
+
+    /// A hello packed with thousands of distinct filler extensions is parsed
+    /// in linear time, and a duplicate among them is still caught.
+    #[test]
+    fn many_extensions_parse_in_linear_time() {
+        let mut e = Vec::new();
+        for ty in 1000..17_000u16 {
+            e.extend(ty.to_be_bytes());
+            e.extend([0, 0]);
+        }
+        let started = std::time::Instant::now();
+        let h = parse_client_hello(&build(&[], Some(&e))).expect("distinct types parse");
+        assert_eq!(h.extension_types.len(), 16_000);
+        e.extend(16_999u16.to_be_bytes());
+        e.extend([0, 0]);
+        assert!(parse_client_hello(&build(&[], Some(&e))).is_none(), "duplicate");
+        // Quadratic was ~10^8 comparisons; linear is well under this even in debug.
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

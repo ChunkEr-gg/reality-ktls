@@ -122,13 +122,19 @@ impl<R: BufRead, W: Write> Term<R, W> {
         self.say(&bottom);
     }
 
-    /// One line of input without its newline; `None` at end of input.
-    pub fn read_line(&mut self) -> Option<String> {
+    /// One line of input without its newline. End of input and a read error
+    /// (not UTF-8, the terminal gone) are reported apart, so a bad byte is not
+    /// mistaken for the user closing the session.
+    fn read_line(&mut self) -> Res<String> {
         let _ = self.out.flush();
         let mut s = String::new();
-        match self.input.read_line(&mut s) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(s.trim_end_matches(['\n', '\r']).to_owned()),
+        loop {
+            match self.input.read_line(&mut s) {
+                Ok(0) => return Err(eof()),
+                Ok(_) => return Ok(s.trim_end_matches(['\n', '\r']).to_owned()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("reading input: {e}")),
+            }
         }
     }
 
@@ -144,7 +150,7 @@ impl<R: BufRead, W: Write> Term<R, W> {
     /// A free-text answer; empty input takes `default`.
     pub fn ask(&mut self, q: &str, default: Option<&str>) -> Res<String> {
         self.prompt(q, default);
-        let s = self.read_line().ok_or_else(eof)?;
+        let s = self.read_line()?;
         let s = s.trim();
         Ok(if s.is_empty() {
             default.unwrap_or("").to_owned()
@@ -173,7 +179,7 @@ impl<R: BufRead, W: Write> Term<R, W> {
         let d = if default { "Y/n" } else { "y/N" };
         loop {
             self.prompt(q, Some(d));
-            let s = self.read_line().ok_or_else(eof)?;
+            let s = self.read_line()?;
             match s.trim().to_ascii_lowercase().as_str() {
                 "" => return Ok(default),
                 "y" | "yes" => return Ok(true),
@@ -227,5 +233,13 @@ pub mod tests {
         let out = output(&t);
         assert!(out.contains("answer y or n"), "{out}");
         assert!(out.contains("enter a number from 1 to 2"), "{out}");
+    }
+
+    #[test]
+    fn a_read_error_is_not_end_of_input() {
+        let mut t = Term::new(io::Cursor::new(b"\xff\xfe\n".to_vec()), Vec::new(), false);
+        let e = t.ask("Name", None).unwrap_err();
+        assert!(e.starts_with("reading input:"), "{e}");
+        assert_eq!(scripted("").ask("Name", None).unwrap_err(), "input closed");
     }
 }

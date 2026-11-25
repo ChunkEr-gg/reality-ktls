@@ -441,8 +441,21 @@ pub fn command(config_path: &Path) -> Res<()> {
         // Replace means a fresh file with fresh permissions, after a backup.
         let bak = system::backup_path(config_path);
         std::fs::rename(config_path, &bak).map_err(|e| format!("{}: {e}", bak.display()))?;
+        if let Err(e) = system::write_config(config_path, &text) {
+            // Without a config the service cannot start, and the menu would
+            // offer setup again: a new key, and every client broken.
+            let _ = std::fs::remove_file(config_path);
+            return Err(match std::fs::rename(&bak, config_path) {
+                Ok(()) => format!("{e}; the previous config was put back"),
+                Err(r) => format!(
+                    "{e}; the previous config is {} (could not move it back: {r})",
+                    bak.display()
+                ),
+            });
+        }
+    } else {
+        system::write_config(config_path, &text)?;
     }
-    system::write_config(config_path, &text)?;
     t.ok(&format!("wrote {}", config_path.display()));
 
     // The service account first: the certificate hook hands files to its group.

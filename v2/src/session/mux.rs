@@ -71,14 +71,17 @@ const STALL_GRACE: Duration = Duration::from_secs(60);
 /// How often stalled sub-sessions are looked for when nothing is waiting on
 /// them, and the longest a waiting uplink goes between checks.
 const REAP_TICK: Duration = Duration::from_secs(5);
+/// How long a UDP sub-session reuses its last destination's resolution.
+const UDP_RESOLVE_REUSE: Duration = Duration::from_secs(5);
 
 /// Where `now_ms` counts from. A day in, so a test can backdate a timestamp
 /// with a plain subtraction without it saturating at zero.
 const CLOCK_START_MS: u64 = 86_400_000;
 
-fn clock_epoch() -> std::time::Instant {
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    *EPOCH.get_or_init(std::time::Instant::now)
+/// tokio's clock, which is the system's monotonic clock outside paused tests.
+fn clock_epoch() -> tokio::time::Instant {
+    static EPOCH: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(tokio::time::Instant::now)
 }
 
 /// A monotonic millisecond clock that fits an atomic, so tasks on other
@@ -90,7 +93,7 @@ fn now_ms() -> u64 {
 
 /// The `Instant` a `now_ms` stamp stands for.
 fn instant_of(ms: u64) -> tokio::time::Instant {
-    tokio::time::Instant::from_std(clock_epoch() + Duration::from_millis(ms.saturating_sub(CLOCK_START_MS)))
+    clock_epoch() + Duration::from_millis(ms.saturating_sub(CLOCK_START_MS))
 }
 /// Largest UDP payload one Mux frame may carry: Xray's `buf.Size`. Its client
 /// fails a larger packet frame with "packet size too large", and that error ends
@@ -98,8 +101,16 @@ fn instant_of(ms: u64) -> tokio::time::Instant {
 /// is not the limit: `downlink` splits frames across chunks.
 const MAX_UDP_PAYLOAD: usize = 8192;
 
-/// Queued downlink messages for the writer.
-const DOWN_QUEUE: usize = 256;
+/// Queued downlink messages for the writer: with frames of up to one writer
+/// chunk (~16 KiB) this is what one session can hold for a client that is not
+/// reading, so it is kept small.
+const DOWN_QUEUE: usize = 64;
+
+/// Bytes every UDP sub-session of one Mux session may have queued for their
+/// destinations together. Past this, datagrams are dropped, as a full queue
+/// drops them. Kept apart from the TCP budget, so TCP backpressure never
+/// waits on UDP.
+const MAX_UDP_BACKLOG: usize = 1024 * 1024;
 
 const XUDP_IDLE_TTL: Duration = Duration::from_secs(300);
 /// Remote addresses one association remembers for reply routing.
@@ -313,6 +324,19 @@ impl XudpCache {
         Ok((sock, Some(hub)))
     }
 
+    /// Drops unleased entries past their idle TTL (their socket and hub
+    /// task with them). Called periodically: without it an idle
+    /// association would only go on the next `acquire`, which may never come.
+    pub fn sweep(&self) {
+        self.sweep_at(Instant::now());
+    }
+
+    fn sweep_at(&self, now: Instant) {
+        if let Ok(mut map) = self.map.lock() {
+            map.retain(|_, e| e.leases > 0 || now.saturating_duration_since(e.last_used) < XUDP_IDLE_TTL);
+        }
+    }
+
     fn release(&self, key: CacheKey) {
         if let Ok(mut map) = self.map.lock()
             && let Some(e) = map.get_mut(&key)
@@ -516,9 +540,85 @@ enum SubKind {
     /// holds the uplink while a sub-session or the session is over budget.
     Tcp(TcpSub),
     Udp {
-        tx: mpsc::Sender<(Address, u16, Vec<u8>)>,
+        tx: mpsc::Sender<Datagram>,
         dest: Option<(Address, u16)>,
     },
+}
+
+/// One queued uplink datagram and its charge against `MAX_UDP_BACKLOG`.
+type Datagram = (Address, u16, Vec<u8>, UdpCharge);
+
+/// A queued datagram's bytes, given back when it is sent or dropped.
+struct UdpCharge {
+    queued: Arc<AtomicUsize>,
+    n: usize,
+}
+
+impl UdpCharge {
+    /// `None` (drop the datagram) when it is too large for the client side's
+    /// own limit or the session's UDP backlog is full.
+    fn take(queued: &Arc<AtomicUsize>, n: usize) -> Option<Self> {
+        if n > MAX_UDP_PAYLOAD {
+            return None;
+        }
+        if queued.fetch_add(n, Ordering::Relaxed) + n > MAX_UDP_BACKLOG {
+            queued.fetch_sub(n, Ordering::Relaxed);
+            return None;
+        }
+        Some(UdpCharge {
+            queued: Arc::clone(queued),
+            n,
+        })
+    }
+}
+
+impl Drop for UdpCharge {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.n, Ordering::Relaxed);
+    }
+}
+
+/// Live sub-sessions across every Mux session in the process. Each holds at
+/// least one socket, and `MAX_SUBS` is per session only: past half the fd
+/// limit a new one is refused, so accept() and other users' dials go on
+/// working. Held by the sub-session's task, so it is given back when the task
+/// ends or is aborted.
+struct SubPermit;
+
+static LIVE_SUBS: AtomicUsize = AtomicUsize::new(0);
+
+fn max_live_subs() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one rlimit.
+        let fds = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
+            usize::try_from(lim.rlim_cur).unwrap_or(usize::MAX)
+        } else {
+            1024
+        };
+        (fds / 2).max(MAX_SUBS)
+    })
+}
+
+impl SubPermit {
+    fn take() -> Option<Self> {
+        if LIVE_SUBS.fetch_add(1, Ordering::Relaxed) >= max_live_subs() {
+            LIVE_SUBS.fetch_sub(1, Ordering::Relaxed);
+            crate::log!(1, "mux_subs_exhausted", max = max_live_subs());
+            return None;
+        }
+        Some(SubPermit)
+    }
+}
+
+impl Drop for SubPermit {
+    fn drop(&mut self) {
+        LIVE_SUBS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Sub {
@@ -541,6 +641,8 @@ struct State {
     /// upload held by `backpressure` moves no client bytes while it drains,
     /// and that is not idleness.
     progress: Arc<AtomicU64>,
+    /// Bytes queued across every UDP sub-session (see `MAX_UDP_BACKLOG`).
+    udp_queued: Arc<AtomicUsize>,
 }
 
 impl State {
@@ -553,7 +655,19 @@ impl State {
             msgs: Arc::new(AtomicUsize::new(0)),
             drained: Arc::new(Notify::new()),
             progress: Arc::new(AtomicU64::new(now_ms())),
+            udp_queued: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Whether some TCP sub-session's backlog is still moving: queued, and
+    /// not stalled by its own measure. Each backlog's stall clock starts when
+    /// it was queued, so a fresh upload on an old session is not taken for a
+    /// stuck one.
+    fn draining(&self, now: u64) -> bool {
+        self.subs.borrow().values().any(|s| match &s.kind {
+            SubKind::Tcp(t) => t.counters.msgs.load(Ordering::Relaxed) > 0 && !t.counters.stalled(now),
+            SubKind::Udp { .. } => false,
+        })
     }
 
     fn over_budget(&self) -> bool {
@@ -714,14 +828,13 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
                 // still moves: one stuck for STALL_GRACE does not (the reaper
                 // leaves a stuck stream that fits the budgets in place).
                 let wrote = instant_of(st.progress.load(Ordering::Relaxed));
-                let now = tokio::time::Instant::now();
-                if wrote + idle > now {
+                if wrote + idle > tokio::time::Instant::now() {
                     ctx.activity.touch_at(wrote);
-                } else if st.msgs.load(Ordering::Relaxed) == 0 || wrote + STALL_GRACE <= now {
-                    return Ok(());
-                } else {
+                } else if st.draining(now_ms()) {
                     // Not `touch_at(wrote)`: that is already past, a busy loop.
                     ctx.activity.touch();
+                } else {
+                    return Ok(());
                 }
             }
         }
@@ -941,6 +1054,10 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                 return;
             }
             let Some(dest) = f.dest else { return };
+            let Some(permit) = SubPermit::take() else {
+                send_end(dl_tx, f.id, OPT_ERROR).await;
+                return;
+            };
             let gen_id = st.next_gen.get();
             st.next_gen.set(gen_id + 1);
             let tcp = f.network == NET_TCP;
@@ -955,6 +1072,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     let _ = tx.send(f.data);
                 }
                 let handle = tokio::spawn(tcp_task(
+                    permit,
                     ctx.shared.clone(),
                     f.id,
                     gen_id,
@@ -986,10 +1104,21 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     }
                 };
                 let (tx, rx) = mpsc::channel(SUB_QUEUE);
-                if has_data && !f.data.is_empty() {
-                    let _ = tx.try_send((dest.0.clone(), dest.1, f.data));
+                if has_data
+                    && !f.data.is_empty()
+                    && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
+                {
+                    let _ = tx.try_send((dest.0.clone(), dest.1, f.data, c));
                 }
-                let handle = tokio::spawn(udp_task(ctx.shared.clone(), f.id, gen_id, lease, rx, dl_tx.clone()));
+                let handle = tokio::spawn(udp_task(
+                    permit,
+                    ctx.shared.clone(),
+                    f.id,
+                    gen_id,
+                    lease,
+                    rx,
+                    dl_tx.clone(),
+                ));
                 Sub {
                     gen_id,
                     kind: SubKind::Udp { tx, dest: Some(dest) },
@@ -1004,7 +1133,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
         STATUS_KEEP => {
             enum Target {
                 Tcp(TcpSub, u64),
-                Udp(mpsc::Sender<(Address, u16, Vec<u8>)>, Option<(Address, u16)>),
+                Udp(mpsc::Sender<Datagram>, Option<(Address, u16)>),
             }
             let target = match st.subs.borrow().get(&f.id) {
                 Some(Sub {
@@ -1034,9 +1163,11 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     backpressure(st, dl_tx, f.id, gen_id).await;
                 }
                 Some(Target::Udp(t, default)) => {
-                    if let Some((a, p)) = f.dest.or(default) {
+                    if let Some((a, p)) = f.dest.or(default)
+                        && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
+                    {
                         // Datagrams are dropped when the queue is full.
-                        let _ = t.try_send((a, p, f.data));
+                        let _ = t.try_send((a, p, f.data, c));
                     }
                 }
             }
@@ -1083,7 +1214,9 @@ fn open_udp(ctx: &Ctx, global_id: Option<[u8; 8]>) -> io::Result<Lease> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tcp_task(
+    _permit: SubPermit,
     shared: Arc<Shared>,
     id: u16,
     gen_id: u64,
@@ -1132,18 +1265,20 @@ async fn tcp_task(
             w.shutdown().await
         };
         let down = async {
+            // One read buffer for the sub-session; each frame is sized to what
+            // was read, so a queued frame costs its own bytes, not a chunk.
+            let mut buf = vec![0u8; payload];
             loop {
-                let mut f = vec![0u8; 8 + payload];
-                let n = r.read(&mut f[8..]).await?;
+                let n = r.read(&mut buf).await?;
                 if n == 0 {
                     return Ok(());
                 }
-                f.truncate(8 + n);
-                f[..2].copy_from_slice(&4u16.to_be_bytes());
-                f[2..4].copy_from_slice(&id.to_be_bytes());
-                f[4] = STATUS_KEEP;
-                f[5] = OPT_DATA;
-                f[6..8].copy_from_slice(&(n as u16).to_be_bytes());
+                let mut f = Vec::with_capacity(8 + n);
+                f.extend_from_slice(&4u16.to_be_bytes());
+                f.extend_from_slice(&id.to_be_bytes());
+                f.extend_from_slice(&[STATUS_KEEP, OPT_DATA]);
+                f.extend_from_slice(&(n as u16).to_be_bytes());
+                f.extend_from_slice(&buf[..n]);
                 if dl_tx.send(Msg::Frame(f)).await.is_err() {
                     return Ok(());
                 }
@@ -1166,11 +1301,12 @@ async fn tcp_task(
 }
 
 async fn udp_task(
+    _permit: SubPermit,
     shared: Arc<Shared>,
     id: u16,
     gen_id: u64,
     lease: Lease,
-    mut data_rx: mpsc::Receiver<(Address, u16, Vec<u8>)>,
+    mut data_rx: mpsc::Receiver<Datagram>,
     dl_tx: mpsc::Sender<Msg>,
 ) {
     let sock = &lease.sock;
@@ -1186,12 +1322,24 @@ async fn udp_task(
         let mut routed: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
         let mut seen = u64::MAX;
         let mut bt = BtFilter::new(shared.outbound.block_bittorrent());
-        while let Some((addr, port, data)) = data_rx.recv().await {
-            if let Ok(sa) = shared
-                .outbound
-                .resolve_udp(&addr.host(), port, &shared.local, prefer)
-                .await
-            {
+        // The last destination's resolution, reused for a short while: a
+        // stream of datagrams to one peer would otherwise pay a policy check
+        // and a DNS cache lookup (global lock, allocations) per datagram.
+        let mut last: Option<(Address, u16, SocketAddr, tokio::time::Instant)> = None;
+        while let Some((addr, port, data, _charge)) = data_rx.recv().await {
+            let now = tokio::time::Instant::now();
+            let resolved = match &last {
+                Some((a, p, sa, at)) if *a == addr && *p == port && now < *at + UDP_RESOLVE_REUSE => Ok(*sa),
+                _ => {
+                    let r = shared
+                        .outbound
+                        .resolve_udp(&addr.host(), port, &shared.local, prefer)
+                        .await;
+                    last = r.as_ref().ok().map(|sa| (addr, port, *sa, now));
+                    r
+                }
+            };
+            if let Ok(sa) = resolved {
                 if bt.blocks(sa, &data) {
                     continue;
                 }
@@ -1220,7 +1368,9 @@ async fn udp_task(
                 }
             }
             None => {
-                let mut buf = vec![0u8; 65535];
+                // A reply larger than the client takes is dropped by `reply`;
+                // one byte more is enough to tell it was larger.
+                let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
                 loop {
                     let Ok((n, src)) = sock.recv_from(&mut buf).await else {
                         return;
@@ -1426,7 +1576,7 @@ mod tests {
             config,
             reality: None,
             ktls: None,
-            local: LocalAddrs::new(),
+            local: Arc::new(LocalAddrs::new()),
             outbound,
             xudp: Arc::new(XudpCache::new()),
             kernel: false,
@@ -1790,6 +1940,19 @@ mod tests {
         }
         let (_, hub) = cache.acquire_at(ukey(2, 250), t0 + Duration::from_secs(1002)).unwrap();
         assert!(hub.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_associations_are_swept_without_another_acquire() {
+        let cache = XudpCache::new();
+        let (idle, held) = (ukey(0, 1), ukey(0, 2));
+        cache.acquire(idle).unwrap();
+        cache.release(idle);
+        cache.acquire(held).unwrap();
+        cache.sweep_at(Instant::now() + Duration::from_secs(10));
+        assert_eq!(cache.len(), 2, "not yet idle long enough");
+        cache.sweep_at(Instant::now() + XUDP_IDLE_TTL + Duration::from_secs(1));
+        assert_eq!(cache.len(), 1, "the idle one goes, the leased one stays");
     }
 
     #[tokio::test]
@@ -2217,6 +2380,70 @@ mod tests {
             "ends once nothing has moved for STALL_GRACE, took {took:?}"
         );
         drop(up);
+    }
+
+    /// A fresh upload on a session whose last TCP write is older than
+    /// STALL_GRACE gets its own grace: a destination that takes a while to
+    /// resolve must not end the session after one idle period.
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_upload_on_an_old_session_is_not_taken_for_a_stall() {
+        // A DNS server that never answers: the dial waits for its timeout.
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tail = format!(
+            "[dns]\nservers = [\"{}\"]\ntimeout_ms = 30000\n",
+            dns.local_addr().unwrap()
+        );
+        let ctx = test_ctx_with(1, &tail);
+        let (up, up_rx) = unbounded_channel::<Vec<u8>>();
+        let (down_tx, _down_rx) = unbounded_channel();
+        let mut rx = MockRx { rx: up_rx, cur: vec![] };
+        let mut tx = MockTx(down_tx);
+        let client = async {
+            // Keep-alives keep the session up past STALL_GRACE with no TCP write.
+            let t0 = tokio::time::Instant::now();
+            while t0.elapsed() < STALL_GRACE + Duration::from_secs(1) {
+                up.send(frame(0, STATUS_KEEPALIVE, 0, None, &[], None)).unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let dest = Some((NET_TCP, Address::Domain("slow.example".into()), 80));
+            up.send(frame(
+                1,
+                STATUS_NEW,
+                OPT_DATA,
+                dest,
+                &[],
+                Some(b"GET / HTTP/1.1\r\n\r\n"),
+            ))
+            .unwrap();
+            // Several idle periods while the lookup is still pending.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        tokio::select! {
+            r = serve_mux(&ctx, &mut rx, &mut tx) => panic!("the session ended with an upload pending: {r:?}"),
+            () = client => {}
+        }
+        drop(dns);
+    }
+
+    #[test]
+    fn udp_datagrams_are_charged_and_bounded() {
+        let q = Arc::new(AtomicUsize::new(0));
+        assert!(
+            UdpCharge::take(&q, MAX_UDP_PAYLOAD + 1).is_none(),
+            "larger than a client sends"
+        );
+        let mut held = Vec::new();
+        while let Some(c) = UdpCharge::take(&q, MAX_UDP_PAYLOAD) {
+            held.push(c);
+        }
+        assert_eq!(
+            held.len(),
+            MAX_UDP_BACKLOG / MAX_UDP_PAYLOAD,
+            "the session budget stops it"
+        );
+        assert!(UdpCharge::take(&q, 1).is_none(), "full, even for one byte");
+        held.clear();
+        assert_eq!(q.load(Ordering::Relaxed), 0, "every charge is given back");
     }
 
     /// With nothing queued, a silent client's session still ends at the idle

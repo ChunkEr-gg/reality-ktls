@@ -63,7 +63,8 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 ```
 
 - **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml). `public_address`
-  is the address `share` puts in links when `--address` is not given.
+  is the address (a host or IP, no port: links use the listen port) that `share` puts in
+  links when `--address` is not given.
 - **systemd:** [`deploy/reality-ktls.service`](deploy/reality-ktls.service). The server speaks `sd_notify`, accepts socket activation (`LISTEN_FDS`) and reloads its config on `SIGHUP` without dropping connections. Listen addresses change only on restart.
 - **Short ids:** each user gets one by default, derived from the server key and their
   UUID. On the REALITY path a UUID is accepted only behind its own short id; the kTLS
@@ -86,6 +87,9 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   a certificate's wildcard does. Prefer an ECDSA P-256 key: each handshake's signature
   costs a fraction of RSA-2048's. `setup` asks certbot for one (`--key-type ecdsa`, the
   default from certbot 2.0); an existing RSA lineage keeps its key type on renewal.
+  An expired certificate is not refused (that would take REALITY down on the next
+  restart too), but `run`, `check` and every reload log `ktls_certificate_expired`, and
+  `setup` treats it like a missing one.
 - **kTLS certificates:** `share` does not emit `pinnedPeerCertSha256`, so a link for a
   self-signed certificate must have that pin added by hand, or the client will reject the
   certificate.
@@ -106,9 +110,12 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 - **Log file:** `log_file` writes to a file (0600) instead of stderr and rotates by size
   (`log_file_max_mb`, `log_file_keep`). It is reopened on reload, and its directory is
   created if missing.
-- **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes;
-  each handshake has `handshake_timeout_ms`. Connections that find no slot are reset, so a
-  flood of slow handshakes cannot use up `max_connections`.
+- **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes,
+  taken once the ClientHello has arrived (reading it is bounded by
+  `client_hello_timeout_ms`); each handshake has `handshake_timeout_ms`. Connections that
+  find no slot are reset, so a flood of slow handshakes cannot use up `max_connections`.
+  Relays to the cover (probes, unknown SNIs, failed authentication) may use at most half
+  of `max_connections`; past that they are reset without dialling the cover.
 - **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
   your own servers), and `[outbound] ip` selects or prefers an address family. Through
   the system resolver, names are looked up as absolute (no search domains, so

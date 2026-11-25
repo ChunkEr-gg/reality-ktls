@@ -22,6 +22,16 @@ pub struct KtlsState {
 impl KtlsState {
     pub fn new(cfg: &config::Ktls) -> Result<Self, String> {
         let certs = load_chain(&cfg.cert, &cfg.domains)?;
+        // Not refused: a restart that refuses it would take REALITY down too,
+        // and a renewal plus reload fixes it. Said loudly instead.
+        if let Err(e) = still_valid(&certs[0], unix_now()) {
+            crate::log!(
+                0,
+                "ktls_certificate_expired",
+                path = cfg.cert.display(),
+                note = format!("{e}; verifying clients fail until it is renewed and reloaded")
+            );
+        }
         let key = PrivateKeyDer::from_pem_file(&cfg.key).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
@@ -77,9 +87,26 @@ fn load_chain(path: &std::path::Path, domains: &[String]) -> Result<Vec<Certific
     Ok(certs)
 }
 
-/// Whether the certificate chain at `path` loads and covers every domain.
+/// Whether the certificate chain at `path` loads, covers every domain and
+/// has not expired.
 pub fn cert_covers(path: &std::path::Path, domains: &[String]) -> Result<(), String> {
-    load_chain(path, domains).map(drop)
+    let certs = load_chain(path, domains)?;
+    still_valid(&certs[0], unix_now()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Whether the leaf's notAfter is still ahead of `now`. An unreadable date
+/// is not held against it; rustls already parsed the certificate.
+fn still_valid(leaf: &CertificateDer<'_>, now: i64) -> Result<(), String> {
+    match crate::check_cover::not_after(leaf) {
+        Some(t) if t <= now => Err("the certificate has expired".into()),
+        _ => Ok(()),
+    }
 }
 
 pub struct KtlsEstablished {
@@ -460,6 +487,15 @@ mod tests {
         let err = covers_domains(&leaf, &["*.exact.test".into()]).unwrap_err();
         assert!(err.contains("*.exact.test"), "{err}");
         assert!(covers_domains(&leaf, &["a.b.wild.test".into()]).is_err(), "one label");
+    }
+
+    #[test]
+    fn an_expired_certificate_is_reported() {
+        let leaf = CertificateDer::pem_slice_iter(CERT.as_bytes()).next().unwrap().unwrap();
+        let end = crate::check_cover::not_after(&leaf).expect("readable notAfter");
+        assert!(still_valid(&leaf, end - 1).is_ok());
+        let e = still_valid(&leaf, end).unwrap_err();
+        assert!(e.contains("expired"), "{e}");
     }
 
     /// SANs `*.wild.test` and `only.exact.test`.

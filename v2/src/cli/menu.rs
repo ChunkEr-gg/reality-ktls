@@ -389,8 +389,9 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
 fn change_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
     let current = c.public_address.clone().unwrap_or_default();
-    let a = t.ask_valid("Public address (empty to remove)", Some(&current), |s| {
-        if s.is_empty() {
+    // Empty input keeps the current value, so removal needs its own answer.
+    let a = t.ask_valid("Public address (- to remove)", Some(&current), |s| {
+        if s.is_empty() || s == "-" {
             Ok(String::new())
         } else {
             valid_address(s).map(|()| s.to_owned())
@@ -501,6 +502,16 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             if t.confirm("Restore the previous version?", true)? {
                 std::fs::write(path, before).map_err(|e| format!("{}: {e}", path.display()))?;
                 t.ok("restored");
+            } else {
+                // Kept for a later fix, but the last good version must not be
+                // lost with it.
+                match system::write_backup(path, &before) {
+                    Ok(()) => t.note(&format!(
+                        "The previous version is kept at {}.",
+                        system::backup_path(path).display()
+                    )),
+                    Err(e) => t.warn(&format!("the previous version could not be kept: {e}")),
+                }
             }
             Ok(())
         }
@@ -586,7 +597,7 @@ mod tests {
     #[test]
     fn settings_change_through_the_menu() {
         let path = temp_config("settings");
-        // Port 8443, log level debug, block BitTorrent, remove the address,
+        // Port 8443, log level debug, block BitTorrent, keep the address,
         // an unknown item, then exit at end of input.
         let mut t = scripted("14\n8443\n\n16\n4\n\n17\ny\n\n15\n\n\nzz\n\n");
         run(&mut t, &path).unwrap();
@@ -596,8 +607,12 @@ mod tests {
         assert_eq!(c.listen[0].port(), 8443);
         assert_eq!(c.log_level, 3);
         assert!(c.outbound.block.bittorrent);
-        // Enter at the address prompt keeps the current one.
+        // Enter at the address prompt keeps the current one ...
         assert_eq!(c.public_address.as_deref(), Some("203.0.113.7"));
+        // ... and `-` removes it.
+        let mut t = scripted("15\n-\n\n0\n");
+        run(&mut t, &path).unwrap();
+        assert_eq!(crate::config::load(&path).unwrap().public_address, None);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

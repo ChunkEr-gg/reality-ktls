@@ -88,6 +88,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     }
     let new = crate::config::parse(&d.text(), base)?;
     crate::server::Shared::build(new.clone(), true, None)?;
+    actions::unchanged_since(config_path, &d)?;
     system::write_config(config_path, &d.text())?;
     if args[0] == "add" {
         actions::print_links(&mut t, &new, &args[1], None);
@@ -96,7 +97,10 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     }
     if system::is_root() && system::status().is_some_and(|s| s.active == "active") {
         system::systemctl(&["reload", system::SERVICE])?;
-        t.ok("reloaded the running service");
+        // The unit's reload only sends SIGHUP: the server applies it on its
+        // own and says so in its log, so success here is only "asked".
+        t.ok("asked the running service to reload");
+        t.note("It logs `reloaded`, or `reload_failed` with the reason: journalctl -u reality-ktls -n 5");
     } else {
         t.note("Reload the server to apply: systemctl reload reality-ktls");
     }

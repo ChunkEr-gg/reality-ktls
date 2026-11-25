@@ -41,6 +41,10 @@ fn abort(sock: &TcpStream) {
 
 enum ReadRequestError {
     Timeout,
+    /// The client closed before a whole request arrived.
+    Closed,
+    /// A read failed: a record did not decrypt, an alert, a reset.
+    Failed(io::Error),
     Bad,
 }
 
@@ -57,7 +61,9 @@ async fn read_request<R: PlainRead>(
     loop {
         let chunk = match tokio::time::timeout_at(deadline, rx.read_chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
-            _ => return Err(ReadRequestError::Timeout),
+            Ok(Ok(None)) => return Err(ReadRequestError::Closed),
+            Ok(Err(e)) => return Err(ReadRequestError::Failed(e)),
+            Err(_) => return Err(ReadRequestError::Timeout),
         };
         head.extend_from_slice(chunk);
         match vless::decode_request(&head) {
@@ -125,7 +131,20 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
     rx.hold_kernel();
     let (request, head) = match read_request(&mut rx, shared.config.client_hello_timeout).await {
         Ok(v) => v,
-        Err(ReadRequestError::Timeout) => return abort(&client),
+        // Debug only: an authenticated client failing here is worth a line
+        // when diagnosing, not in normal operation.
+        Err(ReadRequestError::Timeout) => {
+            crate::log!(3, "rejected", path = "reality", reason = "request_timeout");
+            return abort(&client);
+        }
+        Err(ReadRequestError::Closed) => {
+            crate::log!(3, "rejected", path = "reality", reason = "closed_before_request");
+            return abort(&client);
+        }
+        Err(ReadRequestError::Failed(e)) => {
+            crate::log!(3, "rejected", path = "reality", reason = "read_failed", error = e);
+            return abort(&client);
+        }
         Err(ReadRequestError::Bad) => {
             crate::log!(2, "rejected", path = "reality", reason = "bad_request");
             return abort(&client);
@@ -187,8 +206,15 @@ pub async fn run_ktls(
     let first = match tokio::time::timeout(shared.config.client_hello_timeout, rx.read_chunk()).await {
         Ok(Ok(Some(chunk))) => chunk.to_vec(),
         Ok(Ok(None)) => return,
+        Ok(Err(e)) => {
+            crate::log!(3, "rejected", path = "ktls", reason = "read_failed", error = e);
+            return abort(&client);
+        }
         // A silent client: nginx would also wait and then close.
-        _ => return abort(&client),
+        Err(_) => {
+            crate::log!(3, "rejected", path = "ktls", reason = "request_timeout");
+            return abort(&client);
+        }
     };
     let decision = match vless::decode_request(&first) {
         Ok(r) => match (find_user(&shared, &r.uuid), r.flow) {

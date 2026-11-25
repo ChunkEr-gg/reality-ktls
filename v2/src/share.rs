@@ -15,6 +15,21 @@ fn percent(s: &str) -> String {
         .collect()
 }
 
+/// `s` as a JSON string body: quotes, backslashes and control characters
+/// escaped.
+fn json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Whether `s` is served by any of `names`, wildcards included.
 fn sni_in(names: &[String], s: &str) -> bool {
     let s = s.to_ascii_lowercase();
@@ -66,8 +81,19 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
     let uuid = util::format_uuid(&user.uuid);
     let mut lines = Vec::new();
     let mut notes = Vec::new();
+    if !matches!(o.format, "uri" | "xray") {
+        return Err(format!("share: --format must be uri or xray, not `{}`", o.format));
+    }
     // --address, else the config's public_address.
     let address = o.address.map(str::to_owned).or_else(|| config.public_address.clone());
+    if let Some(a) = &address
+        && a.contains(':')
+        && a.parse::<std::net::Ipv6Addr>().is_err()
+    {
+        return Err(format!(
+            "share: `{a}` carries a port; give the host only (and --port for the port)"
+        ));
+    }
     // `--sni` can only serve one SNI namespace: route() checks the ktls domains
     // first, so a REALITY link carrying a ktls name is handed to rustls and can
     // never authenticate, and a ktls link carrying a REALITY name is spliced to
@@ -108,11 +134,14 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
                 let alpn: Vec<String> = k.alpn.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
                 lines.push(("ktls", match o.format {
                     "xray" => format!(
-                        r#"{{"tag":"ktls","protocol":"vless","settings":{{"vnext":[{{"address":"{host}","port":{port},"users":[{{"id":"{uuid}","encryption":"none","flow":""}}]}}]}},"streamSettings":{{"network":"tcp","security":"tls","tlsSettings":{{"serverName":"{sni}","fingerprint":"chrome","alpn":[{}]}}}}}}"#,
-                        alpn.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(",")
+                        r#"{{"tag":"ktls","protocol":"vless","settings":{{"vnext":[{{"address":"{}","port":{port},"users":[{{"id":"{uuid}","encryption":"none","flow":""}}]}}]}},"streamSettings":{{"network":"tcp","security":"tls","tlsSettings":{{"serverName":"{}","fingerprint":"chrome","alpn":[{}]}}}}}}"#,
+                        json(&host),
+                        json(&sni),
+                        alpn.iter().map(|a| format!("\"{}\"", json(a))).collect::<Vec<_>>().join(",")
                     ),
                     _ => format!(
-                        "vless://{uuid}@{addr}?encryption=none&security=tls&sni={sni}&fp=chrome&alpn={}&type=tcp#{}",
+                        "vless://{uuid}@{addr}?encryption=none&security=tls&sni={}&fp=chrome&alpn={}&type=tcp#{}",
+                        percent(&sni),
                         percent(&alpn.join(",")),
                         percent(&format!("{name}-ktls"))
                     ),
@@ -149,10 +178,13 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
                 let addr = authority(&host, port);
                 lines.push(("reality", match o.format {
                     "xray" => format!(
-                        r#"{{"tag":"reality","protocol":"vless","settings":{{"vnext":[{{"address":"{host}","port":{port},"users":[{{"id":"{uuid}","encryption":"none","flow":"xtls-rprx-vision"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"serverName":"{sni}","fingerprint":"chrome","publicKey":"{pbk}","shortId":"{sid}"}}}}}}"#
+                        r#"{{"tag":"reality","protocol":"vless","settings":{{"vnext":[{{"address":"{}","port":{port},"users":[{{"id":"{uuid}","encryption":"none","flow":"xtls-rprx-vision"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"serverName":"{}","fingerprint":"chrome","publicKey":"{pbk}","shortId":"{sid}"}}}}}}"#,
+                        json(&host),
+                        json(&sni)
                     ),
                     _ => format!(
-                        "vless://{uuid}@{addr}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={sni}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp#{}",
+                        "vless://{uuid}@{addr}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp#{}",
+                        percent(&sni),
                         percent(&format!("{name}-reality"))
                     ),
                 }));
@@ -185,6 +217,12 @@ mod tests {
             !ktls_sni_in(&names, "a.b.example.com"),
             "a certificate wildcard is one label"
         );
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(json("x\ny"), "x\\u000ay");
     }
 
     #[test]

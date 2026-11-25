@@ -136,7 +136,9 @@ pub fn install(sock: &impl AsRawFd, dir: Direction, keys: &DirectionKeys) -> io:
         && let Err(e) = setsockopt(fd, SOL_TLS, TLS_RX_EXPECT_NO_PAD, &1u32.to_ne_bytes())
     {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // Only spent once it is really written: a refusal while info lines
+        // are filtered out must not silence the next one after a reload.
+        if crate::util::log_enabled(2) && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             crate::log!(2, "ktls_rx_no_pad_unavailable", error = e);
         }
     }

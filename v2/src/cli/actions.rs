@@ -43,6 +43,7 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
     let text = doc.text();
     let base = path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
+    unchanged_since(path, doc)?;
     if let Err(e) = crate::server::Shared::build(config, true, None) {
         t.warn(&format!("the server would refuse this config: {e}"));
         if !t.confirm("Save anyway?", false)? {
@@ -52,6 +53,19 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
     system::write_config(path, &text)?;
     t.ok(&format!("saved {} (the previous version is in .bak)", path.display()));
     Ok(true)
+}
+
+/// Refuses to save over a file that changed after `doc` was read from it: a
+/// menu left at a prompt must not silently undo a `user add` or `user remove`
+/// (a revocation) made in the meantime.
+pub fn unchanged_since(path: &Path, doc: &Doc) -> Res<()> {
+    match std::fs::read_to_string(path) {
+        Ok(now) if now != doc.source() => Err(format!(
+            "not saved: {} changed since it was read; nothing was written, so read it again and redo the change",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Offers to apply a saved change to the running service. Listen addresses
@@ -314,6 +328,22 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save over a file that changed since it was read is refused.
+    #[test]
+    fn a_save_over_a_changed_file_is_refused() {
+        let path = std::env::temp_dir().join(format!("rk-stale-{}.toml", std::process::id()));
+        std::fs::write(&path, "a = 1\n").unwrap();
+        let doc = Doc::new("a = 1\n");
+        assert!(unchanged_since(&path, &doc).is_ok());
+        std::fs::write(&path, "a = 1\nb = 2\n").unwrap();
+        assert!(
+            unchanged_since(&path, &doc)
+                .unwrap_err()
+                .contains("changed since it was read")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn run_hook(script: &str, dest: &Path, lineage: &Path) -> std::process::Output {
         let group = std::process::Command::new("id").arg("-gn").output().unwrap();

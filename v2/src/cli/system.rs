@@ -167,13 +167,28 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
                 path.display()
             ));
         }
-        write_backup(path, &std::fs::read_to_string(path).map_err(show)?)?;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map_err(show)?;
-        return f.write_all(text.as_bytes()).map_err(show);
+        // Rewritten in place, which keeps the file's owner, group and mode,
+        // after a backup that is on disk first. A write that fails part-way
+        // (ENOSPC) puts the old contents back rather than leave a cut-off
+        // config, and so the private key, behind.
+        let old = std::fs::read_to_string(path).map_err(show)?;
+        write_backup(path, &old)?;
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).map_err(show)?;
+        return match rewrite(&mut f, text) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let back = rewrite(&mut f, &old).is_ok();
+                Err(format!(
+                    "{}: {e}; {}",
+                    path.display(),
+                    if back {
+                        "the previous contents were put back"
+                    } else {
+                        "the previous version is in the .bak file"
+                    }
+                ))
+            }
+        };
     }
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -190,7 +205,28 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
     f.set_permissions(std::fs::Permissions::from_mode(0o640))
         .map_err(show)?;
     f.write_all(text.as_bytes()).map_err(show)?;
+    f.sync_all().map_err(show)?;
     give_group(path, ACCOUNT)
+}
+
+/// Replaces `f`'s contents with `text` and waits for the disk.
+fn rewrite(f: &mut std::fs::File, text: &str) -> std::io::Result<()> {
+    use std::io::Seek;
+    f.set_len(0)?;
+    f.rewind()?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
+/// fsyncs `path`'s directory, so a rename into it survives a crash.
+fn sync_dir(path: &Path) {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
 }
 
 /// Whether we may add files next to `path`.
@@ -228,12 +264,15 @@ pub fn write_backup(path: &Path, text: &str) -> Res<()> {
     let written = (|| {
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(text.as_bytes())?;
+        f.sync_all()?;
         std::fs::rename(&tmp, &bak)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    written.map_err(show)
+    written.map_err(show)?;
+    sync_dir(&bak);
+    Ok(())
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {

@@ -33,6 +33,12 @@ use tokio::time::{Instant, timeout};
 const NEGATIVE_TTL: Duration = Duration::from_secs(10);
 /// How long a timeout or server failure is remembered.
 const FAILURE_TTL: Duration = Duration::from_secs(2);
+/// `getaddrinfo` calls running at once, process-wide. One cannot be
+/// cancelled: a lookup that times out keeps its blocking thread until the
+/// system resolver gives up, and every worker runtime's blocking pool is
+/// shared with other work. Past this, a lookup fails at once ("resolver
+/// busy") instead of piling more threads behind hung ones.
+const MAX_SYSTEM_LOOKUPS: usize = 64;
 /// Advertised EDNS(0) UDP payload size (the DNS flag day 2020 value).
 const EDNS_UDP: u16 = 1232;
 const QTYPE_A: u16 = 1;
@@ -162,23 +168,21 @@ impl Resolver {
             let lo: [IpAddr; 2] = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
             return (Ok(lo.into()), self.cfg.system_ttl);
         }
+        let Ok(permit) = system_lookups().clone().try_acquire_owned() else {
+            crate::log!(1, "dns_resolver_busy", max = MAX_SYSTEM_LOOKUPS);
+            return (Err(Failure::Failed), self.cfg.system_ttl);
+        };
         let absolute = format!("{host}.");
-        let answer = match timeout(self.cfg.timeout, tokio::net::lookup_host((absolute.as_str(), 0))).await {
+        // The permit goes with the thread, not with this future: it is only
+        // free again once getaddrinfo has really returned.
+        let lookup = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            getaddrinfo(&absolute)
+        });
+        let answer = match timeout(self.cfg.timeout, lookup).await {
             Err(_) => Err(Failure::Timeout),
-            Ok(Err(_)) => Err(Failure::NotFound),
-            Ok(Ok(addrs)) => {
-                let mut ips: Vec<IpAddr> = Vec::new();
-                for a in addrs {
-                    if !ips.contains(&a.ip()) {
-                        ips.push(a.ip());
-                    }
-                }
-                if ips.is_empty() {
-                    Err(Failure::NotFound)
-                } else {
-                    Ok(ips.into())
-                }
-            }
+            Ok(Err(_)) => Err(Failure::Failed),
+            Ok(Ok(r)) => r.map(Into::into),
         };
         (answer, self.cfg.system_ttl)
     }
@@ -194,6 +198,64 @@ impl Resolver {
             query(&self.cfg.servers, &name, QTYPE_A, deadline),
         );
         combine(v6, v4)
+    }
+}
+
+fn system_lookups() -> &'static Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_SYSTEM_LOOKUPS)))
+}
+
+/// The system resolver's addresses for `host`, without duplicates. A name
+/// that does not exist is `NotFound` (remembered for the negative TTL); a
+/// resolver that could not answer (`EAI_AGAIN`, a dead server) is `Failed`,
+/// remembered only briefly.
+fn getaddrinfo(host: &str) -> Result<Vec<IpAddr>, Failure> {
+    let name = std::ffi::CString::new(host).map_err(|_| Failure::NotFound)?;
+    // SAFETY: an all-zero addrinfo is the documented "no hints" value.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: valid C string and hints; `res` is freed below on success.
+    let rc = unsafe { libc::getaddrinfo(name.as_ptr(), std::ptr::null(), &raw const hints, &raw mut res) };
+    if rc != 0 {
+        return Err(match rc {
+            libc::EAI_NONAME | libc::EAI_NODATA | libc::EAI_FAMILY => Failure::NotFound,
+            _ => Failure::Failed,
+        });
+    }
+    let mut ips: Vec<IpAddr> = Vec::new();
+    let mut p = res;
+    while !p.is_null() {
+        // SAFETY: a node of the list getaddrinfo returned, not yet freed.
+        let ai = unsafe { &*p };
+        let ip = match ai.ai_family {
+            libc::AF_INET if !ai.ai_addr.is_null() => {
+                // SAFETY: ai_family says ai_addr points to a sockaddr_in.
+                let sa = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in>() };
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))))
+            }
+            libc::AF_INET6 if !ai.ai_addr.is_null() => {
+                // SAFETY: ai_family says ai_addr points to a sockaddr_in6.
+                let sa = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in6>() };
+                Some(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)))
+            }
+            _ => None,
+        };
+        if let Some(ip) = ip
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+        }
+        p = ai.ai_next;
+    }
+    // SAFETY: the list getaddrinfo returned, freed once.
+    unsafe { libc::freeaddrinfo(res) };
+    if ips.is_empty() {
+        Err(Failure::NotFound)
+    } else {
+        Ok(ips)
     }
 }
 

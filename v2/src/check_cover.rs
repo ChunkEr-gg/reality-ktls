@@ -20,6 +20,13 @@ use crate::net::LocalAddrs;
 use crate::reality::cover::NoVerify;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// A whole handshake, not each read: a cover that trickles a byte every few
+/// seconds must not hold the check (or setup's vetting) for hours. The
+/// runtime prober has the same 10 s bound.
+#[cfg(not(test))]
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(1500);
 const FAR: Duration = Duration::from_millis(150);
 const ROOT_BUNDLES: [&str; 4] = [
     "/etc/ssl/certs/ca-certificates.crt",
@@ -363,8 +370,43 @@ fn handshake(
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let name = ServerName::try_from(sni.to_owned()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    let deadline = Instant::now() + HANDSHAKE_DEADLINE;
     while conn.is_handshaking() {
-        conn.complete_io(&mut sock)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("not finished within {} s", HANDSHAKE_DEADLINE.as_secs()),
+            ));
+        }
+        sock.set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
+        sock.set_write_timeout(Some(left.min(IO_TIMEOUT)))?;
+        // A socket timeout reads as EAGAIN; say what it is.
+        let timed_out = |e: io::Error| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no progress within {} s", left.min(IO_TIMEOUT).as_secs_f32()),
+            ),
+            _ => e,
+        };
+        // One step at a time: `complete_io` loops on its own until the
+        // handshake moves, which a trickle never lets it do.
+        while conn.wants_write() {
+            conn.write_tls(&mut sock).map_err(timed_out)?;
+        }
+        if conn.is_handshaking() && conn.wants_read() {
+            if conn.read_tls(&mut sock).map_err(timed_out)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            conn.process_new_packets().map_err(|e| {
+                // Send the alert rustls queued, as complete_io would.
+                let _ = conn.write_tls(&mut sock);
+                io::Error::new(io::ErrorKind::InvalidData, e)
+            })?;
+        }
+    }
+    while conn.wants_write() {
+        conn.write_tls(&mut sock)?;
     }
     Ok(conn)
 }
@@ -393,7 +435,7 @@ fn der_next(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// The leaf certificate's notAfter, in Unix seconds.
-fn not_after(cert: &[u8]) -> Option<i64> {
+pub(crate) fn not_after(cert: &[u8]) -> Option<i64> {
     let (0x30, cert, _) = der_next(cert)? else { return None };
     let (0x30, tbs, _) = der_next(cert)? else { return None };
     let mut rest = tbs;
@@ -535,6 +577,33 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
             }
         });
         addr
+    }
+
+    /// A cover that trickles its reply never trips the per-read timeout; the
+    /// whole handshake is still bounded.
+    #[test]
+    fn a_trickling_cover_hits_the_handshake_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut hello = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s, &mut hello);
+            // A handshake record header promising 16 KiB, then one byte at a time.
+            let _ = std::io::Write::write_all(&mut s, &[0x16, 0x03, 0x03, 0x40, 0x00]);
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(200));
+                if std::io::Write::write_all(&mut s, &[0]).is_err() {
+                    return;
+                }
+            }
+        });
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(NoVerify(Arc::clone(&provider)));
+        let started = Instant::now();
+        let e = handshake(connect(addr, IO_TIMEOUT).unwrap(), "cover.test", verifier, &provider).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(started.elapsed() < HANDSHAKE_DEADLINE + Duration::from_secs(1));
     }
 
     fn verdict(lines: &[Line], needle: &str) -> Option<Verdict> {

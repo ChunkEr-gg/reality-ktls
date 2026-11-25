@@ -28,6 +28,8 @@ pub fn strings(items: &[String]) -> String {
 
 pub struct Doc {
     lines: Vec<String>,
+    /// The text this was read from, to tell whether the file changed since.
+    source: String,
 }
 
 #[derive(PartialEq, Debug)]
@@ -64,7 +66,12 @@ impl Doc {
     pub fn new(text: &str) -> Self {
         Self {
             lines: text.lines().map(str::to_owned).collect(),
+            source: text.to_owned(),
         }
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     pub fn text(&self) -> String {
