@@ -485,11 +485,17 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         use std::os::unix::fs::MetadataExt;
         let gid = system::group_id(system::ACCOUNT);
         let enterable = m.mode() & 0o001 != 0 || (Some(m.gid()) == gid && m.mode() & 0o010 != 0);
+        // Not changed here: its group and mode may be what others rely on
+        // (and a group's write bit must not pass to the service group).
         if !enterable {
-            system::give_group(cert_dir, system::ACCOUNT)?;
-            std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode((m.mode() & 0o7777) | 0o050))
-                .map_err(|e| format!("{CERT_DIR}: {e}"))?;
-            t.note(&format!("gave the {} group access to {CERT_DIR}", system::ACCOUNT));
+            t.warn(&format!(
+                "the {} group cannot enter {CERT_DIR}, so the service cannot read the certificate",
+                system::ACCOUNT
+            ));
+            t.note(&format!(
+                "Grant it search access, e.g. `setfacl -m g:{}:x {CERT_DIR}`.",
+                system::ACCOUNT
+            ));
         }
     }
     let hook = hook_for(domain, config_path, &bin);
@@ -584,16 +590,39 @@ mod tests {
         assert_eq!(renew_args("v", Some(auto)), ["renew", "--cert-name", "v"]);
         let dns = "[renewalparams]\nauthenticator = manual\npref_challs = dns-01,\nreuse_key = True\nkey_type = ecdsa\nelliptic_curve = secp384r1\nrsa_key_size = 2048\n";
         assert_eq!(
-            renew_args("v", Some(dns)).join(" "),
-            "certonly --manual --cert-name v --preferred-challenges dns-01 --reuse-key --key-type ecdsa --elliptic-curve secp384r1"
+            renew_args("v", Some(dns)),
+            [
+                "certonly",
+                "--manual",
+                "--cert-name",
+                "v",
+                "--preferred-challenges",
+                "dns-01",
+                "--reuse-key",
+                "--key-type",
+                "ecdsa",
+                "--elliptic-curve",
+                "secp384r1"
+            ]
         );
         let http = "[renewalparams]\nauthenticator = manual\npref_challs = http-01, dns-01,\nkey_type = rsa\nrsa_key_size = 4096\n";
         assert_eq!(
-            renew_args("v", Some(http)).join(" "),
-            "certonly --manual --cert-name v --preferred-challenges http-01,dns-01 --key-type rsa --rsa-key-size 4096"
+            renew_args("v", Some(http)),
+            [
+                "certonly",
+                "--manual",
+                "--cert-name",
+                "v",
+                "--preferred-challenges",
+                "http-01,dns-01",
+                "--key-type",
+                "rsa",
+                "--rsa-key-size",
+                "4096"
+            ]
         );
         let old = "[renewalparams]\nauthenticator = manual\nmanual_auth_hook = None\n";
-        assert_eq!(renew_args("v", Some(old)).join(" "), "certonly --manual --cert-name v");
+        assert_eq!(renew_args("v", Some(old)), ["certonly", "--manual", "--cert-name", "v"]);
     }
 
     #[test]
