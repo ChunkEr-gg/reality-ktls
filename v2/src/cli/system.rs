@@ -610,10 +610,9 @@ mod tests {
             Some(found) => found,
             None => {
                 eprintln!("note: no user with a supplementary group; checking a primary group only");
-                match (user_ids("nobody"), group_id("nogroup")) {
-                    (Some(_), Some(g)) => ("nobody".to_owned(), g),
-                    _ => panic!("no user to check readable_by with as root"),
-                }
+                // Its own primary gid: the group's name differs by distro.
+                let (_, g) = user_ids("nobody").expect("no user to check readable_by with as root");
+                ("nobody".to_owned(), g)
             }
         };
         let dir = private_dir("readable-root");
