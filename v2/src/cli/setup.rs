@@ -466,7 +466,7 @@ pub fn command(config_path: &Path) -> Res<()> {
             false
         }
     };
-    if let Err(e) = actions::offer_certbot_hook(&mut t, &config, config_path) {
+    if let Err(e) = actions::offer_certbot_hook(&mut t, &config, config_path, false) {
         t.err(&e);
     }
     if installed && let Err(e) = actions::start_service(&mut t) {

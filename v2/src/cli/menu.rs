@@ -554,17 +554,18 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Puts the version an edit replaced at `.bak`, except over a backup that is
-/// valid when the replaced version is not: a draft kept invalid earlier must
-/// not push out the good copy. Anything else is kept, even a version that
-/// fails only because files it names have moved (a backup that names them
-/// fails the same way), so there is always a previous version.
+/// Puts the version an edit replaced at `.bak`, unless the backup is better
+/// than it: one that passes `check` beats one that only parses (a
+/// certificate it names has moved, say), which beats one that does not
+/// parse. A draft kept invalid must not push out a better copy; an equal or
+/// better version replaces it, and with no backup yet anything is kept, so
+/// there is always a previous version.
 fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: &str) {
     let bak = system::backup_path(path);
-    let bak_valid = std::fs::read_to_string(&bak).is_ok_and(|b| valid_config(path, &b));
-    if bak_valid && !valid_config(path, before) {
+    let bak_tier = std::fs::read_to_string(&bak).ok().map(|b| config_tier(path, &b));
+    if bak_tier.is_some_and(|b| b > config_tier(path, before)) {
         t.note(&format!(
-            "The previous version was not valid; {} still holds the last valid one.",
+            "The previous version was less valid than {}, which is kept.",
             bak.display()
         ));
         return;
@@ -577,25 +578,26 @@ fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: 
     }
 }
 
-/// Installs or renews the kTLS certificate, alone: the rest of the config
-/// stays as it is.
-fn certificate<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let (_, c) = load(path)?;
-    let Some(k) = &c.ktls else {
-        t.note("There is no [ktls] section; REALITY needs no certificate.");
-        return Ok(());
-    };
-    if k.key.exists() && crate::ktls::accept::cert_covers(&k.cert, &k.domains).is_ok() {
-        t.ok("the certificate is in place, valid for every domain and not expired");
-        return Ok(());
+/// How usable `text` is as the config at `path`: 2 passes `check`, 1 only
+/// parses, 0 does not parse.
+fn config_tier(path: &Path, text: &str) -> u8 {
+    let base = path.parent().unwrap_or(Path::new("/"));
+    match crate::config::parse(text, base) {
+        Ok(c) => 1 + u8::from(crate::server::Shared::build(c, true, None).is_ok()),
+        Err(_) => 0,
     }
-    actions::offer_certbot_hook(t, &c, path)
 }
 
-/// Whether `text` would pass `check` as the config at `path`.
-fn valid_config(path: &Path, text: &str) -> bool {
-    let base = path.parent().unwrap_or(Path::new("/"));
-    crate::config::parse(text, base).is_ok_and(|c| crate::server::Shared::build(c, true, None).is_ok())
+/// Installs or renews the kTLS certificate, alone: the rest of the config
+/// stays as it is. A valid certificate is still renewed through certbot,
+/// which decides whether it is due.
+fn certificate<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (_, c) = load(path)?;
+    if c.ktls.is_none() {
+        t.note("There is no [ktls] section; REALITY needs no certificate.");
+        return Ok(());
+    }
+    actions::offer_certbot_hook(t, &c, path, true)
 }
 
 #[cfg(test)]
@@ -687,6 +689,29 @@ mod tests {
         assert!(output(&t).contains("the edited config is valid"), "{}", output(&t));
         assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A backup that only parses (its certificate moved) is not replaced
+    /// by a draft that does not parse, but is by one that parses too.
+    #[test]
+    fn a_parsing_backup_beats_an_unparseable_draft() {
+        let path = temp_config("tiers");
+        let good = std::fs::read_to_string(&path).unwrap();
+        let moved = good.replace(
+            "[[users]]",
+            "[ktls]\ndomains = [\"vpn.example.org\"]\ncert = \"/moved/c.pem\"\nkey = \"/moved/k.pem\"\n\n[[users]]",
+        );
+        assert_eq!(config_tier(&path, &moved), 1);
+        assert_eq!(config_tier(&path, "listen = ["), 0);
+        assert_eq!(config_tier(&path, &good), 2);
+        std::fs::write(system::backup_path(&path), &moved).unwrap();
+        let mut t = scripted("");
+        keep_previous(&mut t, &path, "listen = [");
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), moved);
+        let again = format!("{moved}# again\n");
+        keep_previous(&mut t, &path, &again);
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), again);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// With no backup yet, the replaced version is kept even if it no longer

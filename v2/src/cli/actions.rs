@@ -231,6 +231,28 @@ pub fn offer_service<R: BufRead, W: Write>(
 /// The deploy hook with this install's lineage and config path filled in: it
 /// must check the config the service runs with, and renew only its own
 /// certificate.
+/// The certbot lineage for these domains: the first exact name, or the
+/// first wildcard's parent when there are only wildcards.
+fn lineage_name(domains: &[String]) -> Option<&str> {
+    domains
+        .iter()
+        .find(|d| !d.starts_with("*."))
+        .or_else(|| domains.first())
+        .map(|d| d.strip_prefix("*.").unwrap_or(d))
+}
+
+/// The certbot command that requests one certificate for every domain into
+/// the `lineage`; wildcards make it a manual DNS-01 request.
+fn request_command(lineage: &str, domains: &[String]) -> String {
+    let names: Vec<String> = domains.iter().map(|d| format!("-d '{d}'")).collect();
+    let how = if domains.iter().any(|d| d.starts_with("*.")) {
+        "--manual --preferred-challenges dns"
+    } else {
+        "--standalone"
+    };
+    format!("certbot certonly {how} --cert-name {lineage} {}", names.join(" "))
+}
+
 fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
     // Absolute: certbot runs hooks from its own working directory.
     let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
@@ -243,45 +265,73 @@ fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
     )
 }
 
-pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, config_path: &Path) -> Res<()> {
+pub fn offer_certbot_hook<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config: &Config,
+    config_path: &Path,
+    renew: bool,
+) -> Res<()> {
+    use crate::ktls::accept::{CertIssue, cert_covers, check_cert, check_pair};
     let Some(k) = &config.ktls else { return Ok(()) };
-    let Some(domain) = k.domains.iter().find(|d| !d.starts_with("*.")) else {
+    let Some(domain) = lineage_name(&k.domains) else {
         return Ok(());
     };
     let default_paths =
         k.cert == Path::new(CERT_DIR).join("fullchain.pem") && k.key == Path::new(CERT_DIR).join("privkey.pem");
-    // A pair that is there and covers the domains needs nothing; one for
-    // other names (the domains changed) is replaced like a missing one.
-    if k.key.exists() {
-        match crate::ktls::accept::cert_covers(&k.cert, &k.domains) {
-            Ok(()) => return Ok(()),
-            Err(e) if k.cert.exists() => t.warn(&e),
-            Err(_) => {}
-        }
+    // A pair that is there, matches and covers the domains needs nothing at
+    // setup; one for other names (the domains changed), or whose key is not
+    // the certificate's, is replaced like a missing one.
+    let pair = check_pair(k);
+    match &pair {
+        Ok(()) if !renew => return Ok(()),
+        Ok(()) => t.ok("the certificate in place is valid for every domain and not expired"),
+        Err(CertIssue::Unusable(e) | CertIssue::Expired(e)) if k.cert.exists() || k.key.exists() => t.warn(e),
+        Err(_) => {}
     }
     t.heading(&format!("Certificate for {domain}"));
     if !system::is_root() || !default_paths {
-        t.note("Put the certificate chain and key at the configured paths, then start the server.");
+        if pair.is_ok() {
+            t.note("Renew it the way it was obtained; certbot is only managed here as root, at the default paths.");
+        } else {
+            t.note("Put the certificate chain and key at the configured paths, then start the server.");
+        }
         t.note("deploy/certbot-deploy-hook.sh automates this for certbot.");
         return Ok(());
     }
+    let wildcard = k.domains.iter().any(|d| d.starts_with("*."));
     let live = Path::new("/etc/letsencrypt/live").join(domain);
     if !live.exists() {
+        // --standalone answers HTTP-01 only; a wildcard needs DNS-01, which
+        // needs the operator's DNS (by hand or a provider plugin).
+        if wildcard {
+            t.note("A `*.` domain can only be validated over DNS (DNS-01). Request it with, e.g.:");
+            t.note(&format!("  {}", request_command(domain, &k.domains)));
+            t.note("(or a DNS plugin such as certbot-dns-cloudflare, for unattended renewals),");
+            t.note("then run this again to install the renewal hook and copy the certificate.");
+            return Ok(());
+        }
         if !system::have("certbot") {
             t.note("certbot is not installed (e.g. `apt install certbot`). Then run:");
-            t.note(&format!("  certbot certonly --standalone -d {domain}"));
-            t.note("and `sudo reality-ktls setup` again, or copy the files by hand.");
+            t.note(&format!("  {}", request_command(domain, &k.domains)));
+            t.note("and run this again, or copy the files by hand.");
             return Ok(());
         }
         t.note(&format!(
-            "{domain} must point to this server, and port 80 must be free for a moment."
+            "{} must point to this server, and port 80 must be free for a moment.",
+            k.domains.join(", ")
         ));
-        if !t.confirm("Request a Let's Encrypt certificate with certbot now?", true)? {
+        // A working pair from elsewhere is only replaced when asked.
+        if !t.confirm("Request a Let's Encrypt certificate with certbot now?", pair.is_err())? {
             return Ok(());
         }
+        // One lineage named after the first domain, valid for them all: the
+        // hook's `check` refuses a certificate missing any of them.
         // ECDSA P-256: signing a handshake costs a fraction of RSA-2048.
         // certbot 2.0+ defaults to it; older releases are asked when they can.
-        let mut args = vec!["certonly", "--standalone", "-d", domain];
+        let mut args = vec!["certonly", "--standalone", "--cert-name", domain];
+        for d in &k.domains {
+            args.extend(["-d", d.as_str()]);
+        }
         if system::run("certbot", &["--version"]).is_ok_and(|v| system::certbot_has_key_type(&v)) {
             args.extend(["--key-type", "ecdsa"]);
         }
@@ -290,9 +340,14 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
             return Err("certbot did not produce a certificate".into());
         }
     } else {
-        use crate::ktls::accept::{CertIssue, cert_covers, check_cert};
         let chain = live.join("fullchain.pem");
         match check_cert(&chain, &k.domains) {
+            // certbot decides whether it is due, so this renews only when it
+            // should; the copy below deploys whatever the lineage holds.
+            Ok(()) if renew => {
+                system::run_foreground("certbot", &["renew", "--cert-name", domain])?;
+                cert_covers(&chain, &k.domains).map_err(|e| format!("not usable after renewal: {e}"))?;
+            }
             Ok(()) => {}
             // An existing lineage is copied as it is, and `check` only warns
             // about an expired one: renew it first, or the copy fixes nothing.
@@ -303,7 +358,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
                     true,
                 )? {
                     t.note(&format!(
-                        "Renew it (certbot renew --cert-name {domain}), then run setup again."
+                        "Renew it (certbot renew --cert-name {domain}), then run this again."
                     ));
                     return Ok(());
                 }
@@ -314,10 +369,9 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
             // one: the certificate has to be requested again for them all.
             Err(CertIssue::Unusable(e)) => {
                 t.warn(&format!("the certbot lineage cannot be used: {e}"));
-                let names: Vec<String> = k.domains.iter().map(|d| format!("-d {d}")).collect();
                 t.note("Renewal keeps the names it has. Request it again for every [ktls] domain:");
-                t.note(&format!("  certbot certonly --cert-name {domain} {}", names.join(" ")));
-                t.note("then run setup again.");
+                t.note(&format!("  {}", request_command(domain, &k.domains)));
+                t.note("then run this again.");
                 return Ok(());
             }
         }
@@ -333,6 +387,14 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Con
             system::BIN_PATH,
             bin.display()
         ));
+    }
+    // The hook installs into CERT_DIR; the config may live elsewhere, so it
+    // need not exist yet.
+    let cert_dir = Path::new(CERT_DIR);
+    if !cert_dir.exists() {
+        std::fs::create_dir_all(cert_dir).map_err(|e| format!("{CERT_DIR}: {e}"))?;
+        std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
+        system::give_group(cert_dir, system::ACCOUNT)?;
     }
     let hook = hook_for(domain, config_path, &bin);
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
@@ -362,6 +424,27 @@ mod tests {
     use super::*;
 
     /// A save over a file that changed since it was read is refused.
+    /// One lineage for every domain; wildcards make it a DNS-01 request and
+    /// name it after their parent when there is no exact name.
+    #[test]
+    fn certbot_requests_cover_every_domain() {
+        let d = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let two = d(&["vpn.example.org", "cdn.example.org"]);
+        assert_eq!(lineage_name(&two), Some("vpn.example.org"));
+        assert_eq!(
+            request_command("vpn.example.org", &two),
+            "certbot certonly --standalone --cert-name vpn.example.org -d 'vpn.example.org' -d 'cdn.example.org'"
+        );
+        let wild = d(&["*.example.org"]);
+        assert_eq!(lineage_name(&wild), Some("example.org"));
+        assert_eq!(
+            request_command("example.org", &wild),
+            "certbot certonly --manual --preferred-challenges dns --cert-name example.org -d '*.example.org'"
+        );
+        assert_eq!(lineage_name(&d(&["*.a.test", "b.test"])), Some("b.test"));
+        assert_eq!(lineage_name(&[]), None);
+    }
+
     #[test]
     fn a_save_over_a_changed_file_is_refused() {
         let path = std::env::temp_dir().join(format!("rk-stale-{}.toml", std::process::id()));
