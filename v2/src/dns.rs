@@ -18,6 +18,7 @@
 //! one query instead of sending their own. Failures are cached briefly, so a
 //! client retrying a dead name cannot turn into a query storm.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -111,7 +112,12 @@ impl Resolver {
     /// Addresses for `host` (a name, never an IP literal), from the cache when
     /// it has a live answer.
     pub async fn lookup(&self, host: &str) -> io::Result<Arc<[IpAddr]>> {
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        let host = host.trim_end_matches('.');
+        let key = if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(host)
+        };
         let slot = self.slot(&key);
         let (answer, _) = slot.get_or_init(|| self.resolve(&key)).await;
         answer.clone().map_err(io::Error::from)
@@ -670,6 +676,8 @@ pub mod tests {
         }
         assert_eq!(count.load(Ordering::SeqCst), 2, "one A and one AAAA query in all");
         r.lookup("example.com").await.unwrap();
+        r.lookup("example.com.").await.unwrap();
+        r.lookup("EXAMPLE.COM").await.unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 2, "the second lookup is a cache hit");
     }
 
