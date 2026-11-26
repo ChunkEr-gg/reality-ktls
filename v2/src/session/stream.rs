@@ -76,8 +76,13 @@ pub struct Rx<'a> {
     buf: Vec<u8>,
     start: usize,
     end: usize,
-    /// Plaintext handed out by the last `read_chunk`, or queued by `unread`.
+    /// Plaintext handed out by the last `read_chunk`, or queued by `unread`,
+    /// when it had to be rebuilt (Vision unpadding).
     plain: Vec<u8>,
+    /// Where the last chunk lies in `buf` when it could be handed out in
+    /// place (kernel, raw, and userspace records without Vision): no copy.
+    /// `None`: the chunk is `plain`.
+    chunk: Option<std::ops::Range<usize>>,
     pending: bool,
     vision: Option<VisionDecoder>,
     traffic: &'a RefCell<TrafficState>,
@@ -111,6 +116,7 @@ impl<'a> Rx<'a> {
             start: 0,
             end,
             plain: Vec::new(),
+            chunk: None,
             pending: false,
             vision: None,
             traffic,
@@ -153,6 +159,15 @@ impl<'a> Rx<'a> {
     /// may splice the socket from here on.
     pub fn raw_drained(&self) -> bool {
         matches!(self.mode, RxMode::Raw) && self.start == self.end && !self.pending
+    }
+
+    /// The TCP relay has drained the record buffer and will read via splice.
+    pub fn release_splice_buffers(&mut self) {
+        debug_assert!(self.raw_drained());
+        self.buf = Vec::new();
+        self.start = 0;
+        self.end = 0;
+        self.plain = Vec::new();
     }
 
     fn vision_framed(&self) -> bool {
@@ -232,6 +247,7 @@ impl<'a> Rx<'a> {
     }
 
     async fn next_chunk(&mut self) -> io::Result<bool> {
+        self.chunk = None;
         if self.pending {
             self.pending = false;
             return Ok(true);
@@ -244,7 +260,7 @@ impl<'a> Rx<'a> {
             match &mut self.mode {
                 RxMode::Raw => {
                     if self.start < self.end {
-                        self.plain.extend_from_slice(&self.buf[self.start..self.end]);
+                        self.chunk = Some(self.start..self.end);
                         self.start = self.end;
                         return Ok(true);
                     }
@@ -254,7 +270,9 @@ impl<'a> Rx<'a> {
                         return Ok(false);
                     }
                     self.activity.touch();
-                    self.plain.extend_from_slice(&self.buf[..n]);
+                    self.start = 0;
+                    self.end = 0;
+                    self.chunk = Some(0..n);
                     return Ok(true);
                 }
                 RxMode::Kernel => match sol::read_kernel(self.sock, &mut self.buf).await? {
@@ -264,7 +282,7 @@ impl<'a> Rx<'a> {
                     }
                     KernelRead::Data(n) => {
                         self.activity.touch();
-                        self.plain.extend_from_slice(&self.buf[..n]);
+                        self.chunk = Some(0..n);
                         return Ok(true);
                     }
                 },
@@ -296,9 +314,19 @@ impl<'a> Rx<'a> {
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("record: {e:?}")))?;
                     let plain = range.start + plain.start..range.start + plain.end;
                     match ct {
+                        CT_APPLICATION_DATA if self.vision.is_none() => {
+                            if !plain.is_empty() {
+                                self.chunk = Some(plain);
+                                return Ok(true);
+                            }
+                        }
                         CT_APPLICATION_DATA => {
-                            let data = self.buf[plain].to_vec();
-                            self.decode_into_plain(&data)?;
+                            // Decode straight out of `buf`; it is moved aside
+                            // (not copied) for the borrow.
+                            let buf = std::mem::take(&mut self.buf);
+                            let r = self.decode_into_plain(&buf[plain]);
+                            self.buf = buf;
+                            r?;
                             if !self.plain.is_empty() {
                                 return Ok(true);
                             }
@@ -332,7 +360,10 @@ impl<'a> Rx<'a> {
 impl PlainRead for Rx<'_> {
     async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
         if self.next_chunk().await? {
-            Ok(Some(&self.plain))
+            Ok(Some(match &self.chunk {
+                Some(r) => &self.buf[r.clone()],
+                None => &self.plain,
+            }))
         } else {
             Ok(None)
         }
@@ -392,6 +423,12 @@ impl<'a> Tx<'a> {
     /// Splice-able: the outer TLS is gone (Raw) or in the kernel.
     pub fn bypasses_userspace(&self) -> bool {
         matches!(self.mode, TxMode::Raw | TxMode::Kernel) && self.prefix.is_none()
+    }
+
+    /// Splice and shutdown no longer need a userspace record buffer.
+    pub fn release_splice_buffers(&mut self) {
+        debug_assert!(self.bypasses_userspace() && self.out.is_empty());
+        self.out = Vec::new();
     }
 
     /// Largest plaintext chunk `write_chunk` takes: Vision reshapes chunks

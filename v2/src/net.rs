@@ -292,10 +292,16 @@ pub struct DualUdp {
 
 impl DualUdp {
     pub fn bind() -> io::Result<Self> {
-        if let Ok(fd) = new_socket(libc::AF_INET6, libc::SOCK_DGRAM) {
+        // A host can create AF_INET6 sockets yet refuse to bind them (IPv6
+        // disabled by sysctl): any failure on the dual-stack path falls back
+        // to IPv4 rather than failing the association.
+        let dual = || -> io::Result<std::net::UdpSocket> {
+            let fd = new_socket(libc::AF_INET6, libc::SOCK_DGRAM)?;
             setsockopt_int(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)?;
             bind_fd(&fd, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
-            let std_sock = std::net::UdpSocket::from(fd);
+            Ok(std::net::UdpSocket::from(fd))
+        };
+        if let Ok(std_sock) = dual() {
             return Ok(Self {
                 sock: UdpSocket::from_std(std_sock)?,
                 v6: true,
@@ -507,8 +513,17 @@ pub fn bind_listeners(addrs: &[SocketAddr]) -> io::Result<Vec<std::net::TcpListe
     };
     // No TCP_DEFER_ACCEPT: it would hold a silent connection back from
     // `accept`, so it would reach the cover later than the cover's own
-    // timing, a difference a prober can measure.
+    // timing, a difference a prober can measure. Cleared, not just left
+    // unset: a socket inherited from systemd may still carry it from an
+    // earlier version.
+    for l in &listeners {
+        clear_defer_accept(l);
+    }
     Ok(listeners)
+}
+
+fn clear_defer_accept(l: &std::net::TcpListener) {
+    let _ = setsockopt_int(l.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -557,6 +572,15 @@ mod tests {
         let ls = bind_listeners(&["127.0.0.1:0".parse().unwrap()]).unwrap();
         let fd = ls[0].as_raw_fd();
         assert_eq!(getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT), 0);
+        // One inherited with it set (an earlier version's socket) is cleared.
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        setsockopt_int(old.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 10).unwrap();
+        assert!(getsockopt_int(old.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT) > 0);
+        clear_defer_accept(&old);
+        assert_eq!(
+            getsockopt_int(old.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT),
+            0
+        );
         let addr = ls[0].local_addr().unwrap();
         let s = TcpStream::connect(addr).await.unwrap();
         tune_stream(&s);
@@ -845,7 +869,9 @@ mod tests {
     fn dual_stack_wildcard_accepts_v4() {
         let l = match bind_listener("[::]:0".parse().unwrap()) {
             Ok(l) => l,
-            Err(_) => return,
+            // Only a host without IPv6 may skip; any other error is a failure.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)) => return,
+            Err(e) => panic!("binding [::]:0 failed: {e}"),
         };
         let port = l.local_addr().unwrap().port();
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());

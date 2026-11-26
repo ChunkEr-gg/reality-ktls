@@ -301,6 +301,52 @@ impl VisionDecoder {
     }
 }
 
+/// Follows inner TLS record boundaries across destination reads.
+#[derive(Default)]
+struct RecordProgress {
+    header: [u8; 5],
+    header_len: usize,
+    remaining: usize,
+    disabled: bool,
+}
+
+impl RecordProgress {
+    fn observe(&mut self, mut data: &[u8]) -> bool {
+        if self.disabled {
+            return false;
+        }
+        let mut app_data = false;
+        while !data.is_empty() {
+            if self.remaining == 0 {
+                let size = (self.header.len() - self.header_len).min(data.len());
+                self.header[self.header_len..self.header_len + size].copy_from_slice(&data[..size]);
+                self.header_len += size;
+                data = &data[size..];
+                if self.header_len < self.header.len() {
+                    break;
+                }
+                self.header_len = 0;
+                let len = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                if !(0x14..=0x17).contains(&self.header[0])
+                    || self.header[1] != 3
+                    || len > crate::tls::record::MAX_CIPHERTEXT
+                {
+                    self.disabled = true;
+                    return false;
+                }
+                self.remaining = len;
+            }
+            let size = self.remaining.min(data.len());
+            self.remaining -= size;
+            data = &data[size..];
+            app_data |= self.remaining == 0
+                && self.header[..3] == APP_DATA_START
+                && u16::from_be_bytes([self.header[3], self.header[4]]) >= 17;
+        }
+        app_data
+    }
+}
+
 /// Downlink padding.
 pub struct VisionEncoder {
     uuid: [u8; 16],
@@ -308,6 +354,7 @@ pub struct VisionEncoder {
     padding_active: bool,
     records_sent: usize,
     mode: Mode,
+    records: RecordProgress,
 }
 
 /// Plaintext cap of the next record under Go's slow-start behaviour.
@@ -325,6 +372,7 @@ impl VisionEncoder {
             padding_active: true,
             records_sent: 0,
             mode: Mode::Framed,
+            records: RecordProgress::default(),
         }
     }
 
@@ -363,6 +411,7 @@ impl VisionEncoder {
 
         // Completeness is computed before reshaping and holds for every piece.
         let complete = is_complete_record_set(chunk);
+        let observed_app_data = self.records.observe(chunk);
         let (first, second) = reshape(chunk);
         let pieces: [&[u8]; 2] = [first, second.unwrap_or(&[])];
         let piece_count = if second.is_some() { 2 } else { 1 };
@@ -390,6 +439,15 @@ impl VisionEncoder {
                 self.push_frame(piece, command, true, prefix.take(), &mut records);
                 self.padding_active = false;
                 long_padding = false;
+                continue;
+            }
+
+            // A full-sized inner record can span several Vision reads. The
+            // final frame still carries all bytes consumed in this read.
+            if last && enable_xtls && observed_app_data {
+                self.push_frame(piece, CMD_DIRECT, true, prefix.take(), &mut records);
+                self.padding_active = false;
+                switch_direct = true;
                 continue;
             }
 
@@ -798,6 +856,36 @@ mod tests {
         let (r, m) = run(&mut enc, &mut t, &partial, None);
         assert_eq!(m, Mode::Framed);
         assert_eq!(command_of(false, &r[0]), CMD_CONTINUE);
+    }
+
+    #[test]
+    fn tls13_switches_after_a_record_spanning_vision_reads() {
+        let mut enc = VisionEncoder::new(UUID);
+        let mut traffic = TrafficState::new();
+        let mut decoder = VisionDecoder::new(UUID);
+        let mut output = Vec::new();
+        let hello = server_hello(0x1301, true);
+        let record = app_data(MAX_PLAINTEXT + 17);
+        // The following record need not end at the same TCP read boundary.
+        let next = app_data(100);
+        let tail = [&record[16387..], &next[..15]].concat();
+        let chunks = [
+            (hello.as_slice(), Mode::Framed),
+            (&record[..3], Mode::Framed),
+            (&record[3..8195], Mode::Framed),
+            (&record[8195..16387], Mode::Framed),
+            (tail.as_slice(), Mode::Direct),
+        ];
+        for (chunk, expected) in chunks {
+            let (records, mode) = run(&mut enc, &mut traffic, chunk, None);
+            assert_eq!(mode, expected);
+            for wire in records {
+                decoder.decode(&wire, &mut output).unwrap();
+            }
+            assert_eq!(decoder.mode(), expected);
+        }
+        decoder.decode(&next[15..], &mut output).unwrap();
+        assert_eq!(output, [hello, record, next].concat());
     }
 
     #[test]

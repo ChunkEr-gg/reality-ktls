@@ -75,16 +75,33 @@ pub enum Outcome {
 
 /// Runs the whole REALITY server handshake for a client whose ClientHello
 /// SNI is in `server_names`. See DESIGN.md "REALITY handshake".
+#[cfg(test)]
 pub async fn accept(
     state: &Arc<RealityState>,
     client: &mut TcpStream,
     hello: &ClientHello,
     timeout: Duration,
 ) -> Outcome {
+    accept_with(state, client, hello, timeout, || true).await
+}
+
+/// `accept`, where `may_relay` is asked once authentication has failed and
+/// before the cover is dialled: `false` (no cover-relay slot) closes at once,
+/// so a full relay pool costs the cover no connection.
+pub async fn accept_with(
+    state: &Arc<RealityState>,
+    client: &mut TcpStream,
+    hello: &ClientHello,
+    timeout: Duration,
+    may_relay: impl FnOnce() -> bool,
+) -> Outcome {
     let deadline = Instant::now() + timeout;
     // Authentication is a few microseconds of CPU; do it before touching the
     // network so the cover sees the same bytes either way.
     let authed = state.auth.check(hello);
+    if authed.is_none() && !may_relay() {
+        return Outcome::Closed;
+    }
     // Each cover gets its own connect timeout, so trying several could run
     // well past the handshake deadline; the whole attempt is bounded by it.
     let reach = async {
@@ -183,7 +200,7 @@ mod tests {
             .unwrap()
             .agree(key.try_into().unwrap())
             .unwrap();
-        let mut transcript = hello.raw.clone();
+        let mut transcript = hello.raw().to_vec();
         transcript.extend_from_slice(&sh_body);
         let sched = handshake::Schedule::new(Hash::Sha256, &shared, &crypto::digest(Hash::Sha256, &transcript));
         let mut o = Opener::new(DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &sched.server_hs)).unwrap();
@@ -243,6 +260,25 @@ mod tests {
         peer.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello-bytes");
         let _ = cover.shutdown().await;
+    }
+
+    /// With no relay slot, a hello that fails authentication is closed
+    /// without the cover being dialled.
+    #[tokio::test]
+    async fn no_relay_slot_means_no_cover_dial() {
+        let cover_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut cfg, users) = at::config(90_000);
+        cfg.covers = vec![cover_l.local_addr().unwrap().to_string()];
+        let state = Arc::new(RealityState::build(&cfg, &users).unwrap());
+        let (hello, _) = at::transcript(&at::Spec {
+            short_id: [0xee; 8],
+            ..at::Spec::default()
+        });
+        let (_c, mut server_side) = pair().await;
+        let out = accept_with(&state, &mut server_side, &hello, Duration::from_secs(5), || false).await;
+        assert!(matches!(out, Outcome::Closed));
+        let dialled = tokio::time::timeout(Duration::from_millis(200), cover_l.accept()).await;
+        assert!(dialled.is_err(), "the cover was dialled");
     }
 
     /// A cover that never answers the connect (its accept queue is full, so

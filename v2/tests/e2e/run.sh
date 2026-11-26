@@ -108,7 +108,7 @@ count() { grep -c "$1" server.log; }
 tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError|TlsRxNoPadViolation/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
 tls_stat_val() { awk -v k="$1" '$1==k {print $2}' /proc/net/tls_stat 2>/dev/null || echo 0; }
 
-for port in 18080 18081 18082 11095 18446 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092); do
+for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use"; exit 2; fi
 done
 
@@ -119,10 +119,11 @@ nginx -c "$W/nginx.conf" || { echo "nginx failed to start"; exit 2; }
 python3 -I "$HERE/socks5.py" 11095 rk e2e-secret > socks5.log 2>&1 & PIDS+=($!)
 python3 -I "$HERE/udp.py" server 15353 > udp-server.log 2>&1 & PIDS+=($!)
 python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 & PIDS+=($!)
+python3 -I "$HERE/https_echo.py" serve 18447 cert.pem key.pem > https-echo.log 2>&1 & PIDS+=($!)
 server_toml $PORT 90000 1 > server.toml
 "$BIN" check -c server.toml && pass "config check" || fail "config check"
 "$BIN" run -c server.toml $ARGS > server.log 2>&1 & PIDS+=($!)
-wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 11095 && wait_port $COVER_PORT && wait_port $PORT || exit 2
+wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 18447 && wait_port 11095 && wait_port $COVER_PORT && wait_port $PORT || exit 2
 echo "server: $("$BIN" version)  xray: $("$XRAY" version | head -1)"
 grep -E "ready|kernel_tls" server.log | sed 's/^/  log: /'
 echo "tls_stat before: $(tls_stat)"
@@ -165,9 +166,37 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   t=$(echo "$(date +%s.%N) - $t0" | bc)
   [ "$got" = "$want" ] && pass "$n ${mib} MiB HTTPS-in-tunnel sha256 ok (${t}s)" || fail "$n ${mib} MiB HTTPS-in-tunnel sha256 got $got"
 done
-sleep 0.5
-grep -q "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true" server.log \
-  && pass "Vision Direct reached: both directions spliced" || fail "Vision Direct: $(grep 'vision=true' server.log | grep -o 'stats=.*' | tail -1)"
+# A GET sends very little data after the inner handshake. Send a large body
+# and echo it on the same connection so both directions can exercise splice.
+# The fixture sends and acknowledges a small TLS application record before
+# the bulk upload so Xray can see a complete record before it switches modes.
+head -c $((8*1048576)) /dev/urandom > vision-echo.bin
+echo_bytes=$(stat -c %s vision-echo.bin)
+want_echo=$(sha256sum vision-echo.bin | cut -d' ' -f1)
+first_line=$(( $(wc -l < server.log) + 1 ))
+if got_echo=$(python3 -I "$HERE/https_echo.py" check 11080 18447 cert.pem vision-echo.bin) && [ "$got_echo" = "$want_echo" ]; then
+  pass "Vision HTTPS upload and response sha256 ok"
+else
+  fail "Vision HTTPS echo sha256 got $got_echo"
+fi
+vision_echo_sessions() {
+  tail -n +"$first_line" server.log | awk -v size="$echo_bytes" '
+    /session path=reality .*vision=true / {
+      up = down = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^up=/) up = substr($i, 4) + 0
+        if ($i ~ /^down=/) down = substr($i, 6) + 0
+      }
+      if (up >= size && down >= size) print
+    }'
+}
+vision_spliced() { vision_echo_sessions | grep -q 'detail=ok splice_up=true splice_down=true'; }
+for _ in $(seq 1 50); do
+  vision_spliced && break
+  sleep 0.1
+done
+vision_spliced && pass "Vision Direct reached: both directions spliced" \
+  || fail "Vision Direct: $(vision_echo_sessions | sed -E 's/.*(up=[0-9]+ down=.*)/\1/')"
 # Upload integrity (client -> server direction).
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   r=$(python3 -I "$HERE/tcp_echo.py" check $p 18081 $((32*1048576)) 2>&1)
@@ -180,8 +209,10 @@ if [ "${EXPECT_KTLS:-0}" = 1 ]; then
   # TLS_RX_EXPECT_NO_PAD (6.0+): the kernel took the option, and the clients
   # do not pad, so no record was decrypted twice.
   if grep -q '^TlsRxNoPadViolation' /proc/net/tls_stat; then
-    ! grep -qs ktls_rx_no_pad_unavailable server.log server-file.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
-      || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -hs ktls_rx_no_pad_unavailable server.log server-file.log | head -1)"
+    # server.log only: this run's, while server-file.log may be an earlier
+    # run's until the reload test below clears it.
+    ! grep -qs ktls_rx_no_pad_unavailable server.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
+      || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -s ktls_rx_no_pad_unavailable server.log | head -1)"
     [ "$(tls_stat_val TlsRxNoPadViolation)" = 0 ] && pass "no padded record undid the no-pad receive path" \
       || fail "TlsRxNoPadViolation=$(tls_stat_val TlsRxNoPadViolation)"
   fi
@@ -194,8 +225,14 @@ subj=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername cover.test 2
 [ "$subj" = "$(openssl x509 -in cover.pem -noout -subject)" ] && pass "TLS probe gets the cover certificate" || fail "cover cert: '$subj'"
 body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve other.example:$PORT:127.0.0.1 https://other.example:$PORT/)
 [ "$body" = "COVER-SITE-OK" ] && pass "unknown SNI goes to the cover" || fail "unknown SNI: '$body'"
-r=$(printf 'GET / HTTP/1.0\r\n\r\n' | timeout 5 openssl s_client -connect 127.0.0.1:$COVER_PORT -quiet 2>/dev/null | head -c 0; printf 'GET / HTTP/1.0\r\n\r\n' | timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; cat >&3; cat <&3" | head -1)
-[ -n "$r" ] && pass "plain HTTP to the port is spliced to the cover ($(echo "$r" | tr -d '\r'))" || fail "plain HTTP probe: no answer"
+# The reply through the server must be the cover's own (nginx's "plain HTTP
+# request was sent to HTTPS port" page), not just any answer: the local decoy
+# or a kTLS fallback would answer too. Date differs; nothing else may.
+plain_get() { printf 'GET / HTTP/1.0\r\n\r\n' | timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1; cat >&3; cat <&3" | tr -d '\r' | grep -v '^Date:'; }
+direct=$(plain_get $COVER_PORT); r=$(plain_get $PORT)
+[ -n "$r" ] && [ "$r" = "$direct" ] && echo "$r" | grep -q 'plain HTTP request was sent to HTTPS port' \
+  && pass "plain HTTP to the port is spliced to the cover ($(echo "$r" | head -1))" \
+  || fail "plain HTTP probe: '$(echo "$r" | head -1)' vs the cover's '$(echo "$direct" | head -1)'"
 r=$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_version}' --http2 -k --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/ 2>&1)
 [ "$r" = 2 ] && pass "cover negotiates h2 through the REALITY port" || fail "cover h2: $r"
 

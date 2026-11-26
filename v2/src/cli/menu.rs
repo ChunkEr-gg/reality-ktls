@@ -50,6 +50,7 @@ const ITEMS: &[(&str, &[(&str, &str)])] = &[
             ("19", "Run the setup wizard"),
             ("20", "Install or update the service"),
             ("21", "Uninstall the service"),
+            ("22", "Install or renew the kTLS certificate"),
         ],
     ),
 ];
@@ -182,6 +183,7 @@ pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             }
             "20" => install(t, path),
             "21" => uninstall(t, path),
+            "22" => certificate(t, path),
             other => Err(format!("no item `{other}`")),
         };
         if let Err(e) = r {
@@ -389,8 +391,9 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
 fn change_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
     let current = c.public_address.clone().unwrap_or_default();
-    let a = t.ask_valid("Public address (empty to remove)", Some(&current), |s| {
-        if s.is_empty() {
+    // Empty input keeps the current value, so removal needs its own answer.
+    let a = t.ask_valid("Public address (- to remove)", Some(&current), |s| {
+        if s.is_empty() || s == "-" {
             Ok(String::new())
         } else {
             valid_address(s).map(|()| s.to_owned())
@@ -466,6 +469,10 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
                 .map(str::to_owned)
         })
         .ok_or("no editor found; set EDITOR")?;
+    edit_with(t, path, &editor)
+}
+
+fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str) -> Res<()> {
     let before = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // EDITOR may carry arguments ("code --wait").
     let mut parts = editor.split_whitespace();
@@ -484,11 +491,7 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
         Ok(()) => {
             t.ok("the edited config is valid");
             // The previous version stays at `.bak`, as menu changes keep it.
-            if let Err(e) = system::write_backup(path, &before) {
-                t.warn(&format!(
-                    "the previous version could not be kept (.bak is unchanged): {e}"
-                ));
-            }
+            keep_previous(t, path, &before);
             // A reload keeps the bound sockets, so a new `listen` needs a
             // restart (as does a previous version that no longer parses).
             let base = path.parent().unwrap_or(Path::new("/"));
@@ -501,6 +504,10 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             if t.confirm("Restore the previous version?", true)? {
                 std::fs::write(path, before).map_err(|e| format!("{}: {e}", path.display()))?;
                 t.ok("restored");
+            } else {
+                // Kept for a later fix, but the last good version must not be
+                // lost with it.
+                keep_previous(t, path, &before);
             }
             Ok(())
         }
@@ -547,6 +554,52 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Puts the version an edit replaced at `.bak`, unless the backup is better
+/// than it: one that passes `check` beats one that only parses (a
+/// certificate it names has moved, say), which beats one that does not
+/// parse. A draft kept invalid must not push out a better copy; an equal or
+/// better version replaces it, and with no backup yet anything is kept, so
+/// there is always a previous version.
+fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: &str) {
+    let bak = system::backup_path(path);
+    let bak_tier = std::fs::read_to_string(&bak).ok().map(|b| config_tier(path, &b));
+    if bak_tier.is_some_and(|b| b > config_tier(path, before)) {
+        t.note(&format!(
+            "The previous version was less valid than {}, which is kept.",
+            bak.display()
+        ));
+        return;
+    }
+    match system::write_backup(path, before) {
+        Ok(()) => t.note(&format!("The previous version is kept at {}.", bak.display())),
+        Err(e) => t.warn(&format!(
+            "the previous version could not be kept (.bak is unchanged): {e}"
+        )),
+    }
+}
+
+/// How usable `text` is as the config at `path`: 2 passes `check`, 1 only
+/// parses, 0 does not parse.
+fn config_tier(path: &Path, text: &str) -> u8 {
+    let base = path.parent().unwrap_or(Path::new("/"));
+    match crate::config::parse(text, base) {
+        Ok(c) => 1 + u8::from(crate::server::Shared::build(c, true, None).is_ok()),
+        Err(_) => 0,
+    }
+}
+
+/// Installs or renews the kTLS certificate, alone: the rest of the config
+/// stays as it is. A valid certificate is still renewed through certbot,
+/// which decides whether it is due.
+fn certificate<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    let (_, c) = load(path)?;
+    if c.ktls.is_none() {
+        t.note("There is no [ktls] section; REALITY needs no certificate.");
+        return Ok(());
+    }
+    actions::offer_certbot_hook(t, &c, path, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,7 +639,7 @@ mod tests {
     #[test]
     fn settings_change_through_the_menu() {
         let path = temp_config("settings");
-        // Port 8443, log level debug, block BitTorrent, remove the address,
+        // Port 8443, log level debug, block BitTorrent, keep the address,
         // an unknown item, then exit at end of input.
         let mut t = scripted("14\n8443\n\n16\n4\n\n17\ny\n\n15\n\n\nzz\n\n");
         run(&mut t, &path).unwrap();
@@ -596,8 +649,90 @@ mod tests {
         assert_eq!(c.listen[0].port(), 8443);
         assert_eq!(c.log_level, 3);
         assert!(c.outbound.block.bittorrent);
-        // Enter at the address prompt keeps the current one.
+        // Enter at the address prompt keeps the current one ...
         assert_eq!(c.public_address.as_deref(), Some("203.0.113.7"));
+        // ... and `-` removes it.
+        let mut t = scripted("15\n-\n\n0\n");
+        run(&mut t, &path).unwrap();
+        assert_eq!(crate::config::load(&path).unwrap().public_address, None);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Two invalid edits kept in a row: the backup still holds the last
+    /// valid version, not the first invalid one.
+    #[test]
+    fn a_second_invalid_edit_keeps_the_good_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_config("edit");
+        let good = std::fs::read_to_string(&path).unwrap();
+        let dir = path.parent().unwrap();
+        let editor = dir.join("break.sh");
+        std::fs::write(&editor, "#!/bin/sh\necho \"listen = [\\\"[::]:$$\\\"]\" > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..2 {
+            // Decline the restore both times.
+            let mut t = scripted("n\n");
+            edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
+            assert!(output(&t).contains("the edited config is invalid"), "{}", output(&t));
+        }
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        // A valid repair next: the invalid draft it replaces is not backed up
+        // over the good copy either.
+        let fixed = dir.join("good.toml");
+        std::fs::write(&fixed, format!("{good}# repaired\n")).unwrap();
+        let repair = dir.join("repair.sh");
+        std::fs::write(&repair, format!("#!/bin/sh\ncp {} \"$1\"\n", fixed.display())).unwrap();
+        std::fs::set_permissions(&repair, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // "n": never reload a real service from a test.
+        let mut t = scripted("n\n");
+        edit_with(&mut t, &path, repair.to_str().unwrap()).unwrap();
+        assert!(output(&t).contains("the edited config is valid"), "{}", output(&t));
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A backup that only parses (its certificate moved) is not replaced
+    /// by a draft that does not parse, but is by one that parses too.
+    #[test]
+    fn a_parsing_backup_beats_an_unparseable_draft() {
+        let path = temp_config("tiers");
+        let good = std::fs::read_to_string(&path).unwrap();
+        let moved = good.replace(
+            "[[users]]",
+            "[ktls]\ndomains = [\"vpn.example.org\"]\ncert = \"/moved/c.pem\"\nkey = \"/moved/k.pem\"\n\n[[users]]",
+        );
+        assert_eq!(config_tier(&path, &moved), 1);
+        assert_eq!(config_tier(&path, "listen = ["), 0);
+        assert_eq!(config_tier(&path, &good), 2);
+        std::fs::write(system::backup_path(&path), &moved).unwrap();
+        let mut t = scripted("");
+        keep_previous(&mut t, &path, "listen = [");
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), moved);
+        let again = format!("{moved}# again\n");
+        keep_previous(&mut t, &path, &again);
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), again);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// With no backup yet, the replaced version is kept even if it no longer
+    /// passes `check` (its certificate moved, say): there is always a
+    /// previous version.
+    #[test]
+    fn the_first_backup_is_kept_even_when_it_no_longer_checks() {
+        let path = temp_config("firstbak");
+        let stale = "listen = [\"[::]:443\"]\n[ktls]\ncert = \"/moved/away.pem\"\n";
+        let mut t = scripted("");
+        keep_previous(&mut t, &path, stale);
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), stale);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_certificate_item_without_ktls_says_so() {
+        let path = temp_config("cert");
+        let mut t = scripted("22\n\n0\n");
+        run(&mut t, &path).unwrap();
+        assert!(output(&t).contains("REALITY needs no certificate"), "{}", output(&t));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

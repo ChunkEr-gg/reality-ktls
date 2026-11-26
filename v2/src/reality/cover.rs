@@ -16,6 +16,9 @@ use crate::tls::hello::ClientHello;
 use crate::tls::record::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, HEADER_LEN, MAX_CIPHERTEXT};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// What `fill_now` buffers at most: a handful of full records, far more than
+/// a handshake's pre-Finished tickets.
+const FILL_NOW_MAX: usize = 8 * (HEADER_LEN + MAX_CIPHERTEXT);
 pub const FLIGHT_BUDGET: Duration = Duration::from_secs(3);
 const COALESCED_THRESHOLD: usize = 512;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,11 +103,16 @@ impl RecReader {
         }
     }
 
-    /// Pulls whatever is already in the socket buffer without waiting.
+    /// Pulls what is already in the socket buffer without waiting, up to
+    /// `FILL_NOW_MAX` buffered: with large receive buffers a cover that
+    /// streams would otherwise be read for as long as it outruns the loop.
     pub fn fill_now(&mut self, sock: &TcpStream) {
-        let mut tmp = [0_u8; 1024];
-        while let Ok(n @ 1..) = sock.try_read(&mut tmp) {
-            self.buf.extend_from_slice(&tmp[..n]);
+        let mut tmp = [0_u8; 16 * 1024];
+        while self.buf.len() < FILL_NOW_MAX {
+            match sock.try_read(&mut tmp) {
+                Ok(n @ 1..) => self.buf.extend_from_slice(&tmp[..n]),
+                _ => break,
+            }
         }
     }
 }

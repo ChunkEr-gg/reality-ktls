@@ -333,7 +333,7 @@ pub fn build_flight(
     };
     let (aead, hash) = suite_hash(suite)?;
 
-    let mut transcript = hello.raw.clone();
+    let mut transcript = hello.raw().to_vec();
     transcript.extend_from_slice(&sh);
     let sched = Schedule::new(hash, &secret, &crypto::digest(hash, &transcript));
     let server_hs = DirectionKeys::tls13(aead, hash, &sched.server_hs);
@@ -690,7 +690,7 @@ pub(crate) mod tests {
         let share = &sh[sh.len() - 32 - 6..sh.len() - 6];
         let client = crypto::StaticX25519::new(&[0x22; 32]).unwrap();
         let shared = client.agree(share.try_into().unwrap()).unwrap();
-        let mut transcript = hello.raw.clone();
+        let mut transcript = hello.raw().to_vec();
         transcript.extend_from_slice(sh);
         let s = Schedule::new(Hash::Sha256, &shared, &crypto::digest(Hash::Sha256, &transcript));
         let mut o = Opener::new(DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &s.server_hs)).unwrap();

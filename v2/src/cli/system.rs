@@ -52,6 +52,19 @@ pub fn run(cmd: &str, args: &[&str]) -> Res<String> {
 /// Runs a command on this terminal. Ctrl+C stops the command and returns to
 /// the caller instead of ending it too.
 pub fn run_foreground(cmd: &str, args: &[&str]) -> Res<()> {
+    foreground_status(cmd, args).map(drop)
+}
+
+pub fn run_foreground_checked(cmd: &str, args: &[&str]) -> Res<()> {
+    let status = foreground_status(cmd, args)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd}: {status}"))
+    }
+}
+
+fn foreground_status(cmd: &str, args: &[&str]) -> Res<std::process::ExitStatus> {
     // SAFETY: changing a signal disposition; restored below.
     let old = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let mut c = Command::new(cmd);
@@ -67,10 +80,7 @@ pub fn run_foreground(cmd: &str, args: &[&str]) -> Res<()> {
     let r = c.status();
     // SAFETY: restores the disposition saved above.
     unsafe { libc::signal(libc::SIGINT, old) };
-    match r {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("{cmd}: {e}")),
-    }
+    r.map_err(|e| format!("{cmd}: {e}"))
 }
 
 pub struct Status {
@@ -127,8 +137,150 @@ fn unit_word(p: &Path) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+#[derive(Default)]
+pub struct ServicePathMask {
+    home: bool,
+    tmp: bool,
+    bind_destinations: Vec<std::path::PathBuf>,
+}
+
+impl ServicePathMask {
+    pub fn effective() -> Self {
+        let properties = run(
+            "systemctl",
+            &[
+                "show",
+                SERVICE,
+                "--property=ProtectHome,PrivateTmp,BindPaths,BindReadOnlyPaths",
+            ],
+        )
+        .unwrap_or_default();
+        Self::from_properties(&properties)
+    }
+
+    fn from_properties(properties: &str) -> Self {
+        let bind_destinations = properties
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("BindPaths=")
+                    .or_else(|| line.strip_prefix("BindReadOnlyPaths="))
+            })
+            .flat_map(str::split_whitespace)
+            .filter_map(|entry| {
+                let entry = entry.trim_start_matches('-');
+                let entry = entry
+                    .strip_suffix(":rbind")
+                    .or_else(|| entry.strip_suffix(":norbind"))
+                    .unwrap_or(entry);
+                let destination = entry.split_once(':').map_or(entry, |(_, destination)| destination);
+                let path = Path::new(destination);
+                path.is_absolute().then(|| path.to_path_buf())
+            })
+            .collect();
+        Self {
+            bind_destinations,
+            home: properties
+                .lines()
+                .any(|line| line == "ProtectHome=yes" || line == "ProtectHome=tmpfs"),
+            tmp: properties
+                .lines()
+                .any(|line| line == "PrivateTmp=yes" || line == "PrivateTmp=disconnected"),
+        }
+    }
+
+    pub fn hides(&self, path: &Path) -> bool {
+        if !self.home && !self.tmp {
+            return false;
+        }
+        let exposed = |path: &Path| {
+            self.bind_destinations
+                .iter()
+                .any(|destination| path.starts_with(destination))
+        };
+        if exposed(path) {
+            return false;
+        }
+        let hidden = |path: &Path| {
+            (self.home && ["/home", "/root", "/run/user"].iter().any(|p| path.starts_with(p)))
+                || (self.tmp && ["/tmp", "/var/tmp"].iter().any(|p| path.starts_with(p)))
+        };
+        path.ancestors().any(|p| {
+            hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved) && !exposed(&resolved))
+        })
+    }
+}
+
 fn cstr(p: &Path) -> Res<CString> {
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| format!("{}: bad path", p.display()))
+}
+
+/// The uid and primary gid of the user `name`.
+pub fn user_ids(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
+    let n = CString::new(name).ok()?;
+    // SAFETY: getpwnam returns a pointer into static storage or null; it is
+    // read immediately.
+    let p = unsafe { libc::getpwnam(n.as_ptr()) };
+    // SAFETY: non-null pointers from getpwnam point to a valid passwd.
+    (!p.is_null()).then(|| unsafe { ((*p).pw_uid, (*p).pw_gid) })
+}
+
+/// Whether the user `name` can read every one of `files`, as the kernel
+/// decides it (directory search, ACLs and modes included): `test -r` run as
+/// that user with its supplementary groups, as systemd's `User=` runs it.
+/// As anyone but root it can only check its own user; false otherwise, or if
+/// the check cannot run.
+pub fn readable_by(name: &str, files: &[&Path]) -> bool {
+    use std::os::unix::process::CommandExt;
+    let Some((uid, gid)) = user_ids(name) else { return false };
+    let mut c = Command::new("test");
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            c.arg("-a");
+        }
+        c.arg("-r").arg(f);
+    }
+    if is_root() {
+        let Some(groups) = CString::new(name).ok().and_then(|n| group_list(&n, gid)) else {
+            return false;
+        };
+        // SAFETY: only async-signal-safe syscalls between fork and exec; the
+        // group list was built before the fork.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::setgroups(groups.len(), groups.as_ptr()) != 0
+                    || libc::setgid(gid) != 0
+                    || libc::setuid(uid) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        // SAFETY: getuid has no preconditions.
+        if uid != unsafe { libc::getuid() } {
+            return false;
+        }
+    }
+    c.stdin(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// The groups `name` belongs to (primary `gid` included), as initgroups
+/// would set them.
+fn group_list(name: &CString, gid: libc::gid_t) -> Option<Vec<libc::gid_t>> {
+    let mut n: libc::c_int = 32;
+    for _ in 0..8 {
+        let mut v: Vec<libc::gid_t> = vec![0; n as usize];
+        let mut m = n;
+        // SAFETY: `v` has room for `m` entries; getgrouplist writes at most
+        // that many and sets `m` to the count (or the size it needs).
+        if unsafe { libc::getgrouplist(name.as_ptr(), gid, v.as_mut_ptr(), &mut m) } >= 0 {
+            v.truncate(m as usize);
+            return Some(v);
+        }
+        n = m.max(n * 2);
+    }
+    None
 }
 
 pub fn group_id(name: &str) -> Option<libc::gid_t> {
@@ -167,13 +319,28 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
                 path.display()
             ));
         }
-        write_backup(path, &std::fs::read_to_string(path).map_err(show)?)?;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map_err(show)?;
-        return f.write_all(text.as_bytes()).map_err(show);
+        // Rewritten in place, which keeps the file's owner, group and mode,
+        // after a backup that is on disk first. A write that fails part-way
+        // (ENOSPC) puts the old contents back rather than leave a cut-off
+        // config, and so the private key, behind.
+        let old = std::fs::read_to_string(path).map_err(show)?;
+        write_backup(path, &old)?;
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).map_err(show)?;
+        return match rewrite(&mut f, text) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let back = rewrite(&mut f, &old).is_ok();
+                Err(format!(
+                    "{}: {e}; {}",
+                    path.display(),
+                    if back {
+                        "the previous contents were put back"
+                    } else {
+                        "the previous version is in the .bak file"
+                    }
+                ))
+            }
+        };
     }
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -190,7 +357,35 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
     f.set_permissions(std::fs::Permissions::from_mode(0o640))
         .map_err(show)?;
     f.write_all(text.as_bytes()).map_err(show)?;
+    f.sync_all().map_err(show)?;
     give_group(path, ACCOUNT)
+}
+
+/// Replaces `f`'s contents with `text` and waits for the disk.
+fn rewrite(f: &mut std::fs::File, text: &str) -> std::io::Result<()> {
+    use std::io::Seek;
+    f.set_len(0)?;
+    f.rewind()?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
+/// fsyncs `path`'s directory, so a rename into it survives a crash. Best
+/// effort where it cannot be done: a directory this user may write but not
+/// read (no fd to sync), or a filesystem that cannot sync one (EINVAL). A
+/// sync that is attempted and fails (EIO) is an error.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(d) = std::fs::File::open(dir) else {
+        return Ok(());
+    };
+    match d.sync_all() {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        r => r,
+    }
 }
 
 /// Whether we may add files next to `path`.
@@ -228,12 +423,15 @@ pub fn write_backup(path: &Path, text: &str) -> Res<()> {
     let written = (|| {
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(text.as_bytes())?;
+        f.sync_all()?;
         std::fs::rename(&tmp, &bak)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    written.map_err(show)
+    written.map_err(show)?;
+    // The live file is rewritten next; the backup must be durable first.
+    sync_dir(&bak).map_err(show)
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -453,6 +651,131 @@ pub fn remove_unit() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_unit_masks_certificate_paths_by_component() {
+        let mask = ServicePathMask::from_properties("ProtectHome=yes\nPrivateTmp=yes\n");
+        for path in [
+            "/home/service/cert.pem",
+            "/root/cert.pem",
+            "/run/user/1000/key.pem",
+            "/tmp/cert.pem",
+            "/var/tmp/key.pem",
+        ] {
+            assert!(mask.hides(Path::new(path)), "{path}");
+        }
+        assert!(!mask.hides(Path::new("/etc/reality-ktls/cert.pem")));
+        assert!(!mask.hides(Path::new("/home-certs/cert.pem")));
+        let override_mask = ServicePathMask::from_properties("ProtectHome=no\nPrivateTmp=yes\n");
+        assert!(!override_mask.hides(Path::new("/home/service/cert.pem")));
+        assert!(override_mask.hides(Path::new("/tmp/cert.pem")));
+        let bind_mask = ServicePathMask::from_properties(
+            "ProtectHome=tmpfs\nPrivateTmp=yes\nBindReadOnlyPaths=/opt/keys:/home/service:rbind /opt/unrelated:/opt/other\n",
+        );
+        assert!(!bind_mask.hides(Path::new("/home/service/cert.pem")));
+        assert!(bind_mask.hides(Path::new("/home/service-other/cert.pem")));
+        assert!(bind_mask.hides(Path::new("/tmp/cert.pem")));
+    }
+
+    #[test]
+    fn checked_foreground_command_reports_failed_exit() {
+        assert!(run_foreground_checked("/bin/true", &[]).is_ok());
+        assert!(run_foreground_checked("/bin/false", &[]).is_err());
+    }
+
+    /// A fresh directory as root: `create_dir` refuses an existing path
+    /// (a symlink included), and the random name is not guessable ahead.
+    fn private_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "rk-{tag}-{}",
+            crate::util::hex(&crate::util::random_bytes::<8>())
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    /// A user with a supplementary group that is not its primary one, from
+    /// /etc/group.
+    fn user_with_supplementary_group() -> Option<(String, libc::gid_t)> {
+        let groups = std::fs::read_to_string("/etc/group").ok()?;
+        groups.lines().find_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            let gid: libc::gid_t = f.get(2)?.parse().ok()?;
+            f.get(3)?.split(',').find_map(|u| {
+                let (_, primary) = user_ids(u)?;
+                (primary != gid).then(|| (u.to_owned(), gid))
+            })
+        })
+    }
+
+    /// As root the check switches to the user with its supplementary
+    /// groups: a directory only such a group may search lets it in, as
+    /// systemd's `User=` would (run with sudo to exercise).
+    #[test]
+    fn readable_by_as_root_keeps_supplementary_groups() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !is_root() {
+            return;
+        }
+        // Without such a user the switch is still checked through a primary
+        // group, and the gap is said out loud.
+        let (user, gid) = match user_with_supplementary_group() {
+            Some(found) => found,
+            None => {
+                eprintln!("note: no user with a supplementary group; checking a primary group only");
+                // Its own primary gid: the group's name differs by distro.
+                let (_, g) = user_ids("nobody").expect("no user to check readable_by with as root");
+                ("nobody".to_owned(), g)
+            }
+        };
+        let dir = private_dir("readable-root");
+        let f = dir.join("f.pem");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&f)
+            .unwrap();
+        // The creation mode is masked by the umask (077 would hide the file).
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c = cstr(&dir).unwrap();
+        // SAFETY: a valid C string; lchown does not keep the pointer, and
+        // does not follow a symlink.
+        assert_eq!(unsafe { libc::lchown(c.as_ptr(), 0, gid) }, 0);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o710)).unwrap();
+        assert!(readable_by(&user, &[&f]), "{user} through group {gid}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!readable_by(&user, &[&f]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The check runs as the named user, so a directory it cannot search
+    /// hides a file whose own mode allows reading (not meaningful as root).
+    #[test]
+    fn readable_by_honours_directory_search() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        // SAFETY: getpwuid returns static storage or null; read at once.
+        let me = unsafe {
+            let p = libc::getpwuid(libc::getuid());
+            assert!(!p.is_null());
+            std::ffi::CStr::from_ptr((*p).pw_name).to_string_lossy().into_owned()
+        };
+        let dir = std::env::temp_dir().join(format!("rk-readable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("f.pem");
+        std::fs::write(&f, "x").unwrap();
+        assert!(readable_by(&me, &[&f, &f]));
+        assert!(!readable_by(&me, &[&f, &dir.join("missing")]));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!readable_by(&me, &[&f]));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!readable_by("no-such-user-rk", &[&f]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_hook_only_runs_a_copy_no_one_else_controls() {

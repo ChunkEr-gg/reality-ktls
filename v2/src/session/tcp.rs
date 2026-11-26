@@ -46,6 +46,7 @@ pub async fn relay(
         let mut sniff = crate::outbound::BtTcpSniff::new(sniff_bt);
         loop {
             if rx.raw_drained() {
+                rx.release_splice_buffers();
                 // `spliced` means bytes actually moved through splice(2): a
                 // splice that hits EOF immediately proves nothing, and the
                 // e2e suite asserts on this flag. Counted as they move, so a
@@ -74,27 +75,27 @@ pub async fn relay(
         Ok::<_, io::Error>(())
     };
     let downlink = async {
-        let mut buf = vec![0_u8; DOWNLINK_READ];
-        loop {
-            if tx.bypasses_userspace() {
-                sol::splice_counted(dest, client, activity, &|n| {
-                    add(&|t| {
-                        t.down += n as u64;
-                        t.down_spliced = true;
-                    })
-                })
-                .await?;
-                break;
+        if !tx.bypasses_userspace() {
+            let mut buf = vec![0_u8; DOWNLINK_READ];
+            while !tx.bypasses_userspace() {
+                let cap = tx.max_chunk().min(buf.len());
+                let n = read_some(dest, &mut buf[..cap]).await?;
+                if n == 0 {
+                    return tx.close().await;
+                }
+                activity.touch();
+                tx.write_chunk(&buf[..n]).await?;
+                add(&|t| t.down += n as u64);
             }
-            let cap = tx.max_chunk().min(buf.len());
-            let n = read_some(dest, &mut buf[..cap]).await?;
-            if n == 0 {
-                break;
-            }
-            activity.touch();
-            tx.write_chunk(&buf[..n]).await?;
-            add(&|t| t.down += n as u64);
         }
+        tx.release_splice_buffers();
+        sol::splice_counted(dest, client, activity, &|n| {
+            add(&|t| {
+                t.down += n as u64;
+                t.down_spliced = true;
+            })
+        })
+        .await?;
         tx.close().await?;
         Ok::<_, io::Error>(())
     };

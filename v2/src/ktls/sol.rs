@@ -114,9 +114,15 @@ fn probe_cipher(aead: Aead) -> io::Result<()> {
 /// True when this kernel accepts TCP_ULP "tls" and TLS 1.3 keys for both
 /// directions (probed once on a loopback socket pair).
 pub fn probe() -> bool {
-    [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::Chacha20Poly1305]
-        .into_iter()
-        .all(|aead| probe_cipher(aead).is_ok())
+    for aead in [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::Chacha20Poly1305] {
+        if let Err(e) = probe_cipher(aead) {
+            // Which cipher and why: "no tls module" (ENOENT on the ULP) and
+            // "the module lacks one AEAD" need different fixes.
+            crate::log!(3, "ktls_probe_failed", cipher = format!("{aead:?}"), error = e);
+            return false;
+        }
+    }
+    true
 }
 
 /// Attaches the "tls" ULP if not yet attached, then installs one
@@ -136,7 +142,9 @@ pub fn install(sock: &impl AsRawFd, dir: Direction, keys: &DirectionKeys) -> io:
         && let Err(e) = setsockopt(fd, SOL_TLS, TLS_RX_EXPECT_NO_PAD, &1u32.to_ne_bytes())
     {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // Only spent once it is really written: a refusal while info lines
+        // are filtered out must not silence the next one after a reload.
+        if crate::util::log_enabled(2) && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             crate::log!(2, "ktls_rx_no_pad_unavailable", error = e);
         }
     }

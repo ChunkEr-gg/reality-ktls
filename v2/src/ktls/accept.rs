@@ -22,14 +22,17 @@ pub struct KtlsState {
 impl KtlsState {
     pub fn new(cfg: &config::Ktls) -> Result<Self, String> {
         let certs = load_chain(&cfg.cert, &cfg.domains)?;
-        let key = PrivateKeyDer::from_pem_file(&cfg.key).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .map_err(|e| e.to_string())?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("certificate/key: {e}"))?;
+        // Not refused: a restart that refuses it would take REALITY down too,
+        // and a renewal plus reload fixes it. Said loudly instead.
+        if let Err(e) = still_valid(&certs[0], unix_now()) {
+            crate::log!(
+                0,
+                "ktls_certificate_expired",
+                path = cfg.cert.display(),
+                note = format!("{e}; verifying clients fail until it is renewed and reloaded")
+            );
+        }
+        let mut server_config = with_key(cfg, certs)?;
         server_config.alpn_protocols = cfg.alpn.clone();
         server_config.enable_secret_extraction = true;
         server_config.send_tls13_tickets = 2;
@@ -39,6 +42,19 @@ impl KtlsState {
             server_config: Arc::new(server_config),
         })
     }
+}
+
+/// A server config for `certs` and the key at `cfg.key`, which must load and
+/// belong to the leaf.
+fn with_key(cfg: &config::Ktls, certs: Vec<CertificateDer<'static>>) -> Result<rustls::ServerConfig, String> {
+    let key = PrivateKeyDer::from_pem_file(&cfg.key).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("certificate/key: {e}"))
 }
 
 /// Whether the leaf certificate is valid for every configured domain; a
@@ -77,9 +93,49 @@ fn load_chain(path: &std::path::Path, domains: &[String]) -> Result<Vec<Certific
     Ok(certs)
 }
 
-/// Whether the certificate chain at `path` loads and covers every domain.
+/// Whether the certificate chain at `path` loads, covers every domain and
+/// has not expired.
 pub fn cert_covers(path: &std::path::Path, domains: &[String]) -> Result<(), String> {
-    load_chain(path, domains).map(drop)
+    check_cert(path, domains).map_err(|e| match e {
+        CertIssue::Unusable(e) | CertIssue::Expired(e) => e,
+    })
+}
+
+/// Why a certificate chain cannot be served: renewal fixes `Expired`, not
+/// `Unusable` (missing, unreadable, or not valid for every domain).
+pub enum CertIssue {
+    Unusable(String),
+    Expired(String),
+}
+
+pub fn check_cert(path: &std::path::Path, domains: &[String]) -> Result<(), CertIssue> {
+    let certs = load_chain(path, domains).map_err(CertIssue::Unusable)?;
+    still_valid(&certs[0], unix_now()).map_err(|e| CertIssue::Expired(format!("{}: {e}", path.display())))
+}
+
+/// Whether the configured pair can be served as it is: `check_cert`, plus a
+/// key that loads and belongs to the certificate (a chain renewed without
+/// its key, or the other way round, passes `check_cert` alone).
+pub fn check_pair(cfg: &config::Ktls) -> Result<(), CertIssue> {
+    let certs = load_chain(&cfg.cert, &cfg.domains).map_err(CertIssue::Unusable)?;
+    let leaf = certs[0].clone();
+    with_key(cfg, certs).map_err(CertIssue::Unusable)?;
+    still_valid(&leaf, unix_now()).map_err(|e| CertIssue::Expired(format!("{}: {e}", cfg.cert.display())))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Whether the leaf's notAfter is still ahead of `now`. An unreadable date
+/// is not held against it; rustls already parsed the certificate.
+fn still_valid(leaf: &CertificateDer<'_>, now: i64) -> Result<(), String> {
+    match crate::check_cover::not_after(leaf) {
+        Some(t) if t <= now => Err("the certificate has expired".into()),
+        _ => Ok(()),
+    }
 }
 
 pub struct KtlsEstablished {
@@ -251,7 +307,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("c.pem"), CERT).unwrap();
         std::fs::write(dir.join("k.pem"), KEY).unwrap();
-        let cfg = config::Ktls {
+        let s = KtlsState::new(&state_config(&dir)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        s
+    }
+
+    fn state_config(dir: &std::path::Path) -> config::Ktls {
+        config::Ktls {
             domains: vec!["test.local".into()],
             cert: dir.join("c.pem"),
             key: dir.join("k.pem"),
@@ -262,10 +324,7 @@ mod tests {
                 h2c: None,
                 proxy_protocol: false,
             },
-        };
-        let s = KtlsState::new(&cfg).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-        s
+        }
     }
 
     /// Runs a rustls client: handshake, send `ping`, wait for `pong`.
@@ -460,6 +519,53 @@ mod tests {
         let err = covers_domains(&leaf, &["*.exact.test".into()]).unwrap_err();
         assert!(err.contains("*.exact.test"), "{err}");
         assert!(covers_domains(&leaf, &["a.b.wild.test".into()]).is_err(), "one label");
+    }
+
+    /// A key that is not the certificate's makes the pair unusable, even
+    /// though the chain alone checks.
+    #[test]
+    fn a_key_for_another_certificate_is_refused() {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+        let dir = std::env::temp_dir().join(format!("ktls-test-{}-pair", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.pem"), CERT).unwrap();
+        std::fs::write(dir.join("k.pem"), KEY).unwrap();
+        let mut cfg = state_config(&dir);
+        assert!(check_pair(&cfg).is_ok());
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let other = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let mut b64: String = crate::util::base64url_encode(other.as_ref())
+            .chars()
+            .map(|c| match c {
+                '-' => '+',
+                '_' => '/',
+                c => c,
+            })
+            .collect();
+        while !b64.len().is_multiple_of(4) {
+            b64.push('=');
+        }
+        std::fs::write(
+            dir.join("other.pem"),
+            format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        cfg.key = dir.join("other.pem");
+        assert!(cert_covers(&cfg.cert, &cfg.domains).is_ok());
+        match check_pair(&cfg) {
+            Err(CertIssue::Unusable(e)) => assert!(e.contains("certificate/key"), "{e}"),
+            _ => panic!("a mismatched key passed"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_expired_certificate_is_reported() {
+        let leaf = CertificateDer::pem_slice_iter(CERT.as_bytes()).next().unwrap().unwrap();
+        let end = crate::check_cover::not_after(&leaf).expect("readable notAfter");
+        assert!(still_valid(&leaf, end - 1).is_ok());
+        let e = still_valid(&leaf, end).unwrap_err();
+        assert!(e.contains("expired"), "{e}");
     }
 
     /// SANs `*.wild.test` and `only.exact.test`.

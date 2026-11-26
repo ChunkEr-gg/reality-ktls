@@ -21,7 +21,9 @@ pub struct Shared {
     pub config: Config,
     pub reality: Option<Arc<RealityState>>,
     pub ktls: Option<KtlsState>,
-    pub local: LocalAddrs,
+    /// Process-wide, so sessions still running on an older generation see
+    /// the periodic refresh too.
+    pub local: Arc<LocalAddrs>,
     /// Destination policy, DNS and the optional proxy for this generation.
     pub outbound: Outbound,
     /// Process-wide, so a reload does not split a XUDP GlobalID's mapping.
@@ -72,11 +74,18 @@ impl Shared {
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::new(Resolver::new(config.dns.clone())));
         let outbound = Outbound::new(config.outbound.clone(), resolver);
+        let local = match previous {
+            Some(old) => {
+                old.local.refresh();
+                Arc::clone(&old.local)
+            }
+            None => Arc::new(LocalAddrs::new()),
+        };
         Ok(Shared {
             config,
             reality,
             ktls,
-            local: LocalAddrs::new(),
+            local,
             outbound,
             xudp: previous
                 .map(|p| Arc::clone(&p.xudp))
@@ -195,6 +204,18 @@ impl Limiter {
         }
     }
 
+    /// A slot if one is free now, without waiting.
+    fn try_admit(self: &Arc<Self>) -> Option<Admission> {
+        let mut s = self.slots();
+        if s.used < s.max {
+            s.used += 1;
+            return Some(Admission {
+                limiter: Arc::clone(self),
+            });
+        }
+        None
+    }
+
     #[cfg(test)]
     fn available(&self) -> usize {
         let s = self.slots();
@@ -227,6 +248,7 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
     let listeners = net::bind_listeners(&config.listen).map_err(|e| format!("bind {:?}: {e}", config.listen))?;
     let limiter = Limiter::new(config.max_connections);
     let handshakes = Limiter::new(config.max_handshakes);
+    let covers = Limiter::new(cover_slots(config.max_connections));
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
     log_ready(&shared, no_kernel);
     let current: Current = Arc::new(RwLock::new(shared));
@@ -245,6 +267,7 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
             Arc::clone(&current),
             Arc::clone(&limiter),
             Arc::clone(&handshakes),
+            Arc::clone(&covers),
             Arc::clone(&workers),
         ));
     }
@@ -258,6 +281,7 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
                 let shared = current.read().map(|s| Arc::clone(&s)).ok();
                 if let Some(s) = shared {
                     s.local.refresh();
+                    s.xudp.sweep();
                 }
             }
         });
@@ -297,6 +321,7 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
                         if limiter.resize(new.config.max_connections) {
                             crate::log!(2, "reload_connections", max = new.config.max_connections);
                         }
+                        covers.resize(cover_slots(new.config.max_connections));
                         if handshakes.resize(new.config.max_handshakes) {
                             crate::log!(2, "reload_handshakes", max = new.config.max_handshakes);
                         }
@@ -333,7 +358,9 @@ fn log_ready(shared: &Shared, no_kernel: bool) {
     // Telling the operator to load a module they deliberately skipped is noise.
     if no_kernel {
         crate::log!(2, "kernel_tls_disabled", note = "--no-kernel-tls");
-    } else if shared.config.ktls.as_ref().is_some_and(|k| k.kernel) {
+    } else if !shared.config.ktls.as_ref().is_some_and(|k| !k.kernel) {
+        // REALITY sessions use kernel TLS too: a REALITY-only server must
+        // hear why it is off as much as one with a [ktls] section.
         crate::log!(
             1,
             "kernel_tls_unavailable",
@@ -342,12 +369,22 @@ fn log_ready(shared: &Shared, no_kernel: bool) {
     }
 }
 
+/// Connections that may be relayed to the REALITY cover at once: half of
+/// `max_connections`. Anyone can open one, by sending nothing or a hello that
+/// is not ours, and each holds a connection slot for as long as the cover
+/// keeps it up; without a cap of their own they could take every slot and
+/// lock authenticated users out.
+fn cover_slots(max_connections: usize) -> usize {
+    (max_connections / 2).max(1)
+}
+
 struct Job {
     sock: std::net::TcpStream,
     peer: SocketAddr,
     shared: Arc<Shared>,
     permit: Admission,
     handshakes: Arc<Limiter>,
+    covers: Arc<Limiter>,
 }
 
 /// Thread-per-core: every connection lives on one worker's current-thread
@@ -371,7 +408,7 @@ fn spawn_workers() -> Result<Vec<tokio::sync::mpsc::UnboundedSender<Job>>, Strin
                             continue;
                         };
                         tokio::task::spawn_local(async move {
-                            handle(job.shared, sock, job.peer, &job.handshakes).await;
+                            handle(job.shared, sock, job.peer, &job.handshakes, &job.covers).await;
                             drop(job.permit);
                         });
                     }
@@ -388,6 +425,7 @@ async fn accept_loop(
     current: Current,
     limiter: Arc<Limiter>,
     handshakes: Arc<Limiter>,
+    covers: Arc<Limiter>,
     workers: Arc<Vec<tokio::sync::mpsc::UnboundedSender<Job>>>,
 ) {
     let mut next = 0_usize;
@@ -419,6 +457,7 @@ async fn accept_loop(
             shared,
             permit,
             handshakes: Arc::clone(&handshakes),
+            covers: Arc::clone(&covers),
         });
     }
 }
@@ -436,12 +475,18 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
     }
 }
 
-async fn handle(shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr, handshakes: &Arc<Limiter>) {
+async fn handle(
+    shared: Arc<Shared>,
+    mut sock: TcpStream,
+    peer: SocketAddr,
+    handshakes: &Arc<Limiter>,
+    covers: &Arc<Limiter>,
+) {
     crate::net::tune_stream(&sock);
     let local = sock.local_addr().unwrap_or(peer);
     let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
         Ok(ReadHello::Hello(h)) => h,
-        Ok(ReadHello::NotHello(bytes)) => return to_cover(&shared, sock, &bytes).await,
+        Ok(ReadHello::NotHello(bytes)) => return to_cover(&shared, sock, bytes, covers).await,
         Err(_) => return,
     };
     let timeout = shared.config.handshake_timeout;
@@ -453,6 +498,9 @@ async fn handle(shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr, hand
             };
             let result = crate::ktls::accept::handshake(k, &mut sock, &hello, timeout).await;
             drop(slot);
+            // The parsed hello (two copies of up to 16 KiB and more) is done
+            // with; don't carry it through the session.
+            drop(hello);
             match result {
                 Ok(est) => run::run_ktls(Arc::clone(&shared), sock, est, peer, local).await,
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
@@ -463,21 +511,49 @@ async fn handle(shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr, hand
             let Some(slot) = handshake_slot(&shared, handshakes).await else {
                 return net::set_linger_zero(&sock);
             };
-            let outcome = reality::accept(&r, &mut sock, &hello, timeout).await;
+            // A client that fails authentication takes its relay slot before
+            // the cover is dialled, not after.
+            let mut relay = None;
+            let outcome = reality::accept_with(&r, &mut sock, &hello, timeout, || {
+                relay = cover_slot(covers);
+                relay.is_some()
+            })
+            .await;
             drop(slot);
+            drop(hello);
             match outcome {
                 Outcome::Established(est) => run::run_reality(Arc::clone(&shared), sock, est).await,
-                Outcome::Fallback(cover) => splice_cover(&shared, sock, cover).await,
+                Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
+                    Some(slot) => splice_cover(&shared, sock, cover, slot).await,
+                    None => {
+                        net::set_linger_zero(&sock);
+                        net::set_linger_zero(&cover);
+                    }
+                },
                 Outcome::Closed => net::set_linger_zero(&sock),
             }
         }
-        Route::Cover => to_cover(&shared, sock, &hello.wire).await,
+        // Only the wire bytes go on; the rest of the parse is dropped here.
+        Route::Cover => to_cover(&shared, sock, hello.into_wire(), covers).await,
     }
 }
 
+/// A cover-relay slot, or `None` (the connection is reset, before any cover
+/// is dialled) when they are all taken.
+fn cover_slot(covers: &Arc<Limiter>) -> Option<Admission> {
+    let slot = covers.try_admit();
+    if slot.is_none() {
+        crate::log!(3, "cover_slots_exhausted");
+    }
+    slot
+}
+
 /// Anything that is not ours goes to the REALITY cover byte for byte.
-async fn to_cover(shared: &Shared, sock: TcpStream, already_read: &[u8]) {
+async fn to_cover(shared: &Shared, sock: TcpStream, already_read: Vec<u8>, covers: &Arc<Limiter>) {
     let Some(r) = shared.reality.as_ref() else { return };
+    let Some(slot) = cover_slot(covers) else {
+        return net::set_linger_zero(&sock);
+    };
     // Use the failover path: dialling `current()` alone leaves unknown-SNI and
     // non-TLS probes failing for up to a prober round while a healthy cover
     // sits unused, which is its own detection signal.
@@ -486,13 +562,22 @@ async fn to_cover(shared: &Shared, sock: TcpStream, already_read: &[u8]) {
     let Some(cover) = r.covers.connect().await else {
         return;
     };
-    if stream::write_all(&cover, already_read).await.is_err() {
+    // Bounded: a cover that stops reading would otherwise hold the slot
+    // here, before the relay's idle timer exists.
+    let wrote = tokio::time::timeout(
+        crate::reality::cover::CONNECT_TIMEOUT,
+        stream::write_all(&cover, &already_read),
+    )
+    .await;
+    if !matches!(wrote, Ok(Ok(()))) {
         return;
     }
-    splice_cover(shared, sock, cover).await;
+    drop(already_read);
+    splice_cover(shared, sock, cover, slot).await;
 }
 
-async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream) {
+/// `_slot`: the cover-relay slot, held until the relay ends.
+async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream, _slot: Admission) {
     let activity = Activity::new();
     let idle = shared.config.idle_timeout;
     let r = tokio::select! {
@@ -508,6 +593,20 @@ async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cover relays get half the connection slots, never none, and a full
+    /// cover limiter refuses at once instead of waiting.
+    #[test]
+    fn cover_relays_have_their_own_limit() {
+        assert_eq!(cover_slots(16_384), 8_192);
+        assert_eq!(cover_slots(1), 1);
+        let covers = Limiter::new(cover_slots(4));
+        let a = covers.try_admit().unwrap();
+        let _b = covers.try_admit().unwrap();
+        assert!(covers.try_admit().is_none(), "full: refused, not queued");
+        drop(a);
+        assert!(covers.try_admit().is_some(), "a slot freed is reusable");
+    }
 
     /// Lowering the limit counts the connections already running: none is
     /// admitted until enough have ended to be under the new limit.

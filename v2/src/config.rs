@@ -257,6 +257,21 @@ fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 
+/// `public_address`: a host name or IP address, without a port. Shared with
+/// the setup prompts, so an answer they take is one the config takes.
+pub fn check_public_address(a: &str) -> Result<(), String> {
+    if a.is_empty() || a.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c)) {
+        return Err(format!("`{a}` is not a host name or IP address"));
+    }
+    // Links add the port themselves (the listen port, or `share --port`).
+    if a.contains(':') && a.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!(
+            "`{a}` carries a port; give the host only (links use the listen port, or share --port)"
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
@@ -440,6 +455,21 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     if raw.client_hello_timeout_ms == Some(0) {
         return Err("client_hello_timeout_ms: must be at least 1".into());
     }
+    // Far past any sensible value, and far enough below the point where
+    // `Instant + Duration` overflows (a panic, which aborts the server).
+    for (key, value, per_sec) in [
+        ("idle_timeout_secs", raw.idle_timeout_secs, 1),
+        ("client_hello_timeout_ms", raw.client_hello_timeout_ms, 1000),
+        ("handshake_timeout_ms", raw.handshake_timeout_ms, 1000),
+        ("connect_timeout_ms", raw.connect_timeout_ms, 1000),
+    ] {
+        if value.is_some_and(|v| v > MAX_DURATION_SECS * per_sec) {
+            return Err(format!(
+                "{key}: must be at most {} (7 days)",
+                MAX_DURATION_SECS * per_sec
+            ));
+        }
+    }
     for (key, value) in [
         ("handshake_timeout_ms", raw.handshake_timeout_ms),
         ("connect_timeout_ms", raw.connect_timeout_ms),
@@ -462,10 +492,11 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     outbound.connect_timeout = Duration::from_millis(raw.connect_timeout_ms.unwrap_or(10_000));
 
     let public_address = match raw.public_address {
-        Some(a) if a.is_empty() || a.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c)) => {
-            return Err(format!("public_address: `{a}` is not a host name or IP address"));
+        Some(a) => {
+            check_public_address(&a).map_err(|e| format!("public_address: {e}"))?;
+            Some(a)
         }
-        a => a,
+        None => None,
     };
 
     Ok(Config {
@@ -507,6 +538,16 @@ fn parse_dns(raw: RawDns) -> Result<DnsConfig, String> {
     };
     if cfg.timeout.is_zero() {
         return Err("dns.timeout_ms: must be at least 1".into());
+    }
+    for (key, d) in [
+        ("dns.timeout_ms", cfg.timeout),
+        ("dns.min_ttl_secs", cfg.min_ttl),
+        ("dns.max_ttl_secs", cfg.max_ttl),
+        ("dns.system_ttl_secs", cfg.system_ttl),
+    ] {
+        if d > Duration::from_secs(MAX_DURATION_SECS) {
+            return Err(format!("{key}: must be at most 7 days"));
+        }
     }
     if cfg.cache_size == 0 {
         return Err("dns.cache_size: must be at least 1".into());
@@ -574,9 +615,18 @@ pub fn derive_short_id(private_key: &[u8; 32], uuid: &[u8; 16]) -> [u8; 8] {
     mac[..8].try_into().unwrap_or_default()
 }
 
+/// Upper bound for every configured duration: 7 days.
+const MAX_DURATION_SECS: u64 = 7 * 86_400;
+
+/// An IPv6 literal must be bracketed: in a bare `2001:db8::1` the last group
+/// would be taken for a port.
 pub fn split_host_port(s: &str) -> Option<(&str, u16)> {
     let (host, port) = s.rsplit_once(':')?;
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let host = match host.strip_prefix('[') {
+        Some(h) => h.strip_suffix(']')?,
+        None if host.contains(':') => return None,
+        None => host,
+    };
     if host.is_empty() {
         return None;
     }
@@ -674,6 +724,37 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         }
     }
 
+    /// Durations that would overflow an `Instant` (a panic, which aborts the
+    /// server on its first session) are refused, as is a public_address
+    /// carrying a port (every link would get a second one).
+    #[test]
+    fn huge_durations_and_a_public_address_port_are_refused() {
+        for (key, value) in [
+            ("idle_timeout_secs", "18446744073709551615"),
+            ("client_hello_timeout_ms", "18446744073709551615"),
+            ("handshake_timeout_ms", "700000000"),
+            ("connect_timeout_ms", "700000000"),
+            ("public_address", "\"vpn.example.org:8443\""),
+        ] {
+            let text = format!(
+                "{key}={value}\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+                 server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+            );
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(e.contains(key), "{key}={value} must be refused, got: {e}");
+        }
+        let ok = format!(
+            "public_address=\"2001:db8::1\"\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+             server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+        );
+        assert!(parse(&ok, Path::new("/")).is_ok(), "an IPv6 literal is not a port");
+        let dns = format!(
+            "[dns]\nmax_ttl_secs=18446744073709551615\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+             server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+        );
+        assert!(parse(&dns, Path::new("/")).unwrap_err().contains("dns.max_ttl_secs"));
+    }
+
     #[test]
     fn zero_time_window_is_refused() {
         let text = format!(
@@ -755,5 +836,8 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         assert_eq!(split_host_port("[::1]:443"), Some(("::1", 443)));
         assert_eq!(split_host_port("a.b:80"), Some(("a.b", 80)));
         assert_eq!(split_host_port(":80"), None);
+        assert_eq!(split_host_port("2001:db8::1"), None, "an unbracketed IPv6 literal");
+        assert_eq!(split_host_port("2001:db8::1:443"), None);
+        assert_eq!(split_host_port("[2001:db8::1"), None);
     }
 }

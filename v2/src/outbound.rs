@@ -16,6 +16,7 @@ use tokio::time::Instant;
 
 use crate::dns::Resolver;
 use crate::net::{self, LocalAddrs};
+use crate::session::vless::Address;
 
 const HE_DELAY: Duration = Duration::from_millis(250);
 
@@ -46,12 +47,19 @@ impl IpPolicy {
     pub fn apply(self, mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         match self {
             IpPolicy::Auto => {}
-            IpPolicy::V4Only => addrs.retain(SocketAddr::is_ipv4),
-            IpPolicy::V6Only => addrs.retain(SocketAddr::is_ipv6),
+            IpPolicy::V4Only | IpPolicy::V6Only => addrs.retain(|addr| self.allows_family(addr.ip())),
             IpPolicy::PreferV4 => addrs.sort_by_key(SocketAddr::is_ipv6),
             IpPolicy::PreferV6 => addrs.sort_by_key(SocketAddr::is_ipv4),
         }
         addrs
+    }
+
+    fn allows_family(self, ip: IpAddr) -> bool {
+        match self {
+            IpPolicy::V4Only => ip.is_ipv4(),
+            IpPolicy::V6Only => ip.is_ipv6(),
+            _ => true,
+        }
     }
 }
 
@@ -271,28 +279,27 @@ impl Outbound {
         Ok(ok)
     }
 
-    /// Whether `host:port`, resolved to `addrs`, goes through the proxy; if so,
-    /// the address the proxy is asked for.
-    /// The addresses to hand the proxy, or `None` to go direct.
-    fn via_proxy(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Option<Vec<SocketAddr>> {
-        self.cfg.proxy.as_ref()?;
-        let rules = &self.cfg.via_proxy;
-        if rules.is_empty() || rules.domain_hit(host) || rules.port_hit(port) {
-            return Some(addrs.to_vec());
-        }
-        let hits: Vec<SocketAddr> = addrs.iter().copied().filter(|a| rules.ip_hit(a.ip())).collect();
-        (!hits.is_empty()).then_some(hits)
-    }
-
     async fn plan(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<Plan> {
         let addrs = self.resolve(host, port, local).await?;
+        Ok(self.route_resolved(host, port, addrs))
+    }
+
+    fn route_resolved(&self, host: &str, port: u16, mut addrs: Vec<SocketAddr>) -> Plan {
         // The proxy is handed the address resolved and vetted here, never the
         // name: a proxy on this host resolving a name to 127.0.0.1 would
         // otherwise reach the server's own services.
-        Ok(match self.via_proxy(host, port, &addrs) {
-            Some(a) => Plan::Proxy(a),
-            None => Plan::Direct(addrs),
-        })
+        if self.cfg.proxy.is_none() {
+            return Plan::Direct(addrs);
+        }
+        let rules = &self.cfg.via_proxy;
+        if rules.is_empty() || rules.domain_hit(host) || rules.port_hit(port) {
+            return Plan::Proxy(addrs);
+        }
+        if addrs.iter().any(|a| rules.ip_hit(a.ip())) {
+            addrs.retain(|a| rules.ip_hit(a.ip()));
+            return Plan::Proxy(addrs);
+        }
+        Plan::Direct(addrs)
     }
 
     /// Connects to `host:port` directly or through the proxy, as the rules say.
@@ -315,12 +322,34 @@ impl Outbound {
     /// server's own address to a destination meant to see the proxy's.
     pub async fn resolve_udp(
         &self,
-        host: &str,
+        address: &Address,
         port: u16,
         local: &LocalAddrs,
         prefer: Option<SocketAddr>,
     ) -> io::Result<SocketAddr> {
-        let addrs = match self.plan(host, port, local).await? {
+        let ip = match address {
+            Address::V4(ip) => Some(IpAddr::V4(*ip)),
+            Address::V6(ip) => Some(IpAddr::V6(*ip)),
+            Address::Domain(_) => None,
+        };
+        if let Some(ip) = ip
+            && self.cfg.proxy.is_none()
+        {
+            if self.cfg.block.port_hit(port) || self.cfg.block.ip_hit(ip) {
+                return Err(blocked("blocked by rule"));
+            }
+            if !self.cfg.ip.allows_family(ip) || net::is_blocked(ip, self.cfg.allow_private, local) {
+                return Err(blocked("destination not permitted"));
+            }
+            return Ok(SocketAddr::new(ip, port));
+        }
+        // Keep the full planner for names and proxy configurations, including
+        // existing matching of proxy domain rules against literal strings.
+        let host = match address {
+            Address::Domain(host) => std::borrow::Cow::Borrowed(host.as_str()),
+            _ => std::borrow::Cow::Owned(address.host()),
+        };
+        let addrs = match self.plan(&host, port, local).await? {
             Plan::Direct(addrs) => addrs,
             Plan::Proxy(_) => return Err(blocked("udp is not carried by the proxy")),
         };
@@ -672,6 +701,36 @@ mod tests {
         (addr, task)
     }
 
+    #[test]
+    fn proxy_routing_reuses_the_address_list() {
+        let outbound = outbound(OutboundConfig {
+            proxy: Some(Proxy {
+                addr: "127.0.0.1:1080".into(),
+                auth: None,
+            }),
+            via_proxy: rules(&["192.0.2.0/24", "port:443"]),
+            ..OutboundConfig::default()
+        });
+        let direct = sa("198.51.100.1:443");
+        let first = sa("192.0.2.2:443");
+        let second = sa("192.0.2.1:443");
+        for (port, input, expected) in [
+            (443, vec![direct, first], vec![direct, first]),
+            (80, vec![direct, first, second], vec![first, second]),
+        ] {
+            let storage = input.as_ptr();
+            let Plan::Proxy(targets) = outbound.route_resolved("example.test", port, input) else {
+                panic!("expected proxy route");
+            };
+            assert_eq!(targets, expected);
+            assert_eq!(targets.as_ptr(), storage);
+        }
+        let Plan::Direct(targets) = outbound.route_resolved("example.test", 80, vec![direct]) else {
+            panic!("expected direct route");
+        };
+        assert_eq!(targets, [direct]);
+    }
+
     #[tokio::test]
     async fn matching_destinations_go_through_the_proxy() {
         let local = LocalAddrs::with_addrs(vec![]);
@@ -692,10 +751,13 @@ mod tests {
             s.read_exact(&mut back).await.unwrap();
             assert_eq!(&back, b"hello");
             assert_eq!(server.await.unwrap(), sa("192.0.2.44:8443"));
-            let e = o.resolve_udp("192.0.2.44", 53, &local, None).await.unwrap_err();
+            let literal = Address::V4("192.0.2.44".parse().unwrap());
+            let e = o.resolve_udp(&literal, 53, &local, None).await.unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "no UDP through the proxy");
             assert!(
-                o.resolve_udp("198.51.100.1", 53, &local, None).await.is_ok(),
+                o.resolve_udp(&Address::V4("198.51.100.1".parse().unwrap()), 53, &local, None)
+                    .await
+                    .is_ok(),
                 "unmatched: direct"
             );
         }
@@ -907,10 +969,48 @@ mod tests {
     async fn resolve_udp_prefers_family() {
         let l = LocalAddrs::with_addrs(vec![]);
         let o = allow_private(false);
-        let a = o.resolve_udp("1.1.1.1", 53, &l, Some(sa("[::1]:1"))).await.unwrap();
+        let a = o
+            .resolve_udp(&Address::V4("1.1.1.1".parse().unwrap()), 53, &l, Some(sa("[::1]:1")))
+            .await
+            .unwrap();
         assert_eq!(a, sa("1.1.1.1:53"));
-        let e = o.resolve_udp("10.0.0.1", 53, &l, None).await.unwrap_err();
+        let e = o
+            .resolve_udp(&Address::V4("10.0.0.1".parse().unwrap()), 53, &l, None)
+            .await
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn udp_literals_match_the_full_outbound_planner() {
+        let local = LocalAddrs::with_addrs(vec!["192.0.2.20".parse().unwrap()]);
+        let addresses = [
+            Address::V4("192.0.2.10".parse().unwrap()),
+            Address::V4("192.0.2.20".parse().unwrap()),
+            Address::V4("192.0.2.30".parse().unwrap()),
+            Address::V4("127.0.0.1".parse().unwrap()),
+            Address::V6("2001:db8::10".parse().unwrap()),
+            Address::V6("::ffff:192.0.2.30".parse().unwrap()),
+        ];
+        for ip in [IpPolicy::Auto, IpPolicy::V4Only, IpPolicy::V6Only] {
+            for allow_private in [false, true] {
+                let o = outbound(OutboundConfig {
+                    allow_private,
+                    ip,
+                    block: rules(&["192.0.2.30", "port:123"]),
+                    ..OutboundConfig::default()
+                });
+                for address in &addresses {
+                    for port in [53, 123] {
+                        let actual = o.resolve_udp(address, port, &local, None).await;
+                        let textual = Address::Domain(address.host());
+                        let expected = o.resolve_udp(&textual, port, &local, None).await;
+                        let result = |r: io::Result<_>| r.map_err(|e| (e.kind(), e.to_string()));
+                        assert_eq!(result(actual), result(expected), "{address:?} port {port}");
+                    }
+                }
+            }
+        }
     }
 
     /// A destination name is the client's: multi-byte characters must not

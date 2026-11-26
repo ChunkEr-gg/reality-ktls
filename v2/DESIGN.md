@@ -265,8 +265,13 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   Responses go back as `Keep|Data` frames **with** `network=2 + port/addr` of the
   source (metadata len > 4) so the client knows the sender.
 - `KeepAlive`: no-op (drain any data). Unknown session on Keep: send `End` for it.
-  Multiple concurrent session ids (0..=65535) must work. UDP never waits on a
-  destination: datagrams are dropped when the queue is full.
+  Multiple concurrent session ids (0..=65535) must work, up to `MAX_SUBS` (1024) per
+  session and, process-wide, half the `RLIMIT_NOFILE` soft limit; a New
+  past either is answered `End|Error` and logged `mux_subs_exhausted`. UDP never waits on
+  a destination: datagrams are dropped when the queue is full, larger than 8192 bytes, or
+  past the session's 1 MiB UDP backlog (each queued datagram is charged until sent). The
+  downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
+  destination for 5 s. Named destinations honor the shared DNS cache TTL.
   TCP is charged per queued frame to its sub-session *and* to the session as a whole
   (bytes and messages; a 9-byte frame costs ~57 bytes of allocator bookkeeping, so a
   byte-only cap would let one session pin gigabytes). Over either budget the uplink
@@ -291,7 +296,8 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   (not the config index, so a reload that reorders users cannot hand one user's socket
   to another) plus the GlobalID, holding `Arc<DualUdp>`, a lease count, and a last-used
   time. The cache is process-wide and survives config reloads. Entries with 0 leases
-  expire after 300 s and are evicted LRU when at capacity (4096 overall, 64 per user);
+  expire after 300 s (swept every 60 s, and on any miss) and are evicted LRU when at
+  capacity (4096 overall, 64 per user);
   **idle entries never block new ones**. When every entry is leased, a new association
   simply isn't cached. One `UdpHub` owns each cached socket's receive loop and routes a
   datagram to the sub-session that last sent to its source, falling back to the
@@ -300,7 +306,10 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
 - `serve_udp`: plain VLESS UDP, `u16 BE length + payload` both ways, one destination.
 - The session ends when uplink EOF is followed by all sub-sessions finishing, or on
   `ctx.activity.idle_expired(ctx.idle_timeout())`, or on any I/O error from rx/tx.
-  Call `ctx.activity.touch()` on traffic in either direction.
+  Call `ctx.activity.touch()` on traffic in either direction. When the idle timer fires
+  the session survives only while some TCP sub-session has a queued backlog that is still
+  moving (not stalled for `STALL_GRACE`): a destination that is slowly draining an upload
+  keeps it, an idle session or one whose only backlog is stuck ends.
 
 Run all of this in the caller's task with `tokio::select!`/`join` and spawned
 sub-session tasks (`tokio::spawn` is fine for sub-sessions). Tests: frame codec round
@@ -332,9 +341,21 @@ eviction of idle entries, and session id ≠ 0.
   checks the question, sends EDNS(0) at 1232, falls back to TCP on TC, and queries A and
   AAAA in parallel; when one of them fails (not merely empty), the other's addresses are
   cached only for the failure TTL, so the lost family is asked again soon.
+- Cover-relay limit (`server.rs`): a second resizable `Limiter` of half of
+  `max_connections` (at least 1), taken with `try_admit` before a cover is dialled and
+  held for the whole splice. With none free the client is reset at once
+  (`cover_slots_exhausted` at debug), so probes and unauthenticated traffic cannot take
+  every connection from real users.
+- System resolver (`dns.rs`): at most 64 `getaddrinfo` calls at once, each holding its
+  permit on the blocking pool until it returns (a timed-out lookup still counts until
+  the libc call ends). Past that, a lookup fails at once (`dns_resolver_busy`).
+  `EAI_NONAME`/`EAI_NODATA` are negative answers; anything else is a failure.
 - Handshake limit (`server.rs`): a resizable `Limiter` of `max_handshakes`. A slot
-  is held from the ClientHello to the end of the REALITY/kTLS handshake (never during a
-  cover splice or a session). Each handshake runs under `handshake_timeout`.
+  is held from the parsed ClientHello to the end of the REALITY/kTLS handshake (never
+  while the hello is read, during a cover splice or in a session). Reading the hello is
+  bounded by `client_hello_timeout` and `max_connections` instead: taking a slot before
+  it would let idle connections that never send a byte block real handshakes. Each
+  handshake runs under `handshake_timeout`.
 - Session accounting: `tcp::relay` keeps `Totals` in a `Cell` as bytes move, and `Ctx`
   counts Mux/UDP bytes, so `run::dispatch` logs one `session` line at info for every
   session, failed or not.
