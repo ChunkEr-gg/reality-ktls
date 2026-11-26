@@ -31,5 +31,10 @@ No Xray-core (MPL-2.0) source code is included. Xray-core was used only as a
 reference and as the client and server in interoperability testing. The Vision
 server framing reimplements its behaviour; PORTING.md names the reference.
 
+Inter
+  Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+  Used by the optional v2 desktop client under the SIL Open Font License 1.1.
+  The font and license are in v2/src/client/desktop/fonts/.
+
 Third-party dependencies listed in Cargo.lock keep their own licenses;
 deny.toml restricts them to a permissive allow-list.

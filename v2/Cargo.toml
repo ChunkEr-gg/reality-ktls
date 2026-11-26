@@ -10,12 +10,22 @@ publish = false
 # A standalone workspace: v2 shares nothing with the v1 tree beside it.
 [workspace]
 
+[features]
+desktop = ["dep:serde_json", "tokio/process", "dep:eframe", "dep:percent-encoding", "dep:tempfile", "toml/display"]
+
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+eframe = { version = "0.37", optional = true, default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+form_urlencoded = "1.2"
 libc = "0.2.186"
+percent-encoding = { version = "2.3", optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+rustls-native-certs = "0.8"
+serde_json = { version = "1", optional = true }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+tempfile = { version = "3.27", optional = true }
 tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]

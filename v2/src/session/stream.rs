@@ -92,6 +92,7 @@ pub struct Rx<'a> {
     /// While set, RX stays in userspace even if the kernel could take over
     /// (the flow, and so whether Vision frames follow, is not known yet).
     kernel_hold: bool,
+    allow_server_tickets: bool,
     eof: bool,
 }
 
@@ -123,12 +124,17 @@ impl<'a> Rx<'a> {
             activity,
             kernel_ok,
             kernel_hold: false,
+            allow_server_tickets: false,
             eof: false,
         })
     }
 
     pub fn set_vision(&mut self, uuid: [u8; 16]) {
         self.vision = Some(VisionDecoder::new(uuid));
+    }
+
+    pub fn allow_server_tickets(&mut self) {
+        self.allow_server_tickets = true;
     }
 
     /// Keeps RX in userspace until `release_kernel`, so a Vision decoder that
@@ -342,8 +348,10 @@ impl<'a> Rx<'a> {
                                 format!("peer alert {alert:?}"),
                             ));
                         }
-                        // Post-handshake handshake messages (KeyUpdate, or a
-                        // ticket a client must never send) are not supported.
+                        record::CT_HANDSHAKE
+                            if self.allow_server_tickets && is_session_ticket(&self.buf[plain.clone()]) => {}
+                        // Other post-handshake messages would require a change
+                        // to the record layer (for example, KeyUpdate).
                         other => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -355,6 +363,14 @@ impl<'a> Rx<'a> {
             }
         }
     }
+}
+
+/// The REALITY server puts each NewSessionTicket in its own TLS record.
+fn is_session_ticket(message: &[u8]) -> bool {
+    let Some(&[4, hi, mid, lo]) = message.first_chunk() else {
+        return false;
+    };
+    u32::from_be_bytes([0, hi, mid, lo]) as usize == message.len() - 4
 }
 
 impl PlainRead for Rx<'_> {

@@ -26,7 +26,7 @@ const TLS13_OVERHEAD: usize = HEADER_LEN + 16 + 1;
 const NST_FIXED: usize = 25;
 const NST_DEFAULT_TICKET: usize = 192;
 
-fn suite_hash(suite: u16) -> Option<(Aead, Hash)> {
+pub(crate) fn suite_hash(suite: u16) -> Option<(Aead, Hash)> {
     let aead = Aead::from_tls13_suite(suite)?;
     Some((aead, if suite == 0x1302 { Hash::Sha384 } else { Hash::Sha256 }))
 }
@@ -115,6 +115,10 @@ impl ServerHelloTemplate {
         out[self.key.clone()].copy_from_slice(key_exchange);
         Some(out)
     }
+
+    pub fn key_share(&self) -> &[u8] {
+        &self.msg[self.key.clone()]
+    }
 }
 
 /// Our own ServerHello when the cover gave no usable template.
@@ -136,7 +140,7 @@ pub fn build_server_hello(session_id: &[u8], suite: u16, group: u16, share: &[u8
     handshake_msg(2, &body)
 }
 
-fn handshake_msg(ty: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn handshake_msg(ty: u8, body: &[u8]) -> Vec<u8> {
     let mut m = vec![ty, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
     m.extend_from_slice(body);
     m
@@ -232,7 +236,7 @@ fn certificate_msg(der: &[u8]) -> Vec<u8> {
     handshake_msg(11, &body)
 }
 
-fn plain_record(ct: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn plain_record(ct: u8, body: &[u8]) -> Vec<u8> {
     let mut v = vec![ct, 3, 3, (body.len() >> 8) as u8, body.len() as u8];
     v.extend_from_slice(body);
     v

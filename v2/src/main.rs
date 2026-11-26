@@ -3,6 +3,7 @@
 
 mod check_cover;
 mod cli;
+mod client;
 mod config;
 mod crypto;
 mod dns;
@@ -31,6 +32,8 @@ USAGE:
   reality-ktls check [-c CONFIG]
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
+  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--tls-pin SHA256]
+  reality-ktls client gui                desktop client (requires the desktop feature)
   reality-ktls generate x25519 | uuid | short-id
   reality-ktls version
 
@@ -94,6 +97,9 @@ fn real_main(args: &[String]) -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     };
+    if command == "client" {
+        return client::run(&args[1..]);
+    }
     let opts = parse_opts(&args[1..])?;
     match command.as_str() {
         "run" => {
