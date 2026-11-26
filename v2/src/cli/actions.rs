@@ -506,7 +506,8 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     // The hook also gives the files to the service group (0640): a copy made
     // by hand that root alone can read still needs it.
     let in_place = same("fullchain.pem") && same("privkey.pem") && check_pair(k).is_ok();
-    if in_place && service_can_read(k) {
+    let mask = system::ServicePathMask::effective();
+    if in_place && service_pair_access(k, &mask).is_ok() {
         t.ok(&format!("{CERT_DIR} already holds the lineage's current certificate"));
         return Ok(());
     }
@@ -523,10 +524,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     }
     t.ok(&format!("copied the certificate to {CERT_DIR}"));
     // The hook checks the pair as root; the service opens it as its account.
-    if !service_can_read(k) {
-        return Err(unreadable_by_service(k));
-    }
-    Ok(())
+    service_pair_access(k, &mask)
 }
 
 /// Whether the service could start with the kTLS pair as it is now, by the
@@ -539,7 +537,10 @@ pub fn ktls_ready(config: &Config) -> Result<(), String> {
         Ok(()) | Err(CertIssue::Expired(_)) => {}
         Err(CertIssue::Unusable(e)) => return Err(e),
     }
-    let mask = system::ServicePathMask::effective();
+    service_pair_access(k, &system::ServicePathMask::effective())
+}
+
+fn service_pair_access(k: &crate::config::Ktls, mask: &system::ServicePathMask) -> Res<()> {
     for path in [&k.cert, &k.key] {
         if mask.hides(path) {
             return Err(format!(

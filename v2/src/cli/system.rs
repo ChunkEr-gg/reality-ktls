@@ -141,6 +141,7 @@ fn unit_word(p: &Path) -> String {
 pub struct ServicePathMask {
     home: bool,
     tmp: bool,
+    bind_destinations: Vec<std::path::PathBuf>,
 }
 
 impl ServicePathMask {
@@ -158,16 +159,26 @@ impl ServicePathMask {
     }
 
     fn from_properties(properties: &str) -> Self {
-        // A bind mount can expose a path otherwise hidden by the sandbox.
-        // Let systemd check custom mounts at startup.
-        if properties.lines().any(|line| {
-            line.strip_prefix("BindPaths=")
-                .or_else(|| line.strip_prefix("BindReadOnlyPaths="))
-                .is_some_and(|paths| !paths.is_empty())
-        }) {
-            return Self::default();
-        }
+        let bind_destinations = properties
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("BindPaths=")
+                    .or_else(|| line.strip_prefix("BindReadOnlyPaths="))
+            })
+            .flat_map(str::split_whitespace)
+            .filter_map(|entry| {
+                let entry = entry.trim_start_matches('-');
+                let entry = entry
+                    .strip_suffix(":rbind")
+                    .or_else(|| entry.strip_suffix(":norbind"))
+                    .unwrap_or(entry);
+                let destination = entry.split_once(':').map_or(entry, |(_, destination)| destination);
+                let path = Path::new(destination);
+                path.is_absolute().then(|| path.to_path_buf())
+            })
+            .collect();
         Self {
+            bind_destinations,
             home: properties
                 .lines()
                 .any(|line| line == "ProtectHome=yes" || line == "ProtectHome=tmpfs"),
@@ -181,12 +192,21 @@ impl ServicePathMask {
         if !self.home && !self.tmp {
             return false;
         }
+        let exposed = |path: &Path| {
+            self.bind_destinations
+                .iter()
+                .any(|destination| path.starts_with(destination))
+        };
+        if exposed(path) {
+            return false;
+        }
         let hidden = |path: &Path| {
             (self.home && ["/home", "/root", "/run/user"].iter().any(|p| path.starts_with(p)))
                 || (self.tmp && ["/tmp", "/var/tmp"].iter().any(|p| path.starts_with(p)))
         };
-        path.ancestors()
-            .any(|p| hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved)))
+        path.ancestors().any(|p| {
+            hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved) && !exposed(&resolved))
+        })
     }
 }
 
@@ -649,9 +669,12 @@ mod tests {
         let override_mask = ServicePathMask::from_properties("ProtectHome=no\nPrivateTmp=yes\n");
         assert!(!override_mask.hides(Path::new("/home/service/cert.pem")));
         assert!(override_mask.hides(Path::new("/tmp/cert.pem")));
-        let bind_mask =
-            ServicePathMask::from_properties("ProtectHome=tmpfs\nPrivateTmp=no\nBindReadOnlyPaths=/home/service\n");
+        let bind_mask = ServicePathMask::from_properties(
+            "ProtectHome=tmpfs\nPrivateTmp=yes\nBindReadOnlyPaths=/opt/keys:/home/service:rbind /opt/unrelated:/opt/other\n",
+        );
         assert!(!bind_mask.hides(Path::new("/home/service/cert.pem")));
+        assert!(bind_mask.hides(Path::new("/home/service-other/cert.pem")));
+        assert!(bind_mask.hides(Path::new("/tmp/cert.pem")));
     }
 
     #[test]
