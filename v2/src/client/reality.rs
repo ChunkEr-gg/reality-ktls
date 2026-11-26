@@ -36,7 +36,7 @@ pub async fn connect(
     let mlkem = kem::DecapsulationKey::generate(&kem::ML_KEM_768)
         .map_err(|_| io::Error::other("ML-KEM key generation failed"))?;
     let (hello, auth_key) = client_hello(sni, &private, &mlkem, public_key, short_id)?;
-    let mut record = plain_record(CT_HANDSHAKE, &hello.raw());
+    let mut record = plain_record(CT_HANDSHAKE, hello.raw());
     record[2] = 1; // TLS 1.0 compatibility version on the initial record only.
     sock.write_all(&record).await?;
 
