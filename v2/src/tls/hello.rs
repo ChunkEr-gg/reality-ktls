@@ -251,7 +251,6 @@ fn u16_list(b: &[u8]) -> Option<Vec<u16>> {
 }
 
 /// Parses a handshake message (header included). Fills every field but `wire`.
-#[cfg(test)]
 pub fn parse_client_hello(raw: &[u8]) -> Option<ClientHello> {
     let mut hello = parse_hello_fields(raw)?;
     hello.reassembled = Some(raw.to_vec());
