@@ -36,7 +36,7 @@ pub async fn connect(
     let mlkem = kem::DecapsulationKey::generate(&kem::ML_KEM_768)
         .map_err(|_| io::Error::other("ML-KEM key generation failed"))?;
     let (hello, auth_key) = client_hello(sni, &private, &mlkem, public_key, short_id)?;
-    let mut record = plain_record(CT_HANDSHAKE, &hello.raw);
+    let mut record = plain_record(CT_HANDSHAKE, &hello.raw());
     record[2] = 1; // TLS 1.0 compatibility version on the initial record only.
     sock.write_all(&record).await?;
 
@@ -48,7 +48,7 @@ pub async fn connect(
         .ok_or_else(|| invalid("incompatible REALITY ServerHello"))?;
     let shared = shared_secret(&private, &mlkem, &server).ok_or_else(|| invalid("REALITY TLS key agreement failed"))?;
     let (aead, hash) = suite_hash(server.suite).ok_or_else(|| invalid("invalid REALITY cipher suite"))?;
-    let mut transcript = hello.raw;
+    let mut transcript = hello.raw().to_vec();
     transcript.extend_from_slice(&record[HEADER_LEN..]);
     let schedule = Schedule::new(hash, &shared, &crypto::digest(hash, &transcript));
     let mut opener = Opener::new(DirectionKeys::tls13(aead, hash, &schedule.server_hs))

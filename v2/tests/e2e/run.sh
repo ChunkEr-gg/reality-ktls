@@ -162,9 +162,6 @@ got=$(C 11100 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1)
 sleep 0.3
 grep -q "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true" server.log \
   && pass "native Vision Direct reached in both directions" || fail "native Vision Direct transition"
-# Remove native Vision session logs from the stock assertion's search range by
-# recording its starting count. The stock check must see its own Direct relay.
-native_direct=$(count "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true")
 for m in wrong-id:11103 wrong-pin:11104; do n=${m%%:*} p=${m##*:}
   if C "$p" --max-time 15 -o /dev/null http://127.0.0.1:18080/small.txt 2>/dev/null; then
     fail "native $n accepted"
