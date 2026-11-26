@@ -505,9 +505,13 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     };
     // The hook also gives the files to the service group (0640): a copy made
     // by hand that root alone can read still needs it.
-    let in_place = same("fullchain.pem") && same("privkey.pem") && check_pair(k).is_ok();
     let mask = system::ServicePathMask::effective();
-    if in_place && service_pair_access(k, &mask).is_ok() {
+    let in_place = same("fullchain.pem")
+        && same("privkey.pem")
+        && check_pair(k).is_ok()
+        && service_pair_matches(k, &mask, &live).is_ok()
+        && service_pair_access(k, &mask).is_ok();
+    if in_place {
         t.ok(&format!("{CERT_DIR} already holds the lineage's current certificate"));
         return Ok(());
     }
@@ -523,7 +527,9 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         ));
     }
     t.ok(&format!("copied the certificate to {CERT_DIR}"));
-    // The hook checks the pair as root; the service opens it as its account.
+    // The hook checks the host copy as root. Verify the pair at the effective
+    // service-visible paths too, since a unit bind mount may shadow it.
+    service_pair_matches(k, &mask, &live)?;
     service_pair_access(k, &mask)
 }
 
@@ -549,7 +555,7 @@ fn service_pair_access(k: &crate::config::Ktls, mask: &system::ServicePathMask) 
             ));
         }
     }
-    if system::is_root() && !service_can_read(k) {
+    if system::is_root() && !service_can_read(k, mask) {
         return Err(unreadable_by_service(k));
     }
     Ok(())
@@ -558,8 +564,34 @@ fn service_pair_access(k: &crate::config::Ktls, mask: &system::ServicePathMask) 
 /// Whether the service account can open the configured pair. Directories
 /// and their modes are not changed here: other users may rely on them, and
 /// a group's write bit must not pass to the service group.
-fn service_can_read(k: &crate::config::Ktls) -> bool {
-    system::readable_by(system::ACCOUNT, &[&k.cert, &k.key])
+fn service_can_read(k: &crate::config::Ktls, mask: &system::ServicePathMask) -> bool {
+    let cert = mask.service_path(&k.cert);
+    let key = mask.service_path(&k.key);
+    system::readable_by(system::ACCOUNT, &[&cert, &key])
+}
+
+/// Check that the files the service actually opens match the lineage just
+/// deployed. A systemd bind mount can shadow the configured host paths.
+fn service_pair_matches(k: &crate::config::Ktls, mask: &system::ServicePathMask, lineage: &Path) -> Res<()> {
+    for (configured, expected_name) in [(&k.cert, "fullchain.pem"), (&k.key, "privkey.pem")] {
+        let effective = mask.service_path(configured);
+        let expected = lineage.join(expected_name);
+        let actual_bytes = std::fs::read(&effective).map_err(|e| {
+            format!(
+                "{}: service-visible certificate path cannot be read: {e}",
+                effective.display()
+            )
+        })?;
+        let expected_bytes = std::fs::read(&expected)
+            .map_err(|e| format!("{}: lineage file cannot be read: {e}", expected.display()))?;
+        if actual_bytes != expected_bytes {
+            return Err(format!(
+                "{}: service-visible certificate differs from the deployed lineage; check its bind mount",
+                effective.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn unreadable_by_service(k: &crate::config::Ktls) -> String {

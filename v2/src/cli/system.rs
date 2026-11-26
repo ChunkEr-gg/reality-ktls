@@ -141,7 +141,13 @@ fn unit_word(p: &Path) -> String {
 pub struct ServicePathMask {
     home: bool,
     tmp: bool,
-    bind_destinations: Vec<std::path::PathBuf>,
+    bind_mounts: Vec<BindMount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BindMount {
+    source: PathBuf,
+    destination: PathBuf,
 }
 
 impl ServicePathMask {
@@ -159,26 +165,17 @@ impl ServicePathMask {
     }
 
     fn from_properties(properties: &str) -> Self {
-        let bind_destinations = properties
+        let bind_mounts = properties
             .lines()
             .filter_map(|line| {
                 line.strip_prefix("BindPaths=")
                     .or_else(|| line.strip_prefix("BindReadOnlyPaths="))
             })
-            .flat_map(str::split_whitespace)
-            .filter_map(|entry| {
-                let entry = entry.trim_start_matches('-');
-                let entry = entry
-                    .strip_suffix(":rbind")
-                    .or_else(|| entry.strip_suffix(":norbind"))
-                    .unwrap_or(entry);
-                let destination = entry.split_once(':').map_or(entry, |(_, destination)| destination);
-                let path = Path::new(destination);
-                path.is_absolute().then(|| path.to_path_buf())
-            })
+            .flat_map(systemd_words)
+            .filter_map(parse_bind_mount)
             .collect();
         Self {
-            bind_destinations,
+            bind_mounts,
             home: properties
                 .lines()
                 .any(|line| line == "ProtectHome=yes" || line == "ProtectHome=tmpfs"),
@@ -193,10 +190,13 @@ impl ServicePathMask {
             return false;
         }
         let exposed = |path: &Path| {
-            self.bind_destinations
+            self.bind_mounts
                 .iter()
-                .any(|destination| path.starts_with(destination))
+                .any(|mount| path.starts_with(&mount.destination))
         };
+        // A masked parent can still be traversable when systemd exposes a
+        // bind mount below it. This also handles a symlink to that parent.
+        let exposed_parent = |path: &Path| self.bind_mounts.iter().any(|mount| mount.destination.starts_with(path));
         if exposed(path) {
             return false;
         }
@@ -205,9 +205,80 @@ impl ServicePathMask {
                 || (self.tmp && ["/tmp", "/var/tmp"].iter().any(|p| path.starts_with(p)))
         };
         path.ancestors().any(|p| {
-            hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved) && !exposed(&resolved))
+            (hidden(p) && !exposed(p) && !exposed_parent(p))
+                || std::fs::canonicalize(p)
+                    .is_ok_and(|resolved| hidden(&resolved) && !exposed(&resolved) && !exposed_parent(&resolved))
         })
     }
+
+    /// Resolve a path as the service sees it when a bind mount covers it.
+    /// Longest destination wins, matching mount shadowing semantics.
+    pub fn service_path(&self, path: &Path) -> PathBuf {
+        self.bind_mounts
+            .iter()
+            .filter(|mount| path.starts_with(&mount.destination))
+            .max_by_key(|mount| mount.destination.components().count())
+            .map_or_else(
+                || path.to_path_buf(),
+                |mount| {
+                    mount
+                        .source
+                        .join(path.strip_prefix(&mount.destination).unwrap_or_else(|_| Path::new("")))
+                },
+            )
+    }
+}
+
+/// Split a systemd property value while honoring quoted words and the
+/// escaped characters emitted by `systemctl show`.
+fn systemd_words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => match chars.next() {
+                Some('x') => {
+                    let h1 = chars.next();
+                    let h2 = chars.next();
+                    match (h1.and_then(|h| h.to_digit(16)), h2.and_then(|h| h.to_digit(16))) {
+                        (Some(a), Some(b)) => word.push(char::from_u32(a * 16 + b).unwrap_or('\u{fffd}')),
+                        _ => {
+                            word.push('\\');
+                            if let Some(h) = h1 {
+                                word.push(h);
+                            }
+                            if let Some(h) = h2 {
+                                word.push(h);
+                            }
+                        }
+                    }
+                }
+                Some(next) => word.push(next),
+                None => word.push('\\'),
+            },
+            c if c.is_whitespace() && !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn parse_bind_mount(entry: String) -> Option<BindMount> {
+    let entry = entry.trim_start_matches('-');
+    let mut fields = entry.split(':');
+    let source = PathBuf::from(fields.next()?);
+    let destination = fields.next().map_or_else(|| source.clone(), PathBuf::from);
+    (source.is_absolute() && destination.is_absolute()).then_some(BindMount { source, destination })
 }
 
 fn cstr(p: &Path) -> Res<CString> {
@@ -675,6 +746,37 @@ mod tests {
         assert!(!bind_mask.hides(Path::new("/home/service/cert.pem")));
         assert!(bind_mask.hides(Path::new("/home/service-other/cert.pem")));
         assert!(bind_mask.hides(Path::new("/tmp/cert.pem")));
+    }
+
+    #[test]
+    fn bind_properties_preserve_quoted_and_escaped_spaces() {
+        let quoted = ServicePathMask::from_properties(
+            "ProtectHome=tmpfs\nBindReadOnlyPaths=\"/srv/TLS certs:/home/operator/TLS certs\"\n",
+        );
+        assert!(!quoted.hides(Path::new("/home/operator/TLS certs/fullchain.pem")));
+        assert_eq!(
+            quoted.service_path(Path::new("/home/operator/TLS certs/fullchain.pem")),
+            Path::new("/srv/TLS certs/fullchain.pem")
+        );
+
+        let escaped = ServicePathMask::from_properties(
+            r"ProtectHome=tmpfs
+BindReadOnlyPaths=/srv/TLS\x20certs:/home/operator/TLS\x20certs:rbind
+",
+        );
+        assert_eq!(
+            escaped.service_path(Path::new("/home/operator/TLS certs/privkey.pem")),
+            Path::new("/srv/TLS certs/privkey.pem")
+        );
+    }
+
+    #[test]
+    fn bind_mount_parent_remains_traversable() {
+        let mask = ServicePathMask::from_properties(
+            "ProtectHome=tmpfs\nBindReadOnlyPaths=/srv/TLS\\x20certs:/home/operator/TLS\\x20certs:rbind\n",
+        );
+        assert!(!mask.hides(Path::new("/home/operator")));
+        assert!(mask.hides(Path::new("/home/operator/other/cert.pem")));
     }
 
     #[test]
