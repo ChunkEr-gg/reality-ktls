@@ -1,6 +1,9 @@
 //! OWNER: lead. Listener, ClientHello router, shared state, reload.
 
+mod monitor;
+
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -73,6 +76,13 @@ impl Shared {
             .filter(|r| r.config() == &config.dns)
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::new(Resolver::new(config.dns.clone())));
+        if config.outbound.allow_private {
+            crate::log!(
+                1,
+                "private_destinations_enabled",
+                note = "authenticated users can reach LAN and loopback services"
+            );
+        }
         let outbound = Outbound::new(config.outbound.clone(), resolver);
         let local = match previous {
             Some(old) => {
@@ -249,6 +259,7 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
     let limiter = Limiter::new(config.max_connections);
     let handshakes = Limiter::new(config.max_handshakes);
     let covers = Limiter::new(cover_slots(config.max_connections));
+    let metrics_listen = config.metrics_listen;
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
     log_ready(&shared, no_kernel);
     let current: Current = Arc::new(RwLock::new(shared));
@@ -287,6 +298,9 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
         });
     }
 
+    if let Some(addr) = metrics_listen {
+        monitor::start(addr, Arc::clone(&workers), Arc::clone(&limiter)).await?;
+    }
     net::sd_notify("READY=1");
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
@@ -298,6 +312,9 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
                 net::sd_notify("RELOADING=1");
                 let previous = current.read().ok().map(|s| Arc::clone(&s));
                 match crate::config::load(&config_path).and_then(|c| {
+                    if c.metrics_listen != metrics_listen {
+                        return Err("metrics_listen changed, restart required".into());
+                    }
                     if c.listen != current.read().map(|s| s.config.listen.clone()).unwrap_or_default() {
                         crate::log!(1, "reload_listen_ignored", note = "listen addresses change only on restart");
                     }
@@ -387,13 +404,35 @@ struct Job {
     covers: Arc<Limiter>,
 }
 
+const WORKER_QUEUE_CAPACITY: usize = 64;
+
+struct Workers {
+    senders: Vec<tokio::sync::mpsc::Sender<Job>>,
+    rejected: AtomicU64,
+}
+
+impl Workers {
+    fn dispatch(&self, mut job: Job, next: &mut usize) {
+        for _ in &self.senders {
+            let tx = &self.senders[*next];
+            *next = (*next + 1) % self.senders.len();
+            match tx.try_send(job) {
+                Ok(()) => return,
+                Err(e) => job = e.into_inner(),
+            }
+        }
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        // Dropping the job closes its socket and releases its admission permit.
+    }
+}
+
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
-fn spawn_workers() -> Result<Vec<tokio::sync::mpsc::UnboundedSender<Job>>, String> {
+fn spawn_workers() -> Result<Workers, String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut senders = Vec::with_capacity(n);
     for i in 0..n {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(WORKER_QUEUE_CAPACITY);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -417,7 +456,10 @@ fn spawn_workers() -> Result<Vec<tokio::sync::mpsc::UnboundedSender<Job>>, Strin
             .map_err(|e| e.to_string())?;
         senders.push(tx);
     }
-    Ok(senders)
+    Ok(Workers {
+        senders,
+        rejected: AtomicU64::new(0),
+    })
 }
 
 async fn accept_loop(
@@ -426,7 +468,7 @@ async fn accept_loop(
     limiter: Arc<Limiter>,
     handshakes: Arc<Limiter>,
     covers: Arc<Limiter>,
-    workers: Arc<Vec<tokio::sync::mpsc::UnboundedSender<Job>>>,
+    workers: Arc<Workers>,
 ) {
     let mut next = 0_usize;
     loop {
@@ -450,15 +492,17 @@ async fn accept_loop(
             Err(_) => continue,
         };
         let Ok(sock) = sock.into_std() else { continue };
-        next = (next + 1) % workers.len();
-        let _ = workers[next].send(Job {
-            sock,
-            peer,
-            shared,
-            permit,
-            handshakes: Arc::clone(&handshakes),
-            covers: Arc::clone(&covers),
-        });
+        workers.dispatch(
+            Job {
+                sock,
+                peer,
+                shared,
+                permit,
+                handshakes: Arc::clone(&handshakes),
+                covers: Arc::clone(&covers),
+            },
+            &mut next,
+        );
     }
 }
 
@@ -593,6 +637,52 @@ async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream, _slot:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queue_overflow_tries_other_workers_and_releases_rejected_permits() {
+        let config = crate::config::parse(
+            r#"
+            [reality]
+            private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
+            covers = ["127.0.0.1:1"]
+            server_names = ["test.example"]
+            [[users]]
+            name = "test"
+            uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+        "#,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        let shared = Arc::new(Shared::build(config, true, None).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let sock = std::net::TcpStream::connect(peer).unwrap();
+        let limiter = Limiter::new(3);
+        let job = || Job {
+            sock: sock.try_clone().unwrap(),
+            peer,
+            shared: Arc::clone(&shared),
+            permit: limiter.try_admit().unwrap(),
+            handshakes: Arc::clone(&limiter),
+            covers: Arc::clone(&limiter),
+        };
+        let (first, mut first_rx) = tokio::sync::mpsc::channel(1);
+        let (second, mut second_rx) = tokio::sync::mpsc::channel(1);
+        let workers = Workers {
+            senders: vec![first, second],
+            rejected: AtomicU64::new(0),
+        };
+        // Start from the same full queue to exercise the fallback.
+        for _ in 0..3 {
+            let mut next = 0;
+            workers.dispatch(job(), &mut next);
+        }
+        assert_eq!(workers.rejected.load(Ordering::Relaxed), 1);
+        assert_eq!(limiter.available(), 1);
+        drop(first_rx.try_recv().unwrap());
+        drop(second_rx.try_recv().unwrap());
+        assert_eq!(limiter.available(), 3);
+    }
 
     /// Cover relays get half the connection slots, never none, and a full
     /// cover limiter refuses at once instead of waiting.

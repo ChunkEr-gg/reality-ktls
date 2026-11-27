@@ -32,6 +32,11 @@ LimitNOFILE=1048576
 # back; two arenas keep the footprint flat under connection churn, at no
 # measurable cost for this workload.
 Environment=MALLOC_ARENA_MAX=2
+UMask=0077
+RestrictSUIDSGID=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+SystemCallFilter=~@mount @reboot @swap @raw-io @obsolete
 NoNewPrivileges=yes
 ProtectSystem=strict
 # The only writable place under ProtectSystem=strict: /var/log/reality-ktls,

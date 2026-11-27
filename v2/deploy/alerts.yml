@@ -1,0 +1,12 @@
+groups:
+  - name: reality-ktls
+    rules:
+      - alert: RealityKtlsUnavailable
+        expr: up{job="reality-ktls"} == 0 or reality_ktls_ready{job="reality-ktls"} == 0
+        for: 1m
+        annotations:
+          summary: "reality-ktls on {{ $labels.instance }} is unavailable"
+      - alert: RealityKtlsQueueRejecting
+        expr: increase(reality_ktls_queue_rejections_total{job="reality-ktls"}[5m]) > 0
+        annotations:
+          summary: "reality-ktls on {{ $labels.instance }} rejected connections at worker admission"

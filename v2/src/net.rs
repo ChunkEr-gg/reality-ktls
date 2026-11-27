@@ -199,7 +199,22 @@ pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
     let own = candidates
         .iter()
         .any(|c| local.contains(*c) && !(allow_private && c.is_loopback()));
-    if own {
+    // Link-local service endpoints, carrier NAT and cloud control planes must
+    // stay unreachable even on deployments which opt into LAN access.
+    let infrastructure = candidates.iter().any(|addr| match addr {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_link_local() || (a == 100 && (64..128).contains(&b)) || v4.octets() == [168, 63, 129, 16]
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unicast_link_local()
+                || matches!(
+                    v6.segments(),
+                    [0xfd00, 0x0ec2, ..] | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x254]
+                )
+        }
+    });
+    if own || infrastructure {
         return true;
     }
     if allow_private {
@@ -247,6 +262,8 @@ pub fn tune_stream(s: &TcpStream) {
     let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, NOTSENT_LOWAT);
 }
 
+pub const MAX_PARALLEL_DIALS: usize = 4;
+
 /// Happy-Eyeballs connect over already-vetted addresses.
 pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
     let addrs = interleave(addrs);
@@ -262,7 +279,7 @@ pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: D
         } else if set.is_empty() {
             break;
         }
-        let more = next < addrs.len();
+        let more = next < addrs.len() && set.len() < MAX_PARALLEL_DIALS;
         tokio::select! {
             r = set.join_next(), if !set.is_empty() => match r {
                 Some(Ok(Ok(s))) => {
@@ -681,6 +698,26 @@ mod tests {
             "100:0:0:1::1",
         ] {
             assert!(!is_blocked(ip(s), false, &l), "{s} should be allowed");
+        }
+    }
+
+    #[test]
+    fn private_access_preserves_infrastructure_blocks() {
+        let local = LocalAddrs::with_addrs(vec![]);
+        for addr in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "fe80::1",
+            "168.63.129.16",
+        ] {
+            for allow in [false, true] {
+                assert!(is_blocked(ip(addr), allow, &local), "{addr}");
+            }
         }
     }
 

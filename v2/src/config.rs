@@ -16,6 +16,7 @@ use crate::util::{LogFile, base64_decode, parse_uuid, unhex};
 struct RawConfig {
     #[serde(default = "default_listen")]
     listen: Vec<String>,
+    metrics_listen: Option<SocketAddr>,
     #[serde(default)]
     log_level: Option<String>,
     #[serde(default)]
@@ -176,6 +177,7 @@ pub struct Ktls {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: Vec<SocketAddr>,
+    pub metrics_listen: Option<SocketAddr>,
     pub log_level: u8,
     /// The address clients dial (IP or name); only `share` uses it.
     pub public_address: Option<String>,
@@ -303,6 +305,12 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
         if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
             return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
         }
+    }
+    if raw
+        .metrics_listen
+        .is_some_and(|a| !a.ip().is_loopback() || a.port() == 0)
+    {
+        return Err("metrics_listen must use a loopback IP and nonzero port".into());
     }
     let log_level = match raw.log_level.as_deref().unwrap_or("info") {
         "error" => 0,
@@ -501,6 +509,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
 
     Ok(Config {
         listen,
+        metrics_listen: raw.metrics_listen,
         log_level,
         public_address,
         client_hello_timeout: Duration::from_millis(raw.client_hello_timeout_ms.unwrap_or(10_000)),

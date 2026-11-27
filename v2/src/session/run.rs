@@ -74,42 +74,6 @@ async fn read_request<R: PlainRead>(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Feeds one byte every `gap`, so a per-read timer would never fire.
-    struct Dribble {
-        one: Vec<u8>,
-        gap: Duration,
-    }
-    impl PlainRead for Dribble {
-        async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
-            tokio::time::sleep(self.gap).await;
-            Ok(Some(&self.one[..]))
-        }
-    }
-
-    #[tokio::test]
-    async fn the_request_read_uses_one_deadline_not_one_per_read() {
-        let mut rx = Dribble {
-            one: vec![0x00],
-            gap: Duration::from_millis(20),
-        };
-        let start = tokio::time::Instant::now();
-        // Bounded from outside too: without the deadline this never returns, and
-        // a hanging test is worse than a failing one.
-        let e = tokio::time::timeout(
-            Duration::from_secs(2),
-            read_request(&mut rx, Duration::from_millis(120)),
-        )
-        .await
-        .expect("read_request must return at the overall deadline, not read forever");
-        assert!(matches!(e, Err(ReadRequestError::Timeout)));
-        assert!(start.elapsed() < Duration::from_millis(500));
-    }
-}
-
 /// REALITY: the client already proved the shared secret, so a request that
 /// takes several records is fine; a bad UUID just closes.
 pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Established) {
@@ -382,5 +346,41 @@ async fn dispatch(
             );
             abort(client);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds one byte every `gap`, so a per-read timer would never fire.
+    struct Dribble {
+        one: Vec<u8>,
+        gap: Duration,
+    }
+    impl PlainRead for Dribble {
+        async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
+            tokio::time::sleep(self.gap).await;
+            Ok(Some(&self.one[..]))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_request_read_uses_one_deadline_not_one_per_read() {
+        let mut rx = Dribble {
+            one: vec![0x00],
+            gap: Duration::from_millis(20),
+        };
+        let start = tokio::time::Instant::now();
+        // Bounded from outside too: without the deadline this never returns, and
+        // a hanging test is worse than a failing one.
+        let e = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_request(&mut rx, Duration::from_millis(120)),
+        )
+        .await
+        .expect("read_request must return at the overall deadline, not read forever");
+        assert!(matches!(e, Err(ReadRequestError::Timeout)));
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

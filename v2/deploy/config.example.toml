@@ -5,6 +5,9 @@ log_level = "info"            # error | warn | info | debug; client IPs are neve
 # client_hello_timeout_ms = 10000
 # idle_timeout_secs = 300
 # max_connections = 16384
+# metrics_listen = "127.0.0.1:9108"
+# Enabling LAN and loopback access exposes internal services to every user.
+# Link-local, CGNAT and known cloud metadata IPs remain blocked.
 # allow_private_destinations = false
 # Each TLS handshake (REALITY or kTLS) holds one of max_handshakes slots for at
 # most handshake_timeout_ms; a connection that finds no slot in that time is reset.
