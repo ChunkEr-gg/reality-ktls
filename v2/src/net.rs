@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 /// Addresses the server itself owns (all interfaces), refreshed periodically,
 /// so authenticated users cannot hairpin into local services.
@@ -183,6 +183,17 @@ fn range_blocked_v6(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xffc0) == 0xfec0 // site-local
 }
 
+/// Linux also routes unspecified addresses to loopback on connect. Check
+/// transition addresses against the same IPv4 destination policy.
+pub fn targets_monitor(target: SocketAddr, monitor: SocketAddr) -> bool {
+    if target.port() != monitor.port() {
+        return false;
+    }
+    let matches = |ip: IpAddr| ip == monitor.ip() || ip.is_unspecified();
+    matches(target.ip())
+        || matches!(target.ip(), IpAddr::V6(v6) if embedded_v4s(v6).into_iter().any(|v4| matches(IpAddr::V4(v4))))
+}
+
 /// Whether a destination is refused: unless `allow_private`, every
 /// non-global address (loopback, RFC1918, CGNAT, link-local, multicast,
 /// broadcast, documentation, benchmarking, reserved, unspecified, IPv6 ULA,
@@ -266,37 +277,71 @@ pub const MAX_PARALLEL_DIALS: usize = 4;
 
 /// Happy-Eyeballs connect over already-vetted addresses.
 pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
-    let addrs = interleave(addrs);
-    let deadline = Instant::now() + overall;
-    let mut set: JoinSet<io::Result<TcpStream>> = JoinSet::new();
-    let mut next = 0;
-    let mut last_err: Option<io::Error> = None;
+    let stream = race_addresses(
+        &interleave(addrs),
+        Instant::now() + overall,
+        he_delay,
+        TcpStream::connect,
+    )
+    .await?;
+    tune_stream(&stream);
+    Ok(stream)
+}
+
+/// Stagger starts within one deadline. If four newer candidates could use a
+/// slot, limit this attempt to four shares of the remaining budget. The final
+/// four may use the full remaining time.
+pub async fn race_addresses<T, F>(
+    addresses: &[SocketAddr],
+    deadline: Instant,
+    max_stagger: Duration,
+    mut dial: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: Future<Output = io::Result<T>> + Send + 'static,
+{
+    let mut remaining = addresses.iter().copied();
+    let mut pending = JoinSet::new();
+    let mut last = io::Error::new(io::ErrorKind::NotConnected, "no addresses");
     loop {
-        if next < addrs.len() {
-            let a = addrs[next];
-            next += 1;
-            set.spawn(async move { TcpStream::connect(a).await });
-        } else if set.is_empty() {
-            break;
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        let more = next < addrs.len() && set.len() < MAX_PARALLEL_DIALS;
+        let count = remaining.len();
+        let share = (deadline - now) / u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+        if pending.len() < MAX_PARALLEL_DIALS
+            && let Some(addr) = remaining.next()
+        {
+            let expires = if count > MAX_PARALLEL_DIALS {
+                now + share * MAX_PARALLEL_DIALS as u32
+            } else {
+                deadline
+            };
+            let attempt = dial(addr);
+            pending.spawn(async move {
+                tokio::time::timeout_at(expires, attempt)
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            });
+        }
+        if pending.is_empty() {
+            return Err(last);
+        }
+        let can_launch = remaining.len() > 0 && pending.len() < MAX_PARALLEL_DIALS;
         tokio::select! {
-            r = set.join_next(), if !set.is_empty() => match r {
-                Some(Ok(Ok(s))) => {
-                    tune_stream(&s);
-                    return Ok(s);
-                }
-                Some(Ok(Err(e))) => last_err = Some(e),
-                Some(Err(e)) => last_err = Some(io::Error::other(e)),
-                None => {}
+            biased;
+            result = pending.join_next() => match result {
+                Some(Ok(Ok(value))) => return Ok(value),
+                Some(Ok(Err(e))) => last = e,
+                Some(Err(e)) => last = io::Error::other(e),
+                None => return Err(last),
             },
-            _ = sleep(he_delay), if more => {}
-            _ = sleep_until(deadline) => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"));
-            }
+            _ = sleep_until(now + max_stagger.min(share)), if can_launch => {}
+            _ = sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no addresses")))
 }
 
 /// An unconnected dual-stack UDP socket bound to [::]:0 (falls back to
@@ -800,6 +845,22 @@ mod tests {
         assert_eq!(out, want);
         let out = interleave(vec![a("1.1.1.1:1"), a("[::1]:1")]);
         assert_eq!(out, vec![a("1.1.1.1:1"), a("[::1]:1")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn four_stalls_leave_a_slot_for_the_fifth_address() {
+        let targets: Vec<_> = (1..=5).map(|n| SocketAddr::from(([127, 0, 0, 1], n))).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let winner = race_addresses(&targets, deadline, Duration::from_millis(250), |addr| async move {
+            if addr.port() < 5 {
+                std::future::pending::<()>().await;
+            }
+            Ok(addr)
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner, targets[4]);
+        assert!(Instant::now() < deadline);
     }
 
     #[tokio::test]

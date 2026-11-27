@@ -256,6 +256,8 @@ fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
         std::net::IpAddr::V6(ip) => ip.is_unspecified(),
         std::net::IpAddr::V4(ip) => ip.is_unspecified() && o.is_ipv4(),
     };
+    let a = SocketAddr::new(a.ip().to_canonical(), a.port());
+    let b = SocketAddr::new(b.ip().to_canonical(), b.port());
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 
@@ -306,11 +308,13 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
         }
     }
-    if raw
-        .metrics_listen
-        .is_some_and(|a| !a.ip().is_loopback() || a.port() == 0)
-    {
-        return Err("metrics_listen must use a loopback IP and nonzero port".into());
+    if let Some(addr) = raw.metrics_listen {
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err("metrics_listen must use a loopback IP and nonzero port".into());
+        }
+        if let Some(other) = listen.iter().find(|other| listeners_overlap(**other, addr)) {
+            return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
+        }
     }
     let log_level = match raw.log_level.as_deref().unwrap_or("info") {
         "error" => 0,
@@ -826,6 +830,10 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let e = parse(&two, Path::new("/")).unwrap_err();
         assert!(e.contains("duplicate name"), "{e}");
         let one = user("b831381d-6324-4d53-ad4f-8cda48b30811");
+        for listen in ["127.0.0.1:9108", "0.0.0.0:9108", "[::]:9108", "[::ffff:127.0.0.1]:9108"] {
+            let text = format!("listen = [\"{listen}\"]\nmetrics_listen = \"127.0.0.1:9108\"\n{reality}{one}");
+            assert!(parse(&text, Path::new("/")).unwrap_err().contains("overlaps listener"));
+        }
         for (listen, ok) in [
             (r#"["192.0.2.1:443", "192.0.2.1:8443"]"#, true),
             (r#"["192.0.2.1:443", "192.0.2.2:443"]"#, true),

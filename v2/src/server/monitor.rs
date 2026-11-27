@@ -28,6 +28,12 @@ pub(super) async fn start(addr: SocketAddr, workers: Arc<Workers>, limiter: Arc<
     Ok(())
 }
 
+fn ready(workers: &Workers, limiter: &Limiter) -> bool {
+    limiter.available() > 0
+        && workers.senders.iter().all(|tx| !tx.is_closed())
+        && workers.senders.iter().any(|tx| tx.capacity() > 0)
+}
+
 async fn reply(mut socket: TcpStream, workers: &Workers, limiter: &Limiter) -> std::io::Result<()> {
     let mut buf = [0; 4096];
     let mut used = 0;
@@ -40,11 +46,11 @@ async fn reply(mut socket: TcpStream, workers: &Workers, limiter: &Limiter) -> s
     }
     let line = buf[..used].split(|b| *b == b'\r').next().unwrap_or_default();
     let path = line.strip_prefix(b"GET ").and_then(|s| s.split(|b| *b == b' ').next());
-    let ready = workers.senders.iter().all(|tx| !tx.is_closed()) && workers.senders.iter().any(|tx| tx.capacity() > 0);
+    let ready = ready(workers, limiter);
     let (status, body) = match path {
         Some(b"/healthz") => ("200 OK", "ok\n".into()),
         Some(b"/readyz") if ready => ("200 OK", "ready\n".into()),
-        Some(b"/readyz") => ("503 Service Unavailable", "workers unavailable or queues full\n".into()),
+        Some(b"/readyz") => ("503 Service Unavailable", "admission or workers unavailable\n".into()),
         Some(b"/metrics") => {
             let queued: usize = workers.senders.iter().map(|tx| tx.max_capacity() - tx.capacity()).sum();
             let capacity: usize = workers.senders.iter().map(|tx| tx.max_capacity()).sum();
@@ -65,4 +71,24 @@ async fn reply(mut socket: TcpStream, workers: &Workers, limiter: &Limiter) -> s
         body.len()
     );
     socket.write_all(response.as_bytes()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_saturation_changes_readiness_with_an_empty_queue() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let workers = Workers {
+            senders: vec![tx],
+            rejected: Default::default(),
+        };
+        let limiter = Limiter::new(1);
+        assert!(ready(&workers, &limiter));
+        let permit = limiter.try_admit().unwrap();
+        assert!(!ready(&workers, &limiter));
+        drop(permit);
+        assert!(ready(&workers, &limiter));
+    }
 }

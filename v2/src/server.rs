@@ -83,7 +83,9 @@ impl Shared {
                 note = "authenticated users can reach LAN and loopback services"
             );
         }
-        let outbound = Outbound::new(config.outbound.clone(), resolver);
+        let mut policy = config.outbound.clone();
+        policy.monitor = config.metrics_listen;
+        let outbound = Outbound::new(policy, resolver);
         let local = match previous {
             Some(old) => {
                 old.local.refresh();
@@ -226,7 +228,6 @@ impl Limiter {
         None
     }
 
-    #[cfg(test)]
     fn available(&self) -> usize {
         let s = self.slots();
         s.max.saturating_sub(s.used)
@@ -311,9 +312,10 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
             _ = hup.recv() => {
                 net::sd_notify("RELOADING=1");
                 let previous = current.read().ok().map(|s| Arc::clone(&s));
-                match crate::config::load(&config_path).and_then(|c| {
+                match crate::config::load(&config_path).and_then(|mut c| {
                     if c.metrics_listen != metrics_listen {
-                        return Err("metrics_listen changed, restart required".into());
+                        crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
+                        c.metrics_listen = metrics_listen;
                     }
                     if c.listen != current.read().map(|s| s.config.listen.clone()).unwrap_or_default() {
                         crate::log!(1, "reload_listen_ignored", note = "listen addresses change only on restart");

@@ -13,7 +13,24 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 ## Build
 
 ```sh
-cargo build --release          # target/release/reality-ktls
+cargo build --locked --release --no-default-features  # target/release/reality-ktls
+```
+
+The Linux release archive contains just the server executable. Run it in the
+foreground with `./reality-ktls run -c config.toml` as an ordinary user on a
+high port. A TLS-only configuration needs a certificate, its private key and
+a user. Omit `metrics_listen` to leave monitoring disabled. Use
+`--no-kernel-tls` to run entirely with userspace TLS. The desktop core,
+systemd, nginx and monitoring tools are optional.
+
+The CI artifacts `reality-ktls-linux-x86_64` and `reality-ktls-provenance`
+contain the tarball and its detached Sigstore bundle. Verify the matching
+default-branch run with the full merge commit in `COMMIT`:
+
+```sh
+gh attestation verify reality-ktls-linux-x86_64.tar.gz --bundle provenance.sigstore.json \
+  --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main --source-digest "$COMMIT" \
+  --signer-workflow ChunkEr-gg/reality-ktls/.github/workflows/server.yml --deny-self-hosted-runners
 ```
 
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
@@ -274,11 +291,11 @@ With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, tha
 
 Set `metrics_listen = "127.0.0.1:9108"` at the top of the config and restart.
 The optional HTTP listener exposes `/healthz` for liveness, `/readyz` for
-worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
+connection slots, worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
 Scrape that loopback endpoint from a local agent with job name `reality-ktls`.
 Load `deploy/alerts.yml` in Prometheus and route its alerts through Alertmanager.
-With `allow_private_destinations = true`, tunnel users can reach loopback
-services. Add `"port:9108"` to `outbound.block` to reserve that port for local monitoring.
+The active monitoring socket is reserved even when private egress is enabled.
+On reload, listener changes wait for restart while user and routing changes take effect.
 
 Each worker accepts up to 64 queued connections. Dispatch tries other workers
 before closing a connection and counting a rejection. Metrics expose total queue
