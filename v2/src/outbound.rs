@@ -390,7 +390,12 @@ async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Ins
         // Until the next start (or the deadline, once all have started).
         let left = deadline.saturating_duration_since(Instant::now());
         let unstarted = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-        let wake = Instant::now() + if unstarted == 0 { left } else { left / (unstarted + 1) };
+        let wake = Instant::now()
+            + if unstarted == 0 || pending.len() >= net::MAX_PARALLEL_DIALS {
+                left
+            } else {
+                left / (unstarted + 1)
+            };
         loop {
             let failed = match tokio::time::timeout_at(wake, pending.join_next_with_id()).await {
                 Ok(Some(Ok((_, Ok(s))))) => return Ok(s),
@@ -407,7 +412,7 @@ async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Ins
             };
             // The newest attempt failed: the next address starts now, while
             // older ones still pending keep running.
-            if Some(failed) == newest {
+            if Some(failed) == newest || (unstarted > 0 && pending.len() + 1 == net::MAX_PARALLEL_DIALS) {
                 break;
             }
         }

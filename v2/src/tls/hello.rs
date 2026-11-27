@@ -25,6 +25,7 @@ pub struct ClientHello {
     /// Reassembled handshake message if it spanned multiple TLS records.
     /// For a single record the transcript is borrowed from `wire`.
     pub reassembled: Option<Vec<u8>>,
+    #[cfg(test)]
     pub legacy_version: u16,
     pub random: [u8; 32],
     pub session_id: Vec<u8>,
@@ -267,8 +268,12 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
     if body_len != r.left() {
         return None;
     }
-    let mut h = ClientHello::default();
-    h.legacy_version = r.u16()?;
+    let _legacy_version = r.u16()?;
+    let mut h = ClientHello {
+        #[cfg(test)]
+        legacy_version: _legacy_version,
+        ..Default::default()
+    };
     h.random.copy_from_slice(r.take(32)?);
     let sid_len = r.u8()? as usize;
     if sid_len > 32 {

@@ -269,3 +269,18 @@ With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, tha
 - serving h2 itself
 
 `DESIGN.md` has the module contracts.
+
+### Monitoring and admission
+
+Set `metrics_listen = "127.0.0.1:9108"` at the top of the config and restart.
+The optional HTTP listener exposes `/healthz` for liveness, `/readyz` for
+worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
+Scrape that loopback endpoint from a local agent with job name `reality-ktls`.
+Load `deploy/alerts.yml` in Prometheus and route its alerts through Alertmanager.
+With `allow_private_destinations = true`, tunnel users can reach loopback
+services. Add `"port:9108"` to `outbound.block` to reserve that port for local monitoring.
+
+Each worker accepts up to 64 queued connections. Dispatch tries other workers
+before closing a connection and counting a rejection. Metrics expose total queue
+depth, capacity, rejections and admitted connections. Direct and SOCKS5 address
+races allow four concurrent attempts per request.

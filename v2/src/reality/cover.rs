@@ -311,10 +311,10 @@ impl Covers {
     /// Stops the background prober, if one is running. Called when a reload
     /// retires this generation, so the old cover list stops being dialled.
     pub fn stop_prober(&self) {
-        if let Ok(mut slot) = self.prober.lock() {
-            if let Some(task) = slot.take() {
-                task.abort();
-            }
+        if let Ok(mut slot) = self.prober.lock()
+            && let Some(task) = slot.take()
+        {
+            task.abort();
         }
         self.inner.started.store(false, Ordering::SeqCst);
     }

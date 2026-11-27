@@ -245,10 +245,10 @@ impl UdpHub {
 
 impl Drop for UdpHub {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.task.lock() {
-            if let Some(task) = slot.take() {
-                task.abort();
-            }
+        if let Ok(mut slot) = self.task.lock()
+            && let Some(task) = slot.take()
+        {
+            task.abort();
         }
     }
 }
