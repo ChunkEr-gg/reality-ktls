@@ -40,21 +40,23 @@ pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, na
 /// The menu runs separately from the daemon and has no copy of its listening
 /// descriptors. Report standalone conflicts even on unrelated edits. Only a
 /// change to the sockets themselves needs a decision about socket activation.
-pub fn check_edit_bindings<R: BufRead, W: Write>(
-    t: &mut Term<R, W>,
-    config: &Config,
-    previous: &str,
-    base: &Path,
-) -> Res<()> {
+pub fn check_edit_bindings<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, old: Option<&Config>) -> Res<()> {
     if let Err(conflict) = crate::config::check_monitor_bind(config) {
         t.warn(&format!(
             "Standalone startup would fail: {conflict}. Socket activation uses the inherited listeners."
         ));
-        let unchanged = crate::config::parse(previous, base)
-            .is_ok_and(|old| old.listen == config.listen && old.metrics_listen == config.metrics_listen);
+        let unchanged =
+            old.is_some_and(|old| old.listen == config.listen && old.metrics_listen == config.metrics_listen);
         if !unchanged && !t.confirm("Are compatible inherited sockets configured for this change?", false)? {
             return Err(conflict);
         }
+    }
+    // A socket-activated service may inherit a proxy listener absent from the file.
+    // Probe only a new monitor address, while the old service is still running.
+    if let Some(addr) = config.metrics_listen
+        && old.and_then(|c| c.metrics_listen) != Some(addr)
+    {
+        std::net::TcpListener::bind(addr).map_err(|e| format!("cannot bind proposed metrics_listen {addr}: {e}"))?;
     }
     Ok(())
 }
@@ -65,7 +67,8 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
     let text = doc.text();
     let base = path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
-    check_edit_bindings(t, &config, doc.source(), base)?;
+    let old = crate::config::parse(doc.source(), base).ok();
+    check_edit_bindings(t, &config, old.as_ref())?;
     unchanged_since(path, doc)?;
     if let Err(e) = crate::server::Shared::build(config, true, None) {
         t.warn(&format!("the server would refuse this config: {e}"));

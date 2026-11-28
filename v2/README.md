@@ -66,7 +66,10 @@ The menu checks the configuration before saving and warns when the declared
 addresses would overlap in standalone mode. An unrelated edit can still be
 reloaded by a socket-activated service. To save a change to the sockets that
 introduces or retains an overlap, confirm that compatible inherited listeners
-are configured. Standalone `check` and `run` reject the overlap.
+are configured. A changed monitor address must also be available to bind while
+the existing service is running. If validation fails after an editor session,
+you can restore the previous file or leave the draft on disk for repair. Keeping
+the draft leaves the running service alone. Standalone `check` and `run` reject the overlap.
 
 The previous file is kept as
 `config.toml.bak` (a change is refused if the backup cannot be written; after an

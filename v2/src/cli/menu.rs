@@ -495,11 +495,12 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
         return Ok(());
     }
     let base = path.parent().unwrap_or(Path::new("."));
+    let old = crate::config::parse(&before, base).ok();
     let result = crate::config::parse(&after, base).and_then(|config| {
-        actions::check_edit_bindings(t, &config, &before, base)?;
-        let restart = crate::config::parse(&before, base).map_or(true, |old| {
-            old.listen != config.listen || old.metrics_listen != config.metrics_listen
-        });
+        actions::check_edit_bindings(t, &config, old.as_ref())?;
+        let restart = old
+            .as_ref()
+            .is_none_or(|old| old.listen != config.listen || old.metrics_listen != config.metrics_listen);
         crate::server::Shared::build(config, true, None)?;
         Ok(restart)
     });
@@ -507,7 +508,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
         Ok(restart) => {
             t.ok("the edited config passed validation");
             // The previous version stays at `.bak`, as menu changes keep it.
-            keep_previous(t, path, &before);
+            keep_previous(t, path, &before, old.as_ref().filter(|_| !restart));
             actions::apply(t, restart)
         }
         Err(e) => {
@@ -518,7 +519,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
             } else {
                 // Kept for a later fix, but the last good version must not be
                 // lost with it.
-                keep_previous(t, path, &before);
+                keep_previous(t, path, &before, None);
             }
             Ok(())
         }
@@ -571,10 +572,17 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 /// parse. A draft kept invalid must not push out a better copy; an equal or
 /// better version replaces it, and with no backup yet anything is kept, so
 /// there is always a previous version.
-fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: &str) {
+fn keep_previous<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    path: &Path,
+    before: &str,
+    accepted_bindings: Option<&crate::config::Config>,
+) {
     let bak = system::backup_path(path);
-    let bak_tier = std::fs::read_to_string(&bak).ok().map(|b| config_tier(path, &b));
-    if bak_tier.is_some_and(|b| b > config_tier(path, before)) {
+    let bak_tier = std::fs::read_to_string(&bak)
+        .ok()
+        .map(|b| config_tier(path, &b, accepted_bindings));
+    if bak_tier.is_some_and(|b| b > config_tier(path, before, accepted_bindings)) {
         t.note(&format!(
             "The previous version was less valid than {}, which is kept.",
             bak.display()
@@ -589,11 +597,15 @@ fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: 
     }
 }
 
-/// How usable `text` is as the config at `path`: 2 passes `check`, 1 only
-/// parses, 0 does not parse.
-fn config_tier(path: &Path, text: &str) -> u8 {
+/// Rank the candidate for recovery in the same binding context as the edit.
+/// Accepted unchanged bindings can be socket-activated. Other candidates
+/// must also pass standalone listener validation to receive the highest rank.
+fn config_tier(path: &Path, text: &str, accepted_bindings: Option<&crate::config::Config>) -> u8 {
     let base = path.parent().unwrap_or(Path::new("/"));
     match crate::config::parse(text, base) {
+        Ok(c) if accepted_bindings.is_some_and(|a| a.listen == c.listen && a.metrics_listen == c.metrics_listen) => {
+            1 + u8::from(crate::server::Shared::build(c, true, None).is_ok())
+        }
         Ok(c) => 1 + u8::from(validate_standalone(c).is_ok()),
         Err(_) => 0,
     }
@@ -682,6 +694,13 @@ mod tests {
         assert!(actions::save(&mut t, &path, &doc).unwrap());
         assert!(output(&t).contains("Standalone startup would fail"));
 
+        let previous = std::fs::read_to_string(&path).unwrap();
+        let standalone = previous
+            .lines()
+            .filter(|line| !line.starts_with("metrics_listen"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(system::backup_path(&path), standalone).unwrap();
         let editor = path.with_extension("sh");
         std::fs::write(&editor, "#!/bin/sh\nsed -i 's/debug/info/' \"$1\"\n").unwrap();
         std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -689,7 +708,30 @@ mod tests {
         edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
         assert!(output(&t).contains("Standalone startup would fail"));
         assert!(!output(&t).contains("Restore the previous version"));
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), previous);
         assert!(std::fs::read_to_string(&path).unwrap().contains("log_level = \"info\""));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn editor_refuses_a_monitor_on_an_occupied_undeclared_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_config("inherited-port-edit");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        let editor = path.with_extension("sh");
+        std::fs::write(
+            &editor,
+            format!("#!/bin/sh\nsed -i '1i metrics_listen = \"{addr}\"' \"$1\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut t = scripted("y\n");
+        edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
+        assert!(output(&t).contains("cannot bind proposed metrics_listen"));
+        assert!(!output(&t).contains("Restart"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -762,15 +804,15 @@ mod tests {
             "[[users]]",
             "[ktls]\ndomains = [\"vpn.example.org\"]\ncert = \"/moved/c.pem\"\nkey = \"/moved/k.pem\"\n\n[[users]]",
         );
-        assert_eq!(config_tier(&path, &moved), 1);
-        assert_eq!(config_tier(&path, "listen = ["), 0);
-        assert_eq!(config_tier(&path, &good), 2);
+        assert_eq!(config_tier(&path, &moved, None), 1);
+        assert_eq!(config_tier(&path, "listen = [", None), 0);
+        assert_eq!(config_tier(&path, &good, None), 2);
         std::fs::write(system::backup_path(&path), &moved).unwrap();
         let mut t = scripted("");
-        keep_previous(&mut t, &path, "listen = [");
+        keep_previous(&mut t, &path, "listen = [", None);
         assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), moved);
         let again = format!("{moved}# again\n");
-        keep_previous(&mut t, &path, &again);
+        keep_previous(&mut t, &path, &again, None);
         assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), again);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -783,7 +825,7 @@ mod tests {
         let path = temp_config("firstbak");
         let stale = "listen = [\"[::]:443\"]\n[ktls]\ncert = \"/moved/away.pem\"\n";
         let mut t = scripted("");
-        keep_previous(&mut t, &path, stale);
+        keep_previous(&mut t, &path, stale, None);
         assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), stale);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
