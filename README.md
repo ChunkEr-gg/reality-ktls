@@ -14,8 +14,9 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 
 The [`v2.0.0-alpha.1` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.1)
 ships a Linux x86-64 server-only binary. Download both the tarball and its
-detached Sigstore bundle from the release. The release notes list the archive
-checksum. For an upgrade, see [Migrate from v1](#migrate-from-v1).
+detached Sigstore bundle from the release while signed in with access to this
+repository. The release notes list the archive checksum. For an upgrade, see
+[Migrate from v1](#migrate-from-v1).
 
 Verify the archive before extracting it. The bundle identifies the original
 build on `main` at the commit tagged by the prerelease:
@@ -38,12 +39,18 @@ that run and its full commit SHA for `--source-digest`.
    remain in Git history.
 2. Create a TOML config using [`deploy/config.example.toml`](deploy/config.example.toml).
    Set the listener address and the SNI names under `[reality]` and `[ktls]`
-   for the paths you enable. Both paths share one `[[users]]` list. To keep
-   a REALITY credential, carry over its UUID, short ID, and server private key.
-3. Run `./reality-ktls check -c /etc/reality-ktls/config.toml` and use `share`
-   to regenerate client links for the new port and SNI. Review the
-   [v2 systemd unit](deploy/reality-ktls.service) and any local overrides
-   that reference the v1 binary or JSON file before switching the service.
+   for the paths you enable. Move the v1 `reality.cover` endpoint into the v2
+   `[reality]` section's `covers` array. Both paths share one `[[users]]` list.
+   To keep a REALITY credential, carry over its UUID, one short ID, and the
+   server private key. V2 accepts one short ID per UUID. Reissue links for
+   clients that used any other short ID.
+3. Run `./reality-ktls check -c /etc/reality-ktls/config.toml`. For REALITY,
+   run `./reality-ktls check-cover -c /etc/reality-ktls/config.toml` from the
+   server host to probe the configured covers. Set `public_address` or pass
+   `--address` to `share` when generating REALITY links for the new port and SNI.
+   Review the [v2 systemd unit](deploy/reality-ktls.service) and any local
+   overrides that reference the v1 binary or JSON file before switching the
+   service.
 
 ## Build
 
