@@ -744,6 +744,50 @@ mod tests {
     }
 
     #[test]
+    fn installing_certificates_protects_existing_overflow_snapshots() {
+        use crate::ktls::accept::fixture::{CERT, KEY};
+        let path = temp_config("overflow-certificate");
+        let dir = path.parent().unwrap();
+        let standalone = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(system::backup_path(&path), &standalone).unwrap();
+        std::fs::write(path.with_added_extension("previous"), &standalone).unwrap();
+        let with_cert = |name: &str| {
+            standalone.replace(
+                "[[users]]",
+                &format!("[ktls]\ndomains = [\"test.local\"]\ncert = \"{name}.pem\"\nkey = \"key.pem\"\n\n[[users]]"),
+            )
+        };
+        let mut t = scripted("");
+        std::fs::write(dir.join("key.pem"), KEY).unwrap();
+        for (name, suffix) in [("first", "incomplete"), ("second", "incomplete.1")] {
+            let text = with_cert(name);
+            assert_eq!(actions::config_tier(&path, &text), 1);
+            keep_previous(&mut t, &path, &text);
+            assert_eq!(
+                std::fs::read_to_string(path.with_added_extension(suffix)).unwrap(),
+                text
+            );
+            std::fs::write(dir.join(format!("{name}.pem")), CERT).unwrap();
+            assert_eq!(actions::config_tier(&path, &text), 3);
+        }
+        let pending = with_cert("pending");
+        keep_previous(&mut t, &path, &pending);
+        assert_eq!(
+            std::fs::read_to_string(path.with_added_extension("incomplete.2")).unwrap(),
+            pending
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_added_extension("incomplete.1")).unwrap(),
+            with_cert("second")
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_added_extension("incomplete")).unwrap(),
+            with_cert("first")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn replacement_config_can_be_saved_after_a_non_utf8_backup() {
         let path = temp_config("menu-binary-backup");
         let original = std::fs::read_to_string(&path).unwrap();

@@ -78,7 +78,9 @@ and tries `config.toml.previous` under the same rule. If both recovery files
 pass stricter checks, the menu writes the displaced version to a separate file.
 The suffix is `.draft` for an unparseable configuration, `.incomplete` for one
 that parses but fails server setup, or `.activated` for one that requires
-compatible inherited sockets. Each holds the latest displaced version in its class. Menu changes require a successful backup. An external editor writes the
+compatible inherited sockets. The menu rechecks these files before each save.
+If a snapshot has become usable, for example after certificate installation,
+the menu preserves it and checks numbered copies such as `.incomplete.1` in order. Menu changes require a successful backup. An external editor writes the
 file itself, so the menu reports any subsequent backup error.
 
 Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be

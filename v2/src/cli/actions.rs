@@ -103,7 +103,17 @@ pub fn editor_backup(path: &Path, previous: &str) -> Res<std::path::PathBuf> {
         // Only a standalone configuration can outrank this one in both files.
         _ => "activated",
     };
-    Ok(path.with_added_extension(suffix))
+    let overflow = path.with_added_extension(suffix);
+    let mut candidate = overflow.clone();
+    for index in 1_u64.. {
+        // Installing a certificate can make an old snapshot usable without
+        // changing its bytes. Recheck every destination, including numbered ones.
+        if snapshot_tier(path, &candidate)?.is_none_or(|saved| saved <= tier) {
+            return Ok(candidate);
+        }
+        candidate = overflow.with_added_extension(index.to_string());
+    }
+    Err(format!("no available recovery path for {}", path.display()))
 }
 
 fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
