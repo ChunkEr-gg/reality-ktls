@@ -15,36 +15,16 @@ direction. Data then moves via our own record layer (`tls/record.rs`), or the ke
 Vision `End` (or for Mux/UDP/non-Vision) for REALITY sessions. Vision `Direct` drops
 the outer TLS and splices raw TCP.
 
-Runtime: tokio multi-thread. Each connection is **one task**. Its uplink and
-downlink are two futures joined in that task over `TcpStream::split()` (borrowed
-halves, which never send FIN on drop). Per-session state uses `Cell`/`RefCell`, never
-`Mutex`. To abort, call `net::set_linger_zero` and drop: the peer gets RST, never FIN
-followed by RST.
+The accept loop dispatches each connection to a worker. Workers run
+single-threaded Tokio runtimes, with one task per connection. TCP relays join
+the uplink and downlink futures in that task and share local state through
+`Cell` and `RefCell`. On abort, the relay sets zero linger so the socket closes
+with a reset.
 
-Dependencies: tokio, rustls, aws-lc-rs, libc, serde, toml. **Do not add crates**
-without asking the lead.
+Logs use `crate::log!(level, "event", key = value, ...)`. Levels 0 through 3
+are error, warning, info, and debug. Session logs omit client IP addresses.
 
-## Rules for every agent
-
-- Edit **only** the files your section names. Keep the given public signatures. You
-  may add private items, extra `pub` helpers in your own files, and `#[cfg(test)]`
-  tests. If a contract signature is wrong, say so in your final report; don't change
-  it silently.
-- Build with your own target dir so agents don't block each other. Seed it once:
-  `cp -r /home/boxes/reality-ktls/v2/target /tmp/rk-target-$NAME`, then use
-  `CARGO_TARGET_DIR=/tmp/rk-target-$NAME cargo test --manifest-path /home/boxes/reality-ktls/v2/Cargo.toml <filter>`.
-  cargo lives at `$HOME/.cargo/bin` (`export PATH=$HOME/.cargo/bin:$PATH`).
-- Other agents are editing the same crate at the same time. Keep your files compiling
-  at every step (stubs use `todo!()`). If the build fails in a file you don't own,
-  wait about a minute and retry. Never edit their files.
-- No `unwrap()`/`expect()` on network input, and no panics in steady-state paths.
-  Every `unsafe` block gets a `// SAFETY:` comment.
-- Logging: `crate::log!(level, "event", key = value, ...)` with level 0 error, 1 warn,
-  2 info, 3 debug. **Never log client IP addresses.**
-- Don't run `git commit`. Finish with a short report: what you built, test results,
-  open issues.
-
-## Shared types already written (read-only)
+## Shared interfaces
 
 - `tls/record.rs`: `DirectionKeys { version, aead, key, iv, seq }`, `Sealer::seal(ct, plaintext, pad, &mut out)`,
   `Opener::open(&mut record) -> (inner_ct, range)`, `record_len(buf)`, `DirectionKeys::tls13(aead, hash, secret)`,
@@ -63,9 +43,9 @@ without asking the lead.
 
 ---
 
-## Agent `hello` — `src/tls/hello.rs`
+## ClientHello parsing — `src/tls/hello.rs`
 
-Fill in every `todo!()`. `read_client_hello`: one overall deadline. Read the 5-byte
+`read_client_hello` uses one overall deadline. Read the 5-byte
 record header, check type 0x16 and version major 3, read exactly `len` body bytes
 (len ≤ 16384+256), and gather handshake bytes across records until the 4-byte
 handshake header's length is satisfied. The first byte must be 0x16 and the handshake
@@ -81,7 +61,7 @@ are kept as they are. Tests: build ClientHellos by hand (also a real one: captur
 a hex fixture). Cover fragmentation across 2+ records, truncation at every byte
 (must never panic), and the timeout path.
 
-## Agent `reality` — `src/reality/{mod,auth,cert,cover,handshake}.rs`
+## REALITY handshake — `src/reality/{mod,auth,cert,cover,handshake}.rs`
 
 **Auth** (match Xray REALITY exactly). Inputs: `hello.reality_x25519()`,
 `hello.random`, `hello.session_id` (must be 32 bytes), `hello.reality_aad()`.
@@ -106,12 +86,12 @@ CertificateVerify: Ed25519 signature (scheme 0x0807) over
 `0x20×64 ‖ "TLS 1.3, server CertificateVerify" ‖ 0x00 ‖ transcript_hash`.
 
 **Cover** (`cover.rs`). `Covers` holds the configured `host:port` list and the index
-of the healthy one; failover is driven by a background prober. Per REALITY
-connection: connect to the current cover (5 s timeout, TCP_NODELAY) and write
-`hello.wire`. Run auth **concurrently** with the cover's reply. If auth fails → return
-`Outcome::Fallback(cover)` immediately (the lead splices; anything the cover already
-sent is still unread in the socket). If auth passes → read the cover's reply, bounded
-in size and time (port v1's logic, below), then drop the cover connection:
+of the healthy one. A background probe drives failover. REALITY checks the
+ClientHello authentication before dialing the cover so the server can enforce
+its cover-relay admission limit. When authentication fails and a slot is
+available, the server forwards the original ClientHello and splices to the
+cover. For authenticated clients it reads the cover's handshake within a
+bounded time and byte budget, then drops the cover connection:
 - Record 1 must be a Handshake record holding a TLS 1.3 ServerHello (supported_versions
   = 0x0304, not an HRR, with the HRR magic random checked). That gives the **template**:
   cipher suite (must be 0x1301/2/3), key_share group (must have a matching client share
@@ -155,10 +135,9 @@ Testing: unit-test auth with a synthetic transcript (seal with
 `crypto::aes_256_gcm_seal`), test cert DER parsing (feed it to
 `rustls::pki_types::CertificateDer` + `webpki::EndEntityCert` if convenient, or check
 the structure by hand), and test the key schedule against RFC 8448 §3 (simple 1-RTT)
-vectors. An end-to-end handshake test against `rustls` as a client isn't possible
-(rustls refuses REALITY certs); the lead runs a real Xray client later.
+vectors. The loopback suite exercises the built-in REALITY client and Xray-core.
 
-## Agent `ktls` — `src/ktls/{accept,sol}.rs`
+## Kernel TLS — `src/ktls/{accept,sol}.rs`
 
 `KtlsState::new`: load the PEM chain and key with `rustls::pki_types::pem::PemObject`.
 Build a `ServerConfig` with the aws-lc-rs provider (default kx groups with
@@ -191,26 +170,26 @@ thread-local pool of non-blocking pipes (`pipe2(O_NONBLOCK|O_CLOEXEC)`, try
 `F_SETPIPE_SZ` to 512 KiB, keep at most 64 per thread). Loop: `from.readable()`,
 then `try_io(Interest::READABLE, || splice(from → pipe, 512 KiB, SPLICE_F_MOVE|SPLICE_F_NONBLOCK))`;
 0 = EOF; then drain the pipe into `to` with `to.writable()` + try_io splice. A pipe that
-still holds data on error is closed, not pooled. Unit-test `splice` on loopback
-TcpStreams (1 MiB through, EOF propagation). `read_kernel`/`send_close_notify` can only
-be compile-checked here; write them carefully against the kernel docs
-(Documentation/networking/tls.rst).
+still holds data on error is closed, not pooled. Loopback unit tests verify `splice` and EOF propagation.
+The User-Mode Linux suite exercises kernel TLS transmit and receive.
 
-## Agent `net` — `src/net.rs`
+## Sockets and destinations — `src/net.rs`
 
-As specified in the stub comments. `LocalAddrs`: `std::sync::RwLock<Vec<IpAddr>>` filled
-from `libc::getifaddrs`, plus a background refresh (the lead calls `refresh()` every 60 s).
-`is_blocked` must handle IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible, NAT64
-(`64:ff9b::/96` embedding a blocked v4), 6to4 (`2002::/16`), and Teredo (`2001::/32`,
-client IPv4 = bitwise NOT of the last 32 bits). Blocked ranges are listed in the stub.
-Do not block `allow_private`-exempt ranges when `allow_private` is set, **except** the
-server's own addresses, which are always blocked (127.0.0.0/8 and ::1 count as "own"
-only when `allow_private` is false, so tests on loopback can work). `dial_tcp` (since moved to `outbound.rs`): when
-`host` parses as an IP, no DNS; otherwise `tokio::net::lookup_host`. Happy Eyeballs:
-interleave families starting with the first returned address, start the next attempt
-after 250 ms or when the previous one fails, 10 s overall timeout, first success wins.
-`bind_listeners`: use `libc` socket/setsockopt/bind/listen(4096) for exact control, and
-honour `LISTEN_FDS`/`LISTEN_PID` (fds from 3). No `TCP_DEFER_ACCEPT` (it delays silent
+`LocalAddrs` collects interface addresses through `getifaddrs`. The server
+refreshes the list every 60 seconds and on reload. Destination checks inspect
+embedded IPv4 addresses in mapped, compatible, NAT64, 6to4, and Teredo
+addresses. Even with private destinations enabled, the server rejects its own
+non-loopback addresses and infrastructure ranges. TCP destinations also
+exclude the active monitor. UDP may use the same address and port because
+the monitor listens on TCP.
+
+`outbound::Outbound` resolves names through the shared DNS resolver and races
+vetted addresses under the configured connect deadline. It interleaves
+address families, staggers launches by at most 250 ms, and allows up to four
+pending attempts. The first success wins.
+
+The server binds configured addresses or uses the sockets supplied by
+`LISTEN_FDS` and `LISTEN_PID` starting at descriptor 3. No `TCP_DEFER_ACCEPT` (it delays silent
 connections on their way to the cover, which changes their timing), and `tune_stream` gives every relayed socket (client, destination, cover,
 fallback, proxy) `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` = 128 KiB; all best effort.
 Vision Direct clears the client socket's low-water override at the raw downlink
@@ -219,11 +198,9 @@ abstract sockets start with `@`. Tests: a table of blocked/allowed addresses for
 range, a PROXY v2 header byte check against the spec, dial_tcp to a loopback listener
 (allow_private = true), and dial_tcp refusing 127.0.0.1 when allow_private = false.
 
-## Agent `vision` — `src/session/{vless,vision}.rs`
+## VLESS and Vision — `src/session/{vless,vision}.rs`
 
-Port the behaviour of v1 (`/home/boxes/reality-ktls/src/protocol/vless/{decode,vision,padding}.rs`,
-`/home/boxes/reality-ktls/src/server/vision/{traffic,framing,relay_downlink,relay_uplink}.rs`),
-which follows Xray-core v26.10.31. Read those files first. **VLESS request**: version
+The wire format follows Xray-core. **VLESS request**: version
 0x00, uuid 16, addons length u8 + protobuf addons (field 1 = flow string, field 2 =
 seed bytes; skip unknown fields correctly, reject malformed varints), command u8
 (1 TCP, 2 UDP, 3 Mux), then, unless Mux, port u16 BE + address type (1 = IPv4 4 bytes,
@@ -233,17 +210,13 @@ seed bytes; skip unknown fields correctly, reject malformed varints), command u8
 padding_len u16 BE, content, padding (zeros). Max wire frame 8192. Commands 0 Continue,
 1 End, 2 Direct. Padding: long padding when content < 900 and `long_padding`:
 `random_below(500) + 900 - content_len`, else `random_below(256)`, capped at
-`8192 - 21 - content_len`. TrafficState and downlink logic: exactly v1's
-`traffic.rs` and `relay_downlink.rs` (`observe`, `is_complete_record_set`, `reshape`,
-the per-piece command choice, the "End one packet early when !tls12_or_above &&
-filter_remaining <= 1, rest unpadded" rule, and long padding while `is_tls` until the
-first app-data piece). Record payload cap: `1186 * (k + 1)` for the k-th record
-(k = records emitted so far by this encoder), max 16384. A frame bigger than the cap
-is split across consecutive records. The prefix (response header) shares the first
-frame's record. Port v1's tests too, including the byte-at-a-time fragmented decode
-and the traffic-state tests.
+`8192 - 21 - content_len`. The traffic classifier in `vision.rs` inspects the inner TLS
+handshake and tracks application-data record boundaries across reads to decide
+when the downlink can switch to raw relay. The outer record payload grows
+with the record count, up to 16384 bytes. Frames can span consecutive
+records. The VLESS response header shares the first frame's record.
 
-## Agent `mux` — `src/session/mux.rs`
+## Mux.Cool and XUDP — `src/session/mux.rs`
 
 Mux.Cool frame: `u16 BE metadata_len`, metadata = `session_id u16 BE, status u8
 (1 New, 2 Keep, 3 End, 4 KeepAlive), option u8 (bit0 Data, bit1 Error)`, then
@@ -322,7 +295,7 @@ eviction of idle entries, and session id ≠ 0.
 
 ---
 
-## Operations layer (added after the first build)
+## Operations
 
 - `outbound.rs`: `Outbound` owns every destination decision. `dial_tcp(host, port,
   local)` and `resolve_udp(..)` check, in order: `block` domain/port rules (before

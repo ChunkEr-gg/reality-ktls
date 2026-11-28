@@ -1,11 +1,10 @@
 # Rust build output
-#
-# Unanchored so it also covers the fuzz workspace's fuzz/target.
 target/
 /dist/
 
 # Local runtime configuration
 /config.json
+/config.toml
 /.env
 
 # Secrets
@@ -18,12 +17,6 @@ target/
 *.pcap
 *.pcapng
 
-# Temporary test output
-/fuzz/artifacts/
-/fuzz/corpus/
-/fuzz/coverage/
-/benchmarks/
-
 # Editor files
 __pycache__/
 *.swp
@@ -33,6 +26,3 @@ __pycache__/
 
 # End-to-end harness fixtures and logs
 /tests/e2e/work/
-
-# Differential harness output
-tests/differential/results/
