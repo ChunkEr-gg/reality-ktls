@@ -331,8 +331,14 @@ fn validate_standalone(config: crate::config::Config) -> Res<()> {
 
 fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let config = crate::config::load(path)?;
-    validate_standalone(config)?;
-    t.ok("the configuration is valid");
+    let standalone = crate::config::check_monitor_bind(&config);
+    crate::server::Shared::build(config, true, None)?;
+    match standalone {
+        Ok(()) => t.ok("the configuration is valid"),
+        Err(conflict) => t.warn(&format!(
+            "Standalone startup would fail: {conflict}. With socket activation, check the inherited listeners."
+        )),
+    }
     Ok(())
 }
 
@@ -381,7 +387,6 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
             address.set_port(port);
         }
     }
-    crate::config::check_monitor_bind(&c)?;
     let listen: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
     doc.set(None, "listen", &strings(&listen));
     if actions::save(t, path, &doc)? {
@@ -489,18 +494,21 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
         t.note("No changes.");
         return Ok(());
     }
-    let result = crate::config::load(path).and_then(validate_standalone);
+    let base = path.parent().unwrap_or(Path::new("."));
+    let result = crate::config::parse(&after, base).and_then(|config| {
+        actions::check_edit_bindings(t, &config, &before, base)?;
+        let restart = crate::config::parse(&before, base).map_or(true, |old| {
+            old.listen != config.listen || old.metrics_listen != config.metrics_listen
+        });
+        crate::server::Shared::build(config, true, None)?;
+        Ok(restart)
+    });
     match result {
-        Ok(()) => {
-            t.ok("the edited config is valid");
+        Ok(restart) => {
+            t.ok("the edited config passed validation");
             // The previous version stays at `.bak`, as menu changes keep it.
             keep_previous(t, path, &before);
-            // A reload keeps the bound sockets, so a new `listen` needs a
-            // restart (as does a previous version that no longer parses).
-            let base = path.parent().unwrap_or(Path::new("/"));
-            let listen = |text: &str| crate::config::parse(text, base).map(|c| c.listen).ok();
-            let rebind = listen(&before).is_none() || listen(&before) != listen(&after);
-            actions::apply(t, rebind)
+            actions::apply(t, restart)
         }
         Err(e) => {
             t.err(&format!("the edited config is invalid: {e}"));
@@ -647,7 +655,7 @@ mod tests {
             std::fs::read_to_string(&path).unwrap()
         );
         std::fs::write(&path, &source).unwrap();
-        let mut t = scripted("9108\n");
+        let mut t = scripted("9108\nn\n");
         assert!(change_port(&mut t, &path).unwrap_err().contains("overlaps"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         assert!(!system::backup_path(&path).exists());
@@ -655,7 +663,33 @@ mod tests {
         let (mut doc, _) = load(&path).unwrap();
         doc.set(None, "listen", r#"["[::]:9108"]"#);
         std::fs::write(&path, doc.text()).unwrap();
-        assert!(check(&mut t, &path).unwrap_err().contains("overlaps"));
+        let mut t = scripted("");
+        check(&mut t, &path).unwrap();
+        assert!(output(&t).contains("Standalone startup would fail"), "{}", output(&t));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unchanged_activated_bindings_warn_and_preserve_unrelated_edits() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_config("activated-menu-edit");
+        let source = std::fs::read_to_string(&path).unwrap();
+        let source = format!("metrics_listen = \"127.0.0.1:443\"\n{source}");
+        std::fs::write(&path, &source).unwrap();
+        let mut doc = Doc::new(&source);
+        doc.set(None, "log_level", r#""debug""#);
+        let mut t = scripted("");
+        assert!(actions::save(&mut t, &path, &doc).unwrap());
+        assert!(output(&t).contains("Standalone startup would fail"));
+
+        let editor = path.with_extension("sh");
+        std::fs::write(&editor, "#!/bin/sh\nsed -i 's/debug/info/' \"$1\"\n").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut t = scripted("n\n");
+        edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
+        assert!(output(&t).contains("Standalone startup would fail"));
+        assert!(!output(&t).contains("Restore the previous version"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("log_level = \"info\""));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -709,7 +743,11 @@ mod tests {
         // "n": never reload a real service from a test.
         let mut t = scripted("n\n");
         edit_with(&mut t, &path, repair.to_str().unwrap()).unwrap();
-        assert!(output(&t).contains("the edited config is valid"), "{}", output(&t));
+        assert!(
+            output(&t).contains("the edited config passed validation"),
+            "{}",
+            output(&t)
+        );
         assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(dir).unwrap();
     }

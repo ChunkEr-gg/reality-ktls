@@ -62,10 +62,16 @@ management menu:
 - settings: check, check covers, port, public address, log level, BitTorrent, edit in `$EDITOR`;
 - install, update or uninstall the service; install or renew the kTLS certificate alone.
 
-Every change is validated like `check` before it is saved. The previous file is kept as
+The menu checks the configuration before saving and warns when the declared
+addresses would overlap in standalone mode. An unrelated edit can still be
+reloaded by a socket-activated service. To save a change to the sockets that
+introduces or retains an overlap, confirm that compatible inherited listeners
+are configured. Standalone `check` and `run` reject the overlap.
+
+The previous file is kept as
 `config.toml.bak` (a change is refused if the backup cannot be written; after an
 `$EDITOR` session, which saves on its own, you are warned instead), comments in the file
-are preserved, and you are offered a reload, or a restart when `listen` changed.
+are preserved, and you are offered a reload, or a restart when `listen` or `metrics_listen` changed.
 For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
 
 ## Use

@@ -37,12 +37,35 @@ pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, na
     }
 }
 
+/// The menu runs separately from the daemon and has no copy of its listening
+/// descriptors. Report standalone conflicts even on unrelated edits. Only a
+/// change to the sockets themselves needs a decision about socket activation.
+pub fn check_edit_bindings<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config: &Config,
+    previous: &str,
+    base: &Path,
+) -> Res<()> {
+    if let Err(conflict) = crate::config::check_monitor_bind(config) {
+        t.warn(&format!(
+            "Standalone startup would fail: {conflict}. Socket activation uses the inherited listeners."
+        ));
+        let unchanged = crate::config::parse(previous, base)
+            .is_ok_and(|old| old.listen == config.listen && old.metrics_listen == config.metrics_listen);
+        if !unchanged && !t.confirm("Are compatible inherited sockets configured for this change?", false)? {
+            return Err(conflict);
+        }
+    }
+    Ok(())
+}
+
 /// Validates `doc` like `check` does and writes it. False when the user
 /// chose not to save a config that fails the full check.
 pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
     let text = doc.text();
     let base = path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
+    check_edit_bindings(t, &config, doc.source(), base)?;
     unchanged_since(path, doc)?;
     if let Err(e) = crate::server::Shared::build(config, true, None) {
         t.warn(&format!("the server would refuse this config: {e}"));
