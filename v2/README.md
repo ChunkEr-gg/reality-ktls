@@ -214,6 +214,8 @@ ClientHello. The `fp` field is for clients that emulate browser fingerprints.
 - Relayed sockets (client, destination, cover, fallback) start with `TCP_NODELAY`
   and `TCP_NOTSENT_LOWAT` (128 KiB). When Vision Direct starts splicing the
   downlink, the client socket returns to the kernel's low-water setting.
+  The optional [sysctl profile](deploy/sysctl.conf) sets that host default to
+  128 KiB, so with the profile applied the effective threshold stays the same.
   Listeners do not use `TCP_DEFER_ACCEPT`: it would delay
   silent connections on their way to the cover, a timing difference probes can see.
 
