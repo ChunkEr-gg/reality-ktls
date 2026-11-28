@@ -57,6 +57,14 @@ fn default_listen() -> Vec<String> {
     vec!["[::]:443".to_owned()]
 }
 
+/// Recover socket settings independently of errors in users, logging or TLS.
+#[derive(Deserialize)]
+pub(crate) struct FileBindings {
+    #[serde(default = "default_listen")]
+    pub listen: Vec<String>,
+    pub metrics_listen: Option<SocketAddr>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawDns {

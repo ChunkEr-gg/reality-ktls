@@ -37,28 +37,80 @@ pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, na
     }
 }
 
-/// The menu runs separately from the daemon and has no copy of its listening
-/// descriptors. Report standalone conflicts even on unrelated edits. Only a
-/// change to the sockets themselves needs a decision about socket activation.
-pub fn check_edit_bindings<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, old: Option<&Config>) -> Res<()> {
+pub enum EditApply {
+    Reload,
+    Restart,
+    Manual,
+}
+
+/// The file being repaired may be a draft that has never run.
+pub fn check_edit_bindings<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config: &Config,
+    previous: &str,
+) -> Res<EditApply> {
+    let old = toml::from_str::<crate::config::FileBindings>(previous).ok();
+    let unchanged = old.as_ref().is_some_and(|old| {
+        old.metrics_listen == config.metrics_listen
+            && old
+                .listen
+                .iter()
+                .map(|s| s.parse().ok())
+                .eq(config.listen.iter().copied().map(Some))
+    });
     if let Err(conflict) = crate::config::check_monitor_bind(config) {
         t.warn(&format!(
             "Standalone startup would fail: {conflict}. Socket activation uses the inherited listeners."
         ));
-        let unchanged =
-            old.is_some_and(|old| old.listen == config.listen && old.metrics_listen == config.metrics_listen);
         if !unchanged && !t.confirm("Are compatible inherited sockets configured for this change?", false)? {
             return Err(conflict);
         }
     }
-    // A socket-activated service may inherit a proxy listener absent from the file.
-    // Probe only a new monitor address, while the old service is still running.
     if let Some(addr) = config.metrics_listen
-        && old.and_then(|c| c.metrics_listen) != Some(addr)
+        && old.as_ref().and_then(|c| c.metrics_listen) != Some(addr)
+        && let Err(e) = std::net::TcpListener::bind(addr)
     {
-        std::net::TcpListener::bind(addr).map_err(|e| format!("cannot bind proposed metrics_listen {addr}: {e}"))?;
+        if old.is_none() && e.kind() == std::io::ErrorKind::AddrInUse {
+            // A syntactically damaged file gives no reliable way to distinguish
+            // our running monitor from an occupied inherited or unrelated socket.
+            t.warn(&format!(
+                "Previous bindings are unknown and {addr} is occupied. Verify the live listeners before restarting."
+            ));
+            return Ok(EditApply::Manual);
+        }
+        return Err(format!("cannot bind proposed metrics_listen {addr}: {e}"));
     }
-    Ok(())
+    Ok(if unchanged {
+        EditApply::Reload
+    } else {
+        EditApply::Restart
+    })
+}
+
+/// The menu cannot infer socket activation from a draft's declared bindings.
+/// Preserve both recovery choices if the previous file ranks below the backup.
+pub fn editor_backup(path: &Path, previous: &str) -> Res<std::path::PathBuf> {
+    let bak = system::backup_path(path);
+    match std::fs::read_to_string(&bak) {
+        Ok(saved) if config_tier(path, &saved) > config_tier(path, previous) => {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".previous");
+            Ok(name.into())
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", bak.display())),
+        _ => Ok(bak),
+    }
+}
+
+pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
+    let Ok(c) = crate::config::parse(text, path.parent().unwrap_or(Path::new("."))) else {
+        return 0;
+    };
+    let standalone = crate::config::check_monitor_bind(&c).is_ok();
+    if crate::server::Shared::build(c, true, None).is_err() {
+        return 1;
+    }
+    if standalone { 3 } else { 2 }
 }
 
 /// Validates `doc` like `check` does and writes it. False when the user
@@ -67,8 +119,9 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
     let text = doc.text();
     let base = path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
-    let old = crate::config::parse(doc.source(), base).ok();
-    check_edit_bindings(t, &config, old.as_ref())?;
+    if matches!(check_edit_bindings(t, &config, doc.source())?, EditApply::Manual) {
+        return Err("use the editor to stage this repair and check the live listeners before restarting".into());
+    }
     unchanged_since(path, doc)?;
     if let Err(e) = crate::server::Shared::build(config, true, None) {
         t.warn(&format!("the server would refuse this config: {e}"));
@@ -76,8 +129,13 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
             return Ok(false);
         }
     }
-    system::write_config(path, &text)?;
-    t.ok(&format!("saved {} (the previous version is in .bak)", path.display()));
+    let backup = editor_backup(path, doc.source())?;
+    system::write_config_with_backup(path, &text, &backup)?;
+    t.ok(&format!(
+        "saved {} (the previous version is in {})",
+        path.display(),
+        backup.display()
+    ));
     Ok(true)
 }
 

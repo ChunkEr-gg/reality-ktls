@@ -67,14 +67,23 @@ addresses would overlap in standalone mode. An unrelated edit can still be
 reloaded by a socket-activated service. To save a change to the sockets that
 introduces or retains an overlap, confirm that compatible inherited listeners
 are configured. A changed monitor address must also be available to bind while
-the existing service is running. If validation fails after an editor session,
+the existing service is running. To transfer a port from the proxy to the monitor,
+first move the proxy and restart, then configure the monitor. If validation fails after an editor session,
 you can restore the previous file or leave the draft on disk for repair. Keeping
 the draft leaves the running service alone. Standalone `check` and `run` reject the overlap.
 
-The previous file is kept as
-`config.toml.bak` (a change is refused if the backup cannot be written; after an
-`$EDITOR` session, which saves on its own, you are warned instead), comments in the file
-are preserved, and you are offered a reload, or a restart when `listen` or `metrics_listen` changed.
+Menu changes normally save the previous file to `config.toml.bak`. If that backup
+passes stricter startup checks than the file being replaced, the menu keeps the backup
+and saves the immediate previous file to `config.toml.previous`. This preserves both
+a standalone recovery configuration and a configuration that may rely on socket
+activation. Menu changes require a successful backup. An external editor writes the
+file itself, so the menu reports any subsequent backup error.
+
+Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be
+reloaded. A repair can recover the previous socket settings even when unrelated
+fields were invalid. If broken TOML obscures the previous settings and the proposed
+monitor address is occupied, the menu saves the repair and leaves the decision to
+restart to the operator after checking the live listeners.
 For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
 
 ## Use
