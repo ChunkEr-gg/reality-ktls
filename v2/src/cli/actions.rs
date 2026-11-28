@@ -87,19 +87,46 @@ pub fn check_edit_bindings<R: BufRead, W: Write>(
     })
 }
 
-/// The menu cannot infer socket activation from a draft's declared bindings.
-/// Preserve both recovery choices if the previous file ranks below the backup.
+/// Prefer the usual recovery files, but never evict a stronger configuration
+/// from either one. Overflow snapshots are separate for each weaker tier.
 pub fn editor_backup(path: &Path, previous: &str) -> Res<std::path::PathBuf> {
-    let bak = system::backup_path(path);
-    match std::fs::read_to_string(&bak) {
-        Ok(saved) if config_tier(path, &saved) > config_tier(path, previous) => {
-            let mut name = path.as_os_str().to_owned();
-            name.push(".previous");
-            Ok(name.into())
+    let tier = config_tier(path, previous);
+    for backup in [system::backup_path(path), path.with_added_extension("previous")] {
+        match snapshot_tier(path, &backup)? {
+            Some(saved) if saved > tier => continue,
+            _ => return Ok(backup),
         }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", bak.display())),
-        _ => Ok(bak),
     }
+    let suffix = match tier {
+        0 => "draft",
+        1 => "incomplete",
+        // Only a standalone configuration can outrank this one in both files.
+        _ => "activated",
+    };
+    Ok(path.with_added_extension(suffix))
+}
+
+fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let error = |e: std::io::Error| format!("{}: {e}", backup.display());
+    let mut file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(backup)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
+    if !file.metadata().map_err(error)?.is_file() {
+        return Err(format!("{}: expected a regular backup file", backup.display()));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(error)?;
+    Ok(Some(
+        std::str::from_utf8(&bytes).map_or(0, |text| config_tier(config_path, text)),
+    ))
 }
 
 pub(super) fn config_tier(path: &Path, text: &str) -> u8 {

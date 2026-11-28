@@ -74,9 +74,11 @@ the draft leaves the running service alone. Standalone `check` and `run` reject 
 
 Menu changes normally save the previous file to `config.toml.bak`. If that backup
 passes stricter startup checks than the file being replaced, the menu keeps the backup
-and saves the immediate previous file to `config.toml.previous`. This preserves both
-a standalone recovery configuration and a configuration that may rely on socket
-activation. Menu changes require a successful backup. An external editor writes the
+and tries `config.toml.previous` under the same rule. If both recovery files
+pass stricter checks, the menu writes the displaced version to a separate file.
+The suffix is `.draft` for an unparseable configuration, `.incomplete` for one
+that parses but fails server setup, or `.activated` for one that requires
+compatible inherited sockets. Each holds the latest displaced version in its class. Menu changes require a successful backup. An external editor writes the
 file itself, so the menu reports any subsequent backup error.
 
 Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be

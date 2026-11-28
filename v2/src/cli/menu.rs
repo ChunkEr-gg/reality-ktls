@@ -719,6 +719,52 @@ mod tests {
     }
 
     #[test]
+    fn repairing_invalid_edits_preserves_both_bootable_snapshots() {
+        let path = temp_config("editor-preserves-recovery-pair");
+        let standalone = std::fs::read_to_string(&path).unwrap();
+        let active = format!("metrics_listen = \"127.0.0.1:443\"\n{standalone}");
+        std::fs::write(system::backup_path(&path), &standalone).unwrap();
+        std::fs::write(&path, &active).unwrap();
+        let invalid = format!("log_level = \"verbose\"\n{active}");
+        replace_in_editor(&path, &invalid, "n\n");
+        let another = format!("{invalid}# still invalid\n");
+        replace_in_editor(&path, &another, "n\n");
+        replace_in_editor(&path, &active, "n\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), active);
+        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), standalone);
+        assert_eq!(
+            std::fs::read_to_string(path.with_added_extension("previous")).unwrap(),
+            active
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_added_extension("draft")).unwrap(),
+            another
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replacement_config_can_be_saved_after_a_non_utf8_backup() {
+        let path = temp_config("menu-binary-backup");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let backup = system::backup_path(&path);
+        std::fs::write(&backup, [0xff, 0xfe, 0x23, 0]).unwrap();
+        let mut doc = Doc::new(&original);
+        doc.set(None, "log_level", r#""debug""#);
+        assert!(actions::save(&mut scripted(""), &path, &doc).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        // A real I/O error must still block the write.
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let mut second = Doc::new(&doc.text());
+        second.set(None, "log_level", r#""info""#);
+        assert!(actions::save(&mut scripted(""), &path, &second).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn repairing_a_draft_preserves_the_running_monitor() {
         let path = temp_config("repair-live-monitor");
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
