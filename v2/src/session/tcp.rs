@@ -89,6 +89,11 @@ pub async fn relay(
             }
         }
         tx.release_splice_buffers();
+        // At this point the writer is either kTLS or Vision Direct. The
+        // 128 KiB override increased splice retries on raw Vision downlinks.
+        if !tx.is_kernel() {
+            crate::net::restore_default_notsent_lowat(client);
+        }
         sol::splice_counted(dest, client, activity, &|n| {
             add(&|t| {
                 t.down += n as u64;
