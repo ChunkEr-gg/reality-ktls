@@ -46,9 +46,12 @@ that run and its full commit SHA for `--source-digest`.
    clients that used any other short ID.
 3. Run `./reality-ktls check -c /etc/reality-ktls/config.toml`. For REALITY,
    run `./reality-ktls check-cover -c /etc/reality-ktls/config.toml` from the
-   server host to probe the configured covers. Set `public_address` or pass
-   `--address` to `share` when generating REALITY links for the new port and SNI.
-   Review the [v2 systemd unit](deploy/reality-ktls.service) and any local
+   server host to probe the configured covers.
+4. Use `share` to generate fresh REALITY and kTLS links for the new listener
+   and SNI. The v1 example used port 8443 for kTLS, so those clients need new
+   links when moving to a shared port 443. For REALITY links, set
+   `public_address` or pass `--address` to `share`.
+5. Review the [v2 systemd unit](deploy/reality-ktls.service) and any local
    overrides that reference the v1 binary or JSON file before switching the
    service.
 
