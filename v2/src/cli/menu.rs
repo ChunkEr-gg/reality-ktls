@@ -324,9 +324,14 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     Ok(())
 }
 
+fn validate_standalone(config: crate::config::Config) -> Res<()> {
+    crate::config::check_monitor_bind(&config)?;
+    crate::server::Shared::build(config, true, None).map(drop)
+}
+
 fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let config = crate::config::load(path)?;
-    crate::server::Shared::build(config, true, None)?;
+    validate_standalone(config)?;
     t.ok("the configuration is valid");
     Ok(())
 }
@@ -354,7 +359,7 @@ fn check_covers<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()
 }
 
 fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let (mut doc, c) = load(path)?;
+    let (mut doc, mut c) = load(path)?;
     // One port for every listener is the usual case, and they move together.
     // Listeners on different ports are changed one at a time: moving them all
     // to one port would bind the same address twice.
@@ -371,15 +376,13 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
         Ok(p) if p > 0 => Ok(p),
         _ => Err("enter a port from 1 to 65535".into()),
     })?;
-    let listen: Vec<String> = c
-        .listen
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let p = if which.is_none_or(|w| w == i) { port } else { a.port() };
-            std::net::SocketAddr::new(a.ip(), p).to_string()
-        })
-        .collect();
+    for (i, address) in c.listen.iter_mut().enumerate() {
+        if which.is_none_or(|w| w == i) {
+            address.set_port(port);
+        }
+    }
+    crate::config::check_monitor_bind(&c)?;
+    let listen: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
     doc.set(None, "listen", &strings(&listen));
     if actions::save(t, path, &doc)? {
         t.note("Remember to open the new port in the firewall.");
@@ -486,7 +489,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
         t.note("No changes.");
         return Ok(());
     }
-    let result = crate::config::load(path).and_then(|c| crate::server::Shared::build(c, true, None).map(drop));
+    let result = crate::config::load(path).and_then(validate_standalone);
     match result {
         Ok(()) => {
             t.ok("the edited config is valid");
@@ -583,7 +586,7 @@ fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: 
 fn config_tier(path: &Path, text: &str) -> u8 {
     let base = path.parent().unwrap_or(Path::new("/"));
     match crate::config::parse(text, base) {
-        Ok(c) => 1 + u8::from(crate::server::Shared::build(c, true, None).is_ok()),
+        Ok(c) => 1 + u8::from(validate_standalone(c).is_ok()),
         Err(_) => 0,
     }
 }
@@ -633,6 +636,26 @@ mod tests {
         let names: Vec<&str> = c.users.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["bob"]);
         assert!(system::backup_path(&path).exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn menu_rejects_monitor_port_before_saving_or_restarting() {
+        let path = temp_config("monitor-port");
+        let source = format!(
+            "metrics_listen = \"127.0.0.1:9108\"\n{}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        std::fs::write(&path, &source).unwrap();
+        let mut t = scripted("9108\n");
+        assert!(change_port(&mut t, &path).unwrap_err().contains("overlaps"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!system::backup_path(&path).exists());
+        assert!(!output(&t).contains("Restart"));
+        let (mut doc, _) = load(&path).unwrap();
+        doc.set(None, "listen", r#"["[::]:9108"]"#);
+        std::fs::write(&path, doc.text()).unwrap();
+        assert!(check(&mut t, &path).unwrap_err().contains("overlaps"));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
