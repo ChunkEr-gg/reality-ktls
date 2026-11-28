@@ -1,43 +1,58 @@
 [Unit]
-Description=reality-ktls VLESS server (REALITY + Vision and kTLS listeners)
+Description=reality-ktls VLESS server (REALITY + kernel TLS)
 After=network-online.target
 Wants=network-online.target
-
-# The ktls listener uses kernel TLS when the `tls` module is loaded. This
-# service has no CAP_NET_ADMIN, so the kernel will not load it on demand:
-# add `tls` to /etc/modules-load.d/tls.conf. Without it the listener still
-# works, in userspace TLS, and logs a warning.
+# No start limit: a unit that hits one stays failed even after the cause
+# clears (systemd never retries it). Restarts are spaced by RestartSec instead.
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-User=reality-ktls
-Group=reality-ktls
-ExecStart=/usr/local/bin/reality-ktls run -c /etc/reality-ktls/config.json
+Type=notify
+# run validates with the actual socket-activation descriptors before READY=1.
+ExecStart=/usr/local/bin/reality-ktls run -c /etc/reality-ktls/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
-TimeoutStopSec=40s
-LimitNOFILE=1048576
-
+# systemd 254+: back off from 2 s to a minute over repeated failures. Older
+# versions ignore these lines (with a notice) and keep the fixed 2 s.
+RestartSteps=10
+RestartMaxDelaySec=60s
+# A static account, so it can read the private key. A DynamicUser gets a
+# transient uid that cannot open root-owned key material without making that
+# material world-readable. Create it once:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin reality-ktls
+#   chown root:reality-ktls /etc/reality-ktls/{config.toml,x25519.key,privkey.pem}
+#   chmod 640 /etc/reality-ktls/{config.toml,x25519.key,privkey.pem}
+User=reality-ktls
+Group=reality-ktls
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
+LimitNOFILE=1048576
+# glibc gives each thread pool its own heap arena and is slow to hand memory
+# back; two arenas keep the footprint flat under connection churn, at no
+# measurable cost for this workload.
+Environment=MALLOC_ARENA_MAX=2
 UMask=0077
-PrivateDevices=true
-PrivateTmp=true
-ProtectClock=true
-ProtectControlGroups=true
-ProtectHome=true
-ProtectKernelLogs=true
-ProtectKernelModules=true
-ProtectKernelTunables=true
+RestrictSUIDSGID=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+SystemCallFilter=~@mount @reboot @swap @raw-io @obsolete
+NoNewPrivileges=yes
 ProtectSystem=strict
-StateDirectory=reality-ktls
+# The only writable place under ProtectSystem=strict: /var/log/reality-ktls,
+# owned by the service user, for `log_file` (unused when logging to the journal).
 LogsDirectory=reality-ktls
-ReadWritePaths=/var/lib/reality-ktls /var/log/reality-ktls
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-RestrictNamespaces=true
-RestrictRealtime=true
+LogsDirectoryMode=0750
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+# AF_NETLINK is required: LocalAddrs calls getifaddrs, which glibc implements
+# over netlink. Without it the own-address block silently never engages.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 
 [Install]

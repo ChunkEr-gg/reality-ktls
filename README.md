@@ -1,404 +1,344 @@
-# reality-ktls
+# reality-ktls v2
 
-> **v2 is a rewrite of this server.** It lives in [`v2/`](v2/) with its own
-> [README](v2/README.md) and [design notes](v2/DESIGN.md): one public port routed
-> by SNI to REALITY or kTLS, TOML configuration, a built-in fallback, and a
-> [SOCKS5 client](v2/README.md#built-in-vless-client).
-> Everything below documents the **v1** tree at the repository root, which still
-> builds and runs.
+A Linux VLESS server. One TCP port (normally :443) serves:
 
-A single Linux binary that runs a VLESS server with two kinds of listener:
+| ClientHello SNI           | Path                                                                 |
+|---------------------------|----------------------------------------------------------------------|
+| a `[ktls] domains` name   | rustls handshake with your certificate, then kernel TLS when available. VLESS is recognised from the first record. Anything else goes to the fallback, or to a built-in nginx-style 404. |
+| a `[reality] server_names` name | REALITY: authenticated clients get the tunnel (VLESS + XTLS Vision). Everyone else is spliced to the cover site. |
+| anything else / not TLS   | spliced to the REALITY cover when configured                          |
 
-| `type` | What a client speaks | What it is for |
-|---|---|---|
-| `reality` (default) | VLESS + REALITY + `xtls-rprx-vision`, UDP over XUDP | Networks that inspect TLS. The server borrows a real site's TLS handshake (the *cover*), and anything that is not an authenticated client is handed to that site. |
-| `ktls` | VLESS over ordinary TLS 1.3 with your own certificate, flow none, UDP as VLESS UDP or XUDP | Networks that only need TLS. After the handshake the session keys move into the kernel (kTLS) and TCP is relayed with `splice(2)`, so payload is not copied through userspace. |
+Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per user and GlobalID).
 
-Both kinds can run in one process, on different ports. Every authenticated
-request is connected **directly** to its destination: there is no routing,
-no outbound chaining and no client mode.
-
-This tree is a strip-down of
-[jacek4yang/rust-reality](https://github.com/jacek4yang/rust-reality) at
-`16b3a79c` ([STRIPPED.md](STRIPPED.md) lists what was removed and added),
-with the `ktls` listener ported from vless-ktls. The REALITY and XUDP code is
-upstream's. The Vision server framing was later rewritten to follow Xray-core's
-behaviour; [PORTING.md](PORTING.md) names the reference, and no Xray-core code
-was copied.
-
-```text
-Xray / v2rayN / v2rayNG / Hiddify
-  ├─ VLESS + REALITY + Vision ──▶ :443  reality listener ──┐
-  └─ VLESS + TLS 1.3 (kTLS)  ───▶ :8443 ktls listener   ───┴─▶ direct ─▶ destination
-```
+The v2 sources and build commands are now at the repository root. The former
+JSON-based v1 server is available in the Git history at
+[`eb8857de`](https://github.com/ChunkEr-gg/reality-ktls/tree/eb8857de2f3fca3a6285f2c28ee7200467401368).
+When upgrading from v1, create a TOML configuration using
+[`deploy/config.example.toml`](deploy/config.example.toml) and update the
+service unit to reference it. Check the configured SNI routes and reissue
+client links for the new listener before switching the service.
 
 ## Build
 
-Linux only. The pinned toolchain is in `rust-toolchain.toml`.
+Run these commands from the repository root with the pinned Rust toolchain.
 
-```bash
-cargo build --release --locked
+```sh
+cargo build --locked --release --no-default-features  # target/release/reality-ktls
 ```
 
-```bash
-sudo install -m 0755 target/release/reality-ktls /usr/local/bin/reality-ktls
+The Linux release archive contains just the server executable. Run it in the
+foreground with `./reality-ktls run -c config.toml` as an ordinary user on a
+high port. A TLS-only configuration needs a certificate, its private key and
+a user. Omit `metrics_listen` to leave monitoring disabled. Use
+`--no-kernel-tls` to run entirely with userspace TLS. The desktop core,
+systemd, nginx and monitoring tools are optional.
+
+The CI artifacts `reality-ktls-linux-x86_64` and `reality-ktls-provenance`
+contain the tarball and its detached Sigstore bundle. Verify the matching
+default-branch run with the full merge commit in `COMMIT`:
+
+```sh
+gh attestation verify reality-ktls-linux-x86_64.tar.gz --bundle provenance.sigstore.json \
+  --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main --source-digest "$COMMIT" \
+  --signer-workflow ChunkEr-gg/reality-ktls/.github/workflows/server.yml --deny-self-hosted-runners
 ```
 
-## Kernel TLS
+Omit `--no-default-features` to include the command-line VLESS client.
+The `desktop` feature also enables the client.
 
-The `ktls` listener works without kernel TLS: it falls back to userspace
-rustls (and plain copying instead of `splice`) and logs a warning. To get the
-kernel path, load the `tls` module and keep it loaded across reboots:
-
-```bash
-sudo modprobe tls
-```
-
-```bash
-echo tls | sudo tee /etc/modules-load.d/tls.conf
-```
-
-The kernel loads the module on demand only for a process with
-`CAP_NET_ADMIN`, which the service below does not have, so the
-`modules-load.d` entry matters. TLS 1.3 kTLS needs a recent kernel (5.10 or
-newer is a safe baseline). At startup the server probes which cipher suites
-the kernel accepts and logs them in `ktls_listener_ready`.
-`reality-ktls run --no-ktls` keeps every `ktls` listener in userspace, to rule
-the kernel out while debugging.
+Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 
 ## Quick start
 
-Pick a cover site for the REALITY listener and test it **from the server**,
-because the answer depends on the network path:
-
-```bash
-reality-ktls check-cover --cover www.microsoft.com:443
+```sh
+sudo ./reality-ktls setup
 ```
 
-Generate the values that must not be typed by hand:
+The setup wizard asks a few questions and does the rest:
+- the mode (REALITY, kTLS or both), port and public address;
+- a cover site, vetted with `check-cover`;
+- users and a few options.
 
-```bash
-reality-ktls generate x25519      # private half -> server, public half -> REALITY clients
-```
+It then generates the keys and UUIDs and writes `/etc/reality-ktls/config.toml`. As root it
+can also:
+- create the `reality-ktls` account;
+- install the binary and the systemd unit;
+- load the `tls` module;
+- for kTLS, request a Let's Encrypt certificate and install the renewal hook.
 
-```bash
-reality-ktls generate uuid 2      # one per user
-```
+It ends by printing every user's share links.
 
-```bash
-reality-ktls generate short-id    # REALITY only
-```
+Afterwards, `reality-ktls menu` (or `reality-ktls` with no arguments) opens a numbered
+management menu:
+- users: list, add, remove, share links;
+- the service: status, start, stop, restart, reload, logs, start at boot;
+- settings: check, check covers, port, public address, log level, BitTorrent, edit in `$EDITOR`;
+- install, update or uninstall the service; install or renew the kTLS certificate alone.
 
-The `ktls` listener needs a certificate for a domain that points at the
-server, for example from Let's Encrypt. Xray 26 removed `allowInsecure`, so a
-self-signed certificate works only if every client pins it
-(`pinnedPeerCertSha256`).
+The menu checks the configuration before saving and warns when the declared
+addresses would overlap in standalone mode. An unrelated edit can still be
+reloaded by a socket-activated service. To save a change to the sockets that
+introduces or retains an overlap, confirm that compatible inherited listeners
+are configured. A changed monitor address must also be available to bind while
+the existing service is running. To transfer a port from the proxy to the monitor,
+first move the proxy and restart, then configure the monitor. If validation fails after an editor session,
+you can restore the previous file or leave the draft on disk for repair. Keeping
+the draft leaves the running service alone. Standalone `check` and `run` reject the overlap.
 
-Write `/etc/reality-ktls/config.json`:
+Menu changes normally save the previous file to `config.toml.bak`. If that backup
+passes stricter startup checks than the file being replaced, the menu keeps the backup
+and tries `config.toml.previous` under the same rule. If both recovery files
+pass stricter checks, the menu writes the displaced version to a separate file.
+The suffix is `.draft` for an unparseable configuration, `.incomplete` for one
+that parses but fails server setup, or `.activated` for one that requires
+compatible inherited sockets. The menu rechecks these files before each save.
+If a snapshot has become usable, for example after certificate installation,
+the menu preserves it and checks numbered copies such as `.incomplete.1` in order. Menu changes require a successful backup. An external editor writes the
+file itself, so the menu reports any subsequent backup error.
 
-```json
-{
-  "role": "entry",
-  "listeners": [
-    { "port": 443 },
-    {
-      "port": 8443,
-      "type": "ktls",
-      "cert": "/etc/reality-ktls/tls/fullchain.pem",
-      "key": "/etc/reality-ktls/tls/privkey.pem",
-      "users": [
-        { "id": "2b1d4c3e-5f60-4781-92a3-b4c5d6e7f809", "label": "alice-ktls" }
-      ],
-      "fallback": "127.0.0.1:8080"
-    }
-  ],
-  "reality": {
-    "cover": "www.microsoft.com:443",
-    "privateKey": "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
-  },
-  "users": [
-    {
-      "id": "11111111-1111-4111-8111-111111111111",
-      "shortIds": ["0123456789abcdef"],
-      "label": "alice-reality"
-    }
-  ],
-  "routing": { "default": "direct" },
-  "runtime": { "limits": { "maxConnections": 512 } }
-}
-```
+Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be
+reloaded. A repair can recover the previous socket settings even when unrelated
+fields were invalid. If broken TOML obscures the previous settings and the proposed
+monitor address is occupied, the menu saves the repair and leaves the decision to
+restart to the operator after checking the live listeners.
+For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
 
-Every key and ID above is an example. Generate your own.
-
-Check the file offline, then against this machine and network, then run it:
-
-```bash
-reality-ktls check -c /etc/reality-ktls/config.json
-```
-
-```bash
-reality-ktls doctor -c /etc/reality-ktls/config.json
-```
-
-```bash
-reality-ktls run -c /etc/reality-ktls/config.json
-```
-
-`check` never touches the network or the filesystem beyond the config.
-`doctor` probes the cover with each server name, loads each `ktls`
-certificate and key, reports kernel TLS support, and tries to reach each
-`fallback`.
-
-A node with only `ktls` listeners leaves out `reality` and the top-level
-`users`. A node with only a REALITY listener leaves out the `ktls` one.
-
-## Configuration
-
-Anything not listed here is upstream's configuration, unchanged.
-`reality-ktls explain -c <config>` prints what a configuration resolves to on
-the current machine.
-
-### Listeners
-
-| Field | Applies to | Meaning |
-|---|---|---|
-| `port` | both | TCP port. Two listeners cannot share one. |
-| `ip`, `ipv4`, `ipv6` | both | Address family and bind addresses (upstream; default dual-stack wildcard). |
-| `type` | both | `reality` (default) or `ktls`. |
-| `cert`, `key` | `ktls` | PEM certificate chain and private key. Required. |
-| `users` | `ktls` | `[{ "id": "<uuid>", "label": "..." }]`. Required, at least one. Separate from the top-level REALITY `users`. |
-| `alpn` | `ktls` | ALPN protocols offered. Default `["http/1.1"]`. A client that offers ALPN but none of these fails the handshake. |
-| `fallback` | `ktls` | `host:port` of a web server. A connection that is not a valid VLESS request from a configured user with flow none is forwarded there with every byte it sent: a browser, a scanner, a wrong UUID, a Vision client. The port then looks like an ordinary HTTPS site. |
-
-Without `fallback`, such a connection is closed right after the TLS
-handshake. That is recognisable, so the server logs
-`no_fallback_rejected_requests_are_closed` at startup. Point `fallback` at a
-real site on the same host, serving the domain in the certificate.
-
-### REALITY
-
-`reality.cover`, `reality.privateKey`, `reality.serverNames` (default: the
-cover host), `reality.maxTimeDiffMs`, `reality.coverOptimization` and the
-top-level `users` (`id`, `shortIds`, `label`) are upstream's. They are
-required when at least one listener has type `reality`, and rejected
-otherwise. REALITY users always use `xtls-rprx-vision`.
-
-### Shared settings
-
-- `runtime.limits.maxConnections` caps accepted connections across **all**
-  listeners together.
-- `network.blockPrivate` (default `true`) refuses destinations that resolve
-  to loopback, private, link-local, CGNAT, multicast or other non-public
-  addresses. It applies to both listener types and to TCP and UDP. The
-  REALITY cover and a `ktls` fallback are operator-configured and are not
-  filtered.
-- With `log.level` set to `debug`, each `ktls` session logs one
-  `ktls_session_completed` line. It records the mode (`ktls` or `rustls`),
-  suite, ALPN, command, relay, rejection reason and byte counts.
-
-## Client share links
-
-REALITY (Vision, uTLS chrome):
-
-```text
-vless://11111111-1111-4111-8111-111111111111@vpn.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=<public key>&sid=0123456789abcdef&type=tcp#reality
-```
-
-`sni` must be one of `reality.serverNames` (default: the cover host). `pbk`
-is the public half of `reality.privateKey`. `sid` is one of the user's
-`shortIds`.
-
-kTLS (flow none):
-
-```text
-vless://2b1d4c3e-5f60-4781-92a3-b4c5d6e7f809@vpn.example.com:8443?encryption=none&security=tls&sni=vpn.example.com&alpn=http%2F1.1&fp=chrome&type=tcp#ktls
-```
-
-Leave `flow` empty for the `ktls` listener: a Vision client is treated as a
-probe and sent to the fallback. Both links import into v2rayN, v2rayNG and
-Hiddify.
-
-Xray's client carries UDP to ports other than 53 and 443 over XUDP. It does
-not put a datagram of 8000 bytes or more into an XUDP stream (its cap is
-7526 bytes), so neither this server nor the official Xray server sees one.
-
-## Deployment
-
-[`deploy/reality-ktls.service`](deploy/reality-ktls.service) is a hardened
-systemd unit. It runs as user `reality-ktls`, which must be able to read the
-configuration and the `ktls` key:
-
-```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin reality-ktls
-```
-
-```bash
-sudo chown -R root:reality-ktls /etc/reality-ktls && sudo chmod -R g+rX,o-rwx /etc/reality-ktls
-```
-
-```bash
-sudo install -m 0644 deploy/reality-ktls.service /etc/systemd/system/
-```
-
-```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now reality-ktls
-```
-
-`systemctl reload reality-ktls` (SIGHUP) validates and publishes a new
-configuration. Established connections keep the one that admitted them. A
-change to `listeners`, `network` or `runtime` is refused by name and the
-running configuration keeps serving. After renewing the certificate, restart
-the service.
-
-## Setting up a VPS
-
-The steps around the unit above that a fresh server needs. The example uses
-Debian or Ubuntu, `vpn.example.com` and the ports from the quick start. Do
-steps 1–4 before `systemctl enable --now`: the service will not start until
-the certificate in its config exists.
-
-**1. Get the binary there.** Either install Rust on the VPS (the version in
-`rust-toolchain.toml`) and build as above, or build on another machine with
-the same CPU architecture and copy the binary over. The binary links to the
-system glibc, so the VPS needs a glibc at least as new as the build machine's
-(`ldd --version`); building on the oldest release you deploy to avoids this.
-
-```bash
-scp target/release/reality-ktls root@vpn.example.com:/usr/local/bin/reality-ktls
-```
-
-**2. Open the firewall.** 443 for REALITY, 8443 for `ktls`, and 80 for
-Let's Encrypt (step 3). With `ufw`, allow SSH first so you do not lock
-yourself out:
-
-```bash
-sudo ufw allow OpenSSH && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 8443/tcp && sudo ufw enable
-```
-
-Also open the same ports in the provider's firewall, if it has one. UDP needs
-no inbound port: clients carry it inside the TCP connection.
-
-**3. Certificate for the `ktls` listener.** Point `vpn.example.com` at the
-server, then get a certificate. `--standalone` answers the challenge on port
-80, so nothing else may listen there:
-
-```bash
-sudo apt install certbot
-```
-
-```bash
-sudo certbot certonly --standalone -d vpn.example.com
-```
-
-certbot keeps the key where only root can read it, and the service runs as
-`reality-ktls`, so copy the files to the paths in the config. A deploy hook
-does that now and after every renewal, then restarts the service (a reload
-does not re-read certificates). Save it as
-`/etc/letsencrypt/renewal-hooks/deploy/reality-ktls`:
+## Use
 
 ```sh
-#!/bin/sh
-set -e
-dir=/etc/reality-ktls/tls
-install -d -m 0750 -g reality-ktls "$dir"
-install -m 0640 -g reality-ktls "$RENEWED_LINEAGE/fullchain.pem" "$dir/fullchain.pem"
-install -m 0640 -g reality-ktls "$RENEWED_LINEAGE/privkey.pem" "$dir/privkey.pem"
-systemctl restart reality-ktls || true
+reality-ktls setup | menu | user ...
+reality-ktls generate x25519 | uuid | short-id
+reality-ktls check -c /etc/reality-ktls/config.toml
+reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
+reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--format xray]
+reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 ```
 
-Make it executable and run it once by hand (this needs the
-`reality-ktls` user from the Deployment section):
+- **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml). `public_address`
+  is the address (a host or IP, no port: links use the listen port) that `share` puts in
+  links when `--address` is not given.
+- **systemd:** [`deploy/reality-ktls.service`](deploy/reality-ktls.service). The server speaks `sd_notify`, accepts socket activation (`LISTEN_FDS`) and reloads its config on `SIGHUP` without dropping connections. Listen addresses change only on restart.
+- **Short ids:** each user gets one by default, derived from the server key and their
+  UUID. On the REALITY path a UUID is accepted only behind its own short id; the kTLS
+  path has no short id and authenticates on the UUID alone.
+- **Users are global.** There is one `[[users]]` list, not one per path, so every
+  configured user can be used on *either* path — subject to the short-id rule above on
+  REALITY. Changing a user's short id therefore revokes their REALITY access while their
+  kTLS access, which only needs the UUID, keeps working.
+  Names must be unique (they identify the user in logs and in `user remove`).
+- **The example placeholder UUID is refused** (`00000000-0000-4000-8000-…`), so a copy of
+  `deploy/config.example.toml` fails `check` until you generate a real one.
+- **kTLS certificates from Let's Encrypt:** there is no built-in ACME. Use certbot with
+  [`deploy/certbot-deploy-hook.sh`](deploy/certbot-deploy-hook.sh), which copies each
+  renewed certificate where the service user can read it and reloads. Set `DOMAIN` in it
+  (the lineage name; `setup` fills it in): certbot runs every hook for every renewal, and
+  the hook refuses to run without it. It keeps the old pair if `check` rejects the new
+  one (or removes the new one if there was none), touches nothing if the
+  `reality-ktls` binary is missing (`setup` installs it), and `check` rejects a certificate that
+  is not valid for every `[ktls] domains` name. A `*.` entry there covers one label, as
+  a certificate's wildcard does. Prefer an ECDSA P-256 key: each handshake's signature
+  costs a fraction of RSA-2048's. `setup` asks certbot for one (`--key-type ecdsa`, the
+  default from certbot 2.0); an existing RSA lineage keeps its key type on renewal.
+  `setup` asks for one domain; for more, or a `*.` name, add them to `[ktls] domains`
+  and use menu item 22. It requests one certificate (named after the first exact domain)
+  for every name, leaving out names a wildcard already covers, as Let's Encrypt requires.
+  A `*.` name can only be validated over DNS, so it prints the certbot command instead.
+  For an existing lineage, item 22 runs `certbot renew` (certbot decides whether it is
+  due; one validated by hand is requested again in the foreground, with its own names
+  and saved challenge and key settings) and copies
+  the result through the hook unless it is already in place. Both then check that the
+  `reality-ktls` account, with its supplementary groups, can read the pair (directories and
+  ACLs included). Setup starts the service only when the pair is one it can load and read
+  (an expired pair still loads, so a failed renewal does not keep REALITY down), and
+  directory permissions are never changed for it.
+  An expired certificate is not refused (that would take REALITY down on the next
+  restart too), but `run`, `check` and every reload log `ktls_certificate_expired`, and
+  `setup` treats it like a missing one.
+- **kTLS certificates:** `share` does not emit `pinnedPeerCertSha256`, so a link for a
+  self-signed certificate must have that pin added by hand, or the client will reject the
+  certificate.
 
-```bash
-sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/reality-ktls
+## Built-in VLESS client
+
+### Linux desktop
+
+```sh
+./desktop-core/build.sh
+cargo build --release --features desktop --locked
+./target/release/reality-ktls client gui
 ```
 
-```bash
-sudo RENEWED_LINEAGE=/etc/letsencrypt/live/vpn.example.com /etc/letsencrypt/renewal-hooks/deploy/reality-ktls
+The desktop build script requires Go 1.25.5 or newer, curl, tar and patch. It builds the pinned, patched sing-box core beside the Rust executable. A graphical session and an OpenGL driver are required. On minimal X11 systems,
+install the xkbcommon X11 runtime library (`libxkbcommon-x11-0` on Debian/Ubuntu).
+
+Choose **Import links**, paste one or more links from `share` on separate lines,
+and select a profile. **Start proxy** opens the loopback listener. Copy the
+SOCKS5 address to the application that should use it. The desktop app supports
+REALITY and TLS profiles, including an optional TLS certificate pin. **Activity**
+shows core logs and live upload/download rates. Use **Edit profile** in the profile menu to change connection fields. **Settings** controls startup, connection timeout, routing exceptions and DNS. Closing the window stops the proxy.
+
+While the proxy is listening, open **Connection tests** to measure HTTPS latency,
+download a 5 MB speed sample, check an HTTP(S) URL’s status, or look up the exit
+country code. These checks use the system `curl` executable and send hostnames
+through SOCKS5. Ping, speed and country checks contact Cloudflare. The URL test
+sends a HEAD request to the address you enter. Closing the dialog cancels a running test.
+
+Profiles and the listener address are saved to
+`$XDG_CONFIG_HOME/reality-ktls/client.toml` (defaults to
+`~/.config/reality-ktls/client.toml`). The file is private to the current user.
+The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Test results appear beside the profile name and are saved locally.
+
+### Command line
+
+Build the client with `cargo build --locked --release`. That binary accepts
+the `vless://` links printed by `share`. Save **one** link
+to a file on the client machine. If the server offers both paths, select the link
+with `security=reality` or `security=tls`. The link contains the user's credentials.
+
+```sh
+# On the server, export the REALITY link for alice using its public address.
+( umask 077; reality-ktls share -c /etc/reality-ktls/config.toml alice \
+    --address proxy.example.com | grep 'security=reality' > alice.link )
+
+# On the client machine, after transferring alice.link.
+reality-ktls client --link-file alice.link
+curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
-```bash
-sudo certbot renew --dry-run
+The client listens on `127.0.0.1:1080` by default. Use `--listen [::1]:1080`
+for IPv6 loopback or `--link-file -` to read the link from stdin. Configure
+applications to resolve destination names through SOCKS5 so that the backend
+performs the DNS lookup. SOCKS5 supports TCP CONNECT and UDP ASSOCIATE. TCP can
+use Vision on REALITY, including Direct for compatible inner TLS sessions.
+The backend sends its TCP response header with the destination's first bytes,
+so a destination dial failure closes the stream after the SOCKS5 CONNECT reply.
+UDP uses plain VLESS datagrams with one tunnel per destination. XUDP
+multiplexing is currently available through external clients such as Xray-core.
+
+The TLS path uses the system trust store and verifies the link's server name.
+For a self-signed certificate, supply the leaf certificate's SHA-256
+fingerprint as 64 hex digits with `--tls-pin` or `pinnedPeerCertSha256` in the link.
+The pin becomes the server's identity for that profile. REALITY uses the
+public key and short ID from the link. The built-in client uses its own TLS
+ClientHello. The `fp` field is for clients that emulate browser fingerprints.
+
+## Operations
+
+See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
+
+- **Choosing a cover:** `check-cover` probes each REALITY cover the way a client would
+  and reports what makes a poor one: an untrusted or soon-expiring certificate, no TLS 1.3,
+  no X25519MLKEM768, no h2, a slow connect, or an address that is this server itself.
+  It resolves the cover and tries its addresses in order within the 5 s the server allows
+  for both, so a slow lookup or an address that drops connections fails the check even
+  when a later address answers.
+  With no targets it checks every `covers` × `server_names` pair from the config. It
+  exits non-zero when a check fails.
+- **Session log:** every VLESS session ends with one info line, for example
+  `session path=reality user=alice command=tcp vision=true secs=12.4 up=5321 down=901223 detail=ok …`,
+  or `detail=failed … error=…` when it ended badly. No client addresses are logged.
+- **Log file:** `log_file` writes to a file (0600) instead of stderr and rotates by size
+  (`log_file_max_mb`, `log_file_keep`). It is reopened on reload, and its directory is
+  created if missing.
+- **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes,
+  taken once the ClientHello has arrived (reading it is bounded by
+  `client_hello_timeout_ms`); each handshake has `handshake_timeout_ms`. Connections that
+  find no slot are reset, so a flood of slow handshakes cannot use up `max_connections`.
+  Relays to the cover (probes, unknown SNIs, failed authentication) may use at most half
+  of `max_connections`; past that they are reset without dialling the cover.
+- **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
+  your own servers), and `[outbound] ip` selects or prefers an address family. Through
+  the system resolver, names are looked up as absolute (no search domains, so
+  `/etc/hosts` is not consulted), and `localhost` resolves to loopback.
+  `connect_timeout_ms` bounds each dial.
+- **Rules:** `[outbound] block` refuses domains (and their subdomains), IPs/CIDRs, ports,
+  and BitTorrent. An IPv4-mapped destination or rule counts as IPv4; other IPv6 rules,
+  `::/0` included, never match IPv4. One SOCKS5 upstream (`proxy`, optional username/password) can carry the
+  TCP destinations listed in `via_proxy`. UDP to those destinations is refused rather than
+  sent directly. The private-address and own-address blocks apply before either.
+
+### Monitoring and admission
+
+Set `metrics_listen = "127.0.0.1:9108"` at the top of the config and restart.
+The optional HTTP listener exposes `/healthz` for liveness, `/readyz` for
+connection slots, worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
+Scrape that loopback endpoint from a local agent with job name `reality-ktls`.
+Load `deploy/alerts.yml` in Prometheus and route its alerts through Alertmanager.
+The outbound TCP policy reserves the active monitor address even when private
+egress is enabled. A UDP service can use the same address and port.
+On reload, listener changes wait for restart while user and routing changes take effect.
+
+Each worker accepts up to 64 queued connections. Dispatch tries other workers
+before closing a connection and counting a rejection. Metrics expose total queue
+depth, capacity, rejections and admitted connections. Direct and SOCKS5 address
+races allow four concurrent attempts per request.
+
+## Data plane
+
+- One task per connection, on thread-per-core workers.
+- Each direction is in one of three modes: userspace records, kernel TLS (`SOL_TLS`, TLS 1.3 only), or raw TCP.
+- Vision Direct can splice raw TCP in either direction. Kernel TLS transmit
+  also permits downlink splice once the response header has been sent.
+- Aborts are RSTs (`SO_LINGER 0`), never a FIN followed by an RST.
+- Kernel TLS needs `modprobe tls`. Without it the server logs `kernel_tls_unavailable` and stays in userspace.
+- On Linux 6.0+ the receive side sets `TLS_RX_EXPECT_NO_PAD`: clients do not pad TLS 1.3
+  records, so the kernel decrypts straight into the reader's buffer.
+- Relayed sockets (client, destination, cover, fallback) start with `TCP_NODELAY`
+  and `TCP_NOTSENT_LOWAT` (128 KiB). When Vision Direct starts splicing the
+  downlink, the client socket returns to the kernel's low-water setting.
+  The optional [sysctl profile](deploy/sysctl.conf) sets that host default to
+  128 KiB, so with the profile applied the effective threshold stays the same.
+  Listeners do not use `TCP_DEFER_ACCEPT`: it would delay
+  silent connections on their way to the cover, a timing difference probes can see.
+
+## Tuning the host
+
+The shipped unit sets `MALLOC_ARENA_MAX=2`, which keeps glibc's memory use flat under
+connection churn. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide network
+settings for a proxy server: BBR with the fq qdisc, socket buffers up to 16 MiB,
+`tcp_notsent_lowat`, no slow start after idle, MTU probing and longer accept queues.
+Installing the service offers to put it in `/etc/sysctl.d/90-reality-ktls.conf` and apply
+it; uninstalling removes the file (the values last until a reboot). In a container whose
+network settings are read-only, the install reports the keys it could not set.
+BBR applies to new connections at once. The fq qdisc applies to interfaces brought up
+later, so a running uplink keeps its old qdisc until a reboot (or
+`tc qdisc replace dev <iface> root fq`); BBR paces on its own until then.
+
+## Tests
+
+```sh
+cargo test --locked
+cargo test --locked --no-default-features
+cargo build --locked --release
+NATIVE_ONLY=1 tests/e2e/run.sh
+XRAY=/usr/local/bin/xray tests/e2e/run.sh
 ```
 
-**4. Fallback web server.** The `ktls` listener forwards everything that is
-not a valid client to `fallback` *after* TLS, so the fallback serves plain
-HTTP on loopback; a browser visiting `https://vpn.example.com:8443` sees its
-pages. Any web server works. With nginx:
+The native checks need nginx, curl, openssl and python3. The full Xray suite
+also needs faketime and bc. To test a server-only binary, set `BIN` to that
+binary and `CLIENT_BIN` to a client-capable build. Use an empty `E2E_WORK`
+directory to regenerate fixtures or change the download size with `BIG_MB`.
 
-```bash
-sudo apt install nginx && sudo rm -f /etc/nginx/sites-enabled/default
+The e2e suite drives the built-in client and Xray-core against one port, with
+nginx as the cover. It covers:
+- REALITY with and without Vision, and kTLS;
+- downloads, both plain and HTTPS-in-tunnel, plus a checksum-verified
+  bidirectional TLS transfer that reaches Vision Direct splice;
+- large first writes;
+- cover and fallback probes;
+- negatives: wrong short id, key or UUID, stale timestamp, Vision on kTLS, garbage;
+- plain UDP and XUDP;
+- reload, including turning on `log_file`;
+- block rules, the SOCKS5 upstream (`tests/e2e/socks5.py`) and BitTorrent blocking;
+- `check-cover` against the nginx cover.
+
+### Kernel TLS without root or KVM
+
+`tests/uml/` runs the same suite inside a User-Mode Linux guest (kernel 6.8, `CONFIG_TLS=y`) whose root is the host filesystem, so nothing else needs installing:
+
+```sh
+tests/uml/build.sh            # once: builds the guest kernel, ~10 minutes
+tests/uml/run.sh              # e2e with kernel TLS; KERNEL=0 for userspace
 ```
 
-```nginx
-# /etc/nginx/conf.d/fallback.conf
-server {
-    listen 127.0.0.1:8080;
-    root /var/www/html;
-}
-```
-
-```bash
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-Removing the default site keeps nginx off port 80, which certbot needs.
-Put an ordinary-looking site in `/var/www/html`.
-
-**5. Check it.** Run `doctor`, start the service, and read the startup log:
-
-```bash
-sudo -u reality-ktls reality-ktls doctor -c /etc/reality-ktls/config.json
-```
-
-```bash
-journalctl -u reality-ktls -b | grep -E "ktls_listener_(ready|warning)"
-```
-
-`ktls_listener_ready` should show `"kernel_tls":true` and the cipher suites
-the kernel accepted in `kernel_suites`. With `"kernel_tls":false` the `tls`
-module is not loaded, and the listener runs in userspace TLS. To prove the whole path against real Xray clients on this kernel,
-run the end-to-end harness on the VPS
-([tests/e2e/README.md](tests/e2e/README.md)):
-
-```bash
-sudo modprobe tls && BIG_MB=256 tests/e2e/setup.sh
-```
-
-```bash
-XRAY=/path/to/xray tests/e2e/run.sh
-```
-
-## Development
-
-```bash
-cargo test --workspace
-```
-
-```bash
-cargo clippy --all-targets
-```
-
-In a sandbox without IPv6, 13 socket tests fail with `os error 97`. Nothing
-else should fail.
-
-[`tests/e2e`](tests/e2e/README.md) runs both listeners against real Xray
-clients, including kernel TLS when the `tls` module is loaded.
-
-## Acknowledgements
-
-- [rust-reality](https://github.com/jacek4yang/rust-reality), the source of
-  the REALITY, Vision, XUDP and production server code.
-- [ktls](https://github.com/rustls/ktls), vendored in
-  `crates/rr-ktls/src/vendor_ktls` with the local changes marked, and
-  [rustls](https://github.com/rustls/rustls).
-- [Xray-core](https://github.com/XTLS/Xray-core), for the protocols and the
-  reference client and server used in testing. The Vision server framing
-  follows its behaviour ([PORTING.md](PORTING.md)). No Xray-core source is
-  included.
-
-## License
-
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
-[MIT License](LICENSE-MIT), at your option. See [NOTICE](NOTICE) for the
-upstream projects whose code is included.
+With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, that sessions ran with kernel TX and RX, and that downloads were spliced. UML is slow (1 CPU), so it checks correctness, not speed.
