@@ -16,6 +16,10 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 cargo build --release          # target/release/reality-ktls
 ```
 
+The default build includes the command-line VLESS client. For a server-only
+binary, use `cargo build --release --locked --no-default-features`.
+The `desktop` feature also enables the client.
+
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 
 ## Quick start
