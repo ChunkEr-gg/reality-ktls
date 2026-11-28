@@ -10,37 +10,60 @@ A Linux VLESS server. One TCP port (normally :443) serves:
 
 Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per user and GlobalID).
 
-The v2 sources and build commands are now at the repository root. The former
-JSON-based v1 server is available in the Git history at
-[`eb8857de`](https://github.com/ChunkEr-gg/reality-ktls/tree/eb8857de2f3fca3a6285f2c28ee7200467401368).
-When upgrading from v1, create a TOML configuration using
-[`deploy/config.example.toml`](deploy/config.example.toml) and update the
-service unit to reference it. Check the configured SNI routes and reissue
-client links for the new listener before switching the service.
+## Download
 
-## Build
+The [`v2.0.0-alpha.1` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.1)
+ships a Linux x86-64 server-only binary. Download both the tarball and its
+detached Sigstore bundle from the release while signed in with access to this
+repository. The release notes list the archive checksum. For an upgrade, see
+[Migrate from v1](#migrate-from-v1).
 
-Run these commands from the repository root with the pinned Rust toolchain.
-
-```sh
-cargo build --locked --release --no-default-features  # target/release/reality-ktls
-```
-
-The Linux release archive contains just the server executable. Run it in the
-foreground with `./reality-ktls run -c config.toml` as an ordinary user on a
-high port. A TLS-only configuration needs a certificate, its private key and
-a user. Omit `metrics_listen` to leave monitoring disabled. Use
-`--no-kernel-tls` to run entirely with userspace TLS. The desktop core,
-systemd, nginx and monitoring tools are optional.
-
-The CI artifacts `reality-ktls-linux-x86_64` and `reality-ktls-provenance`
-contain the tarball and its detached Sigstore bundle. Verify the matching
-default-branch run with the full merge commit in `COMMIT`:
+Verify the archive before extracting it. The bundle identifies the original
+build on `main` at the commit tagged by the prerelease:
 
 ```sh
 gh attestation verify reality-ktls-linux-x86_64.tar.gz --bundle provenance.sigstore.json \
-  --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main --source-digest "$COMMIT" \
-  --signer-workflow ChunkEr-gg/reality-ktls/.github/workflows/server.yml --deny-self-hosted-runners
+  --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main \
+  --source-digest b2c43dbb83f68ed493af63ded7ed266b99f7af24 \
+  --signer-workflow ChunkEr-gg/reality-ktls/.github/workflows/server.yml --deny-self-hosted-runners &&
+  tar -xzf reality-ktls-linux-x86_64.tar.gz
+```
+
+For a build from a different `main` CI run, use the tarball and bundle from
+that run and its full commit SHA for `--source-digest`.
+
+## Migrate from v1
+
+1. Back up the v1 binary, JSON config, and service unit together for rollback.
+   The [v1 source and docs](https://github.com/ChunkEr-gg/reality-ktls/tree/eb8857de2f3fca3a6285f2c28ee7200467401368)
+   remain in Git history.
+2. Create a TOML config using [`deploy/config.example.toml`](deploy/config.example.toml).
+   Set the listener address and the SNI names under `[reality]` and `[ktls]`
+   for the paths you enable. Move the v1 `reality.cover` endpoint into the v2
+   `[reality]` section's `covers` array. Both paths share one `[[users]]` list.
+   To keep a REALITY credential, carry over its UUID, one short ID, and the
+   server private key. V2 accepts one short ID per UUID. Reissue links for
+   clients that used any other short ID.
+3. Run `./reality-ktls check -c /etc/reality-ktls/config.toml`. For REALITY,
+   run `./reality-ktls check-cover -c /etc/reality-ktls/config.toml` from the
+   server host to probe the configured covers.
+4. Use `share` to generate fresh REALITY and kTLS links for the new listener
+   and SNI. The v1 example used port 8443 for kTLS, so those clients need new
+   links when moving to a shared port 443. Set `public_address` or pass
+   `--address` to set the connection host for both links. REALITY requires
+   this host, and the kTLS SNI still comes from `[ktls] domains` or a matching
+   `--sni`. Pass `--port` if clients dial a different port from the first
+   configured listener.
+5. Review the [v2 systemd unit](deploy/reality-ktls.service) and any local
+   overrides that reference the v1 binary or JSON file before switching the
+   service.
+
+## Build
+
+Run the build from the repository root with the pinned Rust toolchain.
+
+```sh
+cargo build --locked --release --no-default-features  # target/release/reality-ktls
 ```
 
 Omit `--no-default-features` to include the command-line VLESS client.
@@ -49,6 +72,13 @@ The `desktop` feature also enables the client.
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 
 ## Quick start
+
+Run the server in the foreground with `./reality-ktls run -c config.toml`
+as an ordinary user on a high port. A TLS-only configuration needs a
+certificate, its private key, and a user. Omit `metrics_listen` to leave
+monitoring disabled. Use `--no-kernel-tls` to run with userspace TLS.
+
+For guided setup and optional systemd installation, run the setup wizard.
 
 ```sh
 sudo ./reality-ktls setup
