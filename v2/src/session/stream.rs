@@ -133,6 +133,7 @@ impl<'a> Rx<'a> {
         self.vision = Some(VisionDecoder::new(uuid));
     }
 
+    #[cfg(feature = "client")]
     pub fn allow_server_tickets(&mut self) {
         self.allow_server_tickets = true;
     }

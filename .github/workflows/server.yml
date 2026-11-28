@@ -13,6 +13,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo build --locked --no-default-features
+      - run: cargo test --locked --no-default-features
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit@0.23.0
@@ -28,6 +30,20 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y nginx
           fi
+          tests/e2e/run.sh
+      - name: Test the server-only binary with the native client
+        env:
+          BIN: target/debug/reality-ktls
+          CLIENT_BIN: target/release/reality-ktls
+          NATIVE_ONLY: '1'
+          BIG_MB: '4'
+          E2E_WORK: ${{ runner.temp }}/server-only-e2e
+        run: |
+          if output=$("$BIN" client --help 2>&1); then
+            echo "server-only binary unexpectedly ran the client"
+            exit 1
+          fi
+          grep -F 'client support was not built into this binary' <<< "$output"
           tests/e2e/run.sh
       - run: tar -czf target/reality-ktls-linux-x86_64.tar.gz -C target/release reality-ktls
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
