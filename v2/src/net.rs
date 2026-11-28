@@ -266,11 +266,16 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// buffering delay, at full throughput (in-flight data is not limited).
 pub const NOTSENT_LOWAT: i32 = 128 * 1024;
 
-/// Socket options for every relayed TCP connection, client or destination:
+/// Initial socket options for every relayed TCP connection, client or destination:
 /// TCP_NODELAY and TCP_NOTSENT_LOWAT. Best effort.
 pub fn tune_stream(s: &TcpStream) {
     let _ = s.set_nodelay(true);
     let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, NOTSENT_LOWAT);
+}
+
+/// Clear the per-socket override and use the kernel's tcp_notsent_lowat setting.
+pub fn restore_default_notsent_lowat(s: &TcpStream) {
+    let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, 0);
 }
 
 pub const MAX_PARALLEL_DIALS: usize = 4;
@@ -665,6 +670,12 @@ mod tests {
         assert_eq!(
             getsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT),
             NOTSENT_LOWAT
+        );
+        assert!(s.nodelay().unwrap());
+        restore_default_notsent_lowat(&s);
+        assert_eq!(
+            getsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT),
+            0
         );
         assert!(s.nodelay().unwrap());
     }

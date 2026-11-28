@@ -116,6 +116,7 @@ impl ServerHelloTemplate {
         Some(out)
     }
 
+    #[cfg(feature = "client")]
     pub fn key_share(&self) -> &[u8] {
         &self.msg[self.key.clone()]
     }

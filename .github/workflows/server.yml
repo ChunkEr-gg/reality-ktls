@@ -13,14 +13,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo build --locked --no-default-features
+      - run: cargo test --locked --no-default-features
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit@0.23.0
       - run: cargo audit --file Cargo.lock
-      - run: cargo build --locked --release --no-default-features
-      - run: tar -czf target/reality-ktls-linux-x86_64.tar.gz -C target/release reality-ktls
-      - name: Smoke test the standalone binary from the release tarball
-        run: python3 tests/standalone.py target/reality-ktls-linux-x86_64.tar.gz
+      - run: cargo build --locked --release
       - name: Test the release binary with the native client
         env:
           NATIVE_ONLY: '1'
@@ -32,6 +31,21 @@ jobs:
             sudo apt-get install -y nginx
           fi
           tests/e2e/run.sh
+      - name: Package the server without client or desktop features
+        run: |
+          cp target/release/reality-ktls target/native-test-client
+          cargo build --locked --release --no-default-features
+          tar -czf target/reality-ktls-linux-x86_64.tar.gz -C target/release reality-ktls
+      - name: Smoke test the standalone binary from the release tarball
+        run: python3 tests/standalone.py target/reality-ktls-linux-x86_64.tar.gz target/native-test-client
+      - name: Test the server-only release binary with the native client
+        env:
+          BIN: target/release/reality-ktls
+          CLIENT_BIN: target/native-test-client
+          NATIVE_ONLY: '1'
+          BIG_MB: '4'
+          E2E_WORK: ${{ runner.temp }}/server-only-e2e
+        run: tests/e2e/run.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: reality-ktls-linux-x86_64

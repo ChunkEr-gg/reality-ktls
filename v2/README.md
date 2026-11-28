@@ -33,6 +33,10 @@ gh attestation verify reality-ktls-linux-x86_64.tar.gz --bundle provenance.sigst
   --signer-workflow ChunkEr-gg/reality-ktls/.github/workflows/server.yml --deny-self-hosted-runners
 ```
 
+The default build includes the command-line VLESS client. For a server-only
+binary, use `cargo build --release --locked --no-default-features`.
+The `desktop` feature also enables the client.
+
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 
 ## Quick start
@@ -250,8 +254,12 @@ ClientHello. The `fp` field is for clients that emulate browser fingerprints.
 - Kernel TLS needs `modprobe tls`. Without it the server logs `kernel_tls_unavailable` and stays in userspace.
 - On Linux 6.0+ the receive side sets `TLS_RX_EXPECT_NO_PAD`: clients do not pad TLS 1.3
   records, so the kernel decrypts straight into the reader's buffer.
-- Relayed sockets (client, destination, cover, fallback) use `TCP_NODELAY` and
-  `TCP_NOTSENT_LOWAT` (128 KiB). Listeners do not use `TCP_DEFER_ACCEPT`: it would delay
+- Relayed sockets (client, destination, cover, fallback) start with `TCP_NODELAY`
+  and `TCP_NOTSENT_LOWAT` (128 KiB). When Vision Direct starts splicing the
+  downlink, the client socket returns to the kernel's low-water setting.
+  The optional [sysctl profile](deploy/sysctl.conf) sets that host default to
+  128 KiB, so with the profile applied the effective threshold stays the same.
+  Listeners do not use `TCP_DEFER_ACCEPT`: it would delay
   silent connections on their way to the cover, a timing difference probes can see.
 
 ## Tuning the host

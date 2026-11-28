@@ -4,16 +4,17 @@
 # and the cover fallback (anything else).
 #   XRAY    Xray-core binary (default: xray on PATH)
 #   BIN     server binary (default: target/release/reality-ktls)
+#   CLIENT_BIN  built-in client binary (default: BIN)
 #   ARGS    extra `run` flags, e.g. --no-kernel-tls
 #   BIG_MB  size of the large download (default 256)
 #   NATIVE_ONLY  run only the built-in client checks (no Xray needed)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
-# Resolve a relative BIN against the caller's directory: this harness cd's into
-# its fixture directory below, where a relative path would stop resolving.
+# Resolve relative binary paths before entering the fixture directory.
 if [ -n "${BIN:-}" ] && [ "${BIN#/}" = "$BIN" ]; then BIN="$(pwd)/$BIN"; fi
+if [ -n "${CLIENT_BIN:-}" ] && [ "${CLIENT_BIN#/}" = "$CLIENT_BIN" ]; then CLIENT_BIN="$(pwd)/$CLIENT_BIN"; fi
 W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover" "$W/nginx-tmp"; cd "$W"
-BIN=${BIN:-$ROOT/target/release/reality-ktls}; ARGS=${ARGS:-}
+BIN=${BIN:-$ROOT/target/release/reality-ktls}; CLIENT_BIN=${CLIENT_BIN:-$BIN}; ARGS=${ARGS:-}
 if [ "${NATIVE_ONLY:-0}" != 1 ]; then
   XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
 fi
@@ -132,7 +133,7 @@ wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 18447 && wait
 # below as an independent implementation of the same wire protocols.
 native_client() { # name socks-port link-file [client flags]
   local name=$1 port=$2 link=$3; shift 3
-  "$BIN" client --listen "127.0.0.1:$port" --link-file "$link" "$@" > "native-$name.log" 2>&1 & PIDS+=($!)
+  "$CLIENT_BIN" client --listen "127.0.0.1:$port" --link-file "$link" "$@" > "native-$name.log" 2>&1 & PIDS+=($!)
   wait_port "$port"
 }
 (

@@ -109,13 +109,16 @@ os.execv(sys.argv[2], sys.argv[2:])
     print("Socket activation validated and served the inherited listener and independent monitor.")
 
 
-def smoke(work, archive):
+def smoke(work, archive, client_binary):
     with tarfile.open(archive, "r:gz") as bundle:
         assert bundle.getnames() == ["reality-ktls"]
         member = bundle.getmember("reality-ktls")
         assert member.isfile()
         bundle.extract(member, work, filter="data")
     binary = work / "reality-ktls"
+    disabled = subprocess.run([binary, "client", "--help"], capture_output=True, cwd=work,
+                              env={"PATH": "", "HOME": str(work)})
+    assert disabled.returncode != 0 and b"client support was not built into this binary" in disabled.stderr
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
                     "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "key.pem",
                     "-out", "cert.pem", "-days", "1", "-subj", "/CN=standalone.test",
@@ -150,7 +153,7 @@ uuid = "{uuid}"
                                           "-o", os.devnull, "-w", "%{http_code}",
                                           f"https://standalone.test:{port}/"])
         assert status == b"404", status
-        client = start(stack, binary, "client", "--listen", f"127.0.0.1:{socks}",
+        client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{socks}",
                        "--link-file", link, "--tls-pin", pin, cwd=work)
         wait_port(client, socks)
         # The HTTP server is the test destination. Only enable local egress for this loopback fixture.
@@ -182,7 +185,7 @@ uuid = "{uuid}"
         fresh_link = work / "replacement-profile"
         fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
         fresh_socks = socks + 1
-        fresh_client = start(stack, binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",
+        fresh_client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",
                              "--link-file", fresh_link, "--tls-pin", pin, cwd=work)
         wait_port(fresh_client, fresh_socks)
         fresh_request = [f"127.0.0.1:{fresh_socks}" if arg == f"127.0.0.1:{socks}" else arg for arg in request]
@@ -194,4 +197,4 @@ uuid = "{uuid}"
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        smoke(Path(directory), Path(sys.argv[1]).resolve())
+        smoke(Path(directory), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

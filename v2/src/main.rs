@@ -3,6 +3,7 @@
 
 mod check_cover;
 mod cli;
+#[cfg(feature = "client")]
 mod client;
 mod config;
 mod crypto;
@@ -39,7 +40,8 @@ USAGE:
 
 CONFIG defaults to /etc/reality-ktls/config.toml. check-cover without HOST:PORT
 probes every [reality] cover with every concrete server name. With no command
-in a terminal, the menu opens (or setup, when there is no config yet).";
+in a terminal, the menu opens (or setup, when there is no config yet).
+The client command requires the client feature, enabled by default.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -98,7 +100,10 @@ fn real_main(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     if command == "client" {
+        #[cfg(feature = "client")]
         return client::run(&args[1..]);
+        #[cfg(not(feature = "client"))]
+        return Err("client support was not built into this binary (enable the client feature)".into());
     }
     let opts = parse_opts(&args[1..])?;
     match command.as_str() {
