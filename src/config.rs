@@ -1,0 +1,895 @@
+//! TOML configuration: schema, defaults and validation into [`Config`].
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::crypto;
+use crate::dns::DnsConfig;
+use crate::outbound::{IpPolicy, OutboundConfig, Proxy, Rules};
+use crate::util::{LogFile, base64_decode, parse_uuid, unhex};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default = "default_listen")]
+    listen: Vec<String>,
+    metrics_listen: Option<SocketAddr>,
+    #[serde(default)]
+    log_level: Option<String>,
+    #[serde(default)]
+    public_address: Option<String>,
+    #[serde(default)]
+    client_hello_timeout_ms: Option<u64>,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    allow_private_destinations: bool,
+    #[serde(default)]
+    max_connections: Option<usize>,
+    #[serde(default)]
+    handshake_timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_handshakes: Option<usize>,
+    #[serde(default)]
+    connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    log_file: Option<PathBuf>,
+    #[serde(default)]
+    log_file_max_mb: Option<u64>,
+    #[serde(default)]
+    log_file_keep: Option<u16>,
+    #[serde(default)]
+    dns: Option<RawDns>,
+    #[serde(default)]
+    outbound: Option<RawOutbound>,
+    #[serde(default)]
+    reality: Option<RawReality>,
+    #[serde(default)]
+    ktls: Option<RawKtls>,
+    #[serde(default)]
+    users: Vec<RawUser>,
+}
+
+fn default_listen() -> Vec<String> {
+    vec!["[::]:443".to_owned()]
+}
+
+/// Recover socket settings independently of errors in users, logging or TLS.
+#[derive(Deserialize)]
+pub(crate) struct FileBindings {
+    #[serde(default = "default_listen")]
+    pub listen: Vec<String>,
+    pub metrics_listen: Option<SocketAddr>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawDns {
+    #[serde(default)]
+    servers: Vec<String>,
+    timeout_ms: Option<u64>,
+    cache_size: Option<usize>,
+    min_ttl_secs: Option<u64>,
+    max_ttl_secs: Option<u64>,
+    system_ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawOutbound {
+    ip: Option<String>,
+    #[serde(default)]
+    block: Vec<String>,
+    proxy: Option<String>,
+    proxy_username: Option<String>,
+    proxy_password: Option<String>,
+    #[serde(default)]
+    via_proxy: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReality {
+    private_key: Option<String>,
+    private_key_file: Option<PathBuf>,
+    covers: Vec<String>,
+    server_names: Vec<String>,
+    #[serde(default)]
+    max_time_diff_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKtls {
+    domains: Vec<String>,
+    cert: PathBuf,
+    key: PathBuf,
+    #[serde(default)]
+    alpn: Option<Vec<String>>,
+    #[serde(default = "yes")]
+    kernel: bool,
+    #[serde(default)]
+    fallback: RawFallback,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawFallback {
+    http1: Option<String>,
+    h2c: Option<String>,
+    #[serde(default)]
+    proxy_protocol: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUser {
+    name: String,
+    uuid: String,
+    #[serde(default)]
+    short_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct User {
+    pub name: String,
+    pub uuid: [u8; 16],
+    pub short_id: [u8; 8],
+}
+
+#[derive(Clone, Debug)]
+pub struct Reality {
+    pub private_key: [u8; 32],
+    /// Where the key was read from (`private_key_file`, resolved), so setup
+    /// can make it readable by the service account.
+    pub private_key_file: Option<PathBuf>,
+    pub covers: Vec<String>,
+    pub server_names: Vec<String>,
+    pub max_time_diff: Duration,
+}
+
+impl Reality {
+    /// Long enough that no ClientHello accepted by the time check can be
+    /// replayed after its cache entry expires: a hello is accepted for
+    /// `max_time_diff` either side of its timestamp, which itself is only
+    /// whole seconds.
+    pub fn replay_retention(&self) -> Duration {
+        self.max_time_diff * 2 + Duration::from_secs(2)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Fallback {
+    pub http1: Option<String>,
+    pub h2c: Option<String>,
+    pub proxy_protocol: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Ktls {
+    pub domains: Vec<String>,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub alpn: Vec<Vec<u8>>,
+    pub kernel: bool,
+    pub fallback: Fallback,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub listen: Vec<SocketAddr>,
+    pub metrics_listen: Option<SocketAddr>,
+    pub log_level: u8,
+    /// The address clients dial (IP or name); only `share` uses it.
+    pub public_address: Option<String>,
+    pub client_hello_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub max_connections: usize,
+    /// Per-stage deadline for the REALITY or kTLS server handshake.
+    pub handshake_timeout: Duration,
+    /// Handshakes in progress at once; more wait for a slot.
+    pub max_handshakes: usize,
+    pub log_file: Option<LogFile>,
+    pub dns: DnsConfig,
+    pub outbound: OutboundConfig,
+    pub reality: Option<Reality>,
+    pub ktls: Option<Ktls>,
+    pub users: Vec<User>,
+}
+
+pub fn load(path: &Path) -> Result<Config, String> {
+    load_with_listeners(path, None)
+}
+
+/// Already-open sockets are authoritative on activation and reload. Their
+/// bind properties (including IPV6_V6ONLY) are enforced by the kernel.
+pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)
+}
+
+/// The uuid that ships in `deploy/config.example.toml`. `parse_uuid` keeps the
+/// version and variant nibbles, so it is not `[0; 16]` and needs its own
+/// comparison.
+const EXAMPLE_UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
+
+/// 1-based line and column (in characters) of byte `at` in `text`.
+fn line_column(text: &str, at: usize) -> (usize, usize) {
+    let before = &text[..text.floor_char_boundary(at.min(text.len()))];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+    )
+}
+
+/// Replaces every double-quoted string in a parser message with `"…"`.
+///
+/// serde quotes the value it could not use (`invalid type: string "…",
+/// expected …`), and that value can be a private key that a template rendered
+/// where a table belongs. Key paths are in backticks and survive.
+fn redact_strings(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '"' {
+            continue;
+        }
+        out.push('…');
+        let mut escaped = false;
+        for c in chars.by_ref() {
+            match c {
+                '"' if !escaped => {
+                    out.push('"');
+                    break;
+                }
+                '\\' if !escaped => escaped = true,
+                _ => escaped = false,
+            }
+        }
+    }
+    out
+}
+
+/// Whether two listening sockets would collide on bind: the same port and
+/// the same address, or a wildcard covering the other. `[::]` is bound
+/// dual-stack, so it covers IPv4 too; `0.0.0.0` covers only IPv4.
+fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    let covers = |w: SocketAddr, o: SocketAddr| match w.ip() {
+        std::net::IpAddr::V6(ip) => ip.is_unspecified(),
+        std::net::IpAddr::V4(ip) => ip.is_unspecified() && o.is_ipv4(),
+    };
+    let a = SocketAddr::new(a.ip().to_canonical(), a.port());
+    let b = SocketAddr::new(b.ip().to_canonical(), b.port());
+    a.ip() == b.ip() || covers(a, b) || covers(b, a)
+}
+
+/// Administrative commands may operate on a config whose listeners are
+/// supplied by systemd. Only a standalone startup/preflight will bind these.
+pub fn check_monitor_bind(config: &Config) -> Result<(), String> {
+    if let Some(addr) = config.metrics_listen
+        && let Some(other) = config.listen.iter().find(|other| listeners_overlap(**other, addr))
+    {
+        return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
+    }
+    Ok(())
+}
+
+/// `public_address`: a host name or IP address, without a port. Shared with
+/// the setup prompts, so an answer they take is one the config takes.
+pub fn check_public_address(a: &str) -> Result<(), String> {
+    if a.is_empty() || a.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c)) {
+        return Err(format!("`{a}` is not a host name or IP address"));
+    }
+    // Links add the port themselves (the listen port, or `share --port`).
+    if a.contains(':') && a.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!(
+            "`{a}` carries a port; give the host only (links use the listen port, or share --port)"
+        ));
+    }
+    Ok(())
+}
+
+pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
+    parse_with_listeners(text, base, None)
+}
+
+fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
+    // The message and its location, but not the default rendering's snippet:
+    // that quotes the offending source line, which can be the private key, and
+    // a reload failure is written to the journal.
+    let raw: RawConfig = toml::from_str(text).map_err(|mut e| {
+        // Without the input, Display renders the message and the key path
+        // (`in `users.uuid``) and no snippet.
+        e.set_input(None);
+        let message = redact_strings(e.to_string().trim()).replace('\n', "; ");
+        match e.span() {
+            Some(span) => {
+                let (line, column) = line_column(text, span.start);
+                format!("config: line {line}, column {column}: {message}")
+            }
+            None => format!("config: {message}"),
+        }
+    })?;
+    let resolve = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
+
+    let listen = if let Some(active) = active {
+        active.to_vec()
+    } else {
+        let listen = raw
+            .listen
+            .iter()
+            .map(|s| s.parse().map_err(|_| format!("listen: `{s}` is not ip:port")))
+            .collect::<Result<Vec<SocketAddr>, _>>()?;
+        if listen.is_empty() {
+            return Err("listen: at least one address is required".into());
+        }
+        for (i, a) in listen.iter().enumerate() {
+            if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
+                return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
+            }
+        }
+        listen
+    };
+    if let Some(addr) = raw.metrics_listen
+        && (!addr.ip().is_loopback() || addr.port() == 0)
+    {
+        return Err("metrics_listen must use a loopback IP and nonzero port".into());
+    }
+    let log_level = match raw.log_level.as_deref().unwrap_or("info") {
+        "error" => 0,
+        "warn" => 1,
+        "info" => 2,
+        "debug" => 3,
+        other => return Err(format!("log_level: unknown level `{other}`")),
+    };
+
+    let reality = match raw.reality {
+        None => None,
+        Some(r) => {
+            let key_file = r.private_key_file.clone().map(resolve);
+            let encoded = match (r.private_key, &key_file) {
+                (Some(k), None) => k,
+                (None, Some(f)) => std::fs::read_to_string(f)
+                    .map_err(|e| format!("reality.private_key_file {}: {e}", f.display()))?
+                    .trim()
+                    .to_owned(),
+                _ => return Err("reality: set exactly one of private_key, private_key_file".into()),
+            };
+            let private_key: [u8; 32] = base64_decode(&encoded)
+                .and_then(|k| k.try_into().ok())
+                .ok_or("reality.private_key: not a base64 32-byte X25519 key")?;
+            if r.covers.is_empty() {
+                return Err("reality.covers: at least one cover host:port is required".into());
+            }
+            for cover in &r.covers {
+                if split_host_port(cover).is_none() {
+                    return Err(format!("reality.covers: `{cover}` is not host:port"));
+                }
+            }
+            if r.server_names.is_empty() {
+                return Err("reality.server_names: at least one name is required".into());
+            }
+            let ms = r.max_time_diff_ms.unwrap_or(90_000);
+            if !(1_000..=600_000).contains(&ms) {
+                return Err("reality.max_time_diff_ms: must be within 1000..=600000 (a window is \
+                            what makes replay protection complete)"
+                    .into());
+            }
+            Some(Reality {
+                private_key,
+                private_key_file: key_file,
+                covers: r.covers,
+                server_names: r.server_names.iter().map(|s| s.to_ascii_lowercase()).collect(),
+                max_time_diff: Duration::from_millis(ms),
+            })
+        }
+    };
+
+    let ktls = match raw.ktls {
+        None => None,
+        Some(k) => {
+            if k.domains.is_empty() {
+                return Err("ktls.domains: at least one domain is required".into());
+            }
+            for addr in [&k.fallback.http1, &k.fallback.h2c].into_iter().flatten() {
+                if split_host_port(addr).is_none() {
+                    return Err(format!("ktls.fallback: `{addr}` is not host:port"));
+                }
+            }
+            // Offer h2 only when something can actually speak it to a browser.
+            let default_alpn: &[&str] = if k.fallback.h2c.is_some() {
+                &["h2", "http/1.1"]
+            } else {
+                &["http/1.1"]
+            };
+            let alpn: Vec<Vec<u8>> = match k.alpn {
+                Some(list) => list
+                    .into_iter()
+                    .map(String::into_bytes)
+                    // An explicit list can offer h2 with nothing behind it. The
+                    // built-in responder speaks HTTP/1 only, so an h2 client
+                    // would be handed HTTP/1 bytes.
+                    .filter(|a| k.fallback.h2c.is_some() || a.as_slice() != b"h2")
+                    .collect(),
+                None => default_alpn.iter().map(|s| s.as_bytes().to_vec()).collect(),
+            };
+            if alpn.is_empty() {
+                return Err("ktls.alpn: every entry was dropped (h2 needs ktls.fallback.h2c)".into());
+            }
+            Some(Ktls {
+                domains: k.domains.iter().map(|s| s.to_ascii_lowercase()).collect(),
+                cert: resolve(k.cert),
+                key: resolve(k.key),
+                alpn,
+                kernel: k.kernel,
+                fallback: Fallback {
+                    http1: k.fallback.http1,
+                    h2c: k.fallback.h2c,
+                    proxy_protocol: k.fallback.proxy_protocol,
+                },
+            })
+        }
+    };
+    if reality.is_none() && ktls.is_none() {
+        return Err("configure at least one of [reality] and [ktls]".into());
+    }
+    if raw.users.is_empty() {
+        return Err("users: at least one [[users]] entry is required".into());
+    }
+
+    let mut users = Vec::with_capacity(raw.users.len());
+    for u in raw.users {
+        let uuid = parse_uuid(&u.uuid).ok_or(format!("user `{}`: bad uuid", u.name))?;
+        if uuid == [0; 16] || uuid == EXAMPLE_UUID {
+            // Refusing both turns a copy-and-deploy with a publicly known
+            // credential into a startup error rather than a silent open proxy.
+            return Err(format!(
+                "user `{}`: uuid is the example placeholder; run `reality-ktls generate uuid`",
+                u.name
+            ));
+        }
+        let short_id = match (&u.short_id, &reality) {
+            (Some(s), _) => decode_short_id(s).ok_or(format!(
+                "user `{}`: short_id must be 1 to 16 hex digits, even length",
+                u.name
+            ))?,
+            (None, Some(r)) => derive_short_id(&r.private_key, &uuid),
+            (None, None) => [0; 8],
+        };
+        // Names identify users to the operator (logs, share links, the menu
+        // and `user remove`), so two of one name would be ambiguous there.
+        if users.iter().any(|o: &User| o.name == u.name) {
+            return Err(format!("user `{}`: duplicate name", u.name));
+        }
+        if users.iter().any(|o: &User| o.uuid == uuid) {
+            return Err(format!("user `{}`: duplicate uuid", u.name));
+        }
+        if reality.is_some() && users.iter().any(|o: &User| o.short_id == short_id) {
+            return Err(format!("user `{}`: duplicate short_id", u.name));
+        }
+        users.push(User {
+            name: u.name,
+            uuid,
+            short_id,
+        });
+    }
+
+    // A zero here silently disables the server: zero permits parks the accept
+    // loop on the first connection, and a zero timeout aborts every session on
+    // its first poll. Both pass `check` otherwise.
+    if raw.max_connections == Some(0) {
+        return Err("max_connections: must be at least 1".into());
+    }
+    if raw.idle_timeout_secs == Some(0) {
+        return Err("idle_timeout_secs: must be at least 1".into());
+    }
+    if raw.client_hello_timeout_ms == Some(0) {
+        return Err("client_hello_timeout_ms: must be at least 1".into());
+    }
+    // Far past any sensible value, and far enough below the point where
+    // `Instant + Duration` overflows (a panic, which aborts the server).
+    for (key, value, per_sec) in [
+        ("idle_timeout_secs", raw.idle_timeout_secs, 1),
+        ("client_hello_timeout_ms", raw.client_hello_timeout_ms, 1000),
+        ("handshake_timeout_ms", raw.handshake_timeout_ms, 1000),
+        ("connect_timeout_ms", raw.connect_timeout_ms, 1000),
+    ] {
+        if value.is_some_and(|v| v > MAX_DURATION_SECS * per_sec) {
+            return Err(format!(
+                "{key}: must be at most {} (7 days)",
+                MAX_DURATION_SECS * per_sec
+            ));
+        }
+    }
+    for (key, value) in [
+        ("handshake_timeout_ms", raw.handshake_timeout_ms),
+        ("connect_timeout_ms", raw.connect_timeout_ms),
+        ("max_handshakes", raw.max_handshakes.map(|n| n as u64)),
+        ("log_file_max_mb", raw.log_file_max_mb),
+        ("log_file_keep", raw.log_file_keep.map(u64::from)),
+    ] {
+        if value == Some(0) {
+            return Err(format!("{key}: must be at least 1"));
+        }
+    }
+    let log_file = raw.log_file.map(|path| LogFile {
+        path: resolve(path),
+        max_bytes: raw.log_file_max_mb.unwrap_or(16).saturating_mul(1024 * 1024),
+        keep: raw.log_file_keep.unwrap_or(5),
+    });
+    let dns = parse_dns(raw.dns.unwrap_or_default())?;
+    let mut outbound = parse_outbound(raw.outbound.unwrap_or_default())?;
+    outbound.allow_private = raw.allow_private_destinations;
+    outbound.connect_timeout = Duration::from_millis(raw.connect_timeout_ms.unwrap_or(10_000));
+
+    let public_address = match raw.public_address {
+        Some(a) => {
+            check_public_address(&a).map_err(|e| format!("public_address: {e}"))?;
+            Some(a)
+        }
+        None => None,
+    };
+
+    Ok(Config {
+        listen,
+        metrics_listen: raw.metrics_listen,
+        log_level,
+        public_address,
+        client_hello_timeout: Duration::from_millis(raw.client_hello_timeout_ms.unwrap_or(10_000)),
+        idle_timeout: Duration::from_secs(raw.idle_timeout_secs.unwrap_or(300)),
+        max_connections: raw.max_connections.unwrap_or(16_384),
+        handshake_timeout: Duration::from_millis(raw.handshake_timeout_ms.unwrap_or(10_000)),
+        max_handshakes: raw.max_handshakes.unwrap_or(1024),
+        log_file,
+        dns,
+        outbound,
+        reality,
+        ktls,
+        users,
+    })
+}
+
+fn parse_dns(raw: RawDns) -> Result<DnsConfig, String> {
+    let d = DnsConfig::default();
+    let mut servers = Vec::with_capacity(raw.servers.len());
+    for s in &raw.servers {
+        let addr = s
+            .parse::<SocketAddr>()
+            .or_else(|_| s.parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+            .map_err(|_| format!("dns.servers: `{s}` is not an IP address (with an optional :port)"))?;
+        servers.push(addr);
+    }
+    let secs = |v: Option<u64>, default: Duration| v.map_or(default, Duration::from_secs);
+    let cfg = DnsConfig {
+        servers,
+        timeout: raw.timeout_ms.map_or(d.timeout, Duration::from_millis),
+        cache_size: raw.cache_size.unwrap_or(d.cache_size),
+        min_ttl: secs(raw.min_ttl_secs, d.min_ttl),
+        max_ttl: secs(raw.max_ttl_secs, d.max_ttl),
+        system_ttl: secs(raw.system_ttl_secs, d.system_ttl),
+    };
+    if cfg.timeout.is_zero() {
+        return Err("dns.timeout_ms: must be at least 1".into());
+    }
+    for (key, d) in [
+        ("dns.timeout_ms", cfg.timeout),
+        ("dns.min_ttl_secs", cfg.min_ttl),
+        ("dns.max_ttl_secs", cfg.max_ttl),
+        ("dns.system_ttl_secs", cfg.system_ttl),
+    ] {
+        if d > Duration::from_secs(MAX_DURATION_SECS) {
+            return Err(format!("{key}: must be at most 7 days"));
+        }
+    }
+    if cfg.cache_size == 0 {
+        return Err("dns.cache_size: must be at least 1".into());
+    }
+    if cfg.min_ttl > cfg.max_ttl {
+        return Err("dns.min_ttl_secs: must not exceed dns.max_ttl_secs".into());
+    }
+    Ok(cfg)
+}
+
+fn parse_outbound(raw: RawOutbound) -> Result<OutboundConfig, String> {
+    let ip = match raw.ip.as_deref() {
+        None => IpPolicy::Auto,
+        Some(s) => IpPolicy::parse(s).ok_or(format!(
+            "outbound.ip: `{s}` is not one of auto, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only"
+        ))?,
+    };
+    let block = Rules::parse(&raw.block, "outbound.block", true)?;
+    let via_proxy = Rules::parse(&raw.via_proxy, "outbound.via_proxy", false)?;
+    let auth = match (raw.proxy_username, raw.proxy_password) {
+        (None, None) => None,
+        (Some(u), Some(p)) => {
+            if u.is_empty() || u.len() > 255 || p.is_empty() || p.len() > 255 {
+                return Err("outbound.proxy_username/proxy_password: each must be 1 to 255 bytes".into());
+            }
+            Some((u, p))
+        }
+        _ => return Err("outbound: set both proxy_username and proxy_password, or neither".into()),
+    };
+    let proxy = match raw.proxy {
+        Some(addr) => {
+            if split_host_port(&addr).is_none() {
+                return Err(format!("outbound.proxy: `{addr}` is not host:port"));
+            }
+            Some(Proxy { addr, auth })
+        }
+        None if auth.is_some() => return Err("outbound.proxy_username: set outbound.proxy too".into()),
+        None if !via_proxy.is_empty() => return Err("outbound.via_proxy: set outbound.proxy too".into()),
+        None => None,
+    };
+    Ok(OutboundConfig {
+        ip,
+        block,
+        proxy,
+        via_proxy,
+        ..OutboundConfig::default()
+    })
+}
+
+/// Short ids shorter than 8 bytes are zero-padded on the right, like Xray.
+pub fn decode_short_id(s: &str) -> Option<[u8; 8]> {
+    if s.is_empty() || s.len() > 16 {
+        return None;
+    }
+    let bytes = unhex(s)?;
+    let mut out = [0; 8];
+    out[..bytes.len()].copy_from_slice(&bytes);
+    Some(out)
+}
+
+/// A per-user short id that needs no bookkeeping: the server derives it from
+/// its own secret, and `share` prints it.
+pub fn derive_short_id(private_key: &[u8; 32], uuid: &[u8; 16]) -> [u8; 8] {
+    let mac = crypto::hmac_sha256(private_key, &[b"reality-ktls short_id v1", &uuid[..]]);
+    mac[..8].try_into().unwrap_or_default()
+}
+
+/// Upper bound for every configured duration: 7 days.
+const MAX_DURATION_SECS: u64 = 7 * 86_400;
+
+/// An IPv6 literal must be bracketed: in a bare `2001:db8::1` the last group
+/// would be taken for a port.
+pub fn split_host_port(s: &str) -> Option<(&str, u16)> {
+    let (host, port) = s.rsplit_once(':')?;
+    let host = match host.strip_prefix('[') {
+        Some(h) => h.strip_suffix(']')?,
+        None if host.contains(':') => return None,
+        None => host,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY";
+
+    #[test]
+    fn minimal_config_parses_with_derived_short_id() {
+        let text = format!(
+            r#"
+[reality]
+private_key = "{KEY}"
+covers = ["www.example.com:443"]
+server_names = ["www.example.com"]
+
+[[users]]
+name = "a"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#
+        );
+        let c = parse(&text, Path::new("/")).unwrap();
+        assert_eq!(c.listen, vec!["[::]:443".parse().unwrap()]);
+        let r = c.reality.as_ref().unwrap();
+        assert_eq!(c.users[0].short_id, derive_short_id(&r.private_key, &c.users[0].uuid));
+        assert!(r.replay_retention() > r.max_time_diff * 2);
+    }
+
+    #[test]
+    fn the_example_placeholder_uuid_is_refused() {
+        let text = "[ktls]\ndomains=[\"a.example\"]\ncert=\"c.pem\"\nkey=\"k.pem\"\n\
+                    [[users]]\nname=\"a\"\nuuid=\"00000000-0000-4000-8000-000000000000\"\n";
+        let e = parse(text, Path::new("/")).unwrap_err();
+        assert!(e.contains("example placeholder"), "got: {e}");
+    }
+
+    /// The unit runs unprivileged and can only read files under
+    /// `/etc/reality-ktls`, so the example must not point anywhere else.
+    /// The shipped example must be valid TOML, and its cert and key must each
+    /// live where the unit can read them.
+    ///
+    /// It is deliberately not deployable as-is: `reality.private_key_file` is
+    /// read during parsing, so a full `parse()` stops on the missing key file
+    /// before it ever reaches the placeholder uuid. It is a template, and this
+    /// test can only pin the parts that do not need a configured host.
+    #[test]
+    fn the_example_config_is_valid_toml_with_a_cert_and_a_key_in_the_service_directory() {
+        let text = include_str!("../deploy/config.example.toml");
+        // A typo is invisible to a line scan, so check the syntax for real.
+        let raw: RawConfig = toml::from_str(text).expect("the shipped example must be valid TOML");
+        assert!(raw.reality.is_some(), "example must configure [reality]");
+        assert!(raw.ktls.is_some(), "example must configure [ktls]");
+
+        // Count cert and key separately: two cert lines are not a cert and a key.
+        let mut cert = 0;
+        let mut key = 0;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("cert = ") {
+                assert!(
+                    rest.trim().trim_matches('"').starts_with("/etc/reality-ktls/"),
+                    "cert path is outside the unit's chown list: {rest}"
+                );
+                cert += 1;
+            } else if let Some(rest) = line.strip_prefix("key = ") {
+                assert!(
+                    rest.trim().trim_matches('"').starts_with("/etc/reality-ktls/"),
+                    "key path is outside the unit's chown list: {rest}"
+                );
+                key += 1;
+            }
+        }
+        assert_eq!(cert, 1, "exactly one cert path");
+        assert_eq!(key, 1, "exactly one key path");
+    }
+
+    #[test]
+    fn zero_limits_are_refused() {
+        for (key, value) in [
+            ("max_connections", "0"),
+            ("idle_timeout_secs", "0"),
+            ("client_hello_timeout_ms", "0"),
+        ] {
+            let text = format!(
+                "{key}={value}\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+                 server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+            );
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(e.contains(key), "{key}=0 must be refused, got: {e}");
+        }
+    }
+
+    /// Durations that would overflow an `Instant` (a panic, which aborts the
+    /// server on its first session) are refused, as is a public_address
+    /// carrying a port (every link would get a second one).
+    #[test]
+    fn huge_durations_and_a_public_address_port_are_refused() {
+        for (key, value) in [
+            ("idle_timeout_secs", "18446744073709551615"),
+            ("client_hello_timeout_ms", "18446744073709551615"),
+            ("handshake_timeout_ms", "700000000"),
+            ("connect_timeout_ms", "700000000"),
+            ("public_address", "\"vpn.example.org:8443\""),
+        ] {
+            let text = format!(
+                "{key}={value}\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+                 server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+            );
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(e.contains(key), "{key}={value} must be refused, got: {e}");
+        }
+        let ok = format!(
+            "public_address=\"2001:db8::1\"\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+             server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+        );
+        assert!(parse(&ok, Path::new("/")).is_ok(), "an IPv6 literal is not a port");
+        let dns = format!(
+            "[dns]\nmax_ttl_secs=18446744073709551615\n[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\n\
+             server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+        );
+        assert!(parse(&dns, Path::new("/")).unwrap_err().contains("dns.max_ttl_secs"));
+    }
+
+    #[test]
+    fn zero_time_window_is_refused() {
+        let text = format!(
+            "[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n\
+             max_time_diff_ms=0\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+        );
+        assert!(parse(&text, Path::new("/")).unwrap_err().contains("max_time_diff_ms"));
+    }
+
+    /// A field error names the field and where it is, but never echoes the
+    /// source line: that could be the private key, and it goes to the journal.
+    #[test]
+    fn errors_name_the_problem_and_its_line_without_quoting_the_source() {
+        let users = "[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n";
+        let reality = format!("[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n");
+        let cases = [
+            (
+                format!("max_connections = \"100\"\n{reality}{users}"),
+                "max_connections",
+                "line 1",
+            ),
+            (format!("{reality}[[users]]\nname=\"a\"\n"), "uuid", "line 5"),
+            (format!("{reality}private_key2 = {KEY}\n{users}"), "", "line 5"),
+        ];
+        for (text, names, at) in cases {
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(e.contains(names), "must name `{names}`: {e}");
+            assert!(e.contains(at), "must say {at}: {e}");
+            assert!(!e.contains(KEY), "must not quote the source: {e}");
+            assert!(!e.contains('\n'), "one line for the journal: {e}");
+        }
+        // A secret rendered where a table belongs: serde quotes the string it
+        // could not use, and that string must not reach the journal.
+        for text in [
+            format!("reality = \"{KEY}\"\n{users}"),
+            format!("reality = \"a\\\"{KEY}\"\n{users}"),
+            format!("max_connections = \"{KEY}\"\n{reality}{users}"),
+        ] {
+            let e = parse(&text, Path::new("/")).unwrap_err();
+            assert!(!e.contains(KEY), "must not quote the value: {e}");
+            assert!(e.contains("line "), "still says where: {e}");
+        }
+        assert_eq!(
+            redact_strings(r#"invalid type: string "s\"ec\\ret", expected a table in `reality`"#),
+            r#"invalid type: string "…", expected a table in `reality`"#
+        );
+        assert_eq!(line_column("ab\ncd", 4), (2, 2));
+        assert_eq!(line_column("é=", 2), (1, 2));
+    }
+
+    #[test]
+    fn duplicate_names_and_colliding_listeners_are_refused() {
+        let reality = format!("[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n");
+        let user = |uuid: &str| format!("[[users]]\nname=\"alex\"\nuuid=\"{uuid}\"\n");
+        let two = format!(
+            "{reality}{}{}",
+            user("b831381d-6324-4d53-ad4f-8cda48b30811"),
+            user("c831381d-6324-4d53-ad4f-8cda48b30811")
+        );
+        let e = parse(&two, Path::new("/")).unwrap_err();
+        assert!(e.contains("duplicate name"), "{e}");
+        let one = user("b831381d-6324-4d53-ad4f-8cda48b30811");
+        for listen in ["127.0.0.1:9108", "0.0.0.0:9108", "[::]:9108", "[::ffff:127.0.0.1]:9108"] {
+            let text = format!("listen = [\"{listen}\"]\nmetrics_listen = \"127.0.0.1:9108\"\n{reality}{one}");
+            assert!(
+                check_monitor_bind(&parse(&text, Path::new("/")).unwrap())
+                    .unwrap_err()
+                    .contains("overlaps listener")
+            );
+        }
+        for (listen, ok) in [
+            (r#"["192.0.2.1:443", "192.0.2.1:8443"]"#, true),
+            (r#"["192.0.2.1:443", "192.0.2.2:443"]"#, true),
+            (r#"["0.0.0.0:443", "[2001:db8::1]:443"]"#, true),
+            (r#"["192.0.2.1:9443", "192.0.2.1:9443"]"#, false),
+            (r#"["0.0.0.0:443", "192.0.2.1:443"]"#, false),
+            (r#"["[::]:443", "192.0.2.1:443"]"#, false),
+            (r#"["[2001:db8::1]:443", "[::]:443"]"#, false),
+        ] {
+            let r = parse(&format!("listen = {listen}\n{reality}{one}"), Path::new("/"));
+            assert_eq!(r.is_ok(), ok, "{listen}: {:?}", r.err());
+        }
+    }
+
+    #[test]
+    fn host_port_split() {
+        assert_eq!(split_host_port("[::1]:443"), Some(("::1", 443)));
+        assert_eq!(split_host_port("a.b:80"), Some(("a.b", 80)));
+        assert_eq!(split_host_port(":80"), None);
+        assert_eq!(split_host_port("2001:db8::1"), None, "an unbracketed IPv6 literal");
+        assert_eq!(split_host_port("2001:db8::1:443"), None);
+        assert_eq!(split_host_port("[2001:db8::1"), None);
+    }
+}

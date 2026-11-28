@@ -1,0 +1,28 @@
+# Rust build output
+target/
+/dist/
+
+# Local runtime configuration
+/config.json
+/config.toml
+/.env
+
+# Secrets
+/secrets/
+*.key
+*.pem
+
+# Packet captures
+/captures/
+*.pcap
+*.pcapng
+
+# Editor files
+__pycache__/
+*.swp
+*.swo
+/.idea/
+/.vscode/
+
+# End-to-end harness fixtures and logs
+/tests/e2e/work/

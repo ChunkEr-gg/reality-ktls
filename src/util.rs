@@ -1,0 +1,424 @@
+//! Small encoders and the process logger. Nothing here touches the network.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static LOG_LEVEL: AtomicU8 = AtomicU8::new(2);
+
+/// 0 = error, 1 = warn, 2 = info, 3 = debug.
+pub fn set_log_level(level: u8) {
+    LOG_LEVEL.store(level, Ordering::Relaxed);
+}
+
+pub fn log_enabled(level: u8) -> bool {
+    level <= LOG_LEVEL.load(Ordering::Relaxed)
+}
+
+/// Where log lines go instead of stderr, and when the file is rotated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogFile {
+    pub path: PathBuf,
+    /// Rotate once the file would grow past this.
+    pub max_bytes: u64,
+    /// Rotated files kept: `path.1` (newest) to `path.<keep>`.
+    pub keep: u16,
+}
+
+struct Sink {
+    cfg: LogFile,
+    file: std::fs::File,
+    size: u64,
+}
+
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    // systemd creates /var/log/reality-ktls (LogsDirectory=); run any other
+    // way, the directory may not exist yet.
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new().recursive(true).mode(0o750).create(dir)?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    // The mode only applies to a new file; an existing one (made by hand or
+    // by logrotate's `create`) must not show client addresses to others.
+    // Best effort: a file someone else owns cannot be changed.
+    use std::os::unix::fs::PermissionsExt;
+    // Only a regular file: a device such as /dev/null is shared.
+    if f.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 != 0)
+    {
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(f)
+}
+
+/// Sends log lines to `file`, or back to stderr with `None`. Re-opening the
+/// same path is how a reload picks up a file moved away by logrotate.
+pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
+    let sink = match file {
+        None => None,
+        Some(cfg) => {
+            let f = open_log(&cfg.path).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
+            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            Some(Sink {
+                cfg: cfg.clone(),
+                file: f,
+                size,
+            })
+        }
+    };
+    let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+    *g = sink;
+    Ok(())
+}
+
+impl Sink {
+    fn rotate(&mut self) -> std::io::Result<()> {
+        if !self.cfg.path.exists() {
+            // Deleted under us (by hand, to free space): writing on would go
+            // to an unlinked inode no one can read. Start a fresh file, with
+            // nothing to shift.
+            self.file = open_log(&self.cfg.path)?;
+            self.size = 0;
+            return Ok(());
+        }
+        let name = |n: u16| {
+            let mut p = self.cfg.path.clone().into_os_string();
+            p.push(format!(".{n}"));
+            PathBuf::from(p)
+        };
+        let _ = std::fs::remove_file(name(self.cfg.keep));
+        for n in (1..self.cfg.keep).rev() {
+            let _ = std::fs::rename(name(n), name(n + 1));
+        }
+        std::fs::rename(&self.cfg.path, name(1))?;
+        self.file = open_log(&self.cfg.path)?;
+        self.size = 0;
+        Ok(())
+    }
+
+    fn write(&mut self, line: &str) -> std::io::Result<()> {
+        let len = line.len() as u64;
+        if self.size > 0 && self.size + len > self.cfg.max_bytes && self.rotate().is_err() {
+            if !self.cfg.path.exists() {
+                // Gone and cannot be recreated: the line goes to stderr, and
+                // the next one tries to reopen again (which shifts nothing).
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            // Keep writing where we are, and try again only after another
+            // `max_bytes`: retrying on every line would shift (and so delete)
+            // one kept rotation per line while nothing is gained.
+            self.size = 0;
+        }
+        self.file.write_all(line.as_bytes())?;
+        self.size += len;
+        Ok(())
+    }
+}
+
+/// Writes one finished log line: to the log file with a UTC timestamp, or to
+/// stderr without one (journald adds its own). If the file cannot be written
+/// the line still reaches stderr.
+pub fn emit(line: &str) {
+    let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(sink) = g.as_mut() {
+        let stamped = format!("{} {line}\n", rfc3339(std::time::SystemTime::now()));
+        if sink.write(&stamped).is_ok() {
+            return;
+        }
+    }
+    drop(g);
+    eprintln!("{line}");
+}
+
+/// `2026-11-21T16:12:42.225Z`.
+pub fn rfc3339(t: std::time::SystemTime) -> String {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (y, m, day) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        d.subsec_millis()
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
+/// algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// The inverse of [`civil_from_days`].
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// One log line: `level event key=value ...` on stderr (journald adds time),
+/// or in the configured log file. Client IP addresses are never passed to
+/// this macro.
+#[macro_export]
+macro_rules! log {
+    ($level:expr, $event:expr $(, $key:ident = $value:expr)* $(,)?) => {
+        if $crate::util::log_enabled($level) {
+            #[allow(unused_mut)]
+            let mut line = String::with_capacity(96);
+            line.push_str(["error", "warn", "info", "debug"][$level as usize]);
+            line.push(' ');
+            line.push_str($event);
+            $( {
+                use std::fmt::Write as _;
+                let _ = write!(line, " {}={}", stringify!($key), $value);
+            } )*
+            $crate::util::emit(&line);
+        }
+    };
+}
+
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+pub fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            out.push(char::from(B64URL[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// Accepts URL-safe or standard alphabet, with or without padding.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc = 0_u32;
+    let mut bits = 0;
+    for c in input.trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    // from_str_radix would take a sign ("+8"), so a typo would pass as a
+    // different value.
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let compact: String = s.chars().filter(|c| *c != '-').collect();
+    if compact.len() != 32 {
+        return None;
+    }
+    unhex(&compact)?.try_into().ok()
+}
+
+pub fn format_uuid(u: &[u8; 16]) -> String {
+    let h = hex(u);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0_u8; N];
+    aws_lc_rs::rand::fill(&mut out).expect("system randomness");
+    out
+}
+
+/// Uniform in `0..upper` (upper > 0), rejection sampled.
+/// A random (version 4) UUID.
+pub fn random_uuid() -> [u8; 16] {
+    let mut u = random_bytes::<16>();
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    u
+}
+
+pub fn random_below(upper: u32) -> u32 {
+    let zone = u32::MAX - (u32::MAX % upper);
+    loop {
+        let v = u32::from_le_bytes(random_bytes::<4>());
+        if v < zone {
+            return v % upper;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhex_takes_hex_digits_only() {
+        assert_eq!(unhex("0aFf"), Some(vec![0x0a, 0xff]));
+        assert_eq!(unhex("+8"), None);
+        assert_eq!(unhex("-8"), None);
+        assert_eq!(unhex("0g"), None);
+        assert!(parse_uuid("+831381d-6324-4d53-ad4f-8cda48b30811").is_none());
+    }
+
+    /// A rotation that fails (here: the log's directory is gone) does not
+    /// shift the kept files again on every following line.
+    #[test]
+    fn a_failed_rotation_is_not_retried_per_line() {
+        let dir = std::env::temp_dir().join(format!("rk-rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let mut sink = Sink {
+            cfg: LogFile {
+                path: path.clone(),
+                max_bytes: 10,
+                keep: 1,
+            },
+            file: open_log(&path).unwrap(),
+            size: 0,
+        };
+        sink.write("0123456789\n").unwrap();
+        // A non-empty directory where the rotation goes: the rename fails.
+        std::fs::create_dir_all(dir.join("log.1/x")).unwrap();
+        sink.write("again\n").unwrap();
+        assert_eq!(sink.size, 6, "counted from the failed rotation, not retried");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_log_is_recreated_at_the_next_rotation() {
+        let dir = std::env::temp_dir().join(format!("rk-rotate-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let mut sink = Sink {
+            cfg: LogFile {
+                path: path.clone(),
+                max_bytes: 10,
+                keep: 3,
+            },
+            file: open_log(&path).unwrap(),
+            size: 0,
+        };
+        sink.write("0123456789\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        sink.write("after\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        assert!(!dir.join("log.1").exists(), "nothing to shift");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        for len in 0..40 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(base64_decode(&base64url_encode(&data)).unwrap(), data);
+        }
+        assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn dates_convert_both_ways() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(days_from_civil(2038, 1, 19), 24_855);
+        for z in (-800_000..800_000).step_by(997) {
+            let (y, m, d) = civil_from_days(z);
+            assert_eq!(days_from_civil(y, m, d), z);
+        }
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_795_278_762_225);
+        assert_eq!(rfc3339(t), "2026-11-21T16:32:42.225Z");
+    }
+
+    #[test]
+    fn the_log_file_rotates_and_keeps_its_limit() {
+        let dir = std::env::temp_dir().join(format!("rk-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The directory is created on open (here two levels deep).
+        let dir = dir.join("nested");
+        let path = dir.join("server.log");
+        let cfg = LogFile {
+            path: path.clone(),
+            max_bytes: 100,
+            keep: 2,
+        };
+        let mut sink = Sink {
+            cfg,
+            file: open_log(&path).unwrap(),
+            size: 0,
+        };
+        for i in 0..10 {
+            sink.write(&format!("{i:0>39}\n")).unwrap(); // 40 bytes a line
+        }
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        // 2 lines per file: 8,9 live; 6,7 in .1; 4,5 in .2; nothing older.
+        assert!(read(&path).ends_with("9\n") && read(&path).lines().count() == 2);
+        assert!(read(&dir.join("server.log.1")).starts_with(&format!("{:0>39}", 6)));
+        assert!(read(&dir.join("server.log.2")).starts_with(&format!("{:0>39}", 4)));
+        assert!(!dir.join("server.log.3").exists());
+        // An existing file others can read is made private when opened.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(open_log(&path).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn uuid_round_trip() {
+        let s = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        assert_eq!(format_uuid(&parse_uuid(s).unwrap()), s);
+        assert!(parse_uuid("xyz").is_none());
+    }
+}
