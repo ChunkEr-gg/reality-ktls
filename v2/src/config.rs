@@ -197,8 +197,14 @@ pub struct Config {
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
+    load_with_listeners(path, None)
+}
+
+/// Already-open sockets are authoritative on activation and reload. Their
+/// bind properties (including IPV6_V6ONLY) are enforced by the kernel.
+pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse(&text, path.parent().unwrap_or(Path::new(".")))
+    parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)
 }
 
 /// The uuid that ships in `deploy/config.example.toml`. `parse_uuid` keeps the
@@ -277,6 +283,10 @@ pub fn check_public_address(a: &str) -> Result<(), String> {
 }
 
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
+    parse_with_listeners(text, base, None)
+}
+
+fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
     // a reload failure is written to the journal.
@@ -295,26 +305,33 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     })?;
     let resolve = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
 
-    let listen = raw
-        .listen
-        .iter()
-        .map(|s| s.parse().map_err(|_| format!("listen: `{s}` is not ip:port")))
-        .collect::<Result<Vec<SocketAddr>, _>>()?;
-    if listen.is_empty() {
-        return Err("listen: at least one address is required".into());
-    }
-    for (i, a) in listen.iter().enumerate() {
-        if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
-            return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
+    let listen = if let Some(active) = active {
+        active.to_vec()
+    } else {
+        let listen = raw
+            .listen
+            .iter()
+            .map(|s| s.parse().map_err(|_| format!("listen: `{s}` is not ip:port")))
+            .collect::<Result<Vec<SocketAddr>, _>>()?;
+        if listen.is_empty() {
+            return Err("listen: at least one address is required".into());
         }
-    }
-    if let Some(addr) = raw.metrics_listen {
-        if !addr.ip().is_loopback() || addr.port() == 0 {
-            return Err("metrics_listen must use a loopback IP and nonzero port".into());
+        for (i, a) in listen.iter().enumerate() {
+            if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
+                return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
+            }
         }
-        if let Some(other) = listen.iter().find(|other| listeners_overlap(**other, addr)) {
+        if let Some(addr) = raw.metrics_listen
+            && let Some(other) = listen.iter().find(|other| listeners_overlap(**other, addr))
+        {
             return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
         }
+        listen
+    };
+    if let Some(addr) = raw.metrics_listen
+        && (!addr.ip().is_loopback() || addr.port() == 0)
+    {
+        return Err("metrics_listen must use a loopback IP and nonzero port".into());
     }
     let log_level = match raw.log_level.as_deref().unwrap_or("info") {
         "error" => 0,

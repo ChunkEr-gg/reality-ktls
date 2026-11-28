@@ -288,9 +288,8 @@ pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: D
     Ok(stream)
 }
 
-/// Stagger starts within one deadline. If four newer candidates could use a
-/// slot, limit this attempt to four shares of the remaining budget. The final
-/// four may use the full remaining time.
+/// Stagger launches under one deadline. Only retire an attempt when all slots
+/// are occupied and another address is still waiting for one.
 pub async fn race_addresses<T, F>(
     addresses: &[SocketAddr],
     deadline: Instant,
@@ -303,42 +302,53 @@ where
 {
     let mut remaining = addresses.iter().copied();
     let mut pending = JoinSet::new();
+    let mut order = std::collections::VecDeque::<tokio::task::AbortHandle>::new();
     let mut last = io::Error::new(io::ErrorKind::NotConnected, "no addresses");
+    let mut next_launch = Instant::now();
     loop {
         let now = Instant::now();
         if now >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let count = remaining.len();
-        let share = (deadline - now) / u32::try_from(count.max(1)).unwrap_or(u32::MAX);
         if pending.len() < MAX_PARALLEL_DIALS
+            && now >= next_launch
             && let Some(addr) = remaining.next()
         {
-            let expires = if count > MAX_PARALLEL_DIALS {
-                now + share * MAX_PARALLEL_DIALS as u32
-            } else {
-                deadline
-            };
-            let attempt = dial(addr);
-            pending.spawn(async move {
-                tokio::time::timeout_at(expires, attempt)
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-            });
+            order.push_back(pending.spawn(dial(addr)));
+            let share = (deadline - now) / u32::try_from(remaining.len().saturating_add(1)).unwrap_or(u32::MAX);
+            // Avoid evicting four genuinely slow dials at the initial HE cadence.
+            next_launch = now
+                + if pending.len() == MAX_PARALLEL_DIALS {
+                    share
+                } else {
+                    max_stagger.min(share)
+                };
         }
         if pending.is_empty() {
             return Err(last);
         }
-        let can_launch = remaining.len() > 0 && pending.len() < MAX_PARALLEL_DIALS;
         tokio::select! {
             biased;
-            result = pending.join_next() => match result {
-                Some(Ok(Ok(value))) => return Ok(value),
-                Some(Ok(Err(e))) => last = e,
-                Some(Err(e)) => last = io::Error::other(e),
-                None => return Err(last),
-            },
-            _ = sleep_until(now + max_stagger.min(share)), if can_launch => {}
+            result = pending.join_next_with_id() => {
+                let id = match result.expect("a dial is pending") {
+                    Ok((_, Ok(value))) => return Ok(value),
+                    Ok((id, Err(error))) => { last = error; id }
+                    Err(error) => {
+                        let id = error.id();
+                        if !error.is_cancelled() { last = io::Error::other(error); }
+                        id
+                    }
+                };
+                order.retain(|task| task.id() != id);
+                next_launch = Instant::now();
+            }
+            _ = sleep_until(next_launch), if remaining.len() > 0 => {
+                if pending.len() == MAX_PARALLEL_DIALS {
+                    // Wait for its cancellation before reusing the slot.
+                    order.front().expect("a dial is pending").abort();
+                    next_launch = deadline;
+                }
+            }
             _ = sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
         }
     }
@@ -563,25 +573,28 @@ fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
     Ok(out)
 }
 
-/// Binds listeners with SO_REUSEADDR (+ IPV6_V6ONLY=0 for [::]) and a large
-/// backlog; or takes systemd socket-activation fds (LISTEN_PID/LISTEN_FDS)
-/// when present, ignoring `addrs`. All returned listeners are non-blocking.
-pub fn bind_listeners(addrs: &[SocketAddr]) -> io::Result<Vec<std::net::TcpListener>> {
+pub fn activated_listeners() -> io::Result<Option<Vec<std::net::TcpListener>>> {
     let pid = std::env::var("LISTEN_PID").ok();
     let fds = std::env::var("LISTEN_FDS").ok();
-    let listeners = match parse_listen_fds(pid.as_deref(), fds.as_deref(), std::process::id()) {
-        Some(n) => inherit_listeners(n)?,
-        None => addrs.iter().map(|a| bind_listener(*a)).collect::<io::Result<_>>()?,
-    };
+    parse_listen_fds(pid.as_deref(), fds.as_deref(), std::process::id())
+        .map(inherit_listeners)
+        .transpose()
+}
+
+/// Binds configured sockets if the service manager did not pass open listeners.
+pub fn bind_listeners(addrs: &[SocketAddr]) -> io::Result<Vec<std::net::TcpListener>> {
+    addrs.iter().map(|a| bind_listener(*a)).collect()
+}
+
+pub fn configure_listeners(listeners: &[std::net::TcpListener]) {
     // No TCP_DEFER_ACCEPT: it would hold a silent connection back from
     // `accept`, so it would reach the cover later than the cover's own
     // timing, a difference a prober can measure. Cleared, not just left
     // unset: a socket inherited from systemd may still carry it from an
     // earlier version.
-    for l in &listeners {
+    for l in listeners {
         clear_defer_accept(l);
     }
-    Ok(listeners)
 }
 
 fn clear_defer_accept(l: &std::net::TcpListener) {
@@ -861,6 +874,26 @@ mod tests {
         .unwrap();
         assert_eq!(winner, targets[4]);
         assert!(Instant::now() < deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_viable_pending_dial_keeps_the_remaining_budget() {
+        let targets: Vec<_> = (1..=5).map(|n| SocketAddr::from(([127, 0, 0, 1], n))).collect();
+        let result = race_addresses(
+            &targets,
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_millis(250),
+            |addr| async move {
+                if addr.port() != 1 {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                Ok(addr)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, targets[0]);
     }
 
     #[tokio::test]

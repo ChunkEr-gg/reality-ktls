@@ -886,7 +886,6 @@ mod tests {
     fn the_unit_follows_the_paths() {
         let u = unit_text(Path::new("/opt/rk/bin"), Path::new("/srv/rk.toml"));
         assert!(u.contains("ExecStart=/opt/rk/bin run -c /srv/rk.toml"), "{u}");
-        assert!(u.contains("ExecStartPre=/opt/rk/bin check -c /srv/rk.toml"), "{u}");
         assert!(!u.contains(DEFAULT_CONFIG));
         assert_eq!(unit_text(Path::new(BIN_PATH), Path::new(DEFAULT_CONFIG)), UNIT);
 

@@ -245,7 +245,13 @@ impl Outbound {
 
     /// Permitted addresses for `host:port`, in the order to try them. Domain
     /// and port rules are checked before any DNS query is sent.
-    async fn resolve(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<Vec<SocketAddr>> {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        local: &LocalAddrs,
+        monitor: Option<SocketAddr>,
+    ) -> io::Result<Vec<SocketAddr>> {
         let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         let literal = bare.parse::<IpAddr>().ok();
         if self.cfg.block.port_hit(port) || (literal.is_none() && self.cfg.block.domain_hit(bare)) {
@@ -265,11 +271,8 @@ impl Outbound {
         let ok: Vec<SocketAddr> = all
             .into_iter()
             .filter(|a| {
-                let hit = self.cfg.block.ip_hit(a.ip())
-                    || self
-                        .cfg
-                        .monitor
-                        .is_some_and(|monitor| net::targets_monitor(*a, monitor));
+                let hit =
+                    self.cfg.block.ip_hit(a.ip()) || monitor.is_some_and(|monitor| net::targets_monitor(*a, monitor));
                 ruled_out |= hit;
                 !hit && !net::is_blocked(a.ip(), self.cfg.allow_private, local)
             })
@@ -283,11 +286,6 @@ impl Outbound {
             });
         }
         Ok(ok)
-    }
-
-    async fn plan(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<Plan> {
-        let addrs = self.resolve(host, port, local).await?;
-        Ok(self.route_resolved(host, port, addrs))
     }
 
     fn route_resolved(&self, host: &str, port: u16, mut addrs: Vec<SocketAddr>) -> Plan {
@@ -311,7 +309,8 @@ impl Outbound {
     /// Connects to `host:port` directly or through the proxy, as the rules say.
     /// A refused destination is `PermissionDenied`. Sets TCP_NODELAY.
     pub async fn dial_tcp(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<TcpStream> {
-        match self.plan(host, port, local).await? {
+        let addrs = self.resolve(host, port, local, self.cfg.monitor).await?;
+        match self.route_resolved(host, port, addrs) {
             Plan::Direct(addrs) => net::race_connect(addrs, HE_DELAY, self.cfg.connect_timeout).await,
             Plan::Proxy(targets) => {
                 let Some(proxy) = &self.cfg.proxy else {
@@ -355,7 +354,8 @@ impl Outbound {
             Address::Domain(host) => std::borrow::Cow::Borrowed(host.as_str()),
             _ => std::borrow::Cow::Owned(address.host()),
         };
-        let addrs = match self.plan(&host, port, local).await? {
+        let addrs = self.resolve(&host, port, local, None).await?;
+        let addrs = match self.route_resolved(&host, port, addrs) {
             Plan::Direct(addrs) => addrs,
             Plan::Proxy(_) => return Err(blocked("udp is not carried by the proxy")),
         };
@@ -917,11 +917,27 @@ mod tests {
         let local = LocalAddrs::new();
         for host in ["127.0.0.1", "::ffff:127.0.0.1", "0.0.0.0", "localhost"] {
             // localhost may also resolve to ::1, which is a different endpoint.
-            if let Ok(addrs) = o.resolve(host, 9108, &local).await {
+            if let Ok(addrs) = o.resolve(host, 9108, &local, o.cfg.monitor).await {
                 assert!(addrs.iter().all(|a| a.ip() == std::net::Ipv6Addr::LOCALHOST));
             }
         }
-        assert!(o.resolve("127.0.0.1", 9109, &local).await.is_ok());
+        assert!(o.resolve("127.0.0.1", 9109, &local, o.cfg.monitor).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn udp_service_can_share_tcp_monitor_port() {
+        let monitor = sa("127.0.0.1:9108");
+        let o = outbound(OutboundConfig {
+            ip: IpPolicy::V4Only,
+            monitor: Some(monitor),
+            allow_private: true,
+            ..Default::default()
+        });
+        let result = o
+            .resolve_udp(&Address::Domain("localhost".into()), 9108, &LocalAddrs::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(result, monitor);
     }
 
     #[tokio::test]

@@ -102,23 +102,38 @@ fn real_main(args: &[String]) -> Result<(), String> {
     }
     let opts = parse_opts(&args[1..])?;
     match command.as_str() {
-        "run" => {
-            let config = config::load(&opts.config)?;
+        "run" | "check" => {
+            let activated = net::activated_listeners().map_err(|e| format!("socket activation: {e}"))?;
+            let addresses = activated
+                .as_ref()
+                .map(|listeners| {
+                    listeners
+                        .iter()
+                        .map(std::net::TcpListener::local_addr)
+                        .collect::<std::io::Result<Vec<_>>>()
+                })
+                .transpose()
+                .map_err(|e| format!("socket activation address: {e}"))?;
+            let config = config::load_with_listeners(&opts.config, addresses.as_deref())?;
+            if command == "check" {
+                if activated.is_some()
+                    && let Some(addr) = config.metrics_listen
+                {
+                    std::net::TcpListener::bind(addr).map_err(|e| format!("metrics_listen {addr}: {e}"))?;
+                }
+                server::Shared::build(config, true, None)?;
+                println!("configuration OK");
+                return Ok(());
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            runtime.block_on(server::serve(opts.config.clone(), config, opts.no_kernel))
+            runtime.block_on(server::serve(opts.config.clone(), config, opts.no_kernel, activated))
         }
         "setup" => cli::setup(&opts.config),
         "menu" => cli::menu(&opts.config),
         "user" | "users" => cli::user(&opts.config, &opts.positional),
-        "check" => {
-            let config = config::load(&opts.config)?;
-            server::Shared::build(config, true, None)?;
-            println!("configuration OK");
-            Ok(())
-        }
         "check-cover" => {
             let targets = cover_targets(&opts)?;
             // The listen addresses come from the config when there is one. A

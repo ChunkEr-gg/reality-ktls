@@ -46,6 +46,47 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"standalone round trip")
 
 
+def check_socket_activation(binary, work):
+    config = work / "config.toml"
+    monitor = 19108
+    config.write_text(config.read_text().replace('listen = ["127.0.0.1:19443"]',
+                                                 f'listen = ["[::]:{monitor}"]'))
+    # Hand fd 3 to check/run exactly as systemd does, with its PID guard.
+    launcher = """
+import os, sys
+fd = int(sys.argv[1])
+os.dup2(fd, 3, inheritable=True)
+os.set_inheritable(3, True)
+if fd != 3: os.close(fd)
+os.environ.update(LISTEN_FDS="1", LISTEN_PID=str(os.getpid()))
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+    with socket.create_server(("127.0.0.1", 0)) as inherited:
+        fd = inherited.fileno()
+        def launch(command):
+            return subprocess.Popen([sys.executable, "-c", launcher, str(fd), binary, command, "-c", config],
+                                    cwd=work, pass_fds=(fd,), env={"PATH": "", "HOME": str(work)})
+        assert launch("check").wait(timeout=10) == 0
+        config_text = config.read_text()
+        config.write_text(config_text.replace(f'metrics_listen = "127.0.0.1:{monitor}"',
+                                              f'metrics_listen = "127.0.0.1:{inherited.getsockname()[1]}"'))
+        assert launch("check").wait(timeout=10) != 0
+        config.write_text(config_text)
+        proc = launch("run")
+        try:
+            wait_port(proc, monitor)
+            assert subprocess.check_output(["curl", "-fsS", "--noproxy", "*", "--max-time", "3",
+                                            f"http://127.0.0.1:{monitor}/readyz"]) == b"ready\n"
+            port = inherited.getsockname()[1]
+            status = subprocess.check_output(["curl", "-ksS", "--noproxy", "*", "--max-time", "3",
+                                             "--resolve", f"standalone.test:{port}:127.0.0.1", "-o", os.devnull,
+                                             "-w", "%{http_code}", f"https://standalone.test:{port}/"])
+            assert status == b"404"
+        finally:
+            stop(proc)
+    print("Socket activation validated and served the inherited listener and independent monitor.")
+
+
 def smoke(work, archive):
     with tarfile.open(archive, "r:gz") as bundle:
         assert bundle.getnames() == ["reality-ktls"]
@@ -116,8 +157,17 @@ uuid = "{uuid}"
             time.sleep(0.1)
         else:
             raise RuntimeError("revoked standalone user retained access")
-        wait_port(server, port)
+        fresh_link = work / "replacement-profile"
+        fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
+        fresh_socks = socks + 1
+        fresh_client = start(stack, binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",
+                             "--link-file", fresh_link, "--tls-pin", pin, cwd=work)
+        wait_port(fresh_client, fresh_socks)
+        fresh_request = [f"127.0.0.1:{fresh_socks}" if arg == f"127.0.0.1:{socks}" else arg for arg in request]
+        assert subprocess.check_output(fresh_request) == b"standalone round trip"
+        assert subprocess.run(request, capture_output=True).returncode != 0
     print("Standalone package passed userspace TLS, authenticated transfer, private egress and revocation checks.")
+    check_socket_activation(binary, work)
 
 
 if __name__ == "__main__":

@@ -253,10 +253,24 @@ impl Drop for Admission {
     }
 }
 
-pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: bool) -> Result<(), String> {
+pub async fn serve(
+    config_path: std::path::PathBuf,
+    config: Config,
+    no_kernel: bool,
+    activated: Option<Vec<std::net::TcpListener>>,
+) -> Result<(), String> {
     crate::util::set_log_level(config.log_level);
     crate::util::set_log_file(config.log_file.as_ref())?;
-    let listeners = net::bind_listeners(&config.listen).map_err(|e| format!("bind {:?}: {e}", config.listen))?;
+    let listeners = match activated {
+        Some(listeners) => listeners,
+        None => net::bind_listeners(&config.listen).map_err(|e| format!("bind {:?}: {e}", config.listen))?,
+    };
+    net::configure_listeners(&listeners);
+    let active_addresses = listeners
+        .iter()
+        .map(std::net::TcpListener::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| format!("bound listener address: {e}"))?;
     let limiter = Limiter::new(config.max_connections);
     let handshakes = Limiter::new(config.max_handshakes);
     let covers = Limiter::new(cover_slots(config.max_connections));
@@ -312,13 +326,10 @@ pub async fn serve(config_path: std::path::PathBuf, config: Config, no_kernel: b
             _ = hup.recv() => {
                 net::sd_notify("RELOADING=1");
                 let previous = current.read().ok().map(|s| Arc::clone(&s));
-                match crate::config::load(&config_path).and_then(|mut c| {
+                match crate::config::load_with_listeners(&config_path, Some(&active_addresses)).and_then(|mut c| {
                     if c.metrics_listen != metrics_listen {
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
                         c.metrics_listen = metrics_listen;
-                    }
-                    if c.listen != current.read().map(|s| s.config.listen.clone()).unwrap_or_default() {
-                        crate::log!(1, "reload_listen_ignored", note = "listen addresses change only on restart");
                     }
                     Shared::build(c, no_kernel, previous.as_deref())
                 }) {
