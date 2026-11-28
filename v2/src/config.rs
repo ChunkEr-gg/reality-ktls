@@ -267,6 +267,17 @@ fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 
+/// Administrative commands may operate on a config whose listeners are
+/// supplied by systemd. Only a standalone startup/preflight will bind these.
+pub fn check_monitor_bind(config: &Config) -> Result<(), String> {
+    if let Some(addr) = config.metrics_listen
+        && let Some(other) = config.listen.iter().find(|other| listeners_overlap(**other, addr))
+    {
+        return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
+    }
+    Ok(())
+}
+
 /// `public_address`: a host name or IP address, without a port. Shared with
 /// the setup prompts, so an answer they take is one the config takes.
 pub fn check_public_address(a: &str) -> Result<(), String> {
@@ -320,11 +331,6 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
                 return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
             }
-        }
-        if let Some(addr) = raw.metrics_listen
-            && let Some(other) = listen.iter().find(|other| listeners_overlap(**other, addr))
-        {
-            return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
         }
         listen
     };
@@ -849,7 +855,11 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let one = user("b831381d-6324-4d53-ad4f-8cda48b30811");
         for listen in ["127.0.0.1:9108", "0.0.0.0:9108", "[::]:9108", "[::ffff:127.0.0.1]:9108"] {
             let text = format!("listen = [\"{listen}\"]\nmetrics_listen = \"127.0.0.1:9108\"\n{reality}{one}");
-            assert!(parse(&text, Path::new("/")).unwrap_err().contains("overlaps listener"));
+            assert!(
+                check_monitor_bind(&parse(&text, Path::new("/")).unwrap())
+                    .unwrap_err()
+                    .contains("overlaps listener")
+            );
         }
         for (listen, ok) in [
             (r#"["192.0.2.1:443", "192.0.2.1:8443"]"#, true),

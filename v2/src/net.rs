@@ -302,7 +302,7 @@ where
 {
     let mut remaining = addresses.iter().copied();
     let mut pending = JoinSet::new();
-    let mut order = std::collections::VecDeque::<tokio::task::AbortHandle>::new();
+    let mut order = std::collections::VecDeque::<(tokio::task::AbortHandle, Instant)>::new();
     let mut last = io::Error::new(io::ErrorKind::NotConnected, "no addresses");
     let mut next_launch = Instant::now();
     loop {
@@ -314,15 +314,18 @@ where
             && now >= next_launch
             && let Some(addr) = remaining.next()
         {
-            order.push_back(pending.spawn(dial(addr)));
-            let share = (deadline - now) / u32::try_from(remaining.len().saturating_add(1)).unwrap_or(u32::MAX);
-            // Avoid evicting four genuinely slow dials at the initial HE cadence.
-            next_launch = now
-                + if pending.len() == MAX_PARALLEL_DIALS {
-                    share
-                } else {
-                    max_stagger.min(share)
-                };
+            // Give a dial up to four candidate shares measured at launch.
+            // Becoming eligible for replacement only matters under contention.
+            let candidates = remaining.len() + pending.len() + 1;
+            let budget = (deadline - now) / u32::try_from(candidates).unwrap_or(u32::MAX)
+                * MAX_PARALLEL_DIALS.min(candidates) as u32;
+            order.push_back((pending.spawn(dial(addr)), now + budget));
+            let share = (deadline - now) / u32::try_from(remaining.len() + 1).unwrap_or(u32::MAX);
+            next_launch = if pending.len() == MAX_PARALLEL_DIALS {
+                order[0].1
+            } else {
+                now + max_stagger.min(share)
+            };
         }
         if pending.is_empty() {
             return Err(last);
@@ -339,13 +342,13 @@ where
                         id
                     }
                 };
-                order.retain(|task| task.id() != id);
+                order.retain(|(task, _)| task.id() != id);
                 next_launch = Instant::now();
             }
             _ = sleep_until(next_launch), if remaining.len() > 0 => {
                 if pending.len() == MAX_PARALLEL_DIALS {
                     // Wait for its cancellation before reusing the slot.
-                    order.front().expect("a dial is pending").abort();
+                    order[0].0.abort();
                     next_launch = deadline;
                 }
             }
@@ -888,6 +891,27 @@ mod tests {
                     return Err(io::ErrorKind::ConnectionRefused.into());
                 }
                 tokio::time::sleep(Duration::from_secs(9)).await;
+                Ok(addr)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, targets[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_address_gets_its_launch_budget_under_contention() {
+        let targets: Vec<_> = (1..=5).map(|n| SocketAddr::from(([127, 0, 0, 1], n))).collect();
+        let result = race_addresses(
+            &targets,
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_millis(250),
+            |addr| async move {
+                match addr.port() {
+                    1 => tokio::time::sleep(Duration::from_secs(7)).await,
+                    5 => return Err(io::ErrorKind::ConnectionRefused.into()),
+                    _ => std::future::pending::<()>().await,
+                }
                 Ok(addr)
             },
         )

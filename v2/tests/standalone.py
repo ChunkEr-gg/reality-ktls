@@ -61,18 +61,18 @@ if fd != 3: os.close(fd)
 os.environ.update(LISTEN_FDS="1", LISTEN_PID=str(os.getpid()))
 os.execv(sys.argv[2], sys.argv[2:])
 """
+    def launch(sock, command):
+        fd = sock.fileno()
+        return subprocess.Popen([sys.executable, "-c", launcher, str(fd), binary, command, "-c", config],
+                                cwd=work, pass_fds=(fd,), env={"PATH": "", "HOME": str(work)})
     with socket.create_server(("127.0.0.1", 0)) as inherited:
-        fd = inherited.fileno()
-        def launch(command):
-            return subprocess.Popen([sys.executable, "-c", launcher, str(fd), binary, command, "-c", config],
-                                    cwd=work, pass_fds=(fd,), env={"PATH": "", "HOME": str(work)})
-        assert launch("check").wait(timeout=10) == 0
+        assert launch(inherited, "check").wait(timeout=10) == 0
         config_text = config.read_text()
         config.write_text(config_text.replace(f'metrics_listen = "127.0.0.1:{monitor}"',
                                               f'metrics_listen = "127.0.0.1:{inherited.getsockname()[1]}"'))
-        assert launch("check").wait(timeout=10) != 0
+        assert launch(inherited, "check").wait(timeout=10) != 0
         config.write_text(config_text)
-        proc = launch("run")
+        proc = launch(inherited, "run")
         try:
             wait_port(proc, monitor)
             assert subprocess.check_output(["curl", "-fsS", "--noproxy", "*", "--max-time", "3",
@@ -84,6 +84,28 @@ os.execv(sys.argv[2], sys.argv[2:])
             assert status == b"404"
         finally:
             stop(proc)
+    # A v6-only wildcard and an IPv4 monitor may use exactly the same port.
+    with socket.create_server(("::", monitor), family=socket.AF_INET6, dualstack_ipv6=False) as v6:
+        assert v6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)
+        assert launch(v6, "check").wait(timeout=10) == 0
+        proc = launch(v6, "run")
+        try:
+            wait_port(proc, monitor)
+            assert subprocess.check_output(["curl", "-fsS", "--noproxy", "*", "--max-time", "3",
+                                            f"http://127.0.0.1:{monitor}/readyz"]) == b"ready\n"
+            status = subprocess.check_output(["curl", "-ksS", "--noproxy", "*", "--max-time", "3",
+                                              "--resolve", f"standalone.test:{monitor}:[::1]", "-o", os.devnull,
+                                              "-w", "%{http_code}", f"https://standalone.test:{monitor}/"])
+            assert status == b"404"
+        finally:
+            stop(proc)
+    def manage(*args):
+        return subprocess.check_output([binary, *args, "-c", config], cwd=work, env={"PATH": "", "HOME": str(work)})
+    manage("user", "add", "temporary-user")
+    assert b"temporary-user" in manage("user", "list")
+    assert b":19443?" in manage("share", "temporary-user", "--port", "19443", "--address", "127.0.0.1")
+    manage("user", "remove", "temporary-user")
+    assert b"temporary-user" not in manage("user", "list")
     print("Socket activation validated and served the inherited listener and independent monitor.")
 
 

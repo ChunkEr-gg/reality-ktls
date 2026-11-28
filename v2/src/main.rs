@@ -115,6 +115,9 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 .transpose()
                 .map_err(|e| format!("socket activation address: {e}"))?;
             let config = config::load_with_listeners(&opts.config, addresses.as_deref())?;
+            if activated.is_none() {
+                config::check_monitor_bind(&config)?;
+            }
             if command == "check" {
                 if activated.is_some()
                     && let Some(addr) = config.metrics_listen
