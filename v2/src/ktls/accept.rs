@@ -235,6 +235,12 @@ async fn handshake_inner(
 }
 
 #[cfg(test)]
+pub(crate) mod fixture {
+    pub(crate) const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBljCCATygAwIBAgIUAgviEJu1C7RWYWzuP6g5CPjHb9MwCgYIKoZIzj0EAwIw\nFTETMBEGA1UEAwwKdGVzdC5sb2NhbDAeFw0yNjExMjEwMDUxMTNaFw0zNjExMTgw\nMDUxMTNaMBUxEzARBgNVBAMMCnRlc3QubG9jYWwwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAASmelznfL0J8P8n/8HZ+lZ9ImONOgffSZy7iv+boXQNuCuZ8nry0A1s\nT9xo7O9D6U1WqPO5ToIJALgOyiv4TdkDo2owaDAdBgNVHQ4EFgQU40965MFTbHTy\nTyyARZ/zLca+eI8wHwYDVR0jBBgwFoAU40965MFTbHTyTyyARZ/zLca+eI8wDwYD\nVR0TAQH/BAUwAwEB/zAVBgNVHREEDjAMggp0ZXN0LmxvY2FsMAoGCCqGSM49BAMC\nA0gAMEUCIQCVhdZyzJI8FDhMP9hNLs3AahxiSl0kZxPz97XI/FPUYgIgKp/+rKgo\nbRaHmScut1npCvkGhhvyhdqmwVHzQti25L0=\n-----END CERTIFICATE-----\n";
+    pub(crate) const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoZy/7RDo0eE8PZWa\nMfTV7JZeZ1BV3lusvjzX6ucu94yhRANCAASmelznfL0J8P8n/8HZ+lZ9ImONOgff\nSZy7iv+boXQNuCuZ8nry0A1sT9xo7O9D6U1WqPO5ToIJALgOyiv4TdkD\n-----END PRIVATE KEY-----\n";
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls::hello::{ReadHello, read_client_hello};
@@ -245,8 +251,7 @@ mod tests {
     use std::io::{Read, Write};
     use tokio::net::TcpListener;
 
-    const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBljCCATygAwIBAgIUAgviEJu1C7RWYWzuP6g5CPjHb9MwCgYIKoZIzj0EAwIw\nFTETMBEGA1UEAwwKdGVzdC5sb2NhbDAeFw0yNjExMjEwMDUxMTNaFw0zNjExMTgw\nMDUxMTNaMBUxEzARBgNVBAMMCnRlc3QubG9jYWwwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAASmelznfL0J8P8n/8HZ+lZ9ImONOgffSZy7iv+boXQNuCuZ8nry0A1s\nT9xo7O9D6U1WqPO5ToIJALgOyiv4TdkDo2owaDAdBgNVHQ4EFgQU40965MFTbHTy\nTyyARZ/zLca+eI8wHwYDVR0jBBgwFoAU40965MFTbHTyTyyARZ/zLca+eI8wDwYD\nVR0TAQH/BAUwAwEB/zAVBgNVHREEDjAMggp0ZXN0LmxvY2FsMAoGCCqGSM49BAMC\nA0gAMEUCIQCVhdZyzJI8FDhMP9hNLs3AahxiSl0kZxPz97XI/FPUYgIgKp/+rKgo\nbRaHmScut1npCvkGhhvyhdqmwVHzQti25L0=\n-----END CERTIFICATE-----\n";
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoZy/7RDo0eE8PZWa\nMfTV7JZeZ1BV3lusvjzX6ucu94yhRANCAASmelznfL0J8P8n/8HZ+lZ9ImONOgff\nSZy7iv+boXQNuCuZ8nry0A1sT9xo7O9D6U1WqPO5ToIJALgOyiv4TdkD\n-----END PRIVATE KEY-----\n";
+    use super::fixture::{CERT, KEY};
 
     #[derive(Debug)]
     struct NoVerify;

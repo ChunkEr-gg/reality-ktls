@@ -311,6 +311,10 @@ pub fn give_group(path: &Path, group: &str) -> Res<()> {
 /// was made: it is a new file renamed into place, so the directory must let
 /// us add one.
 pub fn write_config(path: &Path, text: &str) -> Res<()> {
+    write_config_with_backup(path, text, &backup_path(path))
+}
+
+pub fn write_config_with_backup(path: &Path, text: &str, backup: &Path) -> Res<()> {
     let show = |e: std::io::Error| format!("{}: {e}", path.display());
     if path.exists() {
         if !dir_writable(path) {
@@ -324,7 +328,7 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
         // (ENOSPC) puts the old contents back rather than leave a cut-off
         // config, and so the private key, behind.
         let old = std::fs::read_to_string(path).map_err(show)?;
-        write_backup(path, &old)?;
+        write_snapshot(path, &old, backup)?;
         let mut f = std::fs::OpenOptions::new().write(true).open(path).map_err(show)?;
         return match rewrite(&mut f, text) {
             Ok(()) => Ok(()),
@@ -334,9 +338,9 @@ pub fn write_config(path: &Path, text: &str) -> Res<()> {
                     "{}: {e}; {}",
                     path.display(),
                     if back {
-                        "the previous contents were put back"
+                        "the previous contents were put back".to_owned()
                     } else {
-                        "the previous version is in the .bak file"
+                        format!("the previous version is in {}", backup.display())
                     }
                 ))
             }
@@ -402,9 +406,8 @@ fn dir_writable(path: &Path) -> bool {
 /// hold a private key). The backup is a new file renamed into place, so
 /// whatever `.bak` was (a symlink setup's Replace moved there, a hard link)
 /// is replaced, never written through.
-pub fn write_backup(path: &Path, text: &str) -> Res<()> {
-    let bak = backup_path(path);
-    let mut tmp = bak.clone().into_os_string();
+pub fn write_snapshot(path: &Path, text: &str, bak: &Path) -> Res<()> {
+    let mut tmp = bak.as_os_str().to_owned();
     tmp.push(format!(".tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let show = |e: std::io::Error| format!("{}: {e}", bak.display());
@@ -424,14 +427,14 @@ pub fn write_backup(path: &Path, text: &str) -> Res<()> {
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &bak)
+        std::fs::rename(&tmp, bak)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written.map_err(show)?;
     // The live file is rewritten next; the backup must be durable first.
-    sync_dir(&bak).map_err(show)
+    sync_dir(bak).map_err(show)
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -886,7 +889,6 @@ mod tests {
     fn the_unit_follows_the_paths() {
         let u = unit_text(Path::new("/opt/rk/bin"), Path::new("/srv/rk.toml"));
         assert!(u.contains("ExecStart=/opt/rk/bin run -c /srv/rk.toml"), "{u}");
-        assert!(u.contains("ExecStartPre=/opt/rk/bin check -c /srv/rk.toml"), "{u}");
         assert!(!u.contains(DEFAULT_CONFIG));
         assert_eq!(unit_text(Path::new(BIN_PATH), Path::new(DEFAULT_CONFIG)), UNIT);
 
@@ -908,7 +910,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         std::fs::write(backup_path(&path), "stale").unwrap();
         std::fs::set_permissions(backup_path(&path), std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_backup(&path, "old").unwrap();
+        write_snapshot(&path, "old", &backup_path(&path)).unwrap();
         let bak = backup_path(&path);
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "old");
         assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o640);
@@ -919,7 +921,7 @@ mod tests {
         std::fs::write(&original, "keep me").unwrap();
         std::fs::remove_file(&bak).unwrap();
         std::os::unix::fs::symlink(&original, &bak).unwrap();
-        write_backup(&path, "older").unwrap();
+        write_snapshot(&path, "older", &backup_path(&path)).unwrap();
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
         assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());

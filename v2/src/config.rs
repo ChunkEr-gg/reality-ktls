@@ -57,6 +57,14 @@ fn default_listen() -> Vec<String> {
     vec!["[::]:443".to_owned()]
 }
 
+/// Recover socket settings independently of errors in users, logging or TLS.
+#[derive(Deserialize)]
+pub(crate) struct FileBindings {
+    #[serde(default = "default_listen")]
+    pub listen: Vec<String>,
+    pub metrics_listen: Option<SocketAddr>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawDns {
@@ -197,8 +205,14 @@ pub struct Config {
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
+    load_with_listeners(path, None)
+}
+
+/// Already-open sockets are authoritative on activation and reload. Their
+/// bind properties (including IPV6_V6ONLY) are enforced by the kernel.
+pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse(&text, path.parent().unwrap_or(Path::new(".")))
+    parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)
 }
 
 /// The uuid that ships in `deploy/config.example.toml`. `parse_uuid` keeps the
@@ -256,7 +270,20 @@ fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
         std::net::IpAddr::V6(ip) => ip.is_unspecified(),
         std::net::IpAddr::V4(ip) => ip.is_unspecified() && o.is_ipv4(),
     };
+    let a = SocketAddr::new(a.ip().to_canonical(), a.port());
+    let b = SocketAddr::new(b.ip().to_canonical(), b.port());
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
+}
+
+/// Administrative commands may operate on a config whose listeners are
+/// supplied by systemd. Only a standalone startup/preflight will bind these.
+pub fn check_monitor_bind(config: &Config) -> Result<(), String> {
+    if let Some(addr) = config.metrics_listen
+        && let Some(other) = config.listen.iter().find(|other| listeners_overlap(**other, addr))
+    {
+        return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
+    }
+    Ok(())
 }
 
 /// `public_address`: a host name or IP address, without a port. Shared with
@@ -275,6 +302,10 @@ pub fn check_public_address(a: &str) -> Result<(), String> {
 }
 
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
+    parse_with_listeners(text, base, None)
+}
+
+fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
     // a reload failure is written to the journal.
@@ -293,22 +324,26 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     })?;
     let resolve = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
 
-    let listen = raw
-        .listen
-        .iter()
-        .map(|s| s.parse().map_err(|_| format!("listen: `{s}` is not ip:port")))
-        .collect::<Result<Vec<SocketAddr>, _>>()?;
-    if listen.is_empty() {
-        return Err("listen: at least one address is required".into());
-    }
-    for (i, a) in listen.iter().enumerate() {
-        if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
-            return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
+    let listen = if let Some(active) = active {
+        active.to_vec()
+    } else {
+        let listen = raw
+            .listen
+            .iter()
+            .map(|s| s.parse().map_err(|_| format!("listen: `{s}` is not ip:port")))
+            .collect::<Result<Vec<SocketAddr>, _>>()?;
+        if listen.is_empty() {
+            return Err("listen: at least one address is required".into());
         }
-    }
-    if raw
-        .metrics_listen
-        .is_some_and(|a| !a.ip().is_loopback() || a.port() == 0)
+        for (i, a) in listen.iter().enumerate() {
+            if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
+                return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
+            }
+        }
+        listen
+    };
+    if let Some(addr) = raw.metrics_listen
+        && (!addr.ip().is_loopback() || addr.port() == 0)
     {
         return Err("metrics_listen must use a loopback IP and nonzero port".into());
     }
@@ -826,6 +861,14 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let e = parse(&two, Path::new("/")).unwrap_err();
         assert!(e.contains("duplicate name"), "{e}");
         let one = user("b831381d-6324-4d53-ad4f-8cda48b30811");
+        for listen in ["127.0.0.1:9108", "0.0.0.0:9108", "[::]:9108", "[::ffff:127.0.0.1]:9108"] {
+            let text = format!("listen = [\"{listen}\"]\nmetrics_listen = \"127.0.0.1:9108\"\n{reality}{one}");
+            assert!(
+                check_monitor_bind(&parse(&text, Path::new("/")).unwrap())
+                    .unwrap_err()
+                    .contains("overlaps listener")
+            );
+        }
         for (listen, ok) in [
             (r#"["192.0.2.1:443", "192.0.2.1:8443"]"#, true),
             (r#"["192.0.2.1:443", "192.0.2.2:443"]"#, true),

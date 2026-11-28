@@ -8,7 +8,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=notify
-ExecStartPre=/usr/local/bin/reality-ktls check -c /etc/reality-ktls/config.toml
+# run validates with the actual socket-activation descriptors before READY=1.
 ExecStart=/usr/local/bin/reality-ktls run -c /etc/reality-ktls/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

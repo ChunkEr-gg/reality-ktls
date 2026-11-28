@@ -13,7 +13,24 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 ## Build
 
 ```sh
-cargo build --release          # target/release/reality-ktls
+cargo build --locked --release --no-default-features  # target/release/reality-ktls
+```
+
+The Linux release archive contains just the server executable. Run it in the
+foreground with `./reality-ktls run -c config.toml` as an ordinary user on a
+high port. A TLS-only configuration needs a certificate, its private key and
+a user. Omit `metrics_listen` to leave monitoring disabled. Use
+`--no-kernel-tls` to run entirely with userspace TLS. The desktop core,
+systemd, nginx and monitoring tools are optional.
+
+The CI artifacts `reality-ktls-linux-x86_64` and `reality-ktls-provenance`
+contain the tarball and its detached Sigstore bundle. Verify the matching
+default-branch run with the full merge commit in `COMMIT`:
+
+```sh
+gh attestation verify reality-ktls-linux-x86_64.tar.gz --bundle provenance.sigstore.json \
+  --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main --source-digest "$COMMIT" \
+  --signer-workflow ChunkEr-gg/reality-ktls/.github/workflows/server.yml --deny-self-hosted-runners
 ```
 
 The default build includes the command-line VLESS client. For a server-only
@@ -49,10 +66,32 @@ management menu:
 - settings: check, check covers, port, public address, log level, BitTorrent, edit in `$EDITOR`;
 - install, update or uninstall the service; install or renew the kTLS certificate alone.
 
-Every change is validated like `check` before it is saved. The previous file is kept as
-`config.toml.bak` (a change is refused if the backup cannot be written; after an
-`$EDITOR` session, which saves on its own, you are warned instead), comments in the file
-are preserved, and you are offered a reload, or a restart when `listen` changed.
+The menu checks the configuration before saving and warns when the declared
+addresses would overlap in standalone mode. An unrelated edit can still be
+reloaded by a socket-activated service. To save a change to the sockets that
+introduces or retains an overlap, confirm that compatible inherited listeners
+are configured. A changed monitor address must also be available to bind while
+the existing service is running. To transfer a port from the proxy to the monitor,
+first move the proxy and restart, then configure the monitor. If validation fails after an editor session,
+you can restore the previous file or leave the draft on disk for repair. Keeping
+the draft leaves the running service alone. Standalone `check` and `run` reject the overlap.
+
+Menu changes normally save the previous file to `config.toml.bak`. If that backup
+passes stricter startup checks than the file being replaced, the menu keeps the backup
+and tries `config.toml.previous` under the same rule. If both recovery files
+pass stricter checks, the menu writes the displaced version to a separate file.
+The suffix is `.draft` for an unparseable configuration, `.incomplete` for one
+that parses but fails server setup, or `.activated` for one that requires
+compatible inherited sockets. The menu rechecks these files before each save.
+If a snapshot has become usable, for example after certificate installation,
+the menu preserves it and checks numbered copies such as `.incomplete.1` in order. Menu changes require a successful backup. An external editor writes the
+file itself, so the menu reports any subsequent backup error.
+
+Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be
+reloaded. A repair can recover the previous socket settings even when unrelated
+fields were invalid. If broken TOML obscures the previous settings and the proposed
+monitor address is occupied, the menu saves the repair and leaves the decision to
+restart to the operator after checking the live listeners.
 For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
 
 ## Use
@@ -282,11 +321,11 @@ With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, tha
 
 Set `metrics_listen = "127.0.0.1:9108"` at the top of the config and restart.
 The optional HTTP listener exposes `/healthz` for liveness, `/readyz` for
-worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
+connection slots, worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
 Scrape that loopback endpoint from a local agent with job name `reality-ktls`.
 Load `deploy/alerts.yml` in Prometheus and route its alerts through Alertmanager.
-With `allow_private_destinations = true`, tunnel users can reach loopback
-services. Add `"port:9108"` to `outbound.block` to reserve that port for local monitoring.
+The active monitoring socket is reserved even when private egress is enabled.
+On reload, listener changes wait for restart while user and routing changes take effect.
 
 Each worker accepts up to 64 queued connections. Dispatch tries other workers
 before closing a connection and counting a rejection. Metrics expose total queue

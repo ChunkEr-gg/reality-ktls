@@ -31,21 +31,21 @@ jobs:
             sudo apt-get install -y nginx
           fi
           tests/e2e/run.sh
-      - name: Test the server-only binary with the native client
+      - name: Package the server without client or desktop features
+        run: |
+          cp target/release/reality-ktls target/native-test-client
+          cargo build --locked --release --no-default-features
+          tar -czf target/reality-ktls-linux-x86_64.tar.gz -C target/release reality-ktls
+      - name: Smoke test the standalone binary from the release tarball
+        run: python3 tests/standalone.py target/reality-ktls-linux-x86_64.tar.gz target/native-test-client
+      - name: Test the server-only release binary with the native client
         env:
-          BIN: target/debug/reality-ktls
-          CLIENT_BIN: target/release/reality-ktls
+          BIN: target/release/reality-ktls
+          CLIENT_BIN: target/native-test-client
           NATIVE_ONLY: '1'
           BIG_MB: '4'
           E2E_WORK: ${{ runner.temp }}/server-only-e2e
-        run: |
-          if output=$("$BIN" client --help 2>&1); then
-            echo "server-only binary unexpectedly ran the client"
-            exit 1
-          fi
-          grep -F 'client support was not built into this binary' <<< "$output"
-          tests/e2e/run.sh
-      - run: tar -czf target/reality-ktls-linux-x86_64.tar.gz -C target/release reality-ktls
+        run: tests/e2e/run.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: reality-ktls-linux-x86_64
@@ -53,16 +53,28 @@ jobs:
           if-no-files-found: error
   provenance:
     needs: server
-    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    if: (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
-      attestations: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: reality-ktls-linux-x86_64
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+      - run: npm ci --prefix .github/provenance --ignore-scripts
+      - name: Sign and verify private provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive=reality-ktls-linux-x86_64.tar.gz
+          node .github/provenance/sign.mjs provenance.sigstore.json "$archive"
+          gh attestation verify "$archive" --bundle provenance.sigstore.json --repo "$GITHUB_REPOSITORY" \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/server.yml"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          subject-path: reality-ktls-linux-x86_64.tar.gz
+          name: reality-ktls-provenance
+          path: provenance.sigstore.json
+          if-no-files-found: error

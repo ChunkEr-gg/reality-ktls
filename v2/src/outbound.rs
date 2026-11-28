@@ -193,6 +193,7 @@ pub struct OutboundConfig {
     pub ip: IpPolicy,
     pub connect_timeout: Duration,
     pub allow_private: bool,
+    pub monitor: Option<SocketAddr>,
     pub block: Rules,
     pub proxy: Option<Proxy>,
     /// Empty with a proxy set: everything goes through it.
@@ -205,6 +206,7 @@ impl Default for OutboundConfig {
             ip: IpPolicy::Auto,
             connect_timeout: Duration::from_secs(10),
             allow_private: false,
+            monitor: None,
             block: Rules::default(),
             proxy: None,
             via_proxy: Rules::default(),
@@ -243,7 +245,13 @@ impl Outbound {
 
     /// Permitted addresses for `host:port`, in the order to try them. Domain
     /// and port rules are checked before any DNS query is sent.
-    async fn resolve(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<Vec<SocketAddr>> {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        local: &LocalAddrs,
+        monitor: Option<SocketAddr>,
+    ) -> io::Result<Vec<SocketAddr>> {
         let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         let literal = bare.parse::<IpAddr>().ok();
         if self.cfg.block.port_hit(port) || (literal.is_none() && self.cfg.block.domain_hit(bare)) {
@@ -263,7 +271,8 @@ impl Outbound {
         let ok: Vec<SocketAddr> = all
             .into_iter()
             .filter(|a| {
-                let hit = self.cfg.block.ip_hit(a.ip());
+                let hit =
+                    self.cfg.block.ip_hit(a.ip()) || monitor.is_some_and(|monitor| net::targets_monitor(*a, monitor));
                 ruled_out |= hit;
                 !hit && !net::is_blocked(a.ip(), self.cfg.allow_private, local)
             })
@@ -277,11 +286,6 @@ impl Outbound {
             });
         }
         Ok(ok)
-    }
-
-    async fn plan(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<Plan> {
-        let addrs = self.resolve(host, port, local).await?;
-        Ok(self.route_resolved(host, port, addrs))
     }
 
     fn route_resolved(&self, host: &str, port: u16, mut addrs: Vec<SocketAddr>) -> Plan {
@@ -305,7 +309,8 @@ impl Outbound {
     /// Connects to `host:port` directly or through the proxy, as the rules say.
     /// A refused destination is `PermissionDenied`. Sets TCP_NODELAY.
     pub async fn dial_tcp(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<TcpStream> {
-        match self.plan(host, port, local).await? {
+        let addrs = self.resolve(host, port, local, self.cfg.monitor).await?;
+        match self.route_resolved(host, port, addrs) {
             Plan::Direct(addrs) => net::race_connect(addrs, HE_DELAY, self.cfg.connect_timeout).await,
             Plan::Proxy(targets) => {
                 let Some(proxy) = &self.cfg.proxy else {
@@ -349,7 +354,8 @@ impl Outbound {
             Address::Domain(host) => std::borrow::Cow::Borrowed(host.as_str()),
             _ => std::borrow::Cow::Owned(address.host()),
         };
-        let addrs = match self.plan(&host, port, local).await? {
+        let addrs = self.resolve(&host, port, local, None).await?;
+        let addrs = match self.route_resolved(&host, port, addrs) {
             Plan::Direct(addrs) => addrs,
             Plan::Proxy(_) => return Err(blocked("udp is not carried by the proxy")),
         };
@@ -365,61 +371,13 @@ impl Outbound {
     }
 }
 
-/// SOCKS5 CONNECT through `proxy` to each of `targets` in turn until one
-/// succeeds (a proxy with IPv4-only egress refuses the AAAA address of a
-/// dual-stack site, but reaches its A address), all before `deadline`.
-/// Attempts are staggered, not cut off: one still pending after its equal
-/// share of the time left keeps running while the next starts, so a proxy
-/// that never answers cannot starve the next address, and a slow one can
-/// still finish; the first to succeed wins and the rest are dropped. When the
-/// newest attempt fails, the next address starts at once. (A slow proxy may
-/// thus open two destination connections, of which one is kept.)
+/// Race permitted targets through the proxy within the same budget as direct dials.
 async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
-    let mut pending = tokio::task::JoinSet::new();
-    let mut rest = targets.iter().copied();
-    let mut newest = None;
-    loop {
-        if let Some(t) = rest.next() {
-            let p = proxy.clone();
-            newest = Some(pending.spawn(async move { socks5_connect(&p, t).await }).id());
-        }
-        if pending.is_empty() {
-            return Err(last);
-        }
-        // Until the next start (or the deadline, once all have started).
-        let left = deadline.saturating_duration_since(Instant::now());
-        let unstarted = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-        let wake = Instant::now()
-            + if unstarted == 0 || pending.len() >= net::MAX_PARALLEL_DIALS {
-                left
-            } else {
-                left / (unstarted + 1)
-            };
-        loop {
-            let failed = match tokio::time::timeout_at(wake, pending.join_next_with_id()).await {
-                Ok(Some(Ok((_, Ok(s))))) => return Ok(s),
-                Ok(Some(Ok((id, Err(e))))) => {
-                    last = e;
-                    id
-                }
-                Ok(Some(Err(e))) => {
-                    let id = e.id();
-                    last = io::Error::other(e);
-                    id
-                }
-                Ok(None) | Err(_) => break,
-            };
-            // The newest attempt failed: the next address starts now, while
-            // older ones still pending keep running.
-            if Some(failed) == newest || (unstarted > 0 && pending.len() + 1 == net::MAX_PARALLEL_DIALS) {
-                break;
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "proxy timeout"));
-        }
-    }
+    net::race_addresses(targets, deadline, Duration::MAX, |target| {
+        let proxy = proxy.clone();
+        async move { socks5_connect(&proxy, target).await }
+    })
+    .await
 }
 
 /// SOCKS5 CONNECT to `target` through `proxy`. The caller bounds the time.
@@ -891,7 +849,7 @@ mod tests {
 
     /// A CONNECT the proxy never answers takes only its share of the time.
     #[tokio::test]
-    async fn an_unanswered_proxy_attempt_leaves_time_for_the_next() {
+    async fn four_unanswered_proxy_attempts_leave_time_for_the_fifth() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = Proxy {
             addr: l.local_addr().unwrap().to_string(),
@@ -919,9 +877,19 @@ mod tests {
         });
         let start = Instant::now();
         let deadline = start + Duration::from_millis(1200);
-        let mut s = socks5_connect_any(&proxy, &[sa("[2001:db8::1]:443"), sa("192.0.2.1:443")], deadline)
-            .await
-            .unwrap();
+        let mut s = socks5_connect_any(
+            &proxy,
+            &[
+                sa("[2001:db8::1]:443"),
+                sa("[2001:db8::2]:443"),
+                sa("[2001:db8::3]:443"),
+                sa("[2001:db8::4]:443"),
+                sa("192.0.2.1:443"),
+            ],
+            deadline,
+        )
+        .await
+        .unwrap();
         let mut b = [0u8; 2];
         s.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ok");
@@ -937,6 +905,39 @@ mod tests {
             allow_private: allow,
             ..OutboundConfig::default()
         })
+    }
+
+    #[tokio::test]
+    async fn active_monitor_is_reserved_even_with_private_egress() {
+        let o = outbound(OutboundConfig {
+            allow_private: true,
+            monitor: Some(sa("127.0.0.1:9108")),
+            ..Default::default()
+        });
+        let local = LocalAddrs::new();
+        for host in ["127.0.0.1", "::ffff:127.0.0.1", "0.0.0.0", "localhost"] {
+            // localhost may also resolve to ::1, which is a different endpoint.
+            if let Ok(addrs) = o.resolve(host, 9108, &local, o.cfg.monitor).await {
+                assert!(addrs.iter().all(|a| a.ip() == std::net::Ipv6Addr::LOCALHOST));
+            }
+        }
+        assert!(o.resolve("127.0.0.1", 9109, &local, o.cfg.monitor).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn udp_service_can_share_tcp_monitor_port() {
+        let monitor = sa("127.0.0.1:9108");
+        let o = outbound(OutboundConfig {
+            ip: IpPolicy::V4Only,
+            monitor: Some(monitor),
+            allow_private: true,
+            ..Default::default()
+        });
+        let result = o
+            .resolve_udp(&Address::Domain("localhost".into()), 9108, &LocalAddrs::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(result, monitor);
     }
 
     #[tokio::test]

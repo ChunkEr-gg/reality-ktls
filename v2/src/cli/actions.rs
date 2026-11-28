@@ -37,12 +37,128 @@ pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, na
     }
 }
 
+pub enum EditApply {
+    Reload,
+    Restart,
+    Manual,
+}
+
+/// The file being repaired may be a draft that has never run.
+pub fn check_edit_bindings<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config: &Config,
+    previous: &str,
+) -> Res<EditApply> {
+    let old = toml::from_str::<crate::config::FileBindings>(previous).ok();
+    let unchanged = old.as_ref().is_some_and(|old| {
+        old.metrics_listen == config.metrics_listen
+            && old
+                .listen
+                .iter()
+                .map(|s| s.parse().ok())
+                .eq(config.listen.iter().copied().map(Some))
+    });
+    if let Err(conflict) = crate::config::check_monitor_bind(config) {
+        t.warn(&format!(
+            "Standalone startup would fail: {conflict}. Socket activation uses the inherited listeners."
+        ));
+        if !unchanged && !t.confirm("Are compatible inherited sockets configured for this change?", false)? {
+            return Err(conflict);
+        }
+    }
+    if let Some(addr) = config.metrics_listen
+        && old.as_ref().and_then(|c| c.metrics_listen) != Some(addr)
+        && let Err(e) = std::net::TcpListener::bind(addr)
+    {
+        if old.is_none() && e.kind() == std::io::ErrorKind::AddrInUse {
+            // A syntactically damaged file gives no reliable way to distinguish
+            // our running monitor from an occupied inherited or unrelated socket.
+            t.warn(&format!(
+                "Previous bindings are unknown and {addr} is occupied. Verify the live listeners before restarting."
+            ));
+            return Ok(EditApply::Manual);
+        }
+        return Err(format!("cannot bind proposed metrics_listen {addr}: {e}"));
+    }
+    Ok(if unchanged {
+        EditApply::Reload
+    } else {
+        EditApply::Restart
+    })
+}
+
+/// Prefer the usual recovery files, but never evict a stronger configuration
+/// from either one. Overflow snapshots are separate for each weaker tier.
+pub fn editor_backup(path: &Path, previous: &str) -> Res<std::path::PathBuf> {
+    let tier = config_tier(path, previous);
+    for backup in [system::backup_path(path), path.with_added_extension("previous")] {
+        match snapshot_tier(path, &backup)? {
+            Some(saved) if saved > tier => continue,
+            _ => return Ok(backup),
+        }
+    }
+    let suffix = match tier {
+        0 => "draft",
+        1 => "incomplete",
+        // Only a standalone configuration can outrank this one in both files.
+        _ => "activated",
+    };
+    let overflow = path.with_added_extension(suffix);
+    let mut candidate = overflow.clone();
+    for index in 1_u64.. {
+        // Installing a certificate can make an old snapshot usable without
+        // changing its bytes. Recheck every destination, including numbered ones.
+        if snapshot_tier(path, &candidate)?.is_none_or(|saved| saved <= tier) {
+            return Ok(candidate);
+        }
+        candidate = overflow.with_added_extension(index.to_string());
+    }
+    Err(format!("no available recovery path for {}", path.display()))
+}
+
+fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let error = |e: std::io::Error| format!("{}: {e}", backup.display());
+    let mut file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(backup)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
+    if !file.metadata().map_err(error)?.is_file() {
+        return Err(format!("{}: expected a regular backup file", backup.display()));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(error)?;
+    Ok(Some(
+        std::str::from_utf8(&bytes).map_or(0, |text| config_tier(config_path, text)),
+    ))
+}
+
+pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
+    let Ok(c) = crate::config::parse(text, path.parent().unwrap_or(Path::new("."))) else {
+        return 0;
+    };
+    let standalone = crate::config::check_monitor_bind(&c).is_ok();
+    if crate::server::Shared::build(c, true, None).is_err() {
+        return 1;
+    }
+    if standalone { 3 } else { 2 }
+}
+
 /// Validates `doc` like `check` does and writes it. False when the user
 /// chose not to save a config that fails the full check.
 pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
     let text = doc.text();
     let base = path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
+    if matches!(check_edit_bindings(t, &config, doc.source())?, EditApply::Manual) {
+        return Err("use the editor to stage this repair and check the live listeners before restarting".into());
+    }
     unchanged_since(path, doc)?;
     if let Err(e) = crate::server::Shared::build(config, true, None) {
         t.warn(&format!("the server would refuse this config: {e}"));
@@ -50,8 +166,13 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
             return Ok(false);
         }
     }
-    system::write_config(path, &text)?;
-    t.ok(&format!("saved {} (the previous version is in .bak)", path.display()));
+    let backup = editor_backup(path, doc.source())?;
+    system::write_config_with_backup(path, &text, &backup)?;
+    t.ok(&format!(
+        "saved {} (the previous version is in {})",
+        path.display(),
+        backup.display()
+    ));
     Ok(true)
 }
 
