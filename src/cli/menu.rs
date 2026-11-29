@@ -593,7 +593,35 @@ mod tests {
     use super::*;
     use crate::cli::term::tests::{output, scripted};
 
-    fn temp_config(name: &str) -> std::path::PathBuf {
+    /// A throwaway menu configuration. The directory is removed on drop, so a
+    /// failing assertion (which unwinds before any explicit cleanup) leaves
+    /// nothing behind in the temp directory.
+    struct TempConfig {
+        path: std::path::PathBuf,
+    }
+
+    impl std::ops::Deref for TempConfig {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempConfig {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempConfig {
+        fn drop(&mut self) {
+            if let Some(dir) = self.path.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn temp_config(name: &str) -> TempConfig {
         let dir = std::env::temp_dir().join(format!("rk-menu-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -605,7 +633,7 @@ mod tests {
         );
         let path = dir.join("config.toml");
         std::fs::write(&path, text).unwrap();
-        path
+        TempConfig { path }
     }
 
     #[test]
