@@ -1,6 +1,6 @@
 [package]
 name = "reality-ktls"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Single-port VLESS server: REALITY + Vision and kernel TLS on one :443 socket"
