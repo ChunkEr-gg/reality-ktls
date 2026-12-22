@@ -350,6 +350,70 @@ mod tests {
         worker.join().unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn a_udp_association_reuses_the_first_slot_whichever_tunnel_ends() {
+        // The remote listener holds each handshake open until we close that
+        // tunnel. No application data or destination lookup is needed.
+        let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = remote.local_addr().unwrap();
+        let link = format!("vless://11111111-1111-4111-8111-111111111111@{addr}?security=tls&sni=server.test");
+        let opts = ClientOptions {
+            max_connections: 2,
+            ..ClientOptions::default()
+        };
+        let profile = Profile::parse(&link, Some(&"ab".repeat(32))).unwrap();
+        let proxy = LocalProxy {
+            profile: Rc::new(profile),
+            opts,
+            limit: Arc::new(Semaphore::new(opts.max_connections)),
+            report: Rc::new(|_| {}),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks = listener.local_addr().unwrap();
+        let test = async {
+            let mut control = TcpStream::connect(socks).await.unwrap();
+            control
+                .write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut reply = [0; 12];
+            control.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[..6], [5, 0, 5, 0, 0, 1]);
+            let relay = (
+                std::net::Ipv4Addr::LOCALHOST,
+                u16::from_be_bytes([reply[10], reply[11]]),
+            );
+            let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let open = async |port| {
+                app.send_to(&[0, 0, 0, 1, 127, 0, 0, 1, 0, port, 42], relay)
+                    .await
+                    .unwrap();
+                remote.accept().await.unwrap().0
+            };
+            let first = open(41).await;
+            let second = open(42).await;
+            assert_eq!(proxy.limit.available_permits(), 0);
+            drop(first);
+            let free = tokio::time::timeout(Duration::from_secs(2), proxy.limit.acquire()).await;
+            drop(free.expect("the second tunnel still occupies both slots").unwrap());
+            let third = open(43).await;
+            assert_eq!(proxy.limit.available_permits(), 0);
+            drop(third);
+            let free = tokio::time::timeout(Duration::from_secs(2), proxy.limit.acquire()).await;
+            drop(free.expect("the surviving tunnel should use the shared slot").unwrap());
+            drop((control, second));
+            let _all = proxy.limit.acquire_many(2).await.unwrap();
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::select! {
+                    r = proxy.serve(listener, Protocol::Socks) => r.unwrap(),
+                    r = tokio::time::timeout(Duration::from_secs(6), test) => r.unwrap(),
+                }
+            })
+            .await;
+    }
+
     /// Starts an in-process kTLS/TLS server using the test fixture cert/key and
     /// returns `(server_addr, vless_tls_link, cert_pin_hex, temp_dir_guard)`.
     pub(super) async fn start_test_server() -> (SocketAddr, String, String, std::path::PathBuf) {
