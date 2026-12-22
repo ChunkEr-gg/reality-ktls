@@ -187,8 +187,8 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
     };
     let up = uplink(ctx, rx, &st, dl_tx);
     let down = downlink(ctx, tx, &st, dl_rx);
-    tokio::pin!(up, down, reaper);
-    let idle = ctx.idle_timeout();
+    let idle = idle_expired(ctx, &st);
+    tokio::pin!(up, down, reaper, idle);
     let mut up_done = false;
     loop {
         tokio::select! {
@@ -198,26 +198,25 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
             }
             r = &mut down => return r,
             () = &mut reaper => unreachable!("the reaper never returns"),
-            _ = ctx.activity.idle_expired(idle) => {
-                // Nothing crossed the client stream, but an upload may still be
-                // draining into a slow destination behind `backpressure`, and
-                // that destination may pause for longer than `idle`: ending
-                // the session would close it with the backlog unsent. So a
-                // queued upload holds the session open, but only while it
-                // still moves: one stuck for STALL_GRACE does not (the reaper
-                // leaves a stuck stream that fits the budgets in place).
-                let now = tokio::time::Instant::now();
-                let wrote = st.tcp.last_write();
-                if wrote + idle > now {
-                    ctx.activity.touch_at(wrote);
-                } else if tcp::draining(&st) {
-                    // Re-check soon (after REAP_TICK) rather than extending by
-                    // a full `idle` window past STALL_GRACE.
-                    tokio::time::sleep(REAP_TICK.min(idle)).await;
-                } else {
-                    return Ok(());
-                }
-            }
+            () = &mut idle => return Ok(()),
+        }
+    }
+}
+
+/// The client may be quiet while its upload drains into a slow destination.
+/// Keep the retry timer in its own future so the other streams and the reaper
+/// still run while we wait to check for a stalled write.
+async fn idle_expired(ctx: &Ctx, st: &State) {
+    let idle = ctx.idle_timeout();
+    loop {
+        ctx.activity.idle_expired(idle).await;
+        let wrote = st.tcp.last_write();
+        if wrote + idle > tokio::time::Instant::now() {
+            ctx.activity.touch_at(wrote);
+        } else if tcp::draining(st) {
+            tokio::time::sleep(REAP_TICK.min(idle)).await;
+        } else {
+            return;
         }
     }
 }
