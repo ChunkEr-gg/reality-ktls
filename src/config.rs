@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::crypto;
 use crate::dns::DnsConfig;
 use crate::outbound::{IpPolicy, OutboundConfig, Proxy, Rules};
-use crate::util::{LogFile, base64_decode, parse_uuid, unhex};
+use crate::util::{LogFile, base64_decode, decode_hex, parse_uuid};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -569,7 +569,7 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
     // user matching independent of these temporary indices.
     let mut names = HashSet::with_capacity(raw.users.len());
     let mut uuids = HashSet::with_capacity(raw.users.len());
-    let mut short_ids = HashSet::new();
+    let mut short_ids = HashSet::with_capacity(if reality.is_some() { raw.users.len() } else { 0 });
     let mut users = Vec::with_capacity(raw.users.len());
     for u in raw.users {
         if u.name.is_empty() || u.name.starts_with('-') || u.name.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -578,7 +578,7 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
                 u.name
             ));
         }
-        let uuid = parse_uuid(&u.uuid).ok_or(format!("user `{}`: bad uuid", u.name))?;
+        let uuid = parse_uuid(&u.uuid).ok_or_else(|| format!("user `{}`: bad uuid", u.name))?;
         if uuid == [0; 16] || uuid == EXAMPLE_UUID {
             // Refusing both turns a copy-and-deploy with a publicly known
             // credential into a startup error rather than a silent open proxy.
@@ -588,10 +588,8 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             ));
         }
         let short_id = match (&u.short_id, &reality) {
-            (Some(s), _) => decode_short_id(s).ok_or(format!(
-                "user `{}`: short_id must be 1 to 16 hex digits, even length",
-                u.name
-            ))?,
+            (Some(s), _) => decode_short_id(s)
+                .ok_or_else(|| format!("user `{}`: short_id must be 1 to 16 hex digits, even length", u.name))?,
             (None, Some(r)) => derive_short_id(&r.private_key, &uuid),
             (None, None) => [0; 8],
         };
@@ -743,9 +741,9 @@ fn parse_dns(raw: RawDns) -> Result<DnsConfig, String> {
 fn parse_outbound(raw: RawOutbound) -> Result<OutboundConfig, String> {
     let ip = match raw.ip.as_deref() {
         None => IpPolicy::Auto,
-        Some(s) => IpPolicy::parse(s).ok_or(format!(
-            "outbound.ip: `{s}` is not one of auto, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only"
-        ))?,
+        Some(s) => IpPolicy::parse(s).ok_or_else(|| {
+            format!("outbound.ip: `{s}` is not one of auto, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only")
+        })?,
     };
     let block = Rules::parse(&raw.block, "outbound.block", true)?;
     let via_proxy = Rules::parse(&raw.via_proxy, "outbound.via_proxy", false)?;
@@ -784,9 +782,8 @@ pub fn decode_short_id(s: &str) -> Option<[u8; 8]> {
     if s.is_empty() || s.len() > 16 {
         return None;
     }
-    let bytes = unhex(s)?;
     let mut out = [0; 8];
-    out[..bytes.len()].copy_from_slice(&bytes);
+    decode_hex(s.bytes(), &mut out[..s.len() / 2])?;
     Some(out)
 }
 
@@ -1062,6 +1059,19 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         );
         assert_eq!(line_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_column("é=", 2), (1, 2));
+    }
+
+    #[test]
+    fn short_ids_are_exact_hex_pairs_padded_on_the_right() {
+        for n in 1..=8 {
+            let mut expected = [0_u8; 8];
+            expected[..n].fill(0xab);
+            assert_eq!(decode_short_id(&"aB".repeat(n)), Some(expected));
+            assert_eq!(decode_short_id(&format!("{}0", "ab".repeat(n - 1))), None);
+        }
+        for invalid in ["", "+8", "-8", "é", "010203040506070809"] {
+            assert_eq!(decode_short_id(invalid), None);
+        }
     }
 
     #[test]

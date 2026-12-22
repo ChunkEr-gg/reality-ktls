@@ -289,37 +289,54 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn push_hex(out: &mut String, byte: u8) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+    out.push(char::from(DIGITS[usize::from(byte & 15)]));
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
+    for &byte in bytes {
+        push_hex(&mut s, byte);
     }
     s
 }
 
-pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    // from_str_radix would take a sign ("+8"), so a typo would pass as a
-    // different value.
-    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+/// Decode exactly two hexadecimal digits per output byte. No sign or
+/// whitespace is accepted. Callers discard the output on error.
+pub fn decode_hex(mut input: impl Iterator<Item = u8>, out: &mut [u8]) -> Option<()> {
+    fn digit(b: u8) -> Option<u8> {
+        char::from(b).to_digit(16).map(|n| n as u8)
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
+    for byte in out {
+        *byte = (digit(input.next()?)? << 4) | digit(input.next()?)?;
+    }
+    input.next().is_none().then_some(())
+}
+
+#[cfg(any(feature = "client", test))]
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let mut out = vec![0; s.len() / 2];
+    decode_hex(s.bytes(), &mut out)?;
+    Some(out)
 }
 
 pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
-    let compact: String = s.chars().filter(|c| *c != '-').collect();
-    if compact.len() != 32 {
-        return None;
-    }
-    unhex(&compact)?.try_into().ok()
+    let mut uuid = [0; 16];
+    decode_hex(s.bytes().filter(|&b| b != b'-'), &mut uuid)?;
+    Some(uuid)
 }
 
 pub fn format_uuid(u: &[u8; 16]) -> String {
-    let h = hex(u);
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    let mut s = String::with_capacity(36);
+    for (i, &byte) in u.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        push_hex(&mut s, byte);
+    }
+    s
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -328,7 +345,6 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-/// Uniform in `0..upper` (upper > 0), rejection sampled.
 /// A random (version 4) UUID.
 pub fn random_uuid() -> [u8; 16] {
     let mut u = random_bytes::<16>();
@@ -337,6 +353,7 @@ pub fn random_uuid() -> [u8; 16] {
     u
 }
 
+/// Uniform in `0..upper` (upper > 0), rejection sampled.
 pub fn random_below(upper: u32) -> u32 {
     let zone = u32::MAX - (u32::MAX % upper);
     loop {
@@ -350,6 +367,23 @@ pub fn random_below(upper: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_round_trips_all_bytes_and_rejects_every_non_hex_digit() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let encoded = hex(&bytes);
+        let expected = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(encoded, expected);
+        assert_eq!(unhex(&encoded.to_uppercase()).unwrap(), bytes);
+        for b in (0..=255).filter(|b: &u8| !b.is_ascii_hexdigit()) {
+            assert!(decode_hex([b, b'0'].into_iter(), &mut [0]).is_none());
+            assert!(decode_hex([b'0', b].into_iter(), &mut [0]).is_none());
+        }
+        assert_eq!(unhex(""), Some(vec![]));
+        for invalid in ["a", "000", "é", "abbc1"] {
+            assert_eq!(unhex(invalid), None);
+        }
+    }
 
     #[test]
     fn unhex_takes_hex_digits_only() {
@@ -496,6 +530,12 @@ mod tests {
     fn uuid_round_trip() {
         let s = "b831381d-6324-4d53-ad4f-8cda48b30811";
         assert_eq!(format_uuid(&parse_uuid(s).unwrap()), s);
+        let compact = s.replace('-', "").to_ascii_uppercase();
+        assert_eq!(parse_uuid(&compact), parse_uuid(s));
+        assert_eq!(format_uuid(&parse_uuid(&compact).unwrap()), s);
         assert!(parse_uuid("xyz").is_none());
+        assert!(parse_uuid(&compact[..31]).is_none());
+        assert!(parse_uuid(&format!("{compact}0")).is_none());
+        assert!(parse_uuid(&format!("é{}", &compact[2..])).is_none());
     }
 }
