@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::io::Interest;
@@ -454,7 +455,16 @@ impl Drop for Pipe {
 }
 
 thread_local! {
-    static POOL: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+    static POOL: RefCell<Pool> = const { RefCell::new(Pool(Vec::new())) };
+}
+
+/// A worker's empty pipes, each counted in `POOLED_PIPES`.
+struct Pool(Vec<Pipe>);
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        POOLED_PIPES.fetch_sub(self.0.len(), Ordering::Relaxed);
+    }
 }
 
 /// A pipe on loan from the pool; goes back only if it is known to be empty.
@@ -466,7 +476,7 @@ struct Lease {
 
 impl Lease {
     fn get() -> io::Result<Lease> {
-        let pooled = POOL.try_with(|p| p.borrow_mut().pop()).ok().flatten();
+        let pooled = POOL.try_with(|p| p.borrow_mut().0.pop()).ok().flatten();
         let pipe = match pooled {
             Some(p) => {
                 POOLED_PIPES.fetch_sub(1, Ordering::Relaxed);
@@ -504,7 +514,7 @@ impl Drop for Lease {
             && !self.dirty
         {
             let _ = POOL.try_with(|p| {
-                let mut p = p.borrow_mut();
+                let p = &mut p.borrow_mut().0;
                 if p.len() < POOL_MAX_PER_WORKER && try_reserve_global_pipe() {
                     p.push(pipe);
                 }
@@ -533,7 +543,7 @@ fn splice_raw(fd_in: RawFd, fd_out: RawFd, len: usize, flags: libc::c_uint) -> i
 /// on `from`, touching `activity` on progress. Returns bytes moved. Does not
 /// shut down `to`. `from` must not have TLS_RX installed (use try_read_kernel);
 /// `to` may have TLS_TX installed. Pipes come from a thread-local pool and
-/// are returned only when empty.
+/// go back when empty before waiting for more, so an idle splice has none.
 pub async fn splice(from: &TcpStream, to: &TcpStream, activity: &Activity) -> io::Result<u64> {
     splice_counted(from, to, activity, &|_| {}).await
 }
@@ -546,17 +556,24 @@ pub async fn splice_counted(
     activity: &Activity,
     moved: &dyn Fn(usize),
 ) -> io::Result<u64> {
-    let mut lease = Lease::get()?;
-    let (pr, pw, cap) = {
-        let p = lease.pipe();
-        (p.r, p.w, p.cap)
-    };
+    let mut held = None;
     let (from_fd, to_fd) = (from.as_raw_fd(), to.as_raw_fd());
     let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
     let mut total = 0_u64;
     loop {
-        turn::next().await;
-        from.readable().await?;
+        let mut waiting = pin!(turn::readable(from));
+        match turn::at_once(&mut waiting).await {
+            Some(ready) => ready?,
+            None => {
+                held = None;
+                waiting.await?;
+            }
+        }
+        let lease = match &mut held {
+            Some(lease) => lease,
+            None => held.insert(Lease::get()?),
+        };
+        let Pipe { r: pr, w: pw, cap } = *lease.pipe();
         let n = match from.try_io(Interest::READABLE, || splice_raw(from_fd, pw, cap, flags)) {
             Ok(0) => return Ok(total),
             Ok(n) => n,
@@ -705,7 +722,7 @@ mod tests {
         // (current_thread reports a constant 1), so it silently disabled the
         // whole check.
         assert!(
-            POOL.with(|p| !p.borrow().is_empty()),
+            POOL.with(|p| !p.borrow().0.is_empty()),
             "a fully drained pipe must be returned to the pool"
         );
     }
@@ -742,6 +759,47 @@ mod tests {
         let longest = fairness::longest(Rc::clone(&moved), work).await;
         assert_eq!(moved.get(), TOTAL);
         assert!(longest <= 4 * 1024 * 1024, "{longest} bytes in one turn");
+    }
+
+    #[test]
+    fn a_worker_that_ends_gives_back_its_share_of_the_pool() {
+        let lend_and_return = || drop(Lease::get().unwrap());
+        for _ in 0..POOL_MAX_GLOBAL {
+            std::thread::spawn(lend_and_return).join().unwrap();
+        }
+        lend_and_return();
+        assert_eq!(POOL.with_borrow(|p| p.0.len()), 1);
+    }
+
+    /// Pipes are a scarce resource: past 16,384 pages the kernel gives a user
+    /// tiny ones.
+    #[tokio::test]
+    async fn waiting_splices_hold_no_pipe() {
+        let spare = || POOL.with_borrow(|p| p.0.len());
+        let ((mut in_a, from_a), (to_a, mut out_a)) = (pair().await, pair().await);
+        let ((mut in_b, from_b), (to_b, mut out_b)) = (pair().await, pair().await);
+        let activity = Activity::new();
+        let both = async { tokio::join!(splice(&from_a, &to_a, &activity), splice(&from_b, &to_b, &activity)) };
+        let mut both = std::pin::pin!(both);
+        for round in 1..=2_u8 {
+            // A splice goes back to waiting in the same poll that writes.
+            let exchange = async {
+                for (input, output) in [(&mut in_a, &mut out_a), (&mut in_b, &mut out_b)] {
+                    let mut got = [0; 1000];
+                    input.write_all(&[round; 1000]).await.unwrap();
+                    output.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, [round; 1000]);
+                }
+            };
+            tokio::select! {
+                r = &mut both => panic!("ended early: {r:?}"),
+                r = tokio::time::timeout(std::time::Duration::from_secs(5), exchange) => r.unwrap(),
+            }
+            assert_eq!(spare(), 1, "round {round}");
+        }
+        drop((in_a, in_b));
+        let (a, b) = both.await;
+        assert_eq!((a.unwrap(), b.unwrap()), (2000, 2000));
     }
 
     #[tokio::test]

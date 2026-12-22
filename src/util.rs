@@ -439,8 +439,12 @@ pub fn trim_heap_soon() {
 /// and then trying does not use any, so a connection whose sockets are always
 /// ready would keep the worker until its transfer ends.
 pub mod turn {
+    use std::future::poll_fn;
+    use std::io;
+    use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
 
+    use tokio::net::TcpStream;
     use tokio::task::coop;
 
     /// Relayed bytes that make one unit: 256 KiB to a turn.
@@ -451,6 +455,22 @@ pub mod turn {
     /// is dropped here.
     pub async fn next() {
         coop::consume_budget().await;
+    }
+
+    /// `next`, then waits until `sock` may have something to read.
+    pub async fn readable(sock: &TcpStream) -> io::Result<()> {
+        next().await;
+        sock.readable().await
+    }
+
+    /// What `op` returns if it does not have to wait: a chance to let go of
+    /// memory and the like before it does.
+    pub async fn at_once<T>(op: &mut (impl Future<Output = T> + Unpin)) -> Option<T> {
+        poll_fn(|cx| match Pin::new(&mut *op).poll(cx) {
+            Poll::Ready(v) => Poll::Ready(Some(v)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
     }
 
     /// Counts work that is done. Never waits.
