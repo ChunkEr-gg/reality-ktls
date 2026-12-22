@@ -493,7 +493,19 @@ impl DualUdp {
                 (sock, false)
             }
         };
-        let sock = UdpSocket::from_std(std_sock)?;
+        Self::from_std(std_sock, v6)
+    }
+
+    /// A socket on one address of this host, on any free port.
+    #[cfg(feature = "client")]
+    pub fn on(ip: IpAddr) -> io::Result<Self> {
+        let sock = std::net::UdpSocket::bind((ip, 0))?;
+        sock.set_nonblocking(true)?;
+        Self::from_std(sock, ip.is_ipv6())
+    }
+
+    fn from_std(sock: std::net::UdpSocket, v6: bool) -> io::Result<Self> {
+        let sock = UdpSocket::from_std(sock)?;
         let gso_limit = AtomicUsize::new(if gso_known(&sock) { usize::MAX } else { 0 });
         Ok(Self { sock, v6, gso_limit })
     }

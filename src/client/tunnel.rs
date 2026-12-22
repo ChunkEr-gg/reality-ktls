@@ -14,7 +14,8 @@ use tokio::time::{Instant, timeout_at};
 
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
-use super::{reality, socks};
+use super::reality;
+use super::socks::{self, Answers, Destination};
 use crate::ktls::sol;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
@@ -42,7 +43,7 @@ pub enum Job {
     },
     Udp {
         send: mpsc::Receiver<Vec<u8>>,
-        receive: socks::DatagramReply,
+        answers: Answers,
     },
 }
 
@@ -61,14 +62,14 @@ pub async fn run_xudp(
     dialer: &Rc<Dialer>,
     opts: ClientOptions,
     global_id: [u8; 8],
-    mut send: mpsc::Receiver<(Address, u16, Vec<u8>)>,
-    mut receive: socks::XudpReply,
+    mut send: mpsc::Receiver<(Destination, Vec<u8>)>,
+    mut answers: Answers,
 ) -> io::Result<()> {
     let first = loop {
         let Some(pkt) = send.recv().await else {
             return Ok(());
         };
-        if pkt.2.len() <= MAX_XUDP_PAYLOAD {
+        if pkt.1.len() <= MAX_XUDP_PAYLOAD {
             break pkt;
         }
     };
@@ -96,12 +97,17 @@ pub async fn run_xudp(
     tx.kernel_now();
 
     let sub_id: u16 = 1;
-    let last_dest: Rc<RefCell<Option<(Address, u16)>>> = Rc::new(RefCell::new(Some((first.0.clone(), first.1))));
+    // Where the last datagram went: what an answer without a source came from.
+    let (dest, data) = first;
+    let last_dest = RefCell::new(dest);
 
     // Coalesce VLESS Mux header + first XUDP NEW frame into one TLS record.
     let req = mux_request(dialer.uuid());
-    let mut first_frame = Vec::with_capacity(64 + first.2.len());
-    codec::encode_udp(&mut first_frame, sub_id, &first.0, first.1, Some(&global_id), &first.2);
+    let mut first_frame = Vec::with_capacity(64 + data.len());
+    {
+        let (addr, port) = &*last_dest.borrow();
+        codec::encode_udp(&mut first_frame, sub_id, addr, *port, Some(&global_id), &data);
+    }
     timeout_at(deadline, tx.write_prefixed(&req, &first_frame))
         .await
         .map_err(timed_out)
@@ -109,15 +115,13 @@ pub async fn run_xudp(
     drop(first_frame);
 
     let idle = Activity::new();
-    let upload_last = Rc::clone(&last_dest);
-    let download_last = last_dest;
 
     let upload = async {
         let mut frame = Vec::with_capacity(2048);
-        let mut pending: Option<(Address, u16, Vec<u8>)> = None;
+        let mut pending: Option<(Destination, Vec<u8>)> = None;
         let max_batch = tx.max_chunk();
         loop {
-            let (addr, port, data) = match pending.take() {
+            let (dest, data) = match pending.take() {
                 Some(pkt) => pkt,
                 None => match send.recv().await {
                     Some(pkt) => pkt,
@@ -133,22 +137,23 @@ pub async fn run_xudp(
                 continue;
             }
             frame.clear();
-            *upload_last.borrow_mut() = Some((addr.clone(), port));
-            codec::encode_udp(&mut frame, sub_id, &addr, port, None, &data);
+            codec::encode_udp(&mut frame, sub_id, &dest.0, dest.1, None, &data);
+            last_dest.replace(dest);
             // Coalesce additional already-queued packets into one TLS record.
             while frame.len() < max_batch {
                 match send.try_recv() {
                     Ok(next) => {
-                        if next.2.len() > MAX_XUDP_PAYLOAD {
+                        if next.1.len() > MAX_XUDP_PAYLOAD {
                             continue;
                         }
-                        let approx = 32 + next.2.len();
+                        let approx = 32 + next.1.len();
                         if frame.len() + approx > max_batch {
                             pending = Some(next);
                             break;
                         }
-                        *upload_last.borrow_mut() = Some((next.0.clone(), next.1));
-                        codec::encode_udp(&mut frame, sub_id, &next.0, next.1, None, &next.2);
+                        let (dest, data) = next;
+                        codec::encode_udp(&mut frame, sub_id, &dest.0, dest.1, None, &data);
+                        last_dest.replace(dest);
                     }
                     Err(_) => break,
                 }
@@ -162,21 +167,15 @@ pub async fn run_xudp(
         let mut pending = read_response(&mut rx).await?;
         let mut start = 0_usize;
         loop {
-            while let Some((frame, consumed)) = codec::parse_reply(&pending[start..])? {
-                match frame.status {
-                    codec::STATUS_END => return Ok(()),
-                    codec::STATUS_KEEPALIVE => idle.touch(),
-                    _ if frame.option & codec::OPT_DATA != 0 => {
-                        let target = frame.dest.or_else(|| download_last.borrow().clone());
-                        if let Some((addr, port)) = target {
-                            receive.send(&addr, port, frame.data).await;
-                            idle.touch();
-                        }
-                    }
-                    _ => {}
-                }
-                start += consumed;
+            let (read, end) = take_answers(&pending[start..], &last_dest.borrow(), &mut answers);
+            if read > 0 {
+                idle.touch();
+                answers.send().await;
             }
+            if let Some(end) = end {
+                return end;
+            }
+            start += read;
             if start == pending.len() {
                 pending.clear();
                 start = 0;
@@ -204,6 +203,27 @@ pub async fn run_xudp(
         crate::net::set_linger_zero(&sock);
     }
     res
+}
+
+/// Collects the answers in complete XUDP `frames`, `last` being the source of
+/// those that name none. Returns the length of what it read, and how the
+/// session ended if it did.
+fn take_answers(frames: &[u8], last: &Destination, answers: &mut Answers) -> (usize, Option<io::Result<()>>) {
+    let mut read = 0;
+    loop {
+        let (frame, consumed) = match codec::parse_reply(&frames[read..]) {
+            Ok(Some(next)) => next,
+            Ok(None) => return (read, None),
+            Err(e) => return (read, Some(Err(e))),
+        };
+        read += consumed;
+        if frame.status == codec::STATUS_END {
+            return (read, Some(Ok(())));
+        }
+        if frame.status != codec::STATUS_KEEPALIVE && frame.option & codec::OPT_DATA != 0 {
+            answers.add(frame.dest.as_ref().unwrap_or(last), frame.data);
+        }
+    }
 }
 
 /// A tunnel past its TLS handshake that has not sent a request yet.
@@ -468,8 +488,8 @@ impl Opened {
                 }
                 r
             }
-            Job::Udp { send, receive } => {
-                let r = relay_udp(&mut rx, &mut tx, send, receive).await;
+            Job::Udp { send, answers } => {
+                let r = relay_udp(&mut rx, &mut tx, send, dest, answers).await;
                 if r.is_err() {
                     crate::net::set_linger_zero(&sock);
                 }
@@ -548,7 +568,8 @@ async fn relay_udp(
     rx: &mut Rx<'_>,
     tx: &mut Tx<'_>,
     mut send: mpsc::Receiver<Vec<u8>>,
-    mut receive: socks::DatagramReply,
+    dest: &Destination,
+    mut answers: Answers,
 ) -> io::Result<()> {
     let idle = Activity::new();
     let upload = async {
@@ -593,11 +614,14 @@ async fn relay_udp(
                 let Some(packet) = pending.get(start + 2..end) else {
                     break;
                 };
-                receive.send(packet).await;
-                idle.touch();
+                answers.add(dest, packet);
                 start = end;
             }
-            pending.drain(..start);
+            if start > 0 {
+                idle.touch();
+                answers.send().await;
+                pending.drain(..start);
+            }
             let Some(chunk) = rx.read_chunk().await? else {
                 return if pending.is_empty() {
                     Ok(())
@@ -797,5 +821,42 @@ mod tests {
             !profile.resolve_server(deadline).await.unwrap().1,
             "the next connection must resolve again"
         );
+    }
+
+    /// The server can answer and end the session in one record. What came
+    /// before the end still goes to the app.
+    #[tokio::test]
+    async fn answers_before_the_end_of_the_session_are_kept() {
+        let v4 = |last| Address::V4([192, 0, 2, last].into());
+        let last = (v4(1), 53);
+        let mut wire = Vec::new();
+        codec::encode_udp(&mut wire, 1, &v4(2), 5353, None, b"named");
+        // Without a source: id 1, Keep (2), data.
+        wire.extend_from_slice(&[0, 4, 0, 1, 2, codec::OPT_DATA, 0, 7]);
+        wire.extend_from_slice(b"unnamed");
+        let open = wire.len();
+        codec::encode_end(&mut wire, 1, 0);
+
+        let mut answers = Answers::for_test();
+        let (read, end) = take_answers(&wire[..open + 3], &last, &mut answers);
+        assert_eq!(read, open, "a frame cut short stays");
+        assert!(end.is_none());
+        let expected = [
+            &b"\0\0\0\x01\xc0\0\x02\x02\x14\xe9named"[..],
+            b"\0\0\0\x01\xc0\0\x02\x01\0\x35unnamed",
+        ];
+        assert_eq!(answers.list(), expected);
+
+        let mut answers = Answers::for_test();
+        let (read, end) = take_answers(&wire, &last, &mut answers);
+        assert_eq!(read, wire.len());
+        end.unwrap().unwrap();
+        assert_eq!(answers.list(), expected);
+
+        wire[open..open + 2].copy_from_slice(&[0, 1]);
+        let mut answers = Answers::for_test();
+        let (_, end) = take_answers(&wire, &last, &mut answers);
+        end.unwrap().unwrap_err();
+        assert_eq!(answers.list(), expected);
     }
 }
