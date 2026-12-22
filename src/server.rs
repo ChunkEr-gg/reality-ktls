@@ -545,6 +545,7 @@ struct Job {
 }
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
+const QUEUE_WAIT: Duration = Duration::from_millis(50);
 
 /// Connection tasks stay on the worker's runtime. Share these handles
 /// locally instead of changing four cross-thread reference counts per job.
@@ -581,7 +582,7 @@ impl Workers {
     /// available queue space, breaking ties round-robin via `next`. Falls back
     /// to trying every worker so a full queue never drops a job while another
     /// worker has room.
-    fn dispatch(&self, mut job: Job, next: &mut usize) {
+    async fn dispatch(&self, mut job: Job, next: &mut usize) {
         let n = self.senders.len();
         if n == 0 {
             self.rejected.fetch_add(1, Ordering::Relaxed);
@@ -614,8 +615,42 @@ impl Workers {
                 Err(e) => job = e.into_inner(),
             }
         }
-        self.rejected.fetch_add(1, Ordering::Relaxed);
-        // Dropping the job closes its socket and releases its admission permit.
+        // Stop accepting briefly instead of resetting a burst just because
+        // the workers haven't run yet. Each listener holds at most one extra
+        // socket, already counted against the global connection limit.
+        if let Ok(Some(slot)) = tokio::time::timeout(QUEUE_WAIT, self.wait_for_space(first)).await {
+            slot.send(job);
+        } else {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Wait for any queue, so one stalled worker cannot block a listener.
+    /// Only the saturated path allocates. Dropping the losing reservations
+    /// (including on timeout or shutdown) returns any capacity they acquired.
+    async fn wait_for_space(&self, first: usize) -> Option<tokio::sync::mpsc::Permit<'_, Job>> {
+        use std::task::Poll;
+        let mut waits: Vec<_> = self.senders[first..]
+            .iter()
+            .chain(&self.senders[..first])
+            .map(|tx| Box::pin(tx.reserve()))
+            .collect();
+        std::future::poll_fn(|cx| {
+            let mut i = 0;
+            while let Some(wait) = waits.get_mut(i) {
+                match wait.as_mut().poll(cx) {
+                    Poll::Ready(Ok(slot)) => return Poll::Ready(Some(slot)),
+                    Poll::Ready(Err(_)) => drop(waits.swap_remove(i)),
+                    Poll::Pending => i += 1,
+                }
+            }
+            if waits.is_empty() {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
 }
 
@@ -813,15 +848,17 @@ async fn accept_loop(
         };
         let permit = limiter.admit().await;
         let shared = latest(&current);
-        workers.dispatch(
-            Job {
-                sock,
-                peer,
-                shared,
-                permit,
-            },
-            &mut next,
-        );
+        workers
+            .dispatch(
+                Job {
+                    sock,
+                    peer,
+                    shared,
+                    permit,
+                },
+                &mut next,
+            )
+            .await;
     }
 }
 
@@ -1205,7 +1242,7 @@ mod tests {
             shared,
             permit: limiter.admit().await,
         };
-        workers.dispatch(job, &mut 0);
+        workers.dispatch(job, &mut 0).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while workers.active[0].load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;
@@ -1221,7 +1258,7 @@ mod tests {
         assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn queue_overflow_tries_other_workers_and_releases_rejected_permits() {
         let config = test_config();
         let shared = Arc::new(Shared::build(config, true, None).unwrap());
@@ -1242,15 +1279,43 @@ mod tests {
             active: vec![Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))],
             rejected: AtomicU64::new(0),
         };
-        // Start from the same full queue to exercise the fallback.
-        for _ in 0..3 {
+        for _ in 0..2 {
             let mut next = 0;
-            workers.dispatch(job(), &mut next);
+            workers.dispatch(job(), &mut next).await;
         }
+        // A full first queue must not block progress on the second.
+        let mut next = 0;
+        tokio::join!(biased; workers.dispatch(job(), &mut next), async {
+            assert_eq!(limiter.available(), 0);
+            drop(second_rx.try_recv().unwrap());
+        });
+        assert_eq!(workers.rejected.load(Ordering::Relaxed), 0);
+        assert_eq!((first_rx.len(), second_rx.len()), (1, 1));
+        assert_eq!(limiter.available(), 1);
+
+        // Cancellation releases both the job and the semaphore waiters.
+        assert!(
+            tokio::time::timeout(QUEUE_WAIT / 2, workers.dispatch(job(), &mut 0))
+                .await
+                .is_err()
+        );
+        assert_eq!(workers.rejected.load(Ordering::Relaxed), 0);
+        assert_eq!(limiter.available(), 1);
+
+        let start = tokio::time::Instant::now();
+        workers.dispatch(job(), &mut 0).await;
+        assert!(start.elapsed() >= QUEUE_WAIT);
         assert_eq!(workers.rejected.load(Ordering::Relaxed), 1);
         assert_eq!(limiter.available(), 1);
         drop(first_rx.try_recv().unwrap());
         drop(second_rx.try_recv().unwrap());
+        assert_eq!(limiter.available(), 3);
+        assert!(workers.senders.iter().all(|tx| tx.capacity() == 1));
+        drop((first_rx, second_rx));
+        let start = tokio::time::Instant::now();
+        workers.dispatch(job(), &mut 0).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(workers.rejected.load(Ordering::Relaxed), 2);
         assert_eq!(limiter.available(), 3);
     }
 
@@ -1275,11 +1340,11 @@ mod tests {
         };
         let mut next = 2;
         for i in [2, 0, 1] {
-            workers.dispatch(job, &mut next);
+            workers.dispatch(job, &mut next).await;
             job = queues[i].try_recv().unwrap();
         }
         queues[2].close();
-        workers.dispatch(job, &mut next);
+        workers.dispatch(job, &mut next).await;
         assert!(queues[0].try_recv().is_ok());
         assert_eq!(workers.rejected.load(Ordering::Relaxed), 0);
         assert_eq!(limiter.available(), 1);
@@ -1301,15 +1366,17 @@ mod tests {
             rejected: AtomicU64::new(0),
         };
         let mut next = 0;
-        workers.dispatch(
-            Job {
-                sock: sock.try_clone().unwrap(),
-                peer,
-                shared: Arc::clone(&shared),
-                permit: limiter.try_admit().unwrap(),
-            },
-            &mut next,
-        );
+        workers
+            .dispatch(
+                Job {
+                    sock: sock.try_clone().unwrap(),
+                    peer,
+                    shared: Arc::clone(&shared),
+                    permit: limiter.try_admit().unwrap(),
+                },
+                &mut next,
+            )
+            .await;
         assert!(rx0.try_recv().is_err(), "busy worker 0 should be skipped");
         assert!(rx1.try_recv().is_ok(), "lighter worker 1 should receive the job");
     }
