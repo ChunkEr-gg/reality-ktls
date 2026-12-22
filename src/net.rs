@@ -487,8 +487,8 @@ struct GroControl {
 }
 
 impl GroControl {
-    /// Linux supplies just the one int on these sockets. Never forward
-    /// truncated data or an aggregate with missing segment boundaries.
+    /// Reject truncated payloads and aggregates with missing boundaries.
+    #[allow(clippy::unnecessary_cast, reason = "socklen_t on musl")]
     fn segment_size(&self, msg: &libc::msghdr, bytes: usize) -> Option<usize> {
         if msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
             return None;
@@ -499,8 +499,8 @@ impl GroControl {
         let len = mem::size_of::<libc::cmsghdr>() + mem::size_of::<libc::c_int>();
         if self.header.cmsg_level != libc::SOL_UDP
             || self.header.cmsg_type != libc::UDP_GRO
-            || self.header.cmsg_len != len as _
-            || msg.msg_controllen < len as _
+            || self.header.cmsg_len as usize != len
+            || (msg.msg_controllen as usize) < len
         {
             return None;
         }
