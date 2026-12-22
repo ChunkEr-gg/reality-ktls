@@ -16,6 +16,7 @@ use super::profile::ClientOptions;
 use super::tunnel::{self, Job, TcpReply};
 use super::{Event, Reporter};
 use crate::net::DualUdp;
+use crate::session::mux::codec;
 use crate::session::vless::Address;
 
 const MAX_UDP_DESTINATIONS: usize = 64;
@@ -254,27 +255,29 @@ struct App {
     port: u16,
     /// Where its first valid request came from; all others have to as well.
     source: Option<SocketAddr>,
-    max_payload: usize,
+    xudp: bool,
 }
 
-/// Adjacent requests for one destination. Store the VLESS length before
-/// each payload so plain UDP can write the bytes directly and XUDP can
-/// still iterate individual packets, including empty ones.
+/// Adjacent same-size requests for one destination, already framed as
+/// plain VLESS datagrams or XUDP Keeps. Only the first request on a new
+/// XUDP tunnel needs a different header.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Datagrams {
     pub(super) wire: Vec<u8>,
     stride: usize,
+    prefix: usize,
 }
 
 impl Datagrams {
-    /// The first packet has passed all source, header and length checks.
-    /// Only include packets matching all three, even in a GRO aggregate.
-    pub(super) fn take(batch: &[(&[u8], SocketAddr)], header: usize) -> (Self, usize) {
+    /// Only include packets matching the validated source, header and size.
+    fn take(batch: &[(&[u8], SocketAddr)], header: usize, xudp: Option<&Destination>) -> (Self, usize) {
         let (first, source) = batch[0];
-        let payload = first.len() - header;
-        let stride = payload + 2;
-        // One queue slot stays bounded by the previous single-packet byte
-        // limit. Plain UDP still accepts a single larger datagram.
+        let payload = &first[header..];
+        // XUDP and SOCKS encode an address + port in the same number of
+        // bytes. Replace RSV/FRAG (3) with Mux header + network (7) and
+        // payload length (2). Plain VLESS has just the length.
+        let prefix = if xudp.is_some() { header + 6 } else { 2 };
+        let stride = prefix + payload.len();
         let limit = (tunnel::MAX_XUDP_PAYLOAD / stride).clamp(1, 64);
         let more = batch[1..]
             .iter()
@@ -285,19 +288,38 @@ impl Datagrams {
             .count();
         let count = 1 + more;
         let mut wire = Vec::with_capacity(stride * count);
-        for &(packet, _) in &batch[..count] {
-            wire.extend_from_slice(&(payload as u16).to_be_bytes());
-            wire.extend_from_slice(&packet[header..]);
+        if let Some((addr, port)) = xudp {
+            codec::encode_udp(&mut wire, tunnel::XUDP_ID, addr, *port, None, payload);
+            debug_assert_eq!(wire.len(), stride);
+            for &(packet, _) in &batch[1..count] {
+                wire.extend_from_within(..prefix);
+                wire.extend_from_slice(&packet[header..]);
+            }
+        } else {
+            for &(packet, _) in &batch[..count] {
+                wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                wire.extend_from_slice(&packet[header..]);
+            }
         }
-        (Self { wire, stride }, count)
+        (Self { wire, stride, prefix }, count)
     }
 
     pub(super) fn payload_len(&self) -> usize {
-        self.stride - 2
+        self.stride - self.prefix
     }
 
-    pub(super) fn packets(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        self.wire.chunks_exact(self.stride).map(|p| &p[2..])
+    /// Rebuild just the first Keep as a New, including the GlobalID.
+    pub(super) fn open_xudp(&self, dest: &Destination, global: &[u8; 8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire.len() + global.len());
+        let first = &self.wire[self.prefix..self.stride];
+        codec::encode_udp(&mut out, tunnel::XUDP_ID, &dest.0, dest.1, Some(global), first);
+        out.extend_from_slice(&self.wire[self.stride..]);
+        out
+    }
+
+    #[cfg(test)]
+    fn packets(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.wire.chunks_exact(self.stride).map(|p| &p[self.prefix..])
     }
 }
 
@@ -331,11 +353,11 @@ impl App {
                 continue;
             };
             let data = &payload[consumed..];
-            if dest.1 == 0 || data.len() > self.max_payload {
+            if dest.1 == 0 || (self.xudp && data.len() > tunnel::MAX_XUDP_PAYLOAD) {
                 continue;
             }
             self.source.get_or_insert(source);
-            let (packets, count) = Datagrams::take(&batch[i - 1..], 3 + consumed);
+            let (packets, count) = Datagrams::take(&batch[i - 1..], 3 + consumed, self.xudp.then_some(&dest));
             i += count - 1;
             pending.push((dest, packets));
         }
@@ -425,11 +447,7 @@ async fn associate(
         ip: peer.ip(),
         port,
         source: None,
-        max_payload: if opts.xudp {
-            tunnel::MAX_XUDP_PAYLOAD
-        } else {
-            usize::MAX
-        },
+        xudp: opts.xudp,
     };
     let mut control_byte = [0];
     let mut tasks = JoinSet::new();
@@ -582,14 +600,14 @@ mod tests {
             (&request(0, b"port 0"), source(1, 5001)),
             (&good, source(1, 5000)),
             (&good, source(1, 5001)),
-            (&request(54, b"too long"), source(1, 5000)),
+            (&request(54, &[0; tunnel::MAX_XUDP_PAYLOAD + 1]), source(1, 5000)),
             (&request(55, b""), source(1, 5000)),
         ];
         let app = |port| App {
             ip: Ipv4Addr::LOCALHOST.into(),
             port,
             source: None,
-            max_payload: 4,
+            xudp: true,
         };
         let to = |port| (Address::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
 
@@ -620,7 +638,7 @@ mod tests {
             ip,
             port: 0,
             source: None,
-            max_payload: 1,
+            xudp: false,
         };
         let mut sent: Vec<_> = (1..=64_u8).map(|i| vec![0, 0, 0, 1, 192, 0, 2, 1, 0, i, i]).collect();
         sent[2][2] = 1; // A fragmented request in an otherwise good batch.
@@ -677,7 +695,7 @@ mod tests {
             ip: peer.ip(),
             port: 0,
             source: None,
-            max_payload: 1,
+            xudp: false,
         };
         let mut pending = Vec::new();
         app.receive(input, None, &mut pending);
@@ -688,10 +706,40 @@ mod tests {
         assert_eq!(pending[2].1.packets().len(), 2);
         assert_eq!(pending[3].1.wire, [0, 1, 2]);
         let empty = [(&a[..10], peer); 128];
-        assert_eq!(Datagrams::take(&empty, 10).1, 64);
+        assert_eq!(Datagrams::take(&empty, 10, None).1, 64);
         let large = [0; 4106];
         let pair = [(&large[..], peer); 2];
-        assert_eq!(Datagrams::take(&pair, 10).1, 1);
+        assert_eq!(Datagrams::take(&pair, 10, None).1, 1);
+    }
+
+    #[test]
+    fn xudp_batches_match_the_codec_and_only_open_once() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        for addr in [
+            Address::V4([192, 0, 2, 1].into()),
+            Address::V6([1; 16].into()),
+            Address::Domain("x".repeat(255)),
+        ] {
+            let dest = (addr, 53);
+            let mut head = vec![0; 3];
+            encode_destination(&mut head, &dest.0, 53);
+            for n in [0, 2, 1200, tunnel::MAX_XUDP_PAYLOAD] {
+                let packets: Vec<_> = (0..64).map(|i| [&head[..], &vec![i; n]].concat()).collect();
+                let batch: Vec<_> = packets.iter().map(|p| (p.as_slice(), peer)).collect();
+                let (data, count) = Datagrams::take(&batch, head.len(), Some(&dest));
+                assert!(count == 1 || data.wire.len() <= tunnel::MAX_XUDP_PAYLOAD);
+                assert_eq!(data.payload_len(), n);
+                let mut expected = Vec::new();
+                let mut opened = Vec::new();
+                for (i, (packet, _)) in batch[..count].iter().enumerate() {
+                    let payload = &packet[head.len()..];
+                    codec::encode_udp(&mut expected, 1, &dest.0, 53, None, payload);
+                    codec::encode_udp(&mut opened, 1, &dest.0, 53, (i == 0).then_some(&[7; 8]), payload);
+                }
+                assert_eq!(data.wire, expected);
+                assert_eq!(data.open_xudp(&dest, &[7; 8]), opened);
+            }
+        }
     }
 
     #[test]
@@ -701,7 +749,7 @@ mod tests {
             ip: source.ip(),
             port: 0,
             source: Some(source),
-            max_payload: 4,
+            xudp: true,
         };
         let packet = |n| [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, n];
         let batch = [(&packet(1)[..], source), (&[][..], source), (&packet(2)[..], source)];

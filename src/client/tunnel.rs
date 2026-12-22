@@ -56,11 +56,8 @@ pub async fn run(dialer: &Rc<Dialer>, opts: ClientOptions, mut job: Job, dest: &
     }
 }
 
-fn encode_xudp(out: &mut Vec<u8>, id: u16, dest: &Destination, mut global: Option<&[u8; 8]>, batch: &Datagrams) {
-    for packet in batch.packets() {
-        codec::encode_udp(out, id, &dest.0, dest.1, global.take(), packet);
-    }
-}
+/// One Mux sub-session per UDP association.
+pub(super) const XUDP_ID: u16 = 1;
 
 /// Multiplexes all UDP destinations of one SOCKS5 UDP ASSOCIATE over a single
 /// VLESS Mux.Cool/XUDP session with a shared 8-byte GlobalID (full-cone NAT).
@@ -102,15 +99,13 @@ pub async fn run_xudp(
     // Enable kTLS TX before the first write so userspace AES is never initialized.
     tx.kernel_now();
 
-    let sub_id: u16 = 1;
     // Where the last datagram went: what an answer without a source came from.
     let (dest, data) = first;
     let last_dest = RefCell::new(dest);
 
     // Coalesce VLESS Mux header + first XUDP NEW frame into one TLS record.
     let req = mux_request(dialer.uuid());
-    let mut first_frame = Vec::with_capacity(64 + data.wire.len());
-    encode_xudp(&mut first_frame, sub_id, &last_dest.borrow(), Some(&global_id), &data);
+    let first_frame = data.open_xudp(&last_dest.borrow(), &global_id);
     drop(data);
     timeout_at(deadline, tx.write_prefixed(&req, &first_frame))
         .await
@@ -121,7 +116,6 @@ pub async fn run_xudp(
     let idle = Activity::new();
 
     let upload = async {
-        let mut frame = Vec::with_capacity(2048);
         let mut pending: Option<(Destination, Datagrams)> = None;
         let max_batch = tx.max_chunk();
         loop {
@@ -130,8 +124,8 @@ pub async fn run_xudp(
                 None => match send.recv().await {
                     Some(pkt) => pkt,
                     None => {
-                        frame.clear();
-                        codec::encode_end(&mut frame, sub_id, 0);
+                        let mut frame = Vec::with_capacity(6);
+                        codec::encode_end(&mut frame, XUDP_ID, 0);
                         let _ = tx.write_chunk(&frame).await;
                         return tx.close().await;
                     }
@@ -140,8 +134,7 @@ pub async fn run_xudp(
             if data.payload_len() > MAX_XUDP_PAYLOAD {
                 continue;
             }
-            frame.clear();
-            encode_xudp(&mut frame, sub_id, &dest, None, &data);
+            let mut frame = data.wire;
             last_dest.replace(dest);
             // Coalesce additional already-queued packets into one TLS record.
             while frame.len() < max_batch {
@@ -150,13 +143,12 @@ pub async fn run_xudp(
                         if next.1.payload_len() > MAX_XUDP_PAYLOAD {
                             continue;
                         }
-                        let approx = 32 * next.1.packets().len() + next.1.wire.len();
-                        if frame.len() + approx > max_batch {
+                        if frame.len() + next.1.wire.len() > max_batch {
                             pending = Some(next);
                             break;
                         }
                         let (dest, data) = next;
-                        encode_xudp(&mut frame, sub_id, &dest, None, &data);
+                        frame.extend_from_slice(&data.wire);
                         last_dest.replace(dest);
                     }
                     Err(_) => break,
@@ -749,22 +741,6 @@ mod tests {
         };
         let vision = false;
         (Opened { sock, keys, vision }, peer)
-    }
-
-    #[test]
-    fn only_the_first_packet_in_an_xudp_batch_opens_the_session() {
-        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
-        let dest = (Address::V4([192, 0, 2, 1].into()), 53);
-        let (batch, n) = Datagrams::take(&[(b"ab", peer), (b"cd", peer)], 0);
-        assert_eq!(n, 2);
-        let mut encoded = Vec::new();
-        let mut expected = Vec::new();
-        for id in [Some(&[7; 8]), None] {
-            encode_xudp(&mut encoded, 1, &dest, id, &batch);
-            codec::encode_udp(&mut expected, 1, &dest.0, 53, id, b"ab");
-            codec::encode_udp(&mut expected, 1, &dest.0, 53, None, b"cd");
-        }
-        assert_eq!(encoded, expected);
     }
 
     #[tokio::test]
