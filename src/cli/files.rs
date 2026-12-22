@@ -192,6 +192,36 @@ impl Drop for ConfigLock {
     }
 }
 
+/// A repair may start or end with a config that fails validation. Read just
+/// the file references from each TOML document so even a missing credential
+/// or a bad user entry cannot make an existing key look like a stale backup.
+fn referenced_files(path: &Path, text: &str) -> Vec<PathBuf> {
+    // Most inline-key configurations reference no files. Quoted TOML
+    // keys can use escapes, so skip the parse only in the unambiguous case.
+    if !text.contains('\\')
+        && !["private_key_file", "ktls", "log_file"]
+            .iter()
+            .any(|k| text.contains(k))
+    {
+        return Vec::new();
+    }
+    let Ok(doc) = toml::de::DeTable::parse(text) else {
+        return Vec::new();
+    };
+    let field = |section: &str, key: &str| doc.get_ref().get(section)?.get_ref().get(key);
+    [
+        doc.get_ref().get("log_file"),
+        field("reality", "private_key_file"),
+        field("ktls", "cert"),
+        field("ktls", "key"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|entry| entry.get_ref().as_str())
+    .map(|name| parent(path).join(name))
+    .collect()
+}
+
 fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
     let conflict = || {
         format!(
@@ -237,20 +267,24 @@ fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
         Ok(())
     };
     verify()?;
+    let mut protected = referenced_files(path, text);
+    if let Ok(old) = std::str::from_utf8(expected) {
+        protected.extend(referenced_files(path, old));
+    }
     let (dest, backup, owner, mode) = match previous {
         Previous::Setup(_) => (path, backup_path(path), None, 0o640),
         Previous::Edit(before) => (
             target.as_path(),
-            editor_backup(path, before, &meta)?,
+            editor_backup(path, before, &meta, &protected)?,
             Some(&meta),
             meta.mode() & 0o777,
         ),
     };
     let tmp = stage(dest, text.as_bytes(), owner, mode).map_err(|e| format!("{e}; nothing was changed"))?;
     verify()?;
-    if aliases_config(&backup, &meta)? {
+    if protected_backup(&backup, &meta, &protected)? {
         return Err(format!(
-            "not saved: {} points to the live configuration",
+            "not saved: {} points to the live configuration or a file it uses",
             backup.display()
         ));
     }
@@ -262,9 +296,23 @@ fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
 
 /// A config link can reach the active file through the backup name itself.
 /// Comparing the resolved file identities catches intermediate links too.
-fn aliases_config(backup: &Path, config: &Metadata) -> Res<bool> {
+fn protected_backup(backup: &Path, config: &Metadata, files: &[PathBuf]) -> Res<bool> {
+    // A proposed log or credential might not exist yet. Compare directory
+    // entries too, including relative names and linked parent directories.
+    if files.iter().any(|path| {
+        path == backup
+            || (path.file_name() == backup.file_name()
+                && parent(path)
+                    .canonicalize()
+                    .is_ok_and(|dir| parent(backup).canonicalize().is_ok_and(|other| other == dir)))
+    }) {
+        return Ok(true);
+    }
     match fs::metadata(backup) {
-        Ok(other) if other.is_file() => Ok((config.dev(), config.ino()) == (other.dev(), other.ino())),
+        Ok(other) if other.is_file() => {
+            let same = |m: &Metadata| (m.dev(), m.ino()) == (other.dev(), other.ino());
+            Ok(same(config) || files.iter().any(|path| path.metadata().as_ref().is_ok_and(same)))
+        }
         Ok(_) => Err(format!("{}: expected a regular backup file", backup.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!("{}: {e}", backup.display())),
@@ -273,10 +321,11 @@ fn aliases_config(backup: &Path, config: &Metadata) -> Res<bool> {
 
 /// Prefer the usual recovery files, but never evict a stronger configuration
 /// from either one. Overflow snapshots are separate for each weaker tier.
-fn editor_backup(path: &Path, previous: &str, meta: &Metadata) -> Res<PathBuf> {
+fn editor_backup(path: &Path, previous: &str, meta: &Metadata, files: &[PathBuf]) -> Res<PathBuf> {
     let tier = config_tier(path, previous);
     let available = |candidate: &Path| -> Res<bool> {
-        Ok(!aliases_config(candidate, meta)? && snapshot_tier(path, candidate)?.is_none_or(|saved| saved <= tier))
+        Ok(!protected_backup(candidate, meta, files)?
+            && snapshot_tier(path, candidate)?.is_none_or(|saved| saved <= tier))
     };
     for backup in [backup_path(path), path.with_added_extension("previous")] {
         if available(&backup)? {
@@ -286,17 +335,21 @@ fn editor_backup(path: &Path, previous: &str, meta: &Metadata) -> Res<PathBuf> {
     let suffix = match tier {
         0 => "draft",
         1 => "incomplete",
-        _ => "activated",
+        2 => "activated",
+        _ => "bak",
     };
     let overflow = path.with_added_extension(suffix);
-    let mut candidate = overflow.clone();
+    // The standalone tier already tried .bak above.
+    if tier < 3 && available(&overflow)? {
+        return Ok(overflow);
+    }
     for index in 1_u64.. {
+        let candidate = overflow.with_added_extension(index.to_string());
         // Installing a certificate can make an old snapshot usable without
         // changing its bytes. Recheck every destination, including numbered ones.
         if available(&candidate)? {
             return Ok(candidate);
         }
-        candidate = overflow.with_added_extension(index.to_string());
     }
     Err(format!("no available recovery path for {}", path.display()))
 }
@@ -340,6 +393,40 @@ mod tests {
         assert!(edit(&path, "old", "new").unwrap_err().contains("64 MiB"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(fs::metadata(&backup).unwrap().len(), size);
+    }
+
+    #[test]
+    fn a_snapshot_cannot_replace_an_existing_or_proposed_credential() {
+        let dir = crate::test_dir();
+        let path = dir.path().join("config.toml");
+        let key = backup_path(&path);
+        let cert = path.with_added_extension("previous");
+        fs::write(&key, "first credential").unwrap();
+        fs::write(&cert, "second credential").unwrap();
+        std::os::unix::fs::symlink("config.toml.bak", dir.path().join("key")).unwrap();
+        let old = "[reality]\nprivate_key_file = 'key'\n";
+        let new = "[ktls]\ncert = 'config.toml.previous'\nkey = 'secret'\n";
+        fs::write(&path, old).unwrap();
+        assert!(install(&path, Some(old.as_bytes()), new).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        let snapshot = edit(&path, old, new).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), new);
+        assert_eq!(fs::read_to_string(snapshot).unwrap(), old);
+        assert_eq!(fs::read_to_string(&key).unwrap(), "first credential");
+        assert_eq!(fs::read_to_string(&cert).unwrap(), "second credential");
+    }
+
+    #[test]
+    fn a_proposed_log_keeps_its_name_even_before_the_first_start() {
+        let dir = crate::test_dir();
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(".", dir.path().join("alias")).unwrap();
+        fs::write(&path, "old").unwrap();
+        let proposed = r#""log\u005ffile" = "alias/config.toml.bak""#;
+        let backup = edit(&path, "old", proposed).unwrap();
+        assert_eq!(backup, path.with_added_extension("previous"));
+        assert_eq!(fs::read_to_string(backup).unwrap(), "old");
+        assert!(!backup_path(&path).exists());
     }
 
     #[test]

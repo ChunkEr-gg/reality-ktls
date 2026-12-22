@@ -236,6 +236,22 @@ uuid = "{uuid}"
     write_config(user)
     def cli(*args):
         return subprocess.check_output([binary, *args], cwd=work, timeout=10, env={"PATH": "", "HOME": str(work)})
+    # Both conventional snapshot names can already belong to the service.
+    # A successful edit must leave its TLS files usable on the next startup.
+    unusual = work / "unusual.toml"
+    secret = work / "unusual.toml.bak"
+    public = work / "unusual.toml.previous"
+    secret.write_bytes((work / "key.pem").read_bytes())
+    public.write_bytes((work / "cert.pem").read_bytes())
+    original = config.read_text().replace("key.pem", secret.name).replace("cert.pem", public.name)
+    unusual.write_text(original)
+    cli("user", "add", "backup-check", "-c", unusual)
+    assert secret.read_bytes() == (work / "key.pem").read_bytes()
+    assert public.read_bytes() == (work / "cert.pem").read_bytes()
+    assert (work / "unusual.toml.bak.1").read_text() == original
+    assert b"backup-check" in cli("user", "list", "-c", unusual)
+    cli("check", "-c", unusual)
+
     write_config(user, 'log_file = "future/logs/service.log"')
     cli("check", "-c", config)
     assert not (work / "future").exists(), "check should never create runtime directories"
