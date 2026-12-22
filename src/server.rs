@@ -539,7 +539,7 @@ struct Job {
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
 
-/// Connection tasks stay on the worker's LocalSet. Share these handles
+/// Connection tasks stay on the worker's runtime. Share these handles
 /// locally instead of changing four cross-thread reference counts per job.
 struct WorkerState {
     load: Arc<AtomicUsize>,
@@ -639,11 +639,14 @@ impl WorkerThreads {
 /// caller's async context. Wait for initialization before reporting readiness.
 async fn spawn_worker(
     builder: std::thread::Builder,
-    run: impl FnOnce(tokio::runtime::Runtime) + Send + 'static,
+    run: impl FnOnce(tokio::runtime::LocalRuntime) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let (ready, started) = tokio::sync::oneshot::channel();
-    let worker = builder.spawn(
-        move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let worker = builder.spawn(move || {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build_local(Default::default())
+        {
             Ok(runtime) => {
                 if ready.send(Ok(())).is_ok() {
                     run(runtime);
@@ -652,8 +655,8 @@ async fn spawn_worker(
             Err(e) => {
                 let _ = ready.send(Err(e));
             }
-        },
-    )?;
+        }
+    })?;
     started.await.map_err(std::io::Error::other)??;
     Ok(worker)
 }
@@ -682,7 +685,6 @@ async fn spawn_workers(
         let mut stop_rx = stopped.clone();
         let builder = std::thread::Builder::new().name(format!("worker-{i}"));
         let handle = spawn_worker(builder, move |runtime| {
-            let local = tokio::task::LocalSet::new();
             let worker = Rc::new(worker);
             let dispatch = async move {
                 while let Some(job) = rx.recv().await {
@@ -696,14 +698,13 @@ async fn spawn_workers(
                     });
                 }
             };
-            local.block_on(&runtime, async {
+            runtime.block_on(async {
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => {}
                     () = dispatch => {}
                 }
             });
-            drop(local);
             // An already running system lookup cannot be cancelled.
             runtime.shutdown_background();
             drop(stop_rx);

@@ -236,8 +236,9 @@ fn run_proxy(
     report: impl Fn(Event) + 'static,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let local = tokio::task::LocalSet::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build_local(Default::default())?;
     let serve = async {
         // Bind all listeners up front so a port conflict on --http-listen fails
         // cleanly before announcing SOCKS5 as listening.
@@ -263,7 +264,7 @@ fn run_proxy(
             socks.await
         }
     };
-    let result = local.block_on(&runtime, async {
+    let result = runtime.block_on(async {
         // Signal registration happens on the first poll. Do that before
         // opening or announcing either listener, even on an immediate bind.
         tokio::select! {
@@ -272,7 +273,6 @@ fn run_proxy(
             r = serve => r,
         }
     });
-    drop(local);
     runtime.shutdown_timeout(Duration::from_millis(100));
     result
 }
