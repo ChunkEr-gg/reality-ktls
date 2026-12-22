@@ -253,21 +253,31 @@ impl Resolver {
     }
 
     async fn resolve_system(&self, host: &str) -> (Answer, Duration) {
-        let Ok(permit) = system_lookups().clone().try_acquire_owned() else {
+        let absolute = format!("{host}.");
+        let ask = || {
+            let permit = system_lookups().clone().try_acquire_owned().ok()?;
+            let absolute = absolute.clone();
+            // The permit goes with the thread, not with this future: it is only
+            // free again once getaddrinfo has really returned.
+            let lookup = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                getaddrinfo(&absolute)
+            });
+            Some(async { lookup.await.unwrap_or(Err(Failure::Failed)) })
+        };
+        let Some(first) = ask() else {
             crate::log!(1, "dns_resolver_busy", max = MAX_SYSTEM_LOOKUPS);
             return (Err(Failure::Failed), self.cfg.system_ttl);
         };
-        let absolute = format!("{host}.");
-        // The permit goes with the thread, not with this future: it is only
-        // free again once getaddrinfo has really returned.
-        let lookup = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            getaddrinfo(&absolute)
-        });
-        let answer = match timeout(self.cfg.timeout, lookup).await {
+        // With a dead resolver, the second lookups leave room for new names.
+        let again = || {
+            (system_lookups().available_permits() > MAX_SYSTEM_LOOKUPS / 2)
+                .then(ask)
+                .flatten()
+        };
+        let answer = match timeout(self.cfg.timeout, or_again(first, again)).await {
             Err(_) => Err(Failure::Timeout),
-            Ok(Err(_)) => Err(Failure::Failed),
-            Ok(Ok(r)) => r.map(Into::into),
+            Ok(answer) => answer.map(Into::into),
         };
         (answer, self.cfg.system_ttl)
     }
@@ -302,6 +312,27 @@ impl Resolver {
             }
         };
         combine(v6, v4)
+    }
+}
+
+/// The answer of `first`. The system resolver waits 5 s before it repeats a
+/// query that got lost. So after `SERVER_DELAY` without an answer, `again` can
+/// start another lookup. Then the first success counts, or the last failure.
+pub async fn or_again<T, E, F>(first: F, again: impl FnOnce() -> Option<F>) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut first = std::pin::pin!(first);
+    if let Ok(answer) = timeout(SERVER_DELAY, &mut first).await {
+        return answer;
+    }
+    let Some(second) = again() else {
+        return first.await;
+    };
+    let mut second = std::pin::pin!(second);
+    tokio::select! {
+        answer = &mut first => if answer.is_ok() { answer } else { second.await },
+        answer = &mut second => if answer.is_ok() { answer } else { first.await },
     }
 }
 
@@ -938,6 +969,35 @@ pub mod tests {
             combine(TypeAnswer::NoData, TypeAnswer::Failed(Failure::Timeout)).0,
             Err(Failure::Timeout)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_system_resolver_is_asked_again() {
+        type End = (u64, Result<u8, u8>);
+        let ask = |(after, answer): End| async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            answer
+        };
+        let cases: [(End, Option<End>, End); 8] = [
+            ((900, Ok(1)), None, (900, Ok(1))),
+            ((900, Err(1)), None, (900, Err(1))),
+            ((1500, Ok(1)), None, (1500, Ok(1))),
+            ((5000, Ok(1)), Some((200, Ok(2))), (1200, Ok(2))),
+            ((1100, Ok(1)), Some((200, Ok(2))), (1100, Ok(1))),
+            // A failure waits for the other one.
+            ((1100, Err(1)), Some((200, Ok(2))), (1200, Ok(2))),
+            ((1500, Ok(1)), Some((200, Err(2))), (1500, Ok(1))),
+            ((1100, Err(1)), Some((200, Err(2))), (1200, Err(2))),
+        ];
+        for (first, second, (at, answer)) in cases {
+            let start = Instant::now();
+            let got = or_again(ask(first), || {
+                assert!(first.0 > 1000, "asked again too soon");
+                second.map(ask)
+            });
+            assert_eq!(got.await, answer);
+            assert_eq!(start.elapsed(), Duration::from_millis(at));
+        }
     }
 
     #[tokio::test]
