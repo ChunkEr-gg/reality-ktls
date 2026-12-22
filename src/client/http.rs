@@ -66,7 +66,7 @@ pub(super) async fn session(mut local: TcpStream, dialer: Rc<Dialer>, opts: Clie
     }
 }
 
-fn is_hop_by_hop(name: &str, nominated: &[String]) -> bool {
+fn is_hop_by_hop(name: &str, nominated: &[&str]) -> bool {
     name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("keep-alive")
         || name.eq_ignore_ascii_case("proxy-connection")
@@ -78,8 +78,7 @@ fn is_hop_by_hop(name: &str, nominated: &[String]) -> bool {
 
 async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Option<ParsedRequest>> {
     let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 2048];
+    let mut buf = Vec::with_capacity(2048);
     let mut scan_from = 0_usize;
     let head_end = loop {
         if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -93,40 +92,41 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
             return Err(invalid("HTTP header too large"));
         }
         scan_from = buf.len().saturating_sub(3);
-        let n = local.read(&mut tmp).await?;
-        if n == 0 {
+        if local.read_buf(&mut buf).await? == 0 {
             return Ok(None);
         }
-        buf.extend_from_slice(&tmp[..n]);
     };
     let head = std::str::from_utf8(&buf[..head_end - 4]).map_err(|_| invalid("non-UTF8 HTTP header"))?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next().ok_or_else(|| invalid("empty HTTP request"))?;
     let (method, target, version) = crate::http1::request_line(request_line).map_err(invalid)?;
 
-    // Validate every header line for both CONNECT and Forward requests, and
-    // gather any header names nominated in Connection headers.
+    // CONNECT terminates here. Validate every field but don't build a list
+    // of fields to forward or collect Connection tokens.
+    if method.eq_ignore_ascii_case("CONNECT") {
+        for line in lines {
+            crate::http1::header_name(line.as_bytes()).map_err(invalid)?;
+        }
+        return Ok(Some(ParsedRequest::Connect {
+            dest: parse_authority(target, None)?,
+            initial: buf[head_end..].to_vec(),
+        }));
+    }
+
+    // Connection may nominate a field that appeared earlier in the request.
     let mut headers: Vec<(&str, &str)> = Vec::new();
-    let mut nominated: Vec<String> = Vec::new();
+    let mut nominated = Vec::new();
     for line in lines {
         let name = crate::http1::header_name(line.as_bytes()).map_err(invalid)?;
         if name.eq_ignore_ascii_case("connection") {
             for token in line[name.len() + 1..].split(',') {
                 let t = token.trim();
                 if crate::http1::is_token(t) {
-                    nominated.push(t.to_ascii_lowercase());
+                    nominated.push(t);
                 }
             }
         }
         headers.push((name, line));
-    }
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let dest = parse_authority(target, None)?;
-        return Ok(Some(ParsedRequest::Connect {
-            dest,
-            initial: buf[head_end..].to_vec(),
-        }));
     }
 
     // Plain HTTP proxy request: `METHOD http://host[:port]/path HTTP/1.1`
@@ -340,12 +340,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_validates_all_fields_across_buffer_growth_and_keeps_the_tunnel_bytes() {
+        let mut head = b"CONNECT example.org:443 HTTP/1.1\r\nConnection: Other\r\nOther: ".to_vec();
+        head.resize(2046, b'a');
+        let mut invalid = head.clone();
+        invalid.extend_from_slice(b"\r\nBad Field: value\r\n\r\n");
+        assert!(parse_raw(&invalid).await.is_err());
+
+        head.extend_from_slice(b"\r\n\r\n");
+        let body = [0xff; 4096];
+        head.extend_from_slice(&body);
+        let mut wire = &head[..];
+        let Some(ParsedRequest::Connect { mut initial, .. }) = read_http_request(&mut wire).await.unwrap() else {
+            panic!("expected CONNECT");
+        };
+        initial.extend_from_slice(wire);
+        assert_eq!(initial, body);
+    }
+
+    #[tokio::test]
     async fn forward_strips_hop_by_hop_adds_close_and_rejects_smuggling() {
         // Case-insensitive scheme, query-only path, fragment stripped, hop-by-hop + Connection-nominated headers stripped, Connection: close added.
         let req = b"GET HTTP://example.com?a=1#frag HTTP/1.1\r\n\
             Host: example.com\r\n\
-            Connection: keep-alive, X-Custom-Hop\r\n\
             X-Custom-Hop: secret\r\n\
+            Connection: keep-alive, x-CUSTOM-hop\r\n\
             Proxy-Authorization: Basic Zm9v\r\n\
             Keep-Alive: timeout=5\r\n\
             X-Keep: ok\r\n\r\n";
