@@ -12,6 +12,7 @@ import tempfile
 
 
 script = Path(__file__).resolve().parent / "e2e/fixtures.sh"
+processes = script.with_name("processes.sh")
 binary = Path(sys.argv[1]).resolve()
 check_port = runpy.run_path(str(script.with_name("preflight.py")))["check_port"]
 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
@@ -28,8 +29,36 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             raise AssertionError(f"conflicting port {port} went undetected")
         assert not select.select([busy], [], [], 0)[0], "preflight sent traffic to a busy port"
 
+# A helper can fail after preflight. Never accept the listener that won
+# the race to bind the port once the intended helper has exited.
+with socket.socket() as occupied:
+    occupied.bind(("127.0.0.1", 0))
+    occupied.listen()
+    failed = subprocess.run([
+        "bash", "-uc", 'source "$1"; false & pid=$!; wait "$pid"; wait_port "$2" "$pid"',
+        "_", processes, str(occupied.getsockname()[1])
+    ], timeout=3, capture_output=True)
+    assert failed.returncode and b"exited before" in failed.stderr, failed
+    assert not select.select([occupied], [], [], 0)[0]
+
 with tempfile.TemporaryDirectory(prefix="e2e fixtures ") as directory:
     root = Path(directory)
+    # Include a helper that ignores TERM. It self-expires even if cleanup breaks.
+    result = subprocess.run(["bash", "-uc", """
+source "$1"
+exec 9<.
+flock -n 9 || exit 2
+bash -c 'trap "" TERM; echo ready >ready; exec sleep 8' &
+pid=$!
+while [[ ! -f ready ]]; do sleep 0.01; done
+sleep 8 &
+other=$!
+cleanup && exit 3
+if kill -0 "$pid" 2>/dev/null || kill -0 "$other" 2>/dev/null; then exit 4; fi
+flock -n . true
+""", "_", processes], cwd=root, capture_output=True, timeout=6)
+    assert result.returncode == 0 and b"forcing shutdown" in result.stderr, result
+
     payload = root / "www/big.bin"
     checksum = root / "www/big.sha256"
     for size in [1, 3, 1]:

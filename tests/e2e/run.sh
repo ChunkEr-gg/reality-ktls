@@ -69,20 +69,11 @@ if [[ -z $PK || -z $PUB || -z $OTHER_PUB || ${#PIN} != 64 ]]; then
 fi
 
 FAILS=0
-cleanup() {
-  local pid
-  # Only signal live jobs of this shell. faketime has one child of its own.
-  for pid in $(jobs -pr); do
-    if [[ $pid == "${SKEW_PID:-}" ]]; then pkill -TERM -P "$pid" 2>/dev/null; fi
-    kill "$pid" 2>/dev/null
-  done
-  wait 2>/dev/null
-  flock -u 9
-}
-trap cleanup EXIT
+# shellcheck source=tests/e2e/processes.sh
+source "$HERE/processes.sh" || exit 2
+trap 'cleanup || exit 2' EXIT
 trap 'exit 1' HUP INT TERM
 pass() { echo "PASS $*"; }; fail() { echo "FAIL $*"; FAILS=$((FAILS+1)); }
-wait_port() { for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 0.1; done; echo "port $1 never opened"; return 1; }
 
 server_toml() { # port max_time_diff_ms with-fallback(1/0)
 cat <<EOF
@@ -133,7 +124,7 @@ xray_client() { # name socks-port outbound-json [env...]
   local name=$1 port=$2 out=$3; shift 3
   echo "{\"log\":{\"loglevel\":\"info\"},\"inbounds\":[{\"listen\":\"127.0.0.1\",\"port\":$port,\"protocol\":\"socks\",\"settings\":{\"udp\":true,\"ip\":\"127.0.0.1\"}}],\"outbounds\":[$out]}" > "xray-$name.json" || exit 2
   env "$@" "$XRAY" run -c "xray-$name.json" > "xray-$name.log" 2>&1 &
-  wait_port "$port" || exit 2
+  wait_port "$port" "$!" || exit 2
 }
 # Comparing a command substitution alone loses the sender's exit status,
 # including a transfer that fails after delivering the expected bytes.
@@ -191,39 +182,40 @@ check_kernel() {
 }
 
 # --- processes ------------------------------------------------------------------
-# Keep the nginx master as a child. A stale pid file must never stop an
+# Run nginx as one foreground process. A stale pid file must never stop an
 # unrelated nginx instance on a failed start or a port conflict.
-nginx -p "$W/" -c nginx.conf -g 'daemon off;' > nginx.log 2>&1 &
+nginx -p "$W/" -c nginx.conf -g 'daemon off; master_process off;' > nginx.log 2>&1 &
 NGINX_PID=$!
-wait_port "$COVER_PORT" && wait_port 18446 && kill -0 "$NGINX_PID" 2>/dev/null || {
+wait_port "$COVER_PORT" "$NGINX_PID" && wait_port 18446 "$NGINX_PID" || {
   echo "nginx failed to start" >&2
   cat nginx.log >&2
   exit 2
 }
-(cd www && exec python3 -I -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) &
-(cd www && exec python3 -I -m http.server 18082 --bind 127.0.0.1 > "$W/http-proxied.log" 2>&1) &
-python3 -I "$HERE/socks5.py" 11095 rk e2e-secret > socks5.log 2>&1 &
+(cd www && exec python3 -I -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) & HTTP_PID=$!
+(cd www && exec python3 -I -m http.server 18082 --bind 127.0.0.1 > "$W/http-proxied.log" 2>&1) & PROXIED_PID=$!
+python3 -I "$HERE/socks5.py" 11095 rk e2e-secret > socks5.log 2>&1 & SOCKS_PID=$!
 python3 -I "$HERE/udp.py" server 15353 > udp-server.log 2>&1 &
-python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 &
-python3 -I "$HERE/https_echo.py" serve 18447 cert.pem key.pem > https-echo.log 2>&1 &
+python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 & TCP_PID=$!
+python3 -I "$HERE/https_echo.py" serve 18447 cert.pem key.pem > https-echo.log 2>&1 & HTTPS_PID=$!
 server_toml $PORT 90000 1 > server.toml || exit 2
 "$BIN" check -c server.toml && pass "config check" || fail "config check"
 "$BIN" run -c server.toml "${server_args[@]}" > server.log 2>&1 & SERVER_PID=$!
-wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 18447 && wait_port 11095 && wait_port "$PORT" || exit 2
+wait_port 18080 "$HTTP_PID" && wait_port 18081 "$TCP_PID" && wait_port 18082 "$PROXIED_PID" &&
+  wait_port 18447 "$HTTPS_PID" && wait_port 11095 "$SOCKS_PID" && wait_port "$PORT" "$SERVER_PID" || exit 2
 
 # Feed the emitted links directly to the client and keep the stock Xray tests
 # below as an independent implementation of the same wire protocols.
 native_client() { # name socks-port link-file [client flags]
   local name=$1 port=$2 link=$3; shift 3
   "$CLIENT_BIN" client --listen "127.0.0.1:$port" --link-file "$link" "$@" > "native-$name.log" 2>&1 &
-  wait_port "$port" || exit 2
+  wait_port "$port" "$!" || exit 2
 }
 "$BIN" share -c server.toml alice --address 127.0.0.1 | grep 'security=reality' > native-reality.link || exit 2
 "$BIN" share -c server.toml bob --address 127.0.0.1 | grep 'security=tls' > native-tls.link || exit 2
 sed 's/&flow=xtls-rprx-vision//' native-reality.link > native-no-vision.link || exit 2
 sed 's/sid=0123456789abcdef/sid=fedcba9876543210/' native-reality.link > native-wrong-id.link || exit 2
 native_client reality 11100 native-reality.link --http-listen 127.0.0.1:11105 || exit 2
-wait_port 11105 || exit 2
+wait_port 11105 "$!" || exit 2
 native_client tls 11101 native-tls.link --tls-pin "$PIN" || exit 2
 native_client no-vision 11102 native-no-vision.link || exit 2
 native_client wrong-id 11103 native-wrong-id.link || exit 2
@@ -394,12 +386,12 @@ else sleep 0.5; [ "$(count "rejected path=reality reason=unknown_user")" -gt "$r
 # Stale timestamp: server clock +10 min, window 60 s.
 server_toml 18453 60000 1 > server-skew.toml || exit 2
 faketime -f '+10m' "$BIN" run -c server-skew.toml "${server_args[@]}" > server-skew.log 2>&1 & SKEW_PID=$!
-wait_port 18453 || exit 2
+wait_port 18453 "$SKEW_PID" || exit 2
 reality_negative stale-timestamp 11085 "$(reality_out r 18453 $RUUID "$PUB" $SID xtls-rprx-vision)"
 # Control: same window without skew accepts; and no fallback -> built-in 404.
 server_toml 18473 60000 0 > server-window.toml || exit 2
 "$BIN" run -c server-window.toml "${server_args[@]}" > server-window.log 2>&1 &
-wait_port 18473 || exit 2
+wait_port 18473 "$!" || exit 2
 xray_client ctl-window 11090 "$(reality_out r 18473 $RUUID "$PUB" $SID xtls-rprx-vision)"
 expect_small C 11090 http://127.0.0.1:18080/small.txt && pass "control: no skew, 60 s window accepts" || fail "control window"
 r=$(curl --disable -sS -k --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code} %header{server}' --resolve test.vless.local:18473:127.0.0.1 https://test.vless.local:18473/x) || exit 2
