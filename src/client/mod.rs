@@ -414,20 +414,9 @@ mod tests {
             .await;
     }
 
-    /// Starts an in-process kTLS/TLS server using the test fixture cert/key and
-    /// returns `(server_addr, vless_tls_link, cert_pin_hex, temp_dir_guard)`.
-    pub(super) async fn start_test_server() -> (SocketAddr, String, String, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "rk-client-test-{}-{}",
-            std::process::id(),
-            crate::util::hex(&crate::util::random_bytes::<6>())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cert_path = dir.join("cert.pem");
-        let key_path = dir.join("key.pem");
-        std::fs::write(&cert_path, crate::ktls::accept::fixture::CERT).unwrap();
-        std::fs::write(&key_path, crate::ktls::accept::fixture::KEY).unwrap();
-
+    /// Poll the bound server before the client, and drop both on any failure.
+    pub(super) async fn with_test_server(test: impl AsyncFnOnce(SocketAddr, String, String)) {
+        let dir = crate::ktls::accept::fixture::write_pair();
         let leaf = CertificateDer::pem_slice_iter(crate::ktls::accept::fixture::CERT.as_bytes())
             .next()
             .unwrap()
@@ -445,32 +434,35 @@ idle_timeout_secs = 30
 
 [ktls]
 domains = ["test.local"]
-cert = "{}"
-key = "{}"
+cert = "cert.pem"
+key = "key.pem"
 
 [[users]]
 name = "alice"
 uuid = "{uuid}"
-"#,
-            cert_path.display(),
-            key_path.display()
+"#
         );
-        let cfg = crate::config::parse(&toml_text, &dir).unwrap();
+        let cfg = crate::config::parse(&toml_text, dir.path()).unwrap();
         let link = format!("vless://{uuid}@{addr}?encryption=none&security=tls&sni=test.local&type=tcp#alice");
-        let cfg_path = dir.join("config.toml");
+        let cfg_path = dir.path().join("config.toml");
         std::fs::write(&cfg_path, &toml_text).unwrap();
-        tokio::spawn(async move {
-            let _ = crate::server::serve(cfg_path, cfg, true, Some(vec![std_listener])).await;
-        });
-        // Give accept loop a moment to attach.
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        (addr, link, pin, dir)
+        tokio::select! {
+            biased;
+            result = crate::server::serve(cfg_path, cfg, true, Some(vec![std_listener])) => {
+                panic!("test server stopped unexpectedly: {result:?}");
+            }
+            result = tokio::time::timeout(Duration::from_secs(30), test(addr, link, pin)) => {
+                result.expect("client test timed out");
+            }
+        }
     }
 
     #[tokio::test]
     async fn client_http_proxy_connect_and_forward_and_xudp_full_cone() {
-        let (_srv_addr, link, pin, dir) = start_test_server().await;
+        with_test_server(exercise_proxies).await;
+    }
 
+    async fn exercise_proxies(_: SocketAddr, link: String, pin: String) {
         // 1. Local TCP echo server (for HTTP CONNECT + large batch round-trip).
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_listener.local_addr().unwrap();
@@ -536,7 +528,7 @@ uuid = "{uuid}"
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let client_thread = std::thread::spawn(move || {
-            let _ = run_proxy(
+            run_proxy(
                 profile,
                 opts,
                 "127.0.0.1:0".parse().unwrap(),
@@ -554,7 +546,7 @@ uuid = "{uuid}"
                     let _ = stop_rx.await;
                     Ok(())
                 },
-            );
+            )
         });
         let mut socks_addr = None;
         let mut http_addr = None;
@@ -653,8 +645,7 @@ uuid = "{uuid}"
             "XUDP must reuse one full-cone source port across distinct destinations"
         );
 
-        let _ = stop_tx.send(());
-        client_thread.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        stop_tx.send(()).unwrap();
+        client_thread.join().unwrap().unwrap();
     }
 }

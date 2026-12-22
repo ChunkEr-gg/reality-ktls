@@ -95,12 +95,9 @@ async fn exercise(binary: &Path, link: &str, pin: &str, valid: bool) {
 #[ignore = "set RK_DESKTOP_CORE to the binary built by desktop-core/build.sh"]
 async fn desktop_core_pinned_tls_round_trip() {
     let binary = std::env::var_os("RK_DESKTOP_CORE").expect("set RK_DESKTOP_CORE");
-    let (_, link, pin, dir) = crate::client::tests::start_test_server().await;
-    let result = tokio::time::timeout(Duration::from_secs(25), async {
+    crate::client::tests::with_test_server(async |_, link, pin| {
         exercise(Path::new(&binary), &link, &pin, true).await;
         exercise(Path::new(&binary), &link, &"00".repeat(32), false).await;
     })
     .await;
-    std::fs::remove_dir_all(dir).unwrap();
-    result.expect("core did not complete the loopback test");
 }
