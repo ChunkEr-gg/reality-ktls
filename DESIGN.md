@@ -225,6 +225,12 @@ records. The VLESS response header shares the first frame's record.
 
 ## Mux.Cool and XUDP — `src/session/mux.rs`
 
+The session owns the sub-session map and the only client writer. Dropping an
+entry cancels its worker, including on ID replacement or session shutdown.
+The client and server share the wire codec in `mux/codec.rs`. TCP relay,
+backpressure and stall handling live in `mux/tcp.rs`. UDP relay, socket
+leases and reply routing live in `mux/udp.rs`.
+
 Mux.Cool frame: `u16 BE metadata_len`, metadata = `session_id u16 BE, status u8
 (1 New, 2 Keep, 3 End, 4 KeepAlive), option u8 (bit0 Data, bit1 Error)`, then
 **if status == New**: `network u8 (1 TCP, 2 UDP)` + `vless::read_port_addr`, then, if

@@ -1,0 +1,669 @@
+//! UDP relays and the shared XUDP association cache. UDP queue limits
+//! drop a datagram at admission instead of blocking the Mux uplink.
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use super::codec::MAX_UDP_PAYLOAD;
+use super::{Ctx, Msg, PlainRead, PlainWrite, Sub, SubKind, Worker, codec};
+use crate::net::DualUdp;
+use crate::server::Shared;
+use crate::session::vless::Address;
+
+#[cfg(test)]
+mod tests;
+
+/// Queued uplink items per sub-session.
+const SUB_QUEUE: usize = 64;
+
+/// How long a UDP sub-session reuses its last destination's resolution.
+const UDP_RESOLVE_REUSE: Duration = Duration::from_secs(5);
+
+/// Bytes every UDP sub-session of one Mux session may have queued for their
+/// destinations together. Past this, datagrams are dropped, as a full queue
+/// drops them. Kept apart from the TCP budget, so TCP backpressure never
+/// waits on UDP.
+const MAX_UDP_BACKLOG: usize = 1024 * 1024;
+
+const XUDP_IDLE_TTL: Duration = Duration::from_secs(300);
+/// Remote addresses one association remembers for reply routing.
+const ROUTE_CAP: usize = 1024;
+const XUDP_MAX_TOTAL: usize = 4096;
+const XUDP_MAX_PER_USER: usize = 64;
+
+/// Keyed by the user's uuid, not the config index: the cache now survives a
+/// reload, and a reload may reorder users.
+type CacheKey = ([u8; 16], [u8; 8]);
+
+struct CacheEntry {
+    sock: Arc<DualUdp>,
+    leases: usize,
+    last_used: Instant,
+    hub: Arc<UdpHub>,
+}
+
+/// The one receive loop for a cached socket.
+///
+/// Several Mux sub-sessions can lease the same GlobalID. Without a single owner
+/// of the socket, each lease's `recv_from` would race the others, and a datagram
+/// would be encoded into whichever sub-session won — the wrong one as often as
+/// not. Replies are routed by remote address to the sub-session that last sent
+/// there.
+type Sink = (u16, mpsc::Sender<Vec<u8>>);
+
+struct Routes {
+    by_peer: HashMap<SocketAddr, Sink>,
+    /// Where a datagram from a source the association has not sent to yet goes.
+    /// Without it this would not be full-cone: a peer is allowed to answer from
+    /// an address and port the client never addressed.
+    default: Option<Sink>,
+}
+
+struct UdpHub {
+    routes: Arc<Mutex<Routes>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+    /// Bumped, under the lock, whenever a route or the default changes. A
+    /// sub-session that has seen no bump since it last routed a peer knows the
+    /// route still points at it, and skips the lock.
+    epoch: AtomicU64,
+}
+
+impl UdpHub {
+    fn start(sock: Arc<DualUdp>) -> Arc<Self> {
+        let routes = Arc::new(Mutex::new(Routes {
+            by_peer: HashMap::new(),
+            default: None,
+        }));
+        let hub = Arc::new(UdpHub {
+            routes: Arc::clone(&routes),
+            task: Mutex::new(None),
+            epoch: AtomicU64::new(0),
+        });
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return hub;
+        };
+        // The task holds `routes` and the socket, never the hub itself: a
+        // self-reference would keep the hub alive and its abort unreachable.
+        let task = handle.spawn(async move {
+            // Leave one byte beyond the wire limit so a truncated oversized
+            // datagram cannot be mistaken for a complete, maximum-size one.
+            let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
+            loop {
+                let (n, src) = match sock.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        crate::log!(2, "mux_udp_hub_stopped", error = e);
+                        return;
+                    }
+                };
+                if n > MAX_UDP_PAYLOAD {
+                    crate::log!(3, "mux_udp_reply_dropped", len_at_least = n, max = MAX_UDP_PAYLOAD);
+                    continue;
+                }
+                let sink = routes.lock().ok().and_then(|r| {
+                    // A lease that already ended leaves a closed sender behind:
+                    // skip it and fall through to the live default, or a peer
+                    // keeps blackholing its datagrams.
+                    let live = r.by_peer.get(&src).filter(|(_, tx)| !tx.is_closed());
+                    live.or_else(|| r.default.as_ref().filter(|(_, tx)| !tx.is_closed()))
+                        .cloned()
+                });
+                if let Some((id, tx)) = sink
+                    && let Ok(permit) = tx.try_reserve()
+                {
+                    // Bounded and non-blocking: one stalled lease must not stall
+                    // the association. Copy only if its queue has space.
+                    permit.send(encode_udp_reply(id, src, &buf[..n]));
+                }
+            }
+        });
+        if let Ok(mut slot) = hub.task.lock() {
+            *slot = Some(task);
+        }
+        hub
+    }
+
+    /// Points replies from `peer` at sub-session `id`, and makes it the default
+    /// sink for sources the association has not addressed yet.
+    ///
+    /// Returns the epoch before and after, and whether a route was evicted to
+    /// make room. A caller whose last-seen epoch is not `before` has lost
+    /// routes to another sub-session since; one told of an eviction may have
+    /// lost one of its own, even though it made the only change.
+    fn route(&self, peer: SocketAddr, id: u16, tx: mpsc::Sender<Vec<u8>>) -> (u64, u64, bool) {
+        let Ok(mut r) = self.routes.lock() else {
+            return (u64::MAX, u64::MAX, true);
+        };
+        let before = self.epoch.load(Ordering::Acquire);
+        let ours = |s: Option<&Sink>| s.is_some_and(|(i, t)| *i == id && t.same_channel(&tx));
+        if ours(r.by_peer.get(&peer)) && ours(r.default.as_ref()) {
+            return (before, before, false);
+        }
+        let mut evicted = false;
+        {
+            if r.by_peer.len() >= ROUTE_CAP && !r.by_peer.contains_key(&peer) {
+                // Drop routes whose lease is gone first; only then evict one, so
+                // a busy association keeps the entries that are still live.
+                r.by_peer.retain(|_, (_, t)| !t.is_closed());
+                if r.by_peer.len() >= ROUTE_CAP
+                    && let Some(k) = r.by_peer.keys().next().copied()
+                {
+                    r.by_peer.remove(&k);
+                    evicted = true;
+                }
+            }
+            r.by_peer.insert(peer, (id, tx.clone()));
+            r.default = Some((id, tx));
+        }
+        self.epoch.store(before + 1, Ordering::Release);
+        (before, before + 1, evicted)
+    }
+}
+
+impl Drop for UdpHub {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.task.lock()
+            && let Some(task) = slot.take()
+        {
+            task.abort();
+        }
+    }
+}
+
+/// Process-wide full-cone UDP association cache keyed by (user, GlobalID).
+///
+/// Entries without leases expire after 300 s and are evicted LRU when the
+/// cache is at capacity (4096 overall, 64 per user), so idle entries never
+/// block new ones. When every entry is leased a new association is simply
+/// not cached.
+pub struct XudpCache {
+    map: Mutex<HashMap<CacheKey, CacheEntry>>,
+}
+
+impl XudpCache {
+    pub fn new() -> Self {
+        XudpCache {
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Number of cached associations.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Takes a lease on the association for `key`, creating it if needed.
+    /// The bool is whether the socket is cached (and so must be `release`d).
+    fn acquire(&self, key: CacheKey) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
+        self.acquire_at(key, Instant::now())
+    }
+
+    fn acquire_at(&self, key: CacheKey, now: Instant) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
+        {
+            let mut map = self.map.lock().map_err(|_| io::Error::other("xudp cache poisoned"))?;
+            let stale = map
+                .get(&key)
+                .is_some_and(|e| e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL);
+            if stale {
+                // Expired: let the GlobalID get a fresh socket rather than
+                // inheriting datagrams still queued on the retired one.
+                map.remove(&key);
+            } else if let Some(e) = map.get_mut(&key) {
+                e.leases += 1;
+                e.last_used = now;
+                return Ok((e.sock.clone(), Some(Arc::clone(&e.hub))));
+            }
+        }
+        let sock = Arc::new(DualUdp::bind()?);
+        let mut map = self.map.lock().map_err(|_| io::Error::other("xudp cache poisoned"))?;
+        if let Some(e) = map.get_mut(&key) {
+            // Lost a race with another session for the same key.
+            e.leases += 1;
+            e.last_used = now;
+            return Ok((e.sock.clone(), Some(Arc::clone(&e.hub))));
+        }
+        // One pass under the lock: purge expired entries, count this user's,
+        // and find the least recently used unleased entry, the user's and
+        // overall.
+        let mut user_count = 0;
+        let mut user_lru: Option<(Instant, CacheKey)> = None;
+        let mut any_lru: Option<(Instant, CacheKey)> = None;
+        map.retain(|k, e| {
+            if e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL {
+                return false;
+            }
+            let mine = k.0 == key.0;
+            user_count += usize::from(mine);
+            if e.leases == 0 {
+                let older = |lru: &Option<(Instant, CacheKey)>| lru.is_none_or(|(t, _)| e.last_used < t);
+                if mine && older(&user_lru) {
+                    user_lru = Some((e.last_used, *k));
+                }
+                if older(&any_lru) {
+                    any_lru = Some((e.last_used, *k));
+                }
+            }
+            true
+        });
+        let victim = if user_count >= XUDP_MAX_PER_USER {
+            // Evicting one of the user's also makes room overall.
+            user_lru
+        } else if map.len() >= XUDP_MAX_TOTAL {
+            any_lru
+        } else {
+            None
+        };
+        if user_count >= XUDP_MAX_PER_USER || map.len() >= XUDP_MAX_TOTAL {
+            match victim {
+                Some((_, k)) => {
+                    map.remove(&k);
+                }
+                None => return Ok((sock, None)),
+            }
+        }
+        let hub = UdpHub::start(Arc::clone(&sock));
+        map.insert(
+            key,
+            CacheEntry {
+                sock: sock.clone(),
+                leases: 1,
+                last_used: now,
+                hub: Arc::clone(&hub),
+            },
+        );
+        Ok((sock, Some(hub)))
+    }
+
+    /// Drops unleased entries past their idle TTL (their socket and hub
+    /// task with them). Called periodically: without it an idle
+    /// association would only go on the next `acquire`, which may never come.
+    pub fn sweep(&self) {
+        self.sweep_at(Instant::now());
+    }
+
+    fn sweep_at(&self, now: Instant) {
+        if let Ok(mut map) = self.map.lock() {
+            map.retain(|_, e| e.leases > 0 || now.saturating_duration_since(e.last_used) < XUDP_IDLE_TTL);
+        }
+    }
+
+    fn release(&self, key: CacheKey) {
+        if let Ok(mut map) = self.map.lock()
+            && let Some(e) = map.get_mut(&key)
+        {
+            e.leases = e.leases.saturating_sub(1);
+            e.last_used = Instant::now();
+        }
+    }
+}
+
+impl Default for XudpCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A UDP socket for one sub-session; releases its cache lease on drop.
+struct Lease {
+    sock: Arc<DualUdp>,
+    shared: Arc<Shared>,
+    key: Option<CacheKey>,
+    /// Present when the socket is shared; replies then arrive through the hub.
+    hub: Option<Arc<UdpHub>>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(k) = self.key {
+            self.shared.xudp.release(k);
+        }
+    }
+}
+
+fn socket_address(sa: SocketAddr) -> (Address, u16) {
+    let a = match sa.ip() {
+        IpAddr::V4(v) => Address::V4(v),
+        IpAddr::V6(v) => Address::V6(v),
+    };
+    (a, sa.port())
+}
+
+pub(super) struct UdpSub {
+    dest: (Address, u16),
+    tx: mpsc::Sender<Datagram>,
+    /// Dropped on End so the worker stops forwarding replies while draining.
+    _end: oneshot::Sender<()>,
+}
+
+impl UdpSub {
+    pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: Vec<u8>) {
+        if let Some(c) = UdpCharge::take(queued, data.len()) {
+            let (a, p) = dest.unwrap_or_else(|| self.dest.clone());
+            let _ = self.tx.try_send((a, p, data, c));
+        }
+    }
+}
+
+/// One queued uplink datagram and its charge against `MAX_UDP_BACKLOG`.
+type Datagram = (Address, u16, Vec<u8>, UdpCharge);
+
+/// A queued datagram's bytes, given back when it is sent or dropped.
+struct UdpCharge {
+    queued: Arc<AtomicUsize>,
+    n: usize,
+}
+
+impl UdpCharge {
+    /// `None` (drop the datagram) when it is too large for the client side's
+    /// own limit or the session's UDP backlog is full.
+    fn take(queued: &Arc<AtomicUsize>, n: usize) -> Option<Self> {
+        if n > MAX_UDP_PAYLOAD {
+            return None;
+        }
+        if queued.fetch_add(n, Ordering::Relaxed) + n > MAX_UDP_BACKLOG {
+            queued.fetch_sub(n, Ordering::Relaxed);
+            return None;
+        }
+        Some(UdpCharge {
+            queued: Arc::clone(queued),
+            n,
+        })
+    }
+}
+
+impl Drop for UdpCharge {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.n, Ordering::Relaxed);
+    }
+}
+
+fn open_udp(ctx: &Ctx, global_id: Option<[u8; 8]>) -> io::Result<Lease> {
+    let shared = ctx.shared.clone();
+    match global_id {
+        Some(g) => {
+            let key = (ctx.shared.config.users[ctx.user].uuid, g);
+            let (sock, hub) = shared.xudp.acquire(key)?;
+            let key = hub.as_ref().map(|_| key);
+            Ok(Lease { sock, shared, key, hub })
+        }
+        None => Ok(Lease {
+            sock: Arc::new(DualUdp::bind()?),
+            shared,
+            key: None,
+            hub: None,
+        }),
+    }
+}
+
+pub(super) fn open(
+    ctx: &Ctx,
+    queued: &Arc<AtomicUsize>,
+    worker: Worker,
+    dest: (Address, u16),
+    global_id: Option<[u8; 8]>,
+    payload: Option<Vec<u8>>,
+) -> io::Result<Sub> {
+    let lease = open_udp(ctx, global_id)?;
+    let (tx, rx) = mpsc::channel(SUB_QUEUE);
+    let (end, closed) = oneshot::channel();
+    let udp = UdpSub { tx, dest, _end: end };
+    if let Some(data) = payload {
+        udp.enqueue(queued, None, data);
+    }
+    Ok(Sub {
+        gen_id: worker.gen_id,
+        kind: SubKind::Udp(Some(udp)),
+        handle: tokio::spawn(udp_task(worker, closed, lease, rx)),
+    })
+}
+
+async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, mut data_rx: mpsc::Receiver<Datagram>) {
+    let id = worker.id;
+    let dl_tx = &worker.dl_tx;
+    let shared = &lease.shared;
+    let sock = &lease.sock;
+    let hub = lease.hub.clone();
+    let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
+    // Replies for a shared socket arrive through its hub; a private one is read
+    // here. Reading a shared socket here is what raced other leases.
+    let (reply_tx, mut reply_rx) = mpsc::channel(SUB_QUEUE);
+    let up = async {
+        // Peers this sub-session has routed to itself, valid while the hub's
+        // epoch is `seen`: the common case, sending again to the same peer,
+        // then costs no lock.
+        let mut routed: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
+        let mut seen = u64::MAX;
+        let mut bt = BtFilter::new(shared.outbound.block_bittorrent());
+        // Reuse the last IPv4 literal briefly. Names honor the shared DNS TTL,
+        // and IPv6 literals go through the full embedded-address policy.
+        let mut last: Option<(Address, u16, SocketAddr, tokio::time::Instant)> = None;
+        while let Some((addr, port, data, _charge)) = data_rx.recv().await {
+            let now = tokio::time::Instant::now();
+            let resolved = match &last {
+                // The own-address list may have been refreshed since: an
+                // address that became ours is resolved (and refused) again.
+                Some((a, p, sa, at))
+                    if *a == addr && *p == port && now < *at + UDP_RESOLVE_REUSE && !shared.local.contains(sa.ip()) =>
+                {
+                    Ok(*sa)
+                }
+                _ => {
+                    let r = shared
+                        .outbound
+                        .resolve_udp(&addr, port, &shared.local, prefer)
+                        .await
+                        .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
+                    if matches!(&addr, Address::V4(_)) {
+                        last = r.as_ref().ok().map(|sa| (addr, port, *sa, now));
+                    }
+                    r
+                }
+            };
+            if let Ok(sa) = resolved {
+                if bt.blocks(sa, &data) {
+                    continue;
+                }
+                if let Some(h) = &hub
+                    && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
+                {
+                    // Replies from this destination belong to this sub-session.
+                    let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
+                    if before != seen || evicted || routed.len() >= ROUTE_CAP {
+                        routed.clear();
+                    }
+                    routed.insert(sa);
+                    seen = after;
+                }
+                let _ = sock.send_to(&data, sa).await;
+            }
+        }
+    };
+    let down = async {
+        match &hub {
+            Some(_) => {
+                while let Some(frame) = reply_rx.recv().await {
+                    if dl_tx.send(Msg::Frame(frame)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            None => {
+                // A reply larger than the client takes is dropped by `reply`;
+                // one byte more is enough to tell it was larger.
+                let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
+                loop {
+                    let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                        return;
+                    };
+                    if reply(dl_tx, id, src, &buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    // End may arrive in the same read as New. Stop taking replies
+    // immediately, but let the uplink finish its bounded queue.
+    let reply_end = {
+        tokio::pin!(up);
+        tokio::select! {
+            biased;
+            _ = closed => { up.await; false }
+            () = &mut up => false,
+            () = down => true,
+        }
+    };
+    drop(lease);
+
+    worker.complete(reply_end.then_some(0)).await;
+}
+
+/// Drops BitTorrent datagrams, and everything after them to the same peer.
+struct BtFilter {
+    on: bool,
+    /// Peers already sent to; a uTP SYN only counts as the first packet.
+    seen: std::collections::HashSet<SocketAddr>,
+    blocked: std::collections::HashSet<SocketAddr>,
+}
+
+impl BtFilter {
+    fn new(on: bool) -> Self {
+        BtFilter {
+            on,
+            seen: std::collections::HashSet::new(),
+            blocked: std::collections::HashSet::new(),
+        }
+    }
+
+    fn blocks(&mut self, peer: SocketAddr, data: &[u8]) -> bool {
+        if !self.on {
+            return false;
+        }
+        if self.blocked.contains(&peer) {
+            return true;
+        }
+        if self.seen.len() >= ROUTE_CAP {
+            self.seen.clear();
+        }
+        let first = self.seen.insert(peer);
+        if crate::outbound::bittorrent_udp(data, first) {
+            if self.blocked.len() >= ROUTE_CAP {
+                self.blocked.clear();
+            }
+            self.blocked.insert(peer);
+            crate::log!(3, "bittorrent_blocked", network = "udp");
+            return true;
+        }
+        false
+    }
+}
+
+/// Queues one datagram from `src` for the client; `Err` once the session is gone.
+async fn reply(dl_tx: &mpsc::Sender<Msg>, id: u16, src: SocketAddr, data: &[u8]) -> Result<(), ()> {
+    if data.len() > MAX_UDP_PAYLOAD {
+        // A datagram is indivisible, and the client cannot take one this big.
+        crate::log!(3, "mux_udp_reply_dropped", len = data.len(), max = MAX_UDP_PAYLOAD);
+        return Ok(());
+    }
+    dl_tx
+        .send(Msg::Frame(encode_udp_reply(id, src, data)))
+        .await
+        .map_err(|_| ())
+}
+
+fn encode_udp_reply(id: u16, src: SocketAddr, data: &[u8]) -> Vec<u8> {
+    let (a, p) = socket_address(src);
+    let mut f = Vec::with_capacity(data.len() + 32);
+    codec::encode_udp(&mut f, id, &a, p, None, data);
+    f
+}
+
+// ------------------------------------------------------------ plain UDP
+
+/// Plain VLESS UDP: u16-BE length-prefixed datagrams to/from one destination.
+pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
+    ctx: &Ctx,
+    rx: &mut R,
+    tx: &mut W,
+    dest: (Address, u16),
+) -> io::Result<()> {
+    let sock = DualUdp::bind()?;
+    let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
+    let outbound = &ctx.shared.outbound;
+    let idle = ctx.idle_timeout();
+    // The lookup is part of the session: it must not hold the connection's
+    // slot past the idle deadline, which nothing else enforces before the
+    // relay below starts.
+    let target = tokio::select! {
+        t = outbound.resolve_udp(&dest.0, dest.1, &ctx.shared.local, prefer) => t?,
+        _ = ctx.activity.idle_expired(idle) => return Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
+    };
+    let target = SocketAddr::new(target.ip().to_canonical(), target.port());
+    let sock = &sock;
+    let mut bt = BtFilter::new(outbound.block_bittorrent());
+
+    let up = async {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut start = 0usize;
+        loop {
+            {
+                let Some(chunk) = rx.read_chunk().await? else {
+                    return Ok::<(), io::Error>(());
+                };
+                ctx.activity.touch();
+                ctx.count_up(chunk.len());
+                buf.extend_from_slice(chunk);
+            }
+            while buf.len() - start >= 2 {
+                let len = u16::from_be_bytes([buf[start], buf[start + 1]]) as usize;
+                if buf.len() - start < 2 + len {
+                    break;
+                }
+                let datagram = &buf[start + 2..start + 2 + len];
+                if !bt.blocks(target, datagram) {
+                    // UDP send errors drop the datagram, as UDP would.
+                    let _ = sock.send_to(datagram, target).await;
+                }
+                start += 2 + len;
+            }
+            if start == buf.len() {
+                buf.clear();
+                start = 0;
+            } else if start >= 64 * 1024 {
+                buf.drain(..start);
+                start = 0;
+            }
+        }
+    };
+    let down = async {
+        let mut buf = vec![0u8; 2 + 65535];
+        loop {
+            let (n, src) = sock.recv_from(&mut buf[2..]).await?;
+            if src != target {
+                continue;
+            }
+            buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
+            tx.write_chunk(&buf[..2 + n]).await?;
+            ctx.count_down(2 + n);
+            ctx.activity.touch();
+        }
+    };
+    tokio::select! {
+        r = up => r,
+        r = down => r,
+        _ = ctx.activity.idle_expired(idle) => Ok(()),
+    }
+}
