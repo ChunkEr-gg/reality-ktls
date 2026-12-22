@@ -156,32 +156,29 @@ impl Shared {
     }
 }
 
+/// Reject a literal star in the requested name. Check it only on a match
+/// so a long list of unrelated patterns doesn't scan the whole SNI each time.
+fn matches_pattern(pattern: &str, name: &str, single_label: bool) -> bool {
+    let matched = match pattern.strip_prefix("*.") {
+        Some(suffix) => name
+            .strip_suffix(suffix)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|labels| !labels.is_empty() && (!single_label || !labels.contains('.'))),
+        None => pattern == name,
+    };
+    matched && !name.contains('*')
+}
+
 /// `*.example.com` matches one or more labels in front of example.com.
 pub fn name_matches(pattern: &str, name: &str) -> bool {
-    if name.contains('*') {
-        return false;
-    }
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => {
-            name.len() > suffix.len() + 1
-                && name.ends_with(suffix)
-                && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
-        }
-        None => pattern == name,
-    }
+    matches_pattern(pattern, name, false)
 }
 
 /// `*.example.com` matches exactly one label in front of example.com, the
 /// way a certificate's wildcard does (RFC 6125 6.4.3). kTLS serves its own
 /// certificate, so it takes only the names that certificate can be valid for.
 pub fn cert_name_matches(pattern: &str, name: &str) -> bool {
-    if name.contains('*') {
-        return false;
-    }
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => name_matches(pattern, name) && !name[..name.len() - suffix.len() - 1].contains('.'),
-        None => pattern == name,
-    }
+    matches_pattern(pattern, name, true)
 }
 
 enum Route {
@@ -1411,5 +1408,18 @@ mod tests {
         assert!(!cert_name_matches("*.example.com", "a.b.example.com"));
         assert!(!cert_name_matches("*.example.com", "example.com"));
         assert!(cert_name_matches("example.com", "example.com"));
+        for matcher in [name_matches, cert_name_matches] {
+            for name in [
+                "*.example.com",
+                "a*.example.com",
+                ".example.com",
+                "example.com",
+                "aexample.com",
+            ] {
+                assert!(!matcher("*.example.com", name), "{name}");
+            }
+            assert!(!matcher("a*b.example.com", "a*b.example.com"));
+            assert!(matcher("*.example.com", "a.example.com"));
+        }
     }
 }
