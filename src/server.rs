@@ -258,6 +258,10 @@ impl Limiter {
         if let Some(slot) = self.try_admit() {
             return slot;
         }
+        self.wait_for_slot().await
+    }
+
+    async fn wait_for_slot(self: &Arc<Self>) -> Admission {
         loop {
             // Register before rechecking to avoid missing a release.
             let freed = self.freed.notified();
@@ -806,7 +810,11 @@ async fn accept_loop(
 /// every slot stayed busy: the connection is then reset, like any other
 /// handshake that does not finish in time.
 async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Admission> {
-    match tokio::time::timeout(shared.config.handshake_timeout, handshakes.admit()).await {
+    // An uncontended handshake needs neither a clock read nor a timer.
+    if let Some(slot) = handshakes.try_admit() {
+        return Some(slot);
+    }
+    match tokio::time::timeout(shared.config.handshake_timeout, handshakes.wait_for_slot()).await {
         Ok(slot) => Some(slot),
         Err(_) => {
             crate::log!(1, "handshake_slots_exhausted", max = shared.config.max_handshakes);
@@ -824,7 +832,6 @@ async fn handle(
     covers: &Arc<Limiter>,
 ) {
     crate::net::tune_stream(&sock);
-    let local = sock.local_addr().unwrap_or(peer);
     let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
         Ok(ReadHello::Hello(h)) => h,
         Ok(ReadHello::NotHello(bytes)) => return to_cover(&shared, sock, bytes, covers).await,
@@ -843,7 +850,10 @@ async fn handle(
             // with; don't carry it through the session.
             drop(hello);
             match result {
-                Ok(est) => run::run_ktls(shared, current, sock, est, peer, local).await,
+                Ok(est) => {
+                    let local = sock.local_addr().unwrap_or(peer);
+                    run::run_ktls(shared, current, sock, est, peer, local).await;
+                }
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
             }
         }
@@ -950,6 +960,24 @@ mod tests {
             std::path::Path::new("."),
         )
         .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_admission_only_waits_under_pressure() {
+        let shared = Shared::build(test_config(), true, None).unwrap();
+        let slots = Limiter::new(1);
+        let start = tokio::time::Instant::now();
+        let first = handshake_slot(&shared, &slots).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(handshake_slot(&shared, &slots).await.is_none());
+        // Tokio rounds deadlines up to the next millisecond.
+        let timeout = shared.config.handshake_timeout;
+        assert!((timeout..=timeout + Duration::from_millis(1)).contains(&start.elapsed()));
+        assert_eq!(slots.available(), 0);
+        drop(first);
+        let now = tokio::time::Instant::now();
+        let _next = handshake_slot(&shared, &slots).await.unwrap();
+        assert_eq!(now.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
