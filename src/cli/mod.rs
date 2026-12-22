@@ -2,6 +2,7 @@
 
 mod actions;
 mod doc;
+mod files;
 mod menu;
 mod setup;
 mod system;
@@ -123,9 +124,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     };
     let new = crate::config::parse(&d.text(), base)?;
     crate::server::Shared::build(new.clone(), true, None)?;
-    actions::unchanged_since(config_path, &d)?;
-    let backup = actions::editor_backup(config_path, d.source())?;
-    system::write_config_with_backup(config_path, &d.text(), &backup)?;
+    files::edit(config_path, d.source(), &d.text())?;
     if action.0 == "add" {
         actions::print_links(&mut t, &new, action.1, None);
     } else {

@@ -1,0 +1,322 @@
+//! Durable configuration updates shared by setup, scripted edits and the menu.
+use std::fs::{self, File, Metadata, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::path::{Path, PathBuf};
+
+use tempfile::NamedTempFile;
+
+use super::system::{self, ACCOUNT, sync_dir};
+use super::term::Res;
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_added_extension("bak")
+}
+
+/// Prepare the entire replacement on the destination filesystem before
+/// publishing it. Apply group-readable permissions only after changing owner.
+fn stage(path: &Path, bytes: &[u8], original: Option<&Metadata>, mode: u32) -> Res<NamedTempFile> {
+    let show = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut tmp = NamedTempFile::new_in(parent(path)).map_err(show)?;
+    tmp.write_all(bytes).map_err(show)?;
+    let file = tmp.as_file();
+    if let Some(meta) = original {
+        let current = file.metadata().map_err(show)?;
+        if (meta.uid(), meta.gid()) != (current.uid(), current.gid()) {
+            fchown(file, Some(meta.uid()), Some(meta.gid())).map_err(show)?;
+        }
+    } else if system::is_root()
+        && let Some(gid) = system::group_id(ACCOUNT)
+    {
+        fchown(file, None, Some(gid)).map_err(show)?;
+    }
+    file.set_permissions(Permissions::from_mode(mode)).map_err(show)?;
+    file.sync_all().map_err(show)?;
+    Ok(tmp)
+}
+
+fn publish(tmp: NamedTempFile, dest: &Path) -> Res<()> {
+    tmp.persist(dest)
+        .map_err(|e| format!("{}: {}", dest.display(), e.error))?;
+    sync_dir(dest).map_err(|e| format!("{} was replaced but syncing its directory failed: {e}", dest.display()))
+}
+
+fn write_snapshot(meta: &Metadata, bytes: &[u8], backup: &Path) -> Res<()> {
+    // A backup name can itself be a symlink. Always replace its directory entry.
+    publish(stage(backup, bytes, Some(meta), meta.mode() & 0o640)?, backup)
+}
+
+pub fn install(path: &Path, previous: Option<&[u8]>, text: &str) -> Res<()> {
+    if let Some(before) = previous {
+        return replace(path, Previous::Setup(before), text).map(drop);
+    }
+    let dir = parent(path);
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        system::give_group(dir, ACCOUNT)?;
+        fs::set_permissions(dir, Permissions::from_mode(0o750)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // Another setup may have finished while this wizard was asking questions.
+    stage(path, text.as_bytes(), None, 0o640)?
+        .persist_noclobber(path)
+        .map_err(|e| format!("{}: {}", path.display(), e.error))?;
+    sync_dir(path).map_err(|e| format!("{} was created but syncing its directory failed: {e}", path.display()))
+}
+
+pub fn edit(path: &Path, before: &str, text: &str) -> Res<PathBuf> {
+    replace(path, Previous::Edit(before), text)
+}
+
+enum Previous<'a> {
+    // Setup replaces the directory entry even for linked or non-UTF8 configs.
+    Setup(&'a [u8]),
+    // Edits follow the symlink, keep ownership and mode, and protect stronger backups.
+    Edit(&'a str),
+}
+
+fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
+    let conflict = || {
+        format!(
+            "not saved: {} changed since it was read; read it again and redo the change",
+            path.display()
+        )
+    };
+    let show = |e: std::io::Error| format!("not saved: {}: {e}", path.display());
+    let file = File::options()
+        .read(true)
+        .write(matches!(previous, Previous::Edit(_)))
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(show)?;
+    // Hold the old inode through rename and directory sync. A delayed writer
+    // may have opened that inode before a rename, so check the path as well.
+    file.try_lock()
+        .map_err(|e| format!("not saved: cannot lock {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(show)?;
+    if !meta.is_file() {
+        return Err(format!("{}: expected a regular config file", path.display()));
+    }
+    let expected = match previous {
+        Previous::Setup(b) => b,
+        Previous::Edit(s) => s.as_bytes(),
+    };
+    let target = fs::canonicalize(path).map_err(show)?;
+    let verify = || {
+        let now = fs::metadata(path).map_err(show)?;
+        if (now.dev(), now.ino(), now.uid(), now.gid(), now.mode())
+            != (meta.dev(), meta.ino(), meta.uid(), meta.gid(), meta.mode())
+            || fs::canonicalize(path).map_err(show)? != target
+            || fs::read(&target).map_err(show)? != expected
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    };
+    verify()?;
+    let (dest, backup, owner, mode) = match previous {
+        Previous::Setup(_) => (path, backup_path(path), None, 0o640),
+        Previous::Edit(before) => (
+            target.as_path(),
+            editor_backup(path, before)?,
+            Some(&meta),
+            meta.mode() & 0o777,
+        ),
+    };
+    if fs::canonicalize(parent(&backup))
+        .map_err(show)?
+        .join(backup.file_name().ok_or("invalid backup path")?)
+        == target
+    {
+        return Err("not saved: the backup is the linked configuration itself".into());
+    }
+    let tmp = stage(dest, text.as_bytes(), owner, mode).map_err(|e| format!("{e}; nothing was changed"))?;
+    verify()?;
+    write_snapshot(&meta, expected, &backup)?;
+    verify()?;
+    publish(tmp, dest)?;
+    Ok(backup)
+}
+
+/// Prefer the usual recovery files, but never evict a stronger configuration
+/// from either one. Overflow snapshots are separate for each weaker tier.
+fn editor_backup(path: &Path, previous: &str) -> Res<PathBuf> {
+    let tier = config_tier(path, previous);
+    for backup in [backup_path(path), path.with_added_extension("previous")] {
+        match snapshot_tier(path, &backup)? {
+            Some(saved) if saved > tier => continue,
+            _ => return Ok(backup),
+        }
+    }
+    let suffix = match tier {
+        0 => "draft",
+        1 => "incomplete",
+        // Only a standalone configuration can outrank this one in both files.
+        _ => "activated",
+    };
+    let overflow = path.with_added_extension(suffix);
+    let mut candidate = overflow.clone();
+    for index in 1_u64.. {
+        // Installing a certificate can make an old snapshot usable without
+        // changing its bytes. Recheck every destination, including numbered ones.
+        if snapshot_tier(path, &candidate)?.is_none_or(|saved| saved <= tier) {
+            return Ok(candidate);
+        }
+        candidate = overflow.with_added_extension(index.to_string());
+    }
+    Err(format!("no available recovery path for {}", path.display()))
+}
+
+fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let error = |e: std::io::Error| format!("{}: {e}", backup.display());
+    let mut file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(backup)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
+    if !file.metadata().map_err(error)?.is_file() {
+        return Err(format!("{}: expected a regular backup file", backup.display()));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(error)?;
+    Ok(Some(
+        std::str::from_utf8(&bytes).map_or(0, |text| config_tier(config_path, text)),
+    ))
+}
+
+pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
+    let Ok(c) = crate::config::parse(text, path.parent().unwrap_or(Path::new("."))) else {
+        return 0;
+    };
+    let standalone = crate::config::check_monitor_bind(&c).is_ok();
+    if crate::server::Shared::build(c, true, None).is_err() {
+        return 1;
+    }
+    if standalone { 3 } else { 2 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_cannot_overwrite_an_intervening_change_or_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "new").unwrap();
+        assert!(install(&path, None, "other").is_err());
+        assert!(
+            install(&path, Some(b"old"), "other")
+                .unwrap_err()
+                .contains("changed since it was read")
+        );
+        assert!(
+            edit(&path, "old", "other")
+                .unwrap_err()
+                .contains("changed since it was read")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn setup_replaces_a_link_and_preserves_non_utf8_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = dir.path().join("original.toml");
+        fs::write(&original, [0xff, 0]).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        install(&path, Some(&[0xff, 0]), "new").unwrap();
+        assert!(!path.is_symlink());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), [0xff, 0]);
+        assert_eq!(fs::read(original).unwrap(), [0xff, 0]);
+    }
+
+    #[test]
+    fn locks_cover_both_setup_and_scripted_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "old").unwrap();
+        let lock = File::open(&path).unwrap();
+        lock.lock().unwrap();
+        assert!(edit(&path, "old", "updated").is_err());
+        assert!(install(&path, Some(b"old"), "new").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(!backup_path(&path).exists());
+        drop(lock);
+        assert!(edit(&path, "old", "updated").is_ok());
+    }
+
+    #[test]
+    fn a_backup_keeps_the_configs_mode() {
+        let dir = std::env::temp_dir().join(format!("rk-bak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.toml");
+        std::fs::write(&path, "new").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(backup_path(&path), "stale").unwrap();
+        std::fs::set_permissions(backup_path(&path), std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_snapshot(&path.metadata().unwrap(), b"old", &backup_path(&path)).unwrap();
+        let bak = backup_path(&path);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "old");
+        assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o640);
+
+        // Replace a symlink at the backup name without modifying its target.
+        let original = dir.join("original.toml");
+        std::fs::write(&original, "keep me").unwrap();
+        std::fs::remove_file(&bak).unwrap();
+        std::os::unix::fs::symlink(&original, &bak).unwrap();
+        write_snapshot(&path.metadata().unwrap(), b"older", &backup_path(&path)).unwrap();
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
+        assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file left");
+
+        // A directory we cannot add to: nothing is saved without a backup,
+        // and the old `.bak` is left alone. (Root ignores the mode.)
+        if !system::is_root() {
+            let before = std::fs::read_to_string(&path).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let r = edit(&path, &before, "saved");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(r.unwrap_err().contains("nothing was changed"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_config_is_private_and_an_old_one_is_backed_up() {
+        let dir = std::env::temp_dir().join(format!("rk-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("sub/config.toml");
+        install(&path, None, "a = 1\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        edit(&path, "a = 1\n", "a = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 2\n");
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "a = 1\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
