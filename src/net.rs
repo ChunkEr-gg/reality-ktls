@@ -520,14 +520,13 @@ const GSO_BYTES: usize = 65_507;
 
 /// How many datagrams from the front one GSO send can carry: equal sizes, of
 /// which the last may be shorter.
-fn gso_run<T: AsRef<[u8]>>(datagrams: &[T]) -> usize {
-    let len = |d: &T| d.as_ref().len();
-    let Some(segment) = datagrams.first().map(len) else {
+fn gso_run(mut lengths: impl Iterator<Item = usize>) -> usize {
+    let Some(segment) = lengths.next() else {
         return 0;
     };
     let mut run = 1;
     let mut last = segment;
-    for next in datagrams[1..].iter().take(GSO_MAX - 1).map(len) {
+    for next in lengths.take(GSO_MAX - 1) {
         if last != segment || next > segment || next == 0 || run * segment + next > GSO_BYTES {
             break;
         }
@@ -624,20 +623,59 @@ impl DualUdp {
         while let Some(first) = rest.first() {
             let segment = first.as_ref().len();
             let gso = segment < self.gso_limit.load(Ordering::Relaxed);
-            let (run, after) = rest.split_at(if gso { gso_run(rest) } else { 1 });
+            let (run, after) = rest.split_at(if gso {
+                gso_run(rest.iter().map(|d| d.as_ref().len()))
+            } else {
+                1
+            });
             rest = after;
-            if run.len() > 1 {
-                match self.send_run(run, segment, to).await {
-                    // Too long for the path, or no GSO on the way out.
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EMSGSIZE | libc::EIO)) => {
-                        self.gso_limit.fetch_min(segment, Ordering::Relaxed);
-                    }
-                    _ => continue,
-                }
+            if run.len() > 1 && self.send_gso(run, segment, to).await {
+                continue;
             }
             for datagram in run {
                 let _ = self.send_to(datagram.as_ref(), to).await;
             }
+        }
+    }
+
+    /// Like send_all for consecutive datagrams in one buffer. Give the
+    /// kernel one slice per GSO run instead of building a list of slices
+    /// and then having both userspace and the kernel walk an iovec array.
+    #[cfg(feature = "client")]
+    pub async fn send_packed(&self, bytes: &[u8], mut ends: &[usize], to: SocketAddr) {
+        let mut start = 0;
+        while let Some(&first) = ends.first() {
+            let segment = first - start;
+            let n = if segment < self.gso_limit.load(Ordering::Relaxed) {
+                let mut at = start;
+                gso_run(ends.iter().map(|&end| end - mem::replace(&mut at, end)))
+            } else {
+                1
+            };
+            let end = ends[n - 1];
+            let run = &bytes[start..end];
+            if n == 1 {
+                let _ = self.send_to(run, to).await;
+            } else if !self.send_gso(&[run], segment, to).await {
+                // A multi-packet run never includes an empty datagram.
+                for packet in run.chunks(segment) {
+                    let _ = self.send_to(packet, to).await;
+                }
+            }
+            start = end;
+            ends = &ends[n..];
+        }
+    }
+
+    /// False only if the datagrams should be retried individually.
+    async fn send_gso<T: AsRef<[u8]> + Sync>(&self, run: &[T], segment: usize, to: SocketAddr) -> bool {
+        match self.send_run(run, segment, to).await {
+            // Too long for the path, or no GSO on the way out.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EMSGSIZE | libc::EIO)) => {
+                self.gso_limit.fetch_min(segment, Ordering::Relaxed);
+                false
+            }
+            _ => true,
         }
     }
 
@@ -1438,7 +1476,7 @@ mod tests {
 
     #[test]
     fn a_gso_run_is_equal_sizes_with_a_shorter_end() {
-        let run = |lens: &[usize]| gso_run(&lens.iter().map(|&n| vec![0_u8; n]).collect::<Vec<_>>());
+        let run = |lens: &[usize]| gso_run(lens.iter().copied());
         assert_eq!(run(&[5]), 1);
         assert_eq!(run(&[5, 5, 5]), 3);
         assert_eq!(run(&[5, 5, 3, 3]), 3, "the shorter one ends the run");
@@ -1484,6 +1522,32 @@ mod tests {
             );
             let limit = if gso_known(&sock.sock) { usize::MAX } else { 0 };
             assert_eq!(sock.gso_limit.load(Ordering::Relaxed), limit, "GSO was refused");
+        }
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn packed_runs_keep_short_and_empty_datagrams_even_on_gso_refusal() {
+        let sent = mixed_datagrams();
+        let mut bytes = Vec::new();
+        let mut ends = Vec::new();
+        for datagram in &sent {
+            bytes.extend_from_slice(datagram);
+            ends.push(bytes.len());
+        }
+        for reject in [false, true] {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sock = DualUdp::bind().unwrap();
+            if reject {
+                setsockopt_int(sock.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+            }
+            let ((), ()) = tokio::join!(
+                sock.send_packed(&bytes, &ends, peer.local_addr().unwrap()),
+                assert_receives(&peer, &sent)
+            );
+            if reject {
+                assert!(sock.gso_limit.load(Ordering::Relaxed) <= 1);
+            }
         }
     }
 
