@@ -31,6 +31,12 @@ with tempfile.TemporaryDirectory(prefix="e2e fixtures ") as directory:
     assert not list(root.glob(".fixtures-*"))
     # A concurrent attempt must fail before rotating keys or opening any ports.
     key = (root / "key.pem").read_bytes()
+    for option in ["NATIVE_ONLY", "EXPECT_KTLS"]:
+        env = dict(os.environ, E2E_WORK=directory, BIN=str(binary), NATIVE_ONLY="1", EXPECT_KTLS="0")
+        env[option] = "yes"
+        result = subprocess.run([script.with_name("run.sh")], timeout=3, capture_output=True, env=env)
+        assert result.returncode == 2 and option.encode() in result.stderr
+        assert (root / "key.pem").read_bytes() == key
     lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)

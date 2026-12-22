@@ -474,4 +474,8 @@ tests/uml/build.sh            # once: builds the guest kernel, ~10 minutes
 tests/uml/run.sh              # e2e with kernel TLS; KERNEL=0 for userspace
 ```
 
-With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, that sessions ran with kernel TX and RX, and that downloads were spliced. UML is slow (1 CPU), so it checks correctness, not speed.
+To check a server-only build, set `BIN` to the server, `CLIENT_BIN` to a build
+with the client enabled and `NATIVE_ONLY=1`. Both modes check the download
+checksum, measure the TX and RX counters in `/proc/net/tls_stat` during the
+transfer and require the same session to report kernel TX, RX and splice
+when kernel TLS is enabled. UML uses one CPU, so timings are for diagnostics only.
