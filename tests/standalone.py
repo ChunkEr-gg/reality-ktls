@@ -266,12 +266,16 @@ uuid = "{uuid}"
 
         sequence = 0
 
-        def reload(outcome):
+        def reload(outcome, *, repeat=False):
             nonlocal sequence
-            sequence += 1
             server.send_signal(signal.SIGHUP)
-            assert notify.recv(4096) == b"RELOADING=1"
-            ready(sequence, outcome)
+            for i in range(2 if repeat else 1):
+                assert notify.recv(4096) == b"RELOADING=1"
+                # A second request during preparation must wait its turn.
+                if repeat and i == 0:
+                    server.send_signal(signal.SIGHUP)
+                sequence += 1
+                ready(sequence, outcome)
 
         ready(0, "ready")
         wait_port(server, port)
@@ -291,7 +295,7 @@ uuid = "{uuid}"
                    f"127.0.0.1:{socks}", f"http://127.0.0.1:{origin.server_port}/"]
         assert subprocess.run(request, stdout=subprocess.PIPE).returncode != 0
         write_config(user, "allow_private_destinations = true")
-        reload("applied")
+        reload("applied", repeat=True)
         assert subprocess.check_output(request) == b"standalone round trip"
         # A special file at a persistent input must not stall the service or an edit.
         for source in (config, work / "cert.pem", work / "key.pem"):
