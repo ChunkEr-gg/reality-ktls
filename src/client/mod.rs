@@ -225,7 +225,7 @@ fn run_proxy(
 ) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
-    let result = local.block_on(&runtime, async {
+    let serve = async {
         // Bind all listeners up front so a port conflict on --http-listen fails
         // cleanly before announcing SOCKS5 as listening.
         let socks_listener = TcpListener::bind(listen).await?;
@@ -243,18 +243,20 @@ fn run_proxy(
             report: Rc::new(report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
         };
-        let serve_all = async {
-            let socks = proxy.serve(socks_listener, Protocol::Socks);
-            if let Some(listener) = http_listener {
-                tokio::try_join!(socks, proxy.serve(listener, Protocol::Http)).map(|((), ())| ())
-            } else {
-                socks.await
-            }
-        };
+        let socks = proxy.serve(socks_listener, Protocol::Socks);
+        if let Some(listener) = http_listener {
+            tokio::try_join!(socks, proxy.serve(listener, Protocol::Http)).map(|((), ())| ())
+        } else {
+            socks.await
+        }
+    };
+    let result = local.block_on(&runtime, async {
+        // Signal registration happens on the first poll. Do that before
+        // opening or announcing either listener, even on an immediate bind.
         tokio::select! {
             biased;
             r = shutdown => r,
-            r = serve_all => r,
+            r = serve => r,
         }
     });
     drop(local);
@@ -329,6 +331,22 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 panic!("expected TLS");
             };
             assert_eq!(alpn, ["test+one", "http/1.1", "test%2Cone", "a&b=c"]);
+        }
+    }
+
+    #[test]
+    fn shutdown_is_armed_before_reporting_listeners() {
+        for outcome in [Ok(()), Err(io::Error::other("cannot register shutdown"))] {
+            let expected = outcome.as_ref().err().map(io::Error::kind);
+            let result = run_proxy(
+                loopback_profile(),
+                ClientOptions::default(),
+                "127.0.0.1:0".parse().unwrap(),
+                Some("127.0.0.1:0".parse().unwrap()),
+                |_| panic!("announced listeners after shutdown was already requested or failed"),
+                std::future::ready(outcome),
+            );
+            assert_eq!(result.err().map(|error| error.kind()), expected);
         }
     }
 
