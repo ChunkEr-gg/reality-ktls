@@ -566,6 +566,7 @@ async fn downlink_splits_at_the_writer_chunk_cap() {
             id: 1,
             gen_id: None,
             data: f,
+            _room: None,
         })
         .await
         .unwrap();
@@ -1104,4 +1105,86 @@ async fn small_datagrams_of_one_read_all_arrive() {
         up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
     })
     .await;
+}
+
+/// Writes only while `open` holds permits, one per chunk.
+struct GatedTx {
+    open: Arc<tokio::sync::Semaphore>,
+    out: UnboundedSender<Vec<u8>>,
+}
+impl PlainWrite for GatedTx {
+    async fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        self.open.acquire().await.unwrap().forget();
+        self.out.send(data.to_vec()).map_err(|_| io::Error::other("closed"))
+    }
+    async fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// With a client link slower than the destinations the queue is always full,
+/// and all of it goes out before a reply that comes now.
+#[tokio::test]
+async fn a_small_reply_waits_behind_little_of_the_downloads() {
+    const DOWNLOADS: u16 = 8;
+    let flood = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (flood_port, echo_port) = (flood.local_addr().unwrap().port(), echo.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = flood.accept().await {
+            tokio::spawn(async move { while s.write_all(&[1; 64 * 1024]).await.is_ok() {} });
+        }
+    });
+    tokio::spawn(async move {
+        let (mut s, _) = echo.accept().await.unwrap();
+        let (mut r, mut w) = s.split();
+        let _ = tokio::io::copy(&mut r, &mut w).await;
+    });
+
+    let ctx = test_ctx();
+    let (up, up_rx) = unbounded_channel();
+    let (out, down_rx) = unbounded_channel();
+    let open = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut rx = MockRx { rx: up_rx, cur: vec![] };
+    let mut tx = GatedTx {
+        open: Arc::clone(&open),
+        out,
+    };
+    let mut down = Out {
+        rx: down_rx,
+        buf: vec![],
+    };
+    let client = async {
+        let echo_id = DOWNLOADS;
+        let to = |port| {
+            let (addr, port) = v4(port);
+            Some((NET_TCP, addr, port))
+        };
+        up.send(frame(echo_id, STATUS_NEW, OPT_DATA, to(echo_port), &[], Some(b"one")))
+            .unwrap();
+        assert_eq!(down.next().await.data, b"one");
+        for id in 0..DOWNLOADS {
+            up.send(frame(id, STATUS_NEW, 0, to(flood_port), &[], None)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        up.send(frame(echo_id, STATUS_KEEP, OPT_DATA, None, &[], Some(b"two")))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        open.add_permits(10_000);
+        let mut ahead = 0;
+        loop {
+            let f = down.next().await;
+            if f.id == echo_id {
+                assert_eq!(f.data, b"two");
+                return ahead;
+            }
+            ahead += f.data.len();
+        }
+    };
+    let ahead = tokio::select! {
+        ahead = client => ahead,
+        r = serve_mux(&ctx, &mut rx, &mut tx) => panic!("ended: {r:?}"),
+    };
+    assert!(ahead > 0, "the downloads were not running");
+    assert!(ahead <= 3 * DOWN_BYTES, "{ahead} bytes went first");
 }

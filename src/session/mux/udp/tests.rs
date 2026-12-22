@@ -5,7 +5,8 @@ use super::*;
 use tokio::net::UdpSocket;
 
 use super::super::tests::test_ctx_with;
-use super::super::{DOWN_QUEUE, Frame, SubPermit};
+use super::super::{DOWN_BYTES, DOWN_QUEUE, Frame, SubPermit};
+use tokio::sync::Semaphore;
 
 fn ukey(user: u8, gid: u8) -> CacheKey {
     ([user; 16], [gid; 8])
@@ -338,6 +339,7 @@ async fn an_idle_udp_sub_session_holds_no_budget() {
         id: 1,
         gen_id: 1,
         dl_tx,
+        room: Arc::new(Semaphore::new(DOWN_BYTES)),
     };
     let task = tokio::spawn(udp_task(worker, closed, lease, rx));
     for burst in [vec![b"hello".to_vec(); 5], vec![b"d1:1:y1:qe".to_vec(); 5]] {
