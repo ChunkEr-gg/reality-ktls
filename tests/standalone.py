@@ -15,8 +15,29 @@ import threading
 import time
 
 
-def start(stack, *args, cwd, **env):
-    proc = subprocess.Popen(args, cwd=cwd, env={"PATH": "", "HOME": str(cwd), **env})
+@contextlib.contextmanager
+def closed_pipe():
+    read, write = os.pipe()
+    os.close(read)
+    with os.fdopen(write, "wb") as pipe:
+        yield pipe
+
+
+def check_closed_output(binary, client, config):
+    # A downstream consumer exits early. Commands should report failure
+    # without panicking, even in the release build with panic=abort.
+    with closed_pipe() as pipe:
+        for command in ([binary, "help"], [binary, "generate", "uuid"],
+                        [binary, "check", "-c", config], [binary, "user", "-c", config, "list"],
+                        [binary, "share", "-c", config, "test"], [client, "client", "--help"]):
+            result = subprocess.run(command, stdout=pipe, stderr=subprocess.PIPE, timeout=5)
+            assert result.returncode == 1 and result.stderr.startswith(b"error: writing stdout:"), result
+        result = subprocess.run([binary, "invalid-command"], stderr=pipe, timeout=5)
+        assert result.returncode == 1
+
+
+def start(stack, *args, cwd, stderr=None, **env):
+    proc = subprocess.Popen(args, cwd=cwd, stderr=stderr, env={"PATH": "", "HOME": str(cwd), **env})
     stack.callback(stop, proc)
     return proc
 
@@ -119,7 +140,9 @@ os.execv(sys.argv[2], sys.argv[2:])
     with socket.create_server(("::", monitor), family=socket.AF_INET6, dualstack_ipv6=False) as v6:
         assert v6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)
         assert launch(v6, "check").wait(timeout=10) == 0
-        proc = launch(v6, "run")
+        # A disappearing log collector must not terminate a running service.
+        with closed_pipe() as pipe:
+            proc = launch(v6, "run", stderr=pipe)
         try:
             wait_port(proc, monitor)
             assert subprocess.check_output(["curl", "-fsS", "--noproxy", "*", "--max-time", "3",
@@ -204,6 +227,7 @@ uuid = "{uuid}"
         assert subprocess.run([binary, "check", "-c", config], capture_output=True).returncode != 0
     write_config(user)
     cli("check", "-c", config)
+    check_closed_output(binary, client_binary, config)
     # A one-shot read can still be fed by a pipe.
     piped = work / "piped.toml"
     piped.symlink_to("/dev/stdin")
@@ -281,8 +305,9 @@ uuid = "{uuid}"
         assert subprocess.run(request, capture_output=True).returncode != 0
         fresh_link = work / "replacement-profile"
         fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
-        fresh_client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",
-                             "--link-file", fresh_link, "--tls-pin", pin, cwd=work)
+        with closed_pipe() as pipe:
+            fresh_client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",
+                                 "--link-file", fresh_link, "--tls-pin", pin, cwd=work, stderr=pipe)
         wait_port(fresh_client, fresh_socks)
         fresh_request = [f"127.0.0.1:{fresh_socks}" if arg == f"127.0.0.1:{socks}" else arg for arg in request]
         assert subprocess.check_output(fresh_request) == b"standalone round trip"

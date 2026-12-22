@@ -164,7 +164,12 @@ pub fn emit(line: &str) {
             }
         }
     }
-    eprintln!("{line}");
+    diagnostic(line);
+}
+
+/// The log collector can close its pipe while the service is still running.
+pub fn diagnostic(line: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 fn write_rfc3339(out: &mut String, t: std::time::SystemTime) {

@@ -19,6 +19,12 @@ pub use menu::command as menu;
 pub use setup::command as setup;
 pub use term::stdin_is_tty;
 
+/// A closed pipe or full output file is a command failure. The release
+/// binary would abort if a printing macro encountered the same error.
+pub fn print_line(line: impl std::fmt::Display) -> Res<()> {
+    writeln!(std::io::stdout().lock(), "{line}").map_err(|e| format!("writing stdout: {e}"))
+}
+
 fn snapshot(path: &Path) -> Res<(String, crate::config::Config)> {
     crate::config::snapshot(path, None)
 }
@@ -72,7 +78,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     if matches!(args.as_slice(), [] | ["list"]) {
         let config = crate::config::load(config_path)?;
         for u in &config.users {
-            println!("{}\t{}", u.name, crate::util::format_uuid(&u.uuid));
+            print_line(format_args!("{}\t{}", u.name, crate::util::format_uuid(&u.uuid)))?;
         }
         return Ok(());
     }
