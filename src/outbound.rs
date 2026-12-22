@@ -406,7 +406,7 @@ impl Outbound {
 
 async fn resolve_proxy_addrs(
     proxy: &Proxy,
-    resolver: Option<&Resolver>,
+    resolver: Option<&Arc<Resolver>>,
     deadline: Instant,
 ) -> io::Result<Vec<SocketAddr>> {
     let (host, port) = crate::config::split_host_port(&proxy.addr)
