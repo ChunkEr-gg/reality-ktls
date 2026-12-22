@@ -27,7 +27,7 @@ ln -sf /proc/self/fd /dev/fd; ln -sf /proc/self/fd/0 /dev/stdin; ln -sf /proc/se
 ip link set lo up || guest_error "failed to enable loopback"
 echo "guest kernel: $(uname -r)"
 echo "tls_stat lines: $(grep -c . /proc/net/tls_stat 2>/dev/null || echo none)"
-cd "$RK_ROOT"
+cd "$RK_ROOT" || guest_error "failed to enter repository"
 # Not as guest root: nginx would chown its temp dirs, which hostfs refuses.
 setpriv --reuid="$RK_UID" --regid="$RK_GID" --clear-groups env HOME="$RK_HOME" \
   E2E_WORK="$RK_WORK" EXPECT_KTLS="$RK_EXPECT" BIG_MB="$RK_BIG_MB" BIN="$RK_BIN" \
