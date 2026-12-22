@@ -434,6 +434,82 @@ pub fn trim_heap_soon() {
     }
 }
 
+/// What a connection may do in one turn, in units of tokio's task budget: a
+/// task has 128 of them each time it runs. Waiting for a socket to be ready
+/// and then trying does not use any, so a connection whose sockets are always
+/// ready would keep the worker until its transfer ends.
+pub mod turn {
+    use std::task::{Context, Poll, Waker};
+
+    use tokio::task::coop;
+
+    /// Relayed bytes that make one unit: 256 KiB to a turn.
+    pub const BYTES: usize = 2048;
+
+    /// Lets the other connections run first if this one's turn is over. To be
+    /// awaited before taking anything, so that nothing is lost if the caller
+    /// is dropped here.
+    pub async fn next() {
+        coop::consume_budget().await;
+    }
+
+    /// Counts work that is done. Never waits.
+    pub fn spend(units: usize) {
+        for _ in 0..units {
+            match coop::poll_proceed(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(unit) => unit.made_progress(),
+                Poll::Pending => break,
+            }
+        }
+    }
+}
+
+/// What a worker's connections see of each other.
+#[cfg(test)]
+pub mod fairness {
+    use std::cell::Cell;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::task::Poll;
+
+    use tokio::task::coop;
+
+    /// Whether `op`, which could go on at once, first lets others run when the
+    /// task has used up its turn.
+    pub async fn ends_with_the_budget(op: impl Future) -> bool {
+        while coop::has_budget_remaining() {
+            coop::consume_budget().await;
+        }
+        let mut op = pin!(op);
+        std::future::poll_fn(|cx| Poll::Ready(op.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// Runs `work` next to a task that always wants to run. Returns how far
+    /// `progress` got at most between two turns of that task.
+    pub async fn longest(progress: Rc<Cell<usize>>, work: impl Future) -> usize {
+        let seen = Rc::new(Cell::new((0, 0)));
+        let look = {
+            let seen = Rc::clone(&seen);
+            move || {
+                let (last, longest) = seen.get();
+                let now = progress.get();
+                seen.set((now, longest.max(now - last)));
+            }
+        };
+        let other = look.clone();
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(async move {
+            loop {
+                other();
+                tokio::task::yield_now().await;
+            }
+        });
+        local.run_until(work).await;
+        look();
+        seen.get().1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
