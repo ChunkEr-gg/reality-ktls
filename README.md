@@ -269,6 +269,9 @@ Build the client with `cargo build --locked --release`. That binary accepts
 the `vless://` links printed by `share`. Save **one** link
 to a file on the client machine. If the server offers both paths, select the link
 with `security=reality` or `security=tls`. The link contains the user's credentials.
+The native client reads up to 16 KiB per file, including the final newline.
+If an individual `ktls.alpn` protocol contains a comma, the URI format cannot
+preserve it. Use `share --format xray` to export that protocol list for Xray.
 
 ```sh
 # On the server, export the REALITY link for alice using its public address.
