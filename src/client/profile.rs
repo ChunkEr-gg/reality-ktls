@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,13 +8,11 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio::time::Instant;
 
 use crate::config::split_host_port;
+use crate::host::HostAddrs;
 use crate::ktls::sol::KernelCaps;
 use crate::util;
-
-const SERVER_DNS_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClientOptions {
@@ -40,18 +38,10 @@ impl Default for ClientOptions {
     }
 }
 
-struct ServerDns {
-    addrs: Arc<[SocketAddr]>,
-    expires: Instant,
-}
-
 pub struct Profile {
-    pub host: String,
-    pub port: u16,
+    pub(super) addrs: HostAddrs,
     pub uuid: [u8; 16],
     pub transport: Transport,
-    /// A single in-flight lookup serves all concurrent dials on a miss.
-    server_dns: tokio::sync::Mutex<Option<ServerDns>>,
 }
 
 pub enum Transport {
@@ -241,53 +231,10 @@ impl Profile {
             },
         };
         Ok(Self {
-            host: parsed.host,
-            port: parsed.port,
+            addrs: HostAddrs::new(&parsed.host, parsed.port),
             uuid: parsed.uuid,
             transport,
-            server_dns: tokio::sync::Mutex::new(None),
         })
-    }
-
-    /// The shared address list also identifies the exact lookup a dial used.
-    /// A fresh result can contain the same IPs as an expired one.
-    pub(super) async fn resolve_server(&self, deadline: Instant) -> std::io::Result<(Arc<[SocketAddr]>, bool)> {
-        if let Ok(ip) = self.host.parse::<IpAddr>() {
-            return Ok((Arc::from([SocketAddr::new(ip, self.port)]), false));
-        }
-        let timed_out = |_| std::io::Error::new(std::io::ErrorKind::TimedOut, "server DNS lookup timed out");
-        let mut cache = tokio::time::timeout_at(deadline, self.server_dns.lock())
-            .await
-            .map_err(timed_out)?;
-        if let Some(entry) = cache.as_ref()
-            && entry.expires > Instant::now()
-        {
-            return Ok((Arc::clone(&entry.addrs), true));
-        }
-        let addrs: Arc<[SocketAddr]> =
-            tokio::time::timeout_at(deadline, tokio::net::lookup_host((self.host.as_str(), self.port)))
-                .await
-                .map_err(timed_out)??
-                .collect();
-        if addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "server DNS returned no addresses",
-            ));
-        }
-        *cache = Some(ServerDns {
-            addrs: Arc::clone(&addrs),
-            expires: Instant::now() + SERVER_DNS_TTL,
-        });
-        Ok((addrs, false))
-    }
-
-    pub(super) fn invalidate_server_dns(&self, used: &Arc<[SocketAddr]>) {
-        // The client runs on one LocalSet. Only a refresh of an already
-        // expired or missing entry can hold this lock across a yield.
-        if let Ok(mut cache) = self.server_dns.try_lock() {
-            cache.take_if(|entry| Arc::ptr_eq(&entry.addrs, used));
-        }
     }
 }
 
@@ -409,42 +356,6 @@ mod tests {
     }
 
     const AUTHORITY: &str = "vless://eeeeeeee-1111-4111-8111-111111111111@[::1]:443/";
-
-    #[tokio::test]
-    async fn concurrent_dials_share_a_lookup_and_late_errors_leave_its_replacement_intact() {
-        let link = format!(
-            "{}?security=tls&sni=server.test",
-            AUTHORITY.replace("[::1]", "localhost")
-        );
-        let profile = Profile::parse(&link, Some(&"cd".repeat(32))).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let (a, b) = tokio::try_join!(profile.resolve_server(deadline), profile.resolve_server(deadline)).unwrap();
-        assert_ne!(a.1, b.1, "only one dial should have refreshed DNS");
-        assert!(Arc::ptr_eq(&a.0, &b.0));
-        profile.invalidate_server_dns(&a.0);
-        let (replacement, cached) = profile.resolve_server(deadline).await.unwrap();
-        assert!(!cached);
-        assert!(!Arc::ptr_eq(&replacement, &a.0));
-        profile.invalidate_server_dns(&b.0);
-        let (current, cached) = profile.resolve_server(deadline).await.unwrap();
-        assert!(cached);
-        assert!(Arc::ptr_eq(&current, &replacement));
-    }
-
-    #[tokio::test]
-    async fn literal_server_addresses_do_not_enter_the_dns_cache() {
-        let profile = Profile::parse(
-            &format!("{AUTHORITY}?security=tls&sni=server.test"),
-            Some(&"cd".repeat(32)),
-        )
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        for _ in 0..2 {
-            let (addrs, cached) = profile.resolve_server(deadline).await.unwrap();
-            assert!(!cached);
-            assert_eq!(&*addrs, &["[::1]:443".parse::<SocketAddr>().unwrap()]);
-        }
-    }
 
     #[test]
     fn server_share_links_parse_without_runtime_tls_setup() {

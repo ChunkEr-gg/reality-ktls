@@ -254,17 +254,17 @@ async fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<Tc
 }
 
 async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStream, Option<Arc<[SocketAddr]>>)> {
-    let (addrs, from_cache) = profile.resolve_server(deadline).await?;
+    let (addrs, from_cache) = profile.addrs.get(deadline).await?;
     match connect_addrs(&addrs, deadline).await {
         Ok(sock) => Ok((sock, from_cache.then_some(addrs))),
         Err(error) if from_cache => {
             // A cached IP may have rotated. Retry the TCP connection once,
             // sharing the original deadline and any concurrent refresh.
-            profile.invalidate_server_dns(&addrs);
+            profile.addrs.forget(&addrs);
             if Instant::now() >= deadline {
                 return Err(error);
             }
-            let (fresh, _) = profile.resolve_server(deadline).await?;
+            let (fresh, _) = profile.addrs.get(deadline).await?;
             Ok((connect_addrs(&fresh, deadline).await?, None))
         }
         Err(error) => Err(error),
@@ -295,7 +295,7 @@ async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::R
     }
     .inspect_err(|_| {
         if let Some(addrs) = cached {
-            profile.invalidate_server_dns(&addrs);
+            profile.addrs.forget(&addrs);
         }
     })?;
     Ok(Opened { sock, keys, vision })
@@ -807,8 +807,8 @@ mod tests {
             format!("vless://eeeeeeee-1111-4111-8111-111111111111@localhost:{port}/?sni=server.test&security=tls");
         let profile = Profile::parse(&link, Some(&"cd".repeat(32))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        assert!(!profile.resolve_server(deadline).await.unwrap().1);
-        assert!(profile.resolve_server(deadline).await.unwrap().1);
+        assert!(!profile.addrs.get(deadline).await.unwrap().1);
+        assert!(profile.addrs.get(deadline).await.unwrap().1);
         let gone = async {
             let (sock, _) = peer.accept().await.unwrap();
             drop(sock);
@@ -818,7 +818,7 @@ mod tests {
             .unwrap();
         assert!(result.is_err());
         assert!(
-            !profile.resolve_server(deadline).await.unwrap().1,
+            !profile.addrs.get(deadline).await.unwrap().1,
             "the next connection must resolve again"
         );
     }

@@ -381,6 +381,12 @@ eviction of idle entries, and session id ≠ 0.
   from then on. A and AAAA are queried in parallel; when one of them fails (not merely
   empty), the other's addresses are cached only for the failure TTL, so the lost family
   is asked again soon.
+- `host.rs`: the addresses of the hosts the process itself dials, which are the covers
+  and a client's server. They come from the system resolver and are used for 60 s. Dials
+  that miss together share one lookup and its result, even a failure. The lookup runs on
+  if a dial gives up; after 5 s without an answer, new dials start another. A dial that
+  finds the addresses older than 30 s has them looked up again in the background, and a
+  failed dial discards only the list it used.
 - Cover-relay limit (`server.rs`): a second resizable `Limiter` of half of
   `max_connections` (at least 1), taken with `try_admit` before a cover is dialled and
   held for the whole splice. With none free the client is reset at once
