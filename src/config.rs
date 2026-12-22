@@ -102,6 +102,8 @@ struct RawReality {
     server_names: Vec<String>,
     #[serde(default)]
     max_time_diff_ms: Option<u64>,
+    handshake_burst: Option<u32>,
+    handshake_rate: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +158,10 @@ pub struct Reality {
     pub covers: Vec<String>,
     pub server_names: Vec<String>,
     pub max_time_diff: Duration,
+    /// Per-user limit on authenticated handshakes: this many at once, then
+    /// `handshake_rate` per second. Past it a client is relayed to the cover.
+    pub handshake_burst: u32,
+    pub handshake_rate: u32,
 }
 
 impl Reality {
@@ -517,12 +523,22 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
                             what makes replay protection complete)"
                     .into());
             }
+            // One proxied TCP connection is one handshake, so these also bound
+            // how fast one user can open connections.
+            let limit = |key: &str, value: Option<u32>, default: u32| match value.unwrap_or(default) {
+                n @ 1..=100_000 => Ok(n),
+                _ => Err(format!("reality.{key}: must be within 1..=100000")),
+            };
+            let handshake_burst = limit("handshake_burst", r.handshake_burst, 512)?;
+            let handshake_rate = limit("handshake_rate", r.handshake_rate, 128)?;
             Some(Reality {
                 private_key,
                 private_key_file: key_file,
                 covers: r.covers,
                 server_names: r.server_names.iter().map(|s| s.to_ascii_lowercase()).collect(),
                 max_time_diff: Duration::from_millis(ms),
+                handshake_burst,
+                handshake_rate,
             })
         }
     };
@@ -1113,6 +1129,30 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
              server_names=[\"a\"]\n[[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
         );
         assert!(parse(&dns, Path::new("/")).unwrap_err().contains("dns.max_ttl_secs"));
+    }
+
+    #[test]
+    fn handshake_limits_have_defaults_and_bounds() {
+        let with = |extra: &str| {
+            let text = format!(
+                "[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n{extra}\n\
+                 [[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+            );
+            parse(&text, Path::new("/")).map(|c| {
+                let r = c.reality.unwrap();
+                (r.handshake_burst, r.handshake_rate)
+            })
+        };
+        assert_eq!(with(""), Ok((512, 128)));
+        assert_eq!(with("handshake_burst=64\nhandshake_rate=16"), Ok((64, 16)));
+        for (key, value) in [
+            ("handshake_burst", "0"),
+            ("handshake_rate", "0"),
+            ("handshake_rate", "100001"),
+        ] {
+            let err = with(&format!("{key}={value}")).unwrap_err();
+            assert!(err.contains(key), "{key}={value}: {err}");
+        }
     }
 
     #[test]
