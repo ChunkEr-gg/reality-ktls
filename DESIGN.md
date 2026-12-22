@@ -237,9 +237,15 @@ when the downlink can switch to raw relay. The outer record payload grows
 with the record count, up to 16384 bytes. Frames can span consecutive
 records. The VLESS response header shares the first frame's record.
 
-`Rx` and `Tx::send_from` start with a small buffer and double it while reads
-fill it. After one second of silence the grown buffer is replaced by a small
-one, and `util::trim_heap_soon` returns the freed memory to the system: one
+`Tx::send_from` takes a read buffer from the worker's spares when there is
+something to read and gives it back before it waits, so an idle stream holds
+none and busy streams share memory that is still in the cache. In userspace TLS
+without Vision framing it reads up to four records at once, straight into the
+places their plaintext has on the wire, and seals them there.
+
+`Rx` starts with a small buffer and doubles it while reads fill it. After one
+second of silence the grown buffer is replaced by a small one, and
+`util::trim_heap_soon` returns the freed memory to the system: one
 `malloc_trim` on the blocking pool, five seconds later, for all streams that
 went quiet meanwhile. Streams whose buffer never grew arm no timer.
 

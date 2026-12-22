@@ -9,6 +9,8 @@ pub const MAX_PLAINTEXT: usize = 16 * 1024;
 /// TLS 1.3 allows 256 bytes of expansion; TLS 1.2 AEAD needs 8 + 16.
 pub const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 256;
 const TAG_LEN: usize = 16;
+/// Most a record without padding adds to its plaintext (TLS 1.2 AES-GCM).
+pub const MAX_OVERHEAD: usize = HEADER_LEN + 8 + TAG_LEN;
 
 pub const CT_CHANGE_CIPHER_SPEC: u8 = 20;
 pub const CT_ALERT: u8 = 21;
@@ -166,13 +168,14 @@ impl Sealer {
         &self.keys
     }
 
+    /// Bytes of a record in front of its plaintext.
+    pub fn lead(&self) -> usize {
+        HEADER_LEN + self.keys.aead.explicit_nonce(self.keys.version)
+    }
+
     /// Wire length of a record carrying `plaintext_len` bytes with no padding.
-    #[cfg(test)]
     pub fn overhead(&self) -> usize {
-        HEADER_LEN
-            + TAG_LEN
-            + self.keys.aead.explicit_nonce(self.keys.version)
-            + usize::from(self.keys.version == Version::Tls13)
+        self.lead() + usize::from(self.keys.version == Version::Tls13) + TAG_LEN
     }
 
     /// Appends one protected record. `pad` (TLS 1.3 only) adds zero bytes
@@ -209,9 +212,6 @@ impl Sealer {
         pad: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), RecordError> {
-        if self.keys.seq == u64::MAX {
-            return Err(RecordError::SeqExhausted);
-        }
         let mut total_plain = 0_usize;
         for s in slices {
             total_plain = total_plain.checked_add(s.len()).ok_or(RecordError::Malformed)?;
@@ -219,71 +219,73 @@ impl Sealer {
         if total_plain > MAX_PLAINTEXT {
             return Err(RecordError::Malformed);
         }
-        let nonce = self.keys.nonce();
+        let tls13 = self.keys.version == Version::Tls13;
+        let wire_len = self
+            .overhead()
+            .checked_add(total_plain.checked_add(pad).ok_or(RecordError::Malformed)?)
+            .ok_or(RecordError::Malformed)?;
+        if wire_len - HEADER_LEN > MAX_CIPHERTEXT || (pad != 0 && !tls13) {
+            return Err(RecordError::Malformed);
+        }
         let start = out.len();
-        match self.keys.version {
+        out.reserve(wire_len);
+        out.resize(start + self.lead(), 0);
+        for s in slices {
+            out.extend_from_slice(s);
+        }
+        if tls13 {
+            out.push(content_type);
+        }
+        out.resize(start + wire_len, 0);
+        let sealed = self.protect(content_type, &mut out[start..]);
+        if sealed.is_err() {
+            out.truncate(start);
+        }
+        sealed
+    }
+
+    /// Protects the `len` bytes of plaintext that lie at `lead()` in `slot`,
+    /// without moving them. Returns the length of the record, which starts at
+    /// the front of `slot`.
+    pub fn seal_in_place(&mut self, content_type: u8, slot: &mut [u8], len: usize) -> Result<usize, RecordError> {
+        if len > MAX_PLAINTEXT {
+            return Err(RecordError::Malformed);
+        }
+        let wire_len = self.overhead() + len;
+        let end = self.lead() + len;
+        let record = slot.get_mut(..wire_len).ok_or(RecordError::Malformed)?;
+        if self.keys.version == Version::Tls13 {
+            record[end] = content_type;
+        }
+        self.protect(content_type, record)?;
+        Ok(wire_len)
+    }
+
+    /// Completes a record that has everything but its header, explicit nonce
+    /// and tag.
+    fn protect(&mut self, content_type: u8, record: &mut [u8]) -> Result<(), RecordError> {
+        if self.keys.seq == u64::MAX {
+            return Err(RecordError::SeqExhausted);
+        }
+        let nonce = self.keys.nonce();
+        let [hi, lo] = ((record.len() - HEADER_LEN) as u16).to_be_bytes();
+        let (lead, body) = record.split_at_mut(self.lead());
+        let (body, tag) = body.split_at_mut(body.len() - TAG_LEN);
+        let (header, explicit) = lead.split_at_mut(HEADER_LEN);
+        explicit.copy_from_slice(&nonce[12 - explicit.len()..]);
+        let nonce = Nonce::assume_unique_for_key(nonce);
+        let sealed = match self.keys.version {
             Version::Tls13 => {
-                let inner_len = total_plain
-                    .checked_add(1)
-                    .and_then(|n| n.checked_add(pad))
-                    .ok_or(RecordError::Malformed)?;
-                let wire_len = inner_len.checked_add(TAG_LEN).ok_or(RecordError::Malformed)?;
-                if wire_len > MAX_CIPHERTEXT {
-                    return Err(RecordError::Malformed);
-                }
-                out.reserve(HEADER_LEN + wire_len);
-                out.extend_from_slice(&[CT_APPLICATION_DATA, 3, 3]);
-                out.extend_from_slice(&(wire_len as u16).to_be_bytes());
-                for s in slices {
-                    out.extend_from_slice(s);
-                }
-                out.push(content_type);
-                if pad > 0 {
-                    out.resize(out.len() + pad, 0);
-                }
-                let (header, body) = out[start..].split_at_mut(HEADER_LEN);
-                let tag = match self.key.seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&*header),
-                    body,
-                ) {
-                    Ok(tag) => tag,
-                    Err(_) => {
-                        out.truncate(start);
-                        return Err(RecordError::Decrypt);
-                    }
-                };
-                out.extend_from_slice(tag.as_ref());
+                header.copy_from_slice(&[CT_APPLICATION_DATA, 3, 3, hi, lo]);
+                self.key.seal_in_place_separate_tag(nonce, Aad::from(&*header), body)
             }
             Version::Tls12 => {
-                if pad != 0 {
-                    return Err(RecordError::Malformed);
-                }
-                let explicit = self.keys.aead.explicit_nonce(Version::Tls12);
-                let wire_len = explicit + total_plain + TAG_LEN;
-                out.reserve(HEADER_LEN + wire_len);
-                out.extend_from_slice(&[content_type, 3, 3]);
-                out.extend_from_slice(&(wire_len as u16).to_be_bytes());
-                out.extend_from_slice(&nonce[12 - explicit..]);
-                for s in slices {
-                    out.extend_from_slice(s);
-                }
-                let aad = tls12_aad(self.keys.seq, content_type, total_plain);
-                let body = &mut out[start + HEADER_LEN + explicit..];
-                let tag =
-                    match self
-                        .key
-                        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), body)
-                    {
-                        Ok(tag) => tag,
-                        Err(_) => {
-                            out.truncate(start);
-                            return Err(RecordError::Decrypt);
-                        }
-                    };
-                out.extend_from_slice(tag.as_ref());
+                header.copy_from_slice(&[content_type, 3, 3, hi, lo]);
+                let aad = tls12_aad(self.keys.seq, content_type, body.len());
+                self.key.seal_in_place_separate_tag(nonce, Aad::from(aad), body)
             }
-        }
+        };
+        tag.copy_from_slice(sealed.map_err(|_| RecordError::Decrypt)?.as_ref());
         self.keys.seq += 1;
         Ok(())
     }
@@ -444,6 +446,37 @@ mod tests {
                 assert_eq!(ct, CT_APPLICATION_DATA);
                 assert_eq!(&wire[range.start..range.start + 2], &prefix);
                 assert_eq!(&wire[range.start + 2..range.end], body);
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_sealed_in_place_is_the_same() {
+        for version in [Version::Tls12, Version::Tls13] {
+            for aead in [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::Chacha20Poly1305] {
+                let (mut copied, _) = pair(version, aead);
+                let (mut placed, _) = pair(version, aead);
+                for len in [0, 1, 100, MAX_PLAINTEXT] {
+                    let data: Vec<u8> = (0..len).map(|x| x as u8).collect();
+                    let mut wire = Vec::new();
+                    copied.seal(CT_APPLICATION_DATA, &data, 0, &mut wire).unwrap();
+                    // What an earlier record left behind must not show.
+                    let mut slot = vec![0xee; placed.overhead() + MAX_PLAINTEXT];
+                    let lead = placed.lead();
+                    slot[lead..lead + len].copy_from_slice(&data);
+                    let sealed = placed.seal_in_place(CT_APPLICATION_DATA, &mut slot, len).unwrap();
+                    assert!(slot[..sealed] == wire[..], "{version:?} {aead:?} {len}");
+                }
+                let mut slot = vec![0; placed.overhead() + MAX_PLAINTEXT + 1];
+                assert!(matches!(
+                    placed.seal_in_place(CT_APPLICATION_DATA, &mut slot, MAX_PLAINTEXT + 1),
+                    Err(RecordError::Malformed)
+                ));
+                placed.keys.seq = u64::MAX;
+                assert!(matches!(
+                    placed.seal_in_place(CT_APPLICATION_DATA, &mut slot, 1),
+                    Err(RecordError::SeqExhausted)
+                ));
             }
         }
     }
