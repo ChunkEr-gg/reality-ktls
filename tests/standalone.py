@@ -15,8 +15,8 @@ import threading
 import time
 
 
-def start(stack, *args, cwd):
-    proc = subprocess.Popen(args, cwd=cwd, env={"PATH": "", "HOME": str(cwd)})
+def start(stack, *args, cwd, **env):
+    proc = subprocess.Popen(args, cwd=cwd, env={"PATH": "", "HOME": str(cwd), **env})
     stack.callback(stop, proc)
     return proc
 
@@ -156,7 +156,22 @@ uuid = "{uuid}"
     link = work / "profile"
     link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
     with contextlib.ExitStack() as stack:
-        server = start(stack, binary, "run", "-c", config, "--no-kernel-tls", cwd=work)
+        notify = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        notify.bind(str(work / "notify"))
+        notify.settimeout(5)
+        server = start(stack, binary, "run", "-c", config, "--no-kernel-tls", cwd=work,
+                       NOTIFY_SOCKET=notify.getsockname())
+
+        def ready(sequence, outcome):
+            message = notify.recv(4096).decode()
+            assert message == f"READY=1\nSTATUS=Config reload {sequence} {outcome}", message
+
+        def reload(sequence, outcome):
+            server.send_signal(signal.SIGHUP)
+            assert notify.recv(4096) == b"RELOADING=1"
+            ready(sequence, outcome)
+
+        ready(0, "ready")
         wait_port(server, port)
         status = subprocess.check_output(["curl", "-ksS", "--noproxy", "*", "--max-time", "4",
                                           "--resolve", f"standalone.test:{port}:127.0.0.1",
@@ -174,24 +189,20 @@ uuid = "{uuid}"
                    f"127.0.0.1:{socks}", f"http://127.0.0.1:{origin.server_port}/"]
         assert subprocess.run(request, stdout=subprocess.PIPE).returncode != 0
         write_config(user, "allow_private_destinations = true")
-        server.send_signal(signal.SIGHUP)
-        for _ in range(30):
-            response = subprocess.run(request, capture_output=True)
-            if response.returncode == 0 and response.stdout == b"standalone round trip":
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("authenticated standalone transfer failed")
+        reload(1, "applied")
+        assert subprocess.check_output(request) == b"standalone round trip"
+        config.write_text("invalid = [")
+        reload(2, "rejected")
+        # A rejected reload must leave the old generation serving.
+        assert subprocess.check_output(request) == b"standalone round trip"
+        write_config(user, 'allow_private_destinations = true\nlog_file = "."')
+        reload(3, "log-file-failed")
+        assert subprocess.check_output(request) == b"standalone round trip"
         # A deferred monitoring change must still install the credential revocation.
         write_config("22222222-2222-4222-8222-222222222222",
                      f'allow_private_destinations = true\nmetrics_listen = "127.0.0.1:{monitor}"')
-        server.send_signal(signal.SIGHUP)
-        for _ in range(30):
-            if subprocess.run(request, capture_output=True).returncode != 0:
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("revoked standalone user retained access")
+        reload(4, "applied")
+        assert subprocess.run(request, capture_output=True).returncode != 0
         fresh_link = work / "replacement-profile"
         fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
         fresh_client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",

@@ -702,6 +702,40 @@ fn clear_defer_accept(l: &std::net::TcpListener) {
 // systemd
 // ---------------------------------------------------------------------------
 
+/// Service status contains no paths, usernames or raw error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    Ready,
+    Applied,
+    Rejected,
+    LogFileFailed,
+}
+
+impl Reload {
+    pub fn notify(self, sequence: u64) {
+        let outcome = match self {
+            Self::Ready => "ready",
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+            Self::LogFileFailed => "log-file-failed",
+        };
+        sd_notify(&format!("READY=1\nSTATUS=Config reload {sequence} {outcome}"));
+    }
+
+    pub fn parse(text: &str) -> Option<(u64, Self)> {
+        let (sequence, outcome) = text.strip_prefix("Config reload ")?.split_once(' ')?;
+        let sequence = sequence.parse().ok()?;
+        let result = match outcome {
+            "ready" if sequence == 0 => Self::Ready,
+            "applied" => Self::Applied,
+            "rejected" => Self::Rejected,
+            "log-file-failed" => Self::LogFileFailed,
+            _ => return None,
+        };
+        Some((sequence, result))
+    }
+}
+
 fn sd_notify_to(target: &str, state: &str) -> io::Result<()> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};

@@ -371,17 +371,18 @@ pub async fn serve(
     } else {
         None
     };
-    net::sd_notify("READY=1");
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let mut reload_sequence = 0_u64;
+    net::Reload::Ready.notify(reload_sequence);
     loop {
         tokio::select! {
             _ = hup.recv() => {
                 net::sd_notify("RELOADING=1");
                 let previous = current.read().ok().map(|s| Arc::clone(&s));
-                match crate::config::load_with_listeners(&config_path, Some(&active_addresses)).and_then(|mut c| {
+                let outcome = match crate::config::load_with_listeners(&config_path, Some(&active_addresses)).and_then(|mut c| {
                     if c.metrics_listen != metrics_listen {
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
                         c.metrics_listen = metrics_listen;
@@ -392,9 +393,13 @@ pub async fn serve(
                         crate::util::set_log_level(new.config.log_level);
                         // A file that cannot be opened keeps the old sink: the
                         // reload itself is still good.
-                        if let Err(e) = crate::util::set_log_file(new.config.log_file.as_ref()) {
-                            crate::log!(0, "log_file_failed", error = e);
-                        }
+                        let outcome = match crate::util::set_log_file(new.config.log_file.as_ref()) {
+                            Ok(()) => net::Reload::Applied,
+                            Err(e) => {
+                                crate::log!(0, "log_file_failed", error = e);
+                                net::Reload::LogFileFailed
+                            }
+                        };
                         // Retire the old generation's prober only now that the
                         // new one is built: a failed reload must leave the live
                         // generation still probing its covers.
@@ -410,14 +415,17 @@ pub async fn serve(
                         if handshakes.resize(new.config.max_handshakes) {
                             crate::log!(2, "reload_handshakes", max = new.config.max_handshakes);
                         }
-                        if let Ok(mut w) = current.write() {
-                            *w = Arc::new(new);
-                        }
+                        *current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(new);
                         crate::log!(2, "reloaded");
+                        outcome
                     }
-                    Err(e) => crate::log!(0, "reload_failed", error = e),
-                }
-                net::sd_notify("READY=1");
+                    Err(e) => {
+                        crate::log!(0, "reload_failed", error = e);
+                        net::Reload::Rejected
+                    }
+                };
+                reload_sequence += 1;
+                outcome.notify(reload_sequence);
             }
             _ = term.recv() => break,
             _ = int.recv() => break,
