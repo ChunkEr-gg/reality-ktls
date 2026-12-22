@@ -1,5 +1,6 @@
 //! `reality-ktls setup`: a guided first configuration.
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::net::IpAddr;
 use std::path::Path;
@@ -190,18 +191,20 @@ fn ask_ktls<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, reality_name: O
 }
 
 fn ask_users<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<Vec<(String, String)>> {
-    let mut users: Vec<(String, String)> = Vec::new();
+    let mut users = Vec::new();
+    let mut taken = HashSet::new();
     loop {
-        let default = format!("user{}", users.len() + 1);
+        let default = super::suggest_user(users.len() + 1, |name| taken.contains(name));
         let name = t.ask_valid("User name", Some(&default), |s| {
             valid_user_name(s)?;
-            if users.iter().any(|(n, _)| n == s) {
+            if taken.contains(s) {
                 return Err(format!("`{s}` is already added"));
             }
             Ok(s.to_owned())
         })?;
         let uuid = util::format_uuid(&util::random_uuid());
         t.ok(&format!("{name}: {uuid}"));
+        taken.insert(name.clone());
         users.push((name, uuid));
         if !t.confirm("Add another user?", false)? {
             return Ok(users);
@@ -495,6 +498,15 @@ mod tests {
     use super::*;
     use crate::check_cover::Verdict;
     use crate::cli::term::tests::{output, scripted};
+
+    #[test]
+    fn setup_suggests_a_free_name_after_a_manual_choice() {
+        let mut t = scripted("user2\ny\n\nn\n");
+        let users = ask_users(&mut t).unwrap();
+        assert_eq!(users[0].0, "user2");
+        assert_eq!(users[1].0, "user3");
+        assert!(!output(&t).contains("already added"));
+    }
 
     fn env<'a>(probe: &'a dyn Fn(&Target, u16) -> Option<Vec<Line>>, exists: &'a dyn Fn(&str) -> bool) -> Env<'a> {
         Env {
