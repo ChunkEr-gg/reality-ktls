@@ -283,6 +283,54 @@ mod tests {
     }
 
     #[test]
+    fn exported_server_addresses_round_trip_through_the_link_parser() {
+        let config = crate::config::parse(
+            r#"
+[ktls]
+domains = ["server.test"]
+cert = "cert.pem"
+key = "key.pem"
+[[users]]
+name = "alice"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#,
+            std::path::Path::new("/"),
+        )
+        .unwrap();
+        for address in [
+            "localhost",
+            "example.org.",
+            "example.org",
+            "127.0.0.1",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "name.33",
+            "a..test",
+            "*.example.org",
+            "vpn%2F.example.org",
+            "bad-.org",
+        ] {
+            let opts = crate::share::Opts {
+                address: Some(address),
+                sni: None,
+                port: Some(8443),
+                format: "uri",
+            };
+            let export = crate::share::links(&config, "alice", &opts);
+            let host = address.trim_matches(['[', ']']);
+            if rustls::pki_types::ServerName::try_from(host).is_err() {
+                assert!(export.is_err(), "exported an unusable address {address}");
+                continue;
+            }
+            let exported = export.unwrap();
+            let parsed = profile::ShareLink::parse(&exported.lines[0].1, None).unwrap();
+            assert_eq!(parsed.host, host);
+            assert_eq!(parsed.port, 8443);
+            assert_eq!(parsed.name.to_str(), "server.test");
+        }
+    }
+
+    #[test]
     fn http_bind_failure_reports_no_listeners() {
         let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let error = run_proxy(
