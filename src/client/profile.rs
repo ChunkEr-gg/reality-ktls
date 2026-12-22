@@ -291,8 +291,38 @@ impl Profile {
     }
 }
 
+/// Whether the CPU has instructions for AES-GCM.
+pub(super) fn has_aes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("aes") && is_x86_feature_detected!("pclmulqdq");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    false
+}
+
+/// Cipher suites in the order to ask for them, which most servers follow.
+/// AES-128 is first, as in browsers: its handshake hashes with SHA-256, which
+/// CPUs have instructions for, and SHA-384 costs both ends about 7% more.
+/// Without AES instructions ChaCha20 is several times faster than either.
+fn cipher_suites(aes: bool) -> Vec<rustls::SupportedCipherSuite> {
+    use rustls::crypto::aws_lc_rs::cipher_suite;
+    let mut suites = vec![
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    if !aes {
+        suites.rotate_right(1);
+    }
+    suites
+}
+
 fn tls_config(alpn: Vec<String>, pin: Option<[u8; 32]>) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = rustls::crypto::CryptoProvider {
+        cipher_suites: cipher_suites(has_aes()),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
     let algorithms = provider.signature_verification_algorithms;
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -364,6 +394,19 @@ impl ServerCertVerifier for PinnedCert {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::CipherSuite;
+
+    #[test]
+    fn the_cheapest_cipher_comes_first() {
+        let names = |aes| cipher_suites(aes).iter().map(|s| s.suite()).collect::<Vec<_>>();
+        let (aes128, aes256, chacha) = (
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        );
+        assert_eq!(names(true), [aes128, aes256, chacha]);
+        assert_eq!(names(false), [chacha, aes128, aes256]);
+    }
 
     const AUTHORITY: &str = "vless://eeeeeeee-1111-4111-8111-111111111111@[::1]:443/";
 
