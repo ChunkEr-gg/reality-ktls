@@ -179,7 +179,10 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   `deploy/config.example.toml` fails `check` until you generate a real one.
 - **kTLS certificates from Let's Encrypt:** there is no built-in ACME. Use certbot with
   [`deploy/certbot-deploy-hook.sh`](deploy/certbot-deploy-hook.sh), which copies each
-  renewed certificate where the service user can read it and reloads. Set `DOMAIN` in it
+  renewed certificate where the service user can read it and reloads. The hook uses
+  `flock` from util-linux to serialize renewals in the destination directory. It stages
+  both files privately and restores the previous pair if a rename or validation fails.
+  Set `DOMAIN` in it
   (the lineage name; `setup` fills it in): certbot runs every hook for every renewal, and
   the hook refuses to run without it. It keeps the old pair if `check` rejects the new
   one (or removes the new one if there was none), touches nothing if the
