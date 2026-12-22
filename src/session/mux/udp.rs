@@ -12,15 +12,20 @@ use tokio::task::JoinHandle;
 
 use super::codec::MAX_UDP_PAYLOAD;
 use super::{Ctx, PlainRead, PlainWrite, Sub, SubKind, Worker, codec};
-use crate::net::DualUdp;
+use crate::net::{DualUdp, GSO_MAX};
 use crate::server::Shared;
 use crate::session::vless::Address;
 
 #[cfg(test)]
 mod tests;
 
-/// Queued uplink items per sub-session.
-const SUB_QUEUE: usize = 64;
+/// Datagrams one sub-session may have queued for its destination. The limit
+/// that matters is `MAX_UDP_BACKLOG`: one read from the client can bring
+/// hundreds of small datagrams before the sub-session gets to run.
+const UPLINK_QUEUE: usize = 1024;
+
+/// Messages the shared socket's hub may have queued for one sub-session.
+const REPLY_QUEUE: usize = 64;
 
 /// How long a UDP sub-session reuses its last destination's resolution.
 const UDP_RESOLVE_REUSE: Duration = Duration::from_secs(5);
@@ -451,7 +456,7 @@ pub(super) fn open(
     payload: Option<Vec<u8>>,
 ) -> io::Result<Sub> {
     let lease = open_udp(ctx, global_id)?;
-    let (tx, rx) = mpsc::channel(SUB_QUEUE);
+    let (tx, rx) = mpsc::channel(UPLINK_QUEUE);
     let (end, closed) = oneshot::channel();
     let udp = UdpSub { tx, dest, _end: end };
     if let Some(data) = payload {
@@ -472,7 +477,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
     // Replies for a shared socket arrive through its hub; a private one is read
     // here. Reading a shared socket here is what raced other leases.
-    let (reply_tx, mut reply_rx) = mpsc::channel(SUB_QUEUE);
+    let (reply_tx, mut reply_rx) = mpsc::channel(REPLY_QUEUE);
     let up = async {
         // Peers this sub-session has routed to itself, valid while the hub's
         // epoch is `seen`: the common case, sending again to the same peer,
@@ -517,7 +522,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
             let Ok(sa) = resolved else { continue };
             batch.push(data);
             charges.push(charge);
-            while batch.len() < SUB_QUEUE {
+            while batch.len() < GSO_MAX {
                 match data_rx.try_recv() {
                     Ok((a, p, data, charge)) if a == addr && p == port => {
                         batch.push(data);
