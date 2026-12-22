@@ -356,7 +356,9 @@ impl<'a> Rx<'a> {
 
     /// Reads more ciphertext. Record-exact while the kernel may still take
     /// over, so the kernel's queue starts at a record boundary.
-    async fn fill(&mut self) -> io::Result<usize> {
+    async fn fill(&mut self, needed: usize) -> io::Result<usize> {
+        let have = self.end - self.start;
+        debug_assert!(needed > have);
         if self.start == self.end {
             self.start = 0;
             self.end = 0;
@@ -365,43 +367,38 @@ impl<'a> Rx<'a> {
             self.end -= self.start;
             self.start = 0;
         }
-        let mut limit = if self.kernel_ok && matches!(self.mode, RxMode::Pending(_) | RxMode::Soft(_)) {
-            let have = self.end - self.start;
-            match record::record_len(&self.buf[self.start..self.end]) {
-                Ok(Some(total)) => {
-                    if self.start + total > self.buf.len() {
-                        let new_len = (self.start + total).max(self.buf.len() * 2).min(RX_BUF);
-                        self.buf.resize(new_len.max(self.start + total), 0);
-                    }
-                    total - have
-                }
-                Ok(None) => record::HEADER_LEN - have,
-                Err(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad record header")),
-            }
+        let target = self.start + needed;
+        if target > self.buf.len() {
+            self.buf.resize(target.max((self.buf.len() * 2).min(RX_BUF)), 0);
+        }
+        let mut limit = if self.kernel_ok {
+            needed - have
         } else {
-            if let Ok(Some(total)) = record::record_len(&self.buf[self.start..self.end])
-                && self.start + total > self.buf.len()
-            {
-                let new_len = (self.start + total).max(self.buf.len() * 2).min(RX_BUF);
-                self.buf.resize(new_len.max(self.start + total), 0);
-            }
             self.buf.len() - self.end
         };
-        if self.end == 0 && self.buf.len() > RX_BUF_INIT {
-            if let Some(n) = unless_idle(read_some(self.sock, &mut self.buf[..limit])).await? {
+        let idle_size = RX_BUF_INIT.max(needed);
+        if self.buf.capacity() > idle_size {
+            let end = self.end;
+            if let Some(n) = unless_idle(read_some(self.sock, &mut self.buf[end..end + limit])).await? {
                 return Ok(self.filled(n));
             }
-            self.shrink();
-            limit = limit.min(RX_BUF_INIT);
+            self.shrink(idle_size);
+            limit = limit.min(idle_size - self.end);
         }
         let end = self.end;
         let n = read_some(self.sock, &mut self.buf[end..end + limit]).await?;
         Ok(self.filled(n))
     }
 
-    /// Goes back to a small buffer; the grown one must be empty.
-    fn shrink(&mut self) {
-        self.buf = vec![0; RX_BUF_INIT];
+    /// A quiet stream may still hold a prefix of the next record. Keep it
+    /// at the front of the smaller buffer with space to finish that record.
+    fn shrink(&mut self, size: usize) {
+        let pending = &self.buf[self.start..self.end];
+        let mut buf = vec![0; size];
+        buf[..pending.len()].copy_from_slice(pending);
+        self.end = pending.len();
+        self.start = 0;
+        self.buf = buf;
         crate::util::trim_heap_soon();
     }
 
@@ -459,7 +456,7 @@ impl<'a> Rx<'a> {
                         // Nothing is lost: the kernel delivers whole records,
                         // so a read that has begun does not wait again.
                         let Some(read) = unless_idle(read).await? else {
-                            self.shrink();
+                            self.shrink(RX_BUF_INIT);
                             continue;
                         };
                         read
@@ -487,12 +484,12 @@ impl<'a> Rx<'a> {
                     let avail = &self.buf[self.start..self.end];
                     let total = match record::record_len(avail) {
                         Ok(Some(total)) if total <= avail.len() => total,
-                        Ok(_) => {
+                        Ok(needed) => {
                             self.try_kernel();
                             if matches!(self.mode, RxMode::Kernel) {
                                 continue;
                             }
-                            if self.fill().await? == 0 {
+                            if self.fill(needed.unwrap_or(record::HEADER_LEN)).await? == 0 {
                                 if self.start == self.end {
                                     // FIN without close_notify: treat as end of stream.
                                     self.eof = true;
@@ -1237,6 +1234,32 @@ mod tests {
         tokio::time::pause();
         assert!(timeout(Duration::from_secs(2), idle).await.is_err());
         tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn an_idle_partial_record_keeps_only_its_own_bytes() {
+        let wire = records(2, MAX_PLAINTEXT);
+        let first = wire.len() / 2;
+        for kernel_ok in [false, true] {
+            for fragment in [1, 4, 5, 5000, first - 1] {
+                let (sock, mut peer) = socket_pair().await;
+                let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+                let split = first + fragment;
+                let mut rx = Rx::new(&sock, keys(), wire[..split].to_vec(), kernel_ok, &traffic, &activity).unwrap();
+                rx.hold_kernel();
+                rx.buf.resize(RX_BUF, 0);
+                assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![0; MAX_PLAINTEXT]);
+                two_quiet_seconds(rx.read_chunk()).await;
+                assert!(
+                    rx.buf.capacity() <= record::HEADER_LEN + record::MAX_CIPHERTEXT,
+                    "fragment {fragment} held {} bytes",
+                    rx.buf.capacity()
+                );
+                assert_eq!(&rx.buf[rx.start..rx.end], &wire[first..split]);
+                peer.write_all(&wire[split..]).await.unwrap();
+                assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![1; MAX_PLAINTEXT]);
+            }
+        }
     }
 
     #[tokio::test]
