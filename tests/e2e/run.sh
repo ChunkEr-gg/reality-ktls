@@ -8,9 +8,14 @@
 #   ARGS    extra `run` flags, e.g. --no-kernel-tls
 #   E2E_WORK  fixture directory (default: tests/e2e/work)
 #   BIG_MB  size of the large download (default 256)
+#   EXPECT_KTLS  require kernel RX, TX and splice on a verified download (0/1)
 #   NATIVE_ONLY  run only the built-in client checks (no Xray needed)
 set -uo pipefail
 umask 077
+NATIVE_ONLY=${NATIVE_ONLY:-0}
+EXPECT_KTLS=${EXPECT_KTLS:-0}
+[[ "$NATIVE_ONLY" == [01] ]] || { echo "NATIVE_ONLY must be 0 or 1" >&2; exit 2; }
+[[ "$EXPECT_KTLS" == [01] ]] || { echo "EXPECT_KTLS must be 0 or 1" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 ROOT=$(cd "$HERE/../.." && pwd) || exit 2
 # Resolve relative paths before entering the fixture directory.
@@ -30,7 +35,7 @@ read -r -a server_args <<< "${ARGS:-}"
 for binary in "$BIN" "$CLIENT_BIN"; do
   [ -x "$binary" ] || { echo "binary unavailable: $binary" >&2; exit 2; }
 done
-if [ "${NATIVE_ONLY:-0}" != 1 ]; then
+if [ "$NATIVE_ONLY" != 1 ]; then
   XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
 fi
 RUUID=11111111-1111-4111-8111-111111111111 KUUID=2b1d4c3e-5f60-4781-92a3-b4c5d6e7f809 SID=0123456789abcdef
@@ -133,7 +138,50 @@ xray_client() { # name socks-port outbound-json [env...]
 C() { curl -sS --max-time 600 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
 count() { grep -c "$1" server.log; }
 tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError|TlsRxNoPadViolation/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
-tls_stat_val() { awk -v k="$1" '$1==k {print $2}' /proc/net/tls_stat 2>/dev/null || echo 0; }
+tls_stat_val() { awk -v k="$1" '$1==k {v=$2} END {printf "%.0f\n",v+0}' /proc/net/tls_stat 2>/dev/null || echo 0; }
+
+# Only count the bulk transfer. Server startup itself probes loopback TLS.
+snapshot_kernel() {
+  DL0_TX=$(tls_stat_val TlsTxSw)
+  DL0_RX=$(tls_stat_val TlsRxSw)
+  DL0_ERRORS=$(tls_stat_val TlsDecryptError)
+  DL0_NOPAD=$(tls_stat_val TlsRxNoPadViolation)
+  DL_FIRST=$(( $(wc -l < server.log) + 1 ))
+}
+check_kernel() {
+  [ "$(tls_stat_val TlsTxSw)" -gt "$DL0_TX" ] && [ "$(tls_stat_val TlsRxSw)" -gt "$DL0_RX" ] \
+    && pass "kernel TLS carried the download section (TlsTxSw/TlsRxSw grew)" \
+    || fail "kernel TLS counters did not grow while downloading"
+  [ "$(tls_stat_val TlsDecryptError)" = "$DL0_ERRORS" ] && pass "no decryption errors during download" \
+    || fail "TlsDecryptError changed during download"
+  # TLS_RX_EXPECT_NO_PAD (6.0+): the kernel took the option, and the clients
+  # do not pad, so no record was decrypted twice.
+  if grep -qs '^TlsRxNoPadViolation' /proc/net/tls_stat; then
+    # server.log only: this run's, while server-file.log may be an earlier
+    # run's until the reload test below clears it.
+    ! grep -qs ktls_rx_no_pad_unavailable server.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
+      || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -s ktls_rx_no_pad_unavailable server.log | head -1)"
+    [ "$(tls_stat_val TlsRxNoPadViolation)" = "$DL0_NOPAD" ] && pass "no padded record undid the no-pad receive path" \
+      || fail "TlsRxNoPadViolation grew: $DL0_NOPAD -> $(tls_stat_val TlsRxNoPadViolation)"
+  fi
+  grep -q "kernel_tls=true" server.log && pass "server reports kernel_tls=true" || fail "kernel_tls not enabled in server"
+  # A small request or a previous run's rotated log must not stand in for
+  # this download. The server may finish logging just after curl returns.
+  local size session
+  size=$(stat -c %s www/big.bin)
+  for _ in $(seq 1 30); do
+    session=$(awk -v start="$DL_FIRST" -v size="$size" '
+      NR >= start && /session path=ktls .*command=tcp .*detail=ok / {
+        for (i = 1; i <= NF; i++)
+          if ($i ~ /^down=/ && substr($i, 6) + 0 >= size) { print; exit }
+      }' server.log)
+    [ -n "$session" ] && break
+    sleep 0.1
+  done
+  [[ $session == *ktls_tx=true* ]] && pass "a download ran with kernel TX" || fail "no download with ktls_tx=true"
+  [[ $session == *ktls_rx=true* ]] && pass "a download ran with kernel RX" || fail "no download with ktls_rx=true"
+  [[ $session == *splice_down=true* ]] && pass "kTLS download used splice" || fail "no spliced kTLS download"
+}
 
 for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092) $(seq 11100 11106); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use"; exit 2; fi
@@ -212,7 +260,16 @@ for m in wrong-id:11103 wrong-pin:11104; do n=${m%%:*} p=${m##*:}
     pass "native $n refused"
   fi
 done
-if [ "${NATIVE_ONLY:-0}" = 1 ]; then
+if [ "$NATIVE_ONLY" = 1 ]; then
+  if [ "$EXPECT_KTLS" = 1 ]; then
+    snapshot_kernel
+    if got=$(C 11101 http://127.0.0.1:18080/big.bin | sha256sum | cut -d' ' -f1) && [ "$got" = "$want" ]; then
+      pass "native kTLS download integrity"
+    else
+      fail "native kTLS download integrity"
+    fi
+    check_kernel
+  fi
   body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
   [ "$body" = "COVER-SITE-OK" ] && pass "HTTPS probe with REALITY SNI gets the cover site" || fail "cover via REALITY SNI: '$body'"
   "$BIN" check-cover 127.0.0.1:$COVER_PORT --sni cover.test > check-cover.out 2>&1; rc=$?
@@ -248,21 +305,20 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
 done
 
 # --- 3. big download integrity + timing -----------------------------------------
-# Snapshot here, not at startup: probe_cipher() runs in every server start and
-# installs TX/RX on a loopback pair, so a startup-to-end delta proves nothing.
-DL0_TX=$(tls_stat_val TlsTxSw); DL0_RX=$(tls_stat_val TlsRxSw); DL0_NOPAD=$(tls_stat_val TlsRxNoPadViolation)
 want=$(cat www/big.sha256); mib=$(( $(stat -c %s www/big.bin) / 1048576 ))
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
+  if [ "$EXPECT_KTLS" = 1 ] && [ "$n" = ktls ]; then snapshot_kernel; fi
   t0=$(date +%s.%N)
-  got=$(C "$p" http://127.0.0.1:18080/big.bin | sha256sum | cut -d' ' -f1)
+  got=$(C "$p" http://127.0.0.1:18080/big.bin | sha256sum | cut -d' ' -f1) || got=
   t=$(echo "$(date +%s.%N) - $t0" | bc)
   [ "$got" = "$want" ] && pass "$n ${mib} MiB download sha256 ok (${t}s)" || fail "$n ${mib} MiB sha256 got $got"
+  if [ "$EXPECT_KTLS" = 1 ] && [ "$n" = ktls ]; then check_kernel; fi
 done
 # Inner TLS 1.3 over Vision: the tunnel drops its outer TLS (Vision Direct)
 # and the server splices raw TCP.
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   t0=$(date +%s.%N)
-  got=$(C "$p" -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1)
+  got=$(C "$p" -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1) || got=
   t=$(echo "$(date +%s.%N) - $t0" | bc)
   [ "$got" = "$want" ] && pass "$n ${mib} MiB HTTPS-in-tunnel sha256 ok (${t}s)" || fail "$n ${mib} MiB HTTPS-in-tunnel sha256 got $got"
 done
@@ -287,7 +343,7 @@ vision_echo_sessions() {
         if ($i ~ /^up=/) up = substr($i, 4) + 0
         if ($i ~ /^down=/) down = substr($i, 6) + 0
       }
-      if (up >= size && down >= size) print
+      if (up >= size && down >= size) { print; exit }
     }'
 }
 vision_spliced() { vision_echo_sessions | grep -q 'detail=ok splice_up=true splice_down=true'; }
@@ -302,21 +358,6 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   r=$(python3 -I "$HERE/tcp_echo.py" check "$p" 18081 $((32*1048576)) 2>&1)
   [ "$r" = ok ] && pass "$n 32 MiB echo round trip" || fail "$n 32 MiB echo: $r"
 done
-if [ "${EXPECT_KTLS:-0}" = 1 ]; then
-  [ "$(tls_stat_val TlsTxSw)" -gt "${DL0_TX:-0}" ] && [ "$(tls_stat_val TlsRxSw)" -gt "${DL0_RX:-0}" ] \
-    && pass "kernel TLS carried the download section (TlsTxSw/TlsRxSw grew)" \
-    || fail "kernel TLS counters did not grow while downloading"
-  # TLS_RX_EXPECT_NO_PAD (6.0+): the kernel took the option, and the clients
-  # do not pad, so no record was decrypted twice.
-  if grep -q '^TlsRxNoPadViolation' /proc/net/tls_stat; then
-    # server.log only: this run's, while server-file.log may be an earlier
-    # run's until the reload test below clears it.
-    ! grep -qs ktls_rx_no_pad_unavailable server.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
-      || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -s ktls_rx_no_pad_unavailable server.log | head -1)"
-    [ "$(tls_stat_val TlsRxNoPadViolation)" = "${DL0_NOPAD:-0}" ] && pass "no padded record undid the no-pad receive path" \
-      || fail "TlsRxNoPadViolation grew: ${DL0_NOPAD:-0} -> $(tls_stat_val TlsRxNoPadViolation)"
-  fi
-fi
 
 # --- 4. probes see the cover -------------------------------------------------------
 body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
@@ -476,12 +517,6 @@ sleep 0.3
 grep -q "loop back" check-cover-loop.out && pass "check-cover refuses a cover that is this server" || fail "check-cover loop: $(cat check-cover-loop.out)"
 
 echo "tls_stat after: $(tls_stat)"
-if [ "${EXPECT_KTLS:-0}" = 1 ]; then
-  grep -q "kernel_tls=true" server.log && pass "server reports kernel_tls=true" || fail "kernel_tls not enabled in server"
-  LOGS | grep "session path=" | grep -c "ktls_tx=true" > /dev/null && pass "a session ran with kernel TX" || fail "no session with ktls_tx=true"
-  LOGS | grep "session path=" | grep -c "ktls_rx=true" > /dev/null && pass "a session ran with kernel RX" || fail "no session with ktls_rx=true"
-  LOGS | grep -E "session path=ktls .*command=tcp" | grep -c "splice_down=true" > /dev/null && pass "kTLS download used splice" || fail "no spliced kTLS download"
-fi
 echo "--- session summary"; LOGS | grep -oE "session path=[a-z]+ .*command=[a-z]+ vision=[a-z]+ .*detail=[a-z]+" \
   | sed -E 's/ user=[^ ]*//; s/ secs=.* detail=/ /' | sort | uniq -c
 echo "RESULT: $FAILS failure(s)"
