@@ -10,8 +10,10 @@
 //! receive) nothing buffered past a record boundary.
 
 use std::cell::RefCell;
-use std::io::{self, IoSlice};
+use std::future::poll_fn;
+use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::AsRawFd;
+use std::pin::pin;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -34,8 +36,65 @@ const MAX_RX_BATCH: usize = 16;
 
 /// Silence after which a stream gives back buffers that grew during a transfer.
 const IDLE: Duration = Duration::from_secs(1);
-/// First read size of a stream being sent; it grows while reads fill it.
-const READ_INIT: usize = 16 * 1024;
+/// Most records one read of a stream being sent fills.
+const MAX_TX_BATCH: usize = 4;
+
+/// Read buffers for the senders of a worker. One is taken when there is
+/// something to read and given back before waiting for more, so that idle
+/// streams hold none and busy ones share memory that is still in the cache.
+mod spare {
+    use std::cell::RefCell;
+
+    use super::{MAX_PLAINTEXT, MAX_TX_BATCH, record};
+
+    const LEN: usize = MAX_TX_BATCH * (MAX_PLAINTEXT + record::MAX_OVERHEAD);
+    /// Streams whose reader is slow keep theirs while they write, so a worker
+    /// may need more than one; what exceeds this is freed.
+    const KEEP: usize = 4;
+
+    thread_local! {
+        static FREE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn take() -> Vec<u8> {
+        FREE.with_borrow_mut(Vec::pop).unwrap_or_else(|| vec![0; LEN])
+    }
+
+    pub fn give(buf: Vec<u8>) {
+        let kept = FREE.with_borrow_mut(|free| {
+            let room = free.len() < KEEP;
+            if room {
+                free.push(buf);
+            }
+            room
+        });
+        if !kept {
+            crate::util::trim_heap_soon();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn count() -> usize {
+        FREE.with_borrow(Vec::len)
+    }
+}
+
+/// Waits until `sock` may have something to read and it is this connection's
+/// turn. Calls `rest` first if that takes any time.
+async fn ready(sock: &TcpStream, mut rest: impl FnMut()) -> io::Result<()> {
+    let mut wait = pin!(async {
+        turn::next().await;
+        sock.readable().await
+    });
+    poll_fn(|cx| {
+        let ready = wait.as_mut().poll(cx);
+        if ready.is_pending() {
+            rest();
+        }
+        ready
+    })
+    .await
+}
 
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
@@ -762,33 +821,84 @@ impl<'a> Tx<'a> {
         if self.bypasses_userspace() {
             return Ok(false);
         }
-        let mut buf = vec![0; self.max_read_chunk().min(READ_INIT)];
+        // Empty while there is nothing to send.
+        let mut buf = Vec::new();
         while !self.bypasses_userspace() {
-            let max = self.max_read_chunk();
-            let cap = buf.len().min(max);
-            let n = if buf.len() > READ_INIT {
-                let Some(n) = unless_idle(read_some(from, &mut buf[..cap])).await? else {
-                    buf = vec![0; READ_INIT];
-                    self.out = Vec::new();
-                    crate::util::trim_heap_soon();
-                    continue;
-                };
-                n
+            ready(from, || {
+                if !buf.is_empty() {
+                    spare::give(std::mem::take(&mut buf));
+                }
+                self.out = Vec::new();
+            })
+            .await?;
+            if buf.is_empty() {
+                buf = spare::take();
+            }
+            let framed = self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed);
+            let read = if framed || matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
+                from.try_read(&mut buf[..self.max_read_chunk()]).map(|n| (n, 0))
             } else {
-                read_some(from, &mut buf[..cap]).await?
+                self.read_records(from, &mut buf)
             };
+            let (n, wire) = match read {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                read => read?,
+            };
+            turn::spend(n / turn::BYTES);
             if n == 0 {
+                spare::give(buf);
                 self.close().await?;
                 return Ok(true);
             }
-            self.write_chunk(&buf[..n]).await?;
-            sent(n);
-            if n == cap && buf.len() < max {
-                let next = (buf.len() * 2).min(max);
-                buf.resize(next, 0);
+            if wire > 0 {
+                self.write_wire(&buf[..wire]).await?;
+                self.try_kernel();
+            } else {
+                self.write_chunk(&buf[..n]).await?;
             }
+            sent(n);
+        }
+        if !buf.is_empty() {
+            spare::give(buf);
         }
         Ok(false)
+    }
+
+    /// Reads into the places the plaintext has in a row of records, and seals
+    /// them there: nothing is copied. Returns the bytes read and the length of
+    /// the records.
+    fn read_records(&mut self, from: &TcpStream, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+        self.ensure_sealer()?;
+        let count = self.max_read_chunk() / MAX_PLAINTEXT;
+        let TxMode::Soft(sealer) = &mut self.mode else {
+            unreachable!();
+        };
+        let lead = sealer.lead();
+        let size = sealer.overhead() + MAX_PLAINTEXT;
+        let prefix = self.prefix.as_ref().map_or(&[][..], |p| p);
+        buf[lead..][..prefix.len()].copy_from_slice(prefix);
+        let mut taken = prefix.len();
+        let mut places: [_; MAX_TX_BATCH] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
+        for (place, record) in places.iter_mut().zip(buf.chunks_exact_mut(size)) {
+            *place = IoSliceMut::new(&mut record[lead..][..MAX_PLAINTEXT][std::mem::take(&mut taken)..]);
+        }
+        let n = from.try_read_vectored(&mut places[..count])?;
+        if n == 0 {
+            return Ok((0, 0));
+        }
+        let mut left = self.prefix.take().map_or(0, |p| p.len()) + n;
+        let mut wire = 0;
+        for record in buf.chunks_exact_mut(size) {
+            if left == 0 {
+                break;
+            }
+            let len = left.min(MAX_PLAINTEXT);
+            wire += sealer
+                .seal_in_place(CT_APPLICATION_DATA, record, len)
+                .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
+            left -= len;
+        }
+        Ok((n, wire))
     }
 
     pub fn is_kernel(&self) -> bool {
@@ -854,16 +964,19 @@ impl<'a> Tx<'a> {
 
     async fn flush(&mut self) -> io::Result<()> {
         if !self.out.is_empty() {
-            let activity = self.activity;
-            write_all_counted(self.sock, &self.out, |_| {
-                if let Some(a) = activity {
-                    a.touch();
-                }
-            })
-            .await?;
+            self.write_wire(&self.out).await?;
             self.out.clear();
         }
         Ok(())
+    }
+
+    async fn write_wire(&self, data: &[u8]) -> io::Result<()> {
+        write_all_counted(self.sock, data, |_| {
+            if let Some(a) = self.activity {
+                a.touch();
+            }
+        })
+        .await
     }
 
     /// Writes the pending response header alone (Mux/UDP sessions whose
@@ -1294,6 +1407,115 @@ mod tests {
             assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![i; len]);
         }
         send.await.unwrap().unwrap();
+    }
+
+    /// Everything `wire` carries, and the plaintext length of each record.
+    fn opened(mut wire: Vec<u8>) -> (Vec<u8>, Vec<usize>) {
+        let (mut opener, mut data, mut lens) = (Opener::new(keys()).unwrap(), Vec::new(), Vec::new());
+        let mut rest = &mut wire[..];
+        while let Some(len) = record::record_len(rest).unwrap() {
+            let (record, next) = rest.split_at_mut(len);
+            let (ct, plain) = opener.open(record).unwrap();
+            if ct == CT_APPLICATION_DATA {
+                data.extend_from_slice(&record[plain.clone()]);
+                lens.push(plain.len());
+            }
+            rest = next;
+        }
+        (data, lens)
+    }
+
+    #[tokio::test]
+    async fn a_download_arrives_whole() {
+        let data: Vec<u8> = (0..1_000_003_u32).map(|i| (i % 251) as u8).collect();
+        for prefix in [&[][..], &[0; 2]] {
+            let ((from, mut origin), (sock, mut peer)) = (socket_pair().await, socket_pair().await);
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            if let Ok(prefix) = prefix.try_into() {
+                tx.set_prefix(prefix);
+            }
+            let sent = Cell::new(0);
+            let mut wire = Vec::new();
+            let transfer = async {
+                tokio::join!(
+                    tx.send_from(&from, |n| sent.set(sent.get() + n)),
+                    async {
+                        origin.write_all(&data).await.unwrap();
+                        drop(origin);
+                    },
+                    tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire),
+                )
+            };
+            let (ended, ..) = timeout(Duration::from_secs(10), transfer).await.unwrap();
+            assert!(ended.unwrap());
+            assert_eq!(sent.get(), data.len());
+            assert!(opened(wire).0 == [prefix, &data].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_read_fills_records_from_the_first_on() {
+        let data: Vec<u8> = (0..MAX_PLAINTEXT + 100).map(|i| (i % 251) as u8).collect();
+        for prefix in [&[][..], &[0; 2]] {
+            let ((from, mut origin), (sock, _peer)) = (socket_pair().await, socket_pair().await);
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            if let Ok(prefix) = prefix.try_into() {
+                tx.set_prefix(prefix);
+            }
+            origin.write_all(&data).await.unwrap();
+            let mut buf = spare::take();
+            let all_there = async {
+                while from.peek(&mut buf).await.unwrap() < data.len() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), all_there).await.unwrap();
+            let (n, wire) = tx.read_records(&from, &mut buf).unwrap();
+            assert_eq!(n, data.len());
+            let (got, lens) = opened(buf[..wire].to_vec());
+            assert!(got == [prefix, &data].concat());
+            assert_eq!(lens, [MAX_PLAINTEXT, 100 + prefix.len()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_senders_hold_no_read_buffer() {
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut ends = [
+            (socket_pair().await, socket_pair().await),
+            (socket_pair().await, socket_pair().await),
+        ];
+        let [
+            ((from_a, origin_a), (sock_a, peer_a)),
+            ((from_b, origin_b), (sock_b, peer_b)),
+        ] = &mut ends;
+        let [mut a, mut b] = [sock_a, sock_b].map(|s| Tx::new(s, keys(), false, &traffic, &activity).unwrap());
+        let mut sending = pin!(async { tokio::join!(a.send_from(from_a, |_| {}), b.send_from(from_b, |_| {})) });
+        let (mut wire_a, mut wire_b) = (Vec::new(), Vec::new());
+        for round in 1..=2_u8 {
+            // A sender goes back to waiting in the same poll that writes.
+            let exchange = async {
+                for (origin, peer, wire) in [
+                    (&mut *origin_a, &mut *peer_a, &mut wire_a),
+                    (&mut *origin_b, &mut *peer_b, &mut wire_b),
+                ] {
+                    origin.write_all(&[round; 1000]).await.unwrap();
+                    let mut record = vec![0; 1000 + 22];
+                    tokio::io::AsyncReadExt::read_exact(peer, &mut record).await.unwrap();
+                    wire.extend(record);
+                }
+            };
+            tokio::select! {
+                r = &mut sending => panic!("ended early: {r:?}"),
+                r = timeout(Duration::from_secs(5), exchange) => r.unwrap(),
+            }
+            assert_eq!(spare::count(), 1, "round {round}");
+        }
+        for wire in [wire_a, wire_b] {
+            assert_eq!(opened(wire).0, [[1; 1000], [2; 1000]].concat());
+        }
     }
 
     #[tokio::test]
