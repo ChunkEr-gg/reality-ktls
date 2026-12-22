@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn a_settings_link_must_still_point_to_a_file_on_reload() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let source = dir.path().join("source");
         let link = dir.path().join("linked");
         std::os::unix::fs::symlink("source", &link).unwrap();

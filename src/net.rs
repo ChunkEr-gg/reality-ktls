@@ -1175,19 +1175,22 @@ mod tests {
 
     #[test]
     fn sd_notify_path_and_abstract() {
-        let path = std::env::temp_dir().join(format!("rk-net-notify-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = crate::test_dir();
+        // Keep the socket address short even with a long or non-UTF-8 TMPDIR.
+        let handle = std::fs::File::open(dir.path()).unwrap();
+        let path = format!("/proc/self/fd/{}/notify", handle.as_raw_fd());
         let rx = UnixDatagram::bind(&path).unwrap();
-        sd_notify_to(path.to_str().unwrap(), "READY=1").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        sd_notify_to(&path, "READY=1").unwrap();
         let mut buf = [0u8; 64];
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"READY=1");
-        let _ = std::fs::remove_file(&path);
 
         use std::os::linux::net::SocketAddrExt;
         let name = format!("rk-net-abstract-{}", std::process::id());
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
         let rx = UnixDatagram::bind_addr(&addr).unwrap();
+        rx.set_nonblocking(true).unwrap();
         sd_notify_to(&format!("@{name}"), "STATUS=hi").unwrap();
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"STATUS=hi");

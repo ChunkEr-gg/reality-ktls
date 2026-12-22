@@ -430,6 +430,16 @@ fn generate(what: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Isolate fixtures even when a developer runs the suite with a permissive umask.
+#[cfg(test)]
+fn test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

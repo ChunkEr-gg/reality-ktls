@@ -702,7 +702,7 @@ mod tests {
     fn live_config_uses_the_services_working_directory_and_resolves_links() {
         use std::io::Read;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let config = dir.path().join("active config.toml");
         let other = dir.path().join("another.toml");
         std::fs::write(&config, "same text").unwrap();
@@ -784,18 +784,6 @@ mod tests {
         assert!(run_foreground_checked(&mut Command::new("/bin/false")).is_err());
     }
 
-    /// A fresh directory as root: `create_dir` refuses an existing path
-    /// (a symlink included), and the random name is not guessable ahead.
-    fn private_dir(tag: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::DirBuilderExt;
-        let dir = std::env::temp_dir().join(format!(
-            "rk-{tag}-{}",
-            crate::util::hex(&crate::util::random_bytes::<8>())
-        ));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        dir
-    }
-
     /// A user with a supplementary group that is not its primary one, from
     /// /etc/group.
     fn user_with_supplementary_group() -> Option<(String, libc::gid_t)> {
@@ -830,7 +818,8 @@ mod tests {
                 ("nobody".to_owned(), g)
             }
         };
-        let dir = private_dir("readable-root");
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let f = dir.join("f.pem");
         std::fs::OpenOptions::new()
             .write(true)
@@ -840,15 +829,14 @@ mod tests {
             .unwrap();
         // The creation mode is masked by the umask (077 would hide the file).
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let c = cstr(&dir).unwrap();
+        let c = cstr(dir).unwrap();
         // SAFETY: a valid C string; lchown does not keep the pointer, and
         // does not follow a symlink.
         assert_eq!(unsafe { libc::lchown(c.as_ptr(), 0, gid) }, 0);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o710)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o710)).unwrap();
         assert!(readable_by(&user, &[&f]), "{user} through group {gid}");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!readable_by(&user, &[&f]));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The check runs as the named user, so a directory it cannot search
@@ -859,28 +847,25 @@ mod tests {
         if is_root() {
             return;
         }
-        // SAFETY: getpwuid returns static storage or null; read at once.
-        let me = unsafe {
-            let p = libc::getpwuid(libc::getuid());
-            assert!(!p.is_null());
-            std::ffi::CStr::from_ptr((*p).pw_name).to_string_lossy().into_owned()
-        };
-        let dir = std::env::temp_dir().join(format!("rk-readable-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let id = Command::new("id").arg("-un").output().unwrap();
+        assert!(id.status.success());
+        let user = String::from_utf8(id.stdout).unwrap();
+        let me = user.trim_end();
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let f = dir.join("f.pem");
         std::fs::write(&f, "x").unwrap();
-        assert!(readable_by(&me, &[&f, &f]));
-        assert!(!readable_by(&me, &[&f, &dir.join("missing")]));
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!readable_by(&me, &[&f]));
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(readable_by(me, &[&f, &f]));
+        assert!(!readable_by(me, &[&f, &dir.join("missing")]));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!readable_by(me, &[&f]));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!readable_by("no-such-user-rk", &[&f]));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn staging_does_not_leave_an_executable_on_an_abandoned_install() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let src = dir.path().join("source");
         let dest = dir.path().join("installed");
         std::fs::write(&src, b"new").unwrap();
@@ -896,7 +881,7 @@ mod tests {
 
     #[test]
     fn system_files_replace_only_the_named_entry_and_clean_up_after_errors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let original = dir.path().join("original");
         let dest = dir.path().join("hook");
         std::fs::write(&original, "untouched").unwrap();
@@ -914,7 +899,7 @@ mod tests {
 
     #[test]
     fn comparing_binaries_checks_the_partial_final_block() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let me = dir.path().join("this");
         let target = dir.path().join("installed");
         let mut image = vec![42; 32_769];
@@ -931,7 +916,7 @@ mod tests {
 
     #[test]
     fn hook_selection_never_waits_on_a_pipe_or_uses_a_non_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let me = dir.path().join("this");
         let target = dir.path().join("installed");
         let own = dir.path().join("own");
@@ -943,7 +928,7 @@ mod tests {
 
     #[test]
     fn a_hook_install_cannot_skip_an_untrusted_parent_via_a_symlink() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let base = dir.path().join("shared");
         let bin = base.join("bin");
         let link = dir.path().join("shortcut");
@@ -961,9 +946,8 @@ mod tests {
 
     #[test]
     fn the_hook_only_runs_a_copy_no_one_else_controls() {
-        let dir = std::env::temp_dir().join(format!("rk-hookbin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let (me, target, own) = (dir.join("checkout"), dir.join("installed"), dir.join("own"));
         std::fs::write(&me, "v2").unwrap();
         let yes = |_: &Path| true;
@@ -978,7 +962,7 @@ mod tests {
             "a free path is taken"
         );
         // ... but not in a directory others control.
-        let shared = |p: &Path| p != dir.as_path();
+        let shared = |p: &Path| p != dir;
         assert_eq!(
             hook_binary(&me, &target, &own, &shared),
             copy_own,
@@ -1037,7 +1021,6 @@ mod tests {
         std::fs::create_dir(&group).unwrap();
         std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o775)).unwrap();
         assert!(!root_only(&group) && check_bin_dir(&group, &root_only).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

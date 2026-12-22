@@ -624,6 +624,7 @@ mod tests {
     fn temp_config(name: &str) -> TempConfig {
         let dir = tempfile::Builder::new()
             .prefix(&format!("rk-menu {name} "))
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()
             .unwrap();
         let (private, _) = crate::crypto::generate_x25519();

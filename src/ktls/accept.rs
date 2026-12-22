@@ -285,7 +285,7 @@ async fn handshake_inner(
 #[cfg(test)]
 pub(crate) mod fixture {
     pub(crate) fn write_pair() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         std::fs::write(dir.path().join("cert.pem"), CERT).unwrap();
         std::fs::write(dir.path().join("key.pem"), KEY).unwrap();
         dir
