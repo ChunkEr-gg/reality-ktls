@@ -26,15 +26,84 @@ fn keep(id: u16, n: usize) -> Frame {
 }
 
 #[test]
+fn queue_depth_keeps_bytes_and_messages_together_across_concurrent_drops() {
+    let depth = QueueDepth::default();
+    let bytes = u16::MAX as usize;
+    // The last admission may take a full frame over the byte budget.
+    let frames = MAX_SESSION_BACKLOG / bytes + 1;
+    for i in 0..frames {
+        assert_eq!(depth.add(bytes), i == 0);
+    }
+    assert_eq!(depth.counts(), (bytes * frames, frames));
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let depth = &depth;
+            scope.spawn(move || {
+                for _ in (i..frames).step_by(4) {
+                    depth.remove(bytes, MAX_SESSION_BACKLOG, MAX_SESSION_QUEUE);
+                    let (total, count) = depth.counts();
+                    assert_eq!(total, bytes * count);
+                }
+            });
+        }
+    });
+    assert_eq!(depth.counts(), (0, 0));
+    assert!(depth.add(0));
+    assert!(!depth.add(1));
+    depth.remove(0, MAX_SESSION_BACKLOG, MAX_SESSION_QUEUE);
+    assert_eq!(depth.counts(), (1, 1));
+    depth.remove(1, MAX_SESSION_BACKLOG, MAX_SESSION_QUEUE);
+    assert_eq!(depth.counts(), (0, 0));
+}
+
+#[test]
+fn releases_signal_only_when_a_limit_is_crossed() {
+    let depth = QueueDepth::default();
+    for n in [8, 1, 1, 1, 1] {
+        depth.add(n);
+    }
+    assert!(!depth.remove(1, 9, 3), "both limits still exceeded");
+    assert!(depth.remove(1, 9, 3), "message limit");
+    assert!(depth.remove(1, 9, 3), "byte limit");
+    assert!(!depth.remove(1, 9, 3), "already under budget");
+    assert!(!depth.remove(8, 9, 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_before_the_uplink_waits_leaves_a_permit() {
+    let st = empty_state();
+    let counters = Counters::new(&st.tcp);
+    let other = Counters::new(&st.tcp);
+    let held: Vec<_> = (0..MAX_TCP_QUEUE).map(|_| counters.charge(vec![1])).collect();
+    let last = counters.charge(vec![2]);
+    assert!(counters.over_budget());
+    drop(other.charge(vec![3]));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), st.tcp.drained.notified())
+            .await
+            .is_err()
+    );
+    drop(last);
+    tokio::time::timeout(Duration::from_millis(1), st.tcp.drained.notified())
+        .await
+        .unwrap();
+    assert!(!counters.over_budget());
+    drop(held);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), st.tcp.drained.notified())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
 fn frame_charges_follow_failed_sends_writes_and_queue_shutdown() {
     let st = empty_state();
     let counters = Counters::new(&st.tcp);
     let (tx, mut rx) = unbounded_channel();
     let check = |bytes, msgs| {
-        assert_eq!(st.tcp.queued.load(Ordering::Relaxed), bytes);
-        assert_eq!(st.tcp.msgs.load(Ordering::Relaxed), msgs);
-        assert_eq!(counters.bytes.load(Ordering::Relaxed), bytes);
-        assert_eq!(counters.msgs.load(Ordering::Relaxed), msgs);
+        assert_eq!(st.tcp.depth.counts(), (bytes, msgs));
+        assert_eq!(counters.depth.counts(), (bytes, msgs));
     };
 
     tx.send(counters.charge(vec![1; 10])).unwrap();
@@ -224,7 +293,7 @@ async fn the_session_budget_sheds_the_stalled_hog_not_the_newcomer() {
     let (end, _) = parse_frame(&f).unwrap().unwrap();
     assert_eq!((end.id, end.status, end.option), (gone[0], STATUS_END, OPT_ERROR));
     assert_eq!(
-        st.tcp.queued.load(Ordering::Relaxed),
+        st.tcp.depth.counts().0,
         7 * MAX_TCP_BACKLOG + 10 + 100,
         "the shed stream's backlog must unwind"
     );
@@ -306,8 +375,7 @@ async fn a_refused_first_frame_gives_its_charge_back() {
         .expect("the destination connection is closed")
         .unwrap();
     assert_eq!(forwarded, 0, "nothing may be forwarded");
-    assert_eq!(st.tcp.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
-    assert_eq!(st.tcp.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
+    assert_eq!(st.tcp.depth.counts(), (0, 0));
 }
 
 /// The stall clock measures how long the backlog has not moved. A
@@ -321,7 +389,7 @@ async fn an_idle_sub_session_is_not_stalled_by_its_first_burst() {
     for _ in 0..MAX_TCP_QUEUE {
         dispatch(&ctx, &st, &dl_tx, keep(1, 1)).await;
     }
-    assert!(!counters.stalled(now_ms()), "the burst restarts the stall clock");
+    assert!(counters.recent_progress(now_ms()), "the burst restarts the stall clock");
     // One more is over the message budget: the uplink waits, it does not shed.
     let d = dispatch(&ctx, &st, &dl_tx, keep(1, 1));
     assert!(
@@ -355,8 +423,7 @@ async fn a_half_closed_sub_session_that_stalls_is_reaped() {
         "only a Wake, no End for a sub-session the client ended"
     );
     assert!(dl_rx.try_recv().is_err());
-    assert_eq!(st.tcp.queued.load(Ordering::Relaxed), 200, "its backlog must unwind");
-    assert_eq!(st.tcp.msgs.load(Ordering::Relaxed), 2);
+    assert_eq!(st.tcp.depth.counts(), (200, 2));
 }
 
 /// A stalled sub-session over its own budget is shed while the uplink
@@ -377,8 +444,7 @@ async fn a_stalled_sub_session_is_shed_and_its_accounting_unwinds() {
     };
     let (end, _) = parse_frame(&f).unwrap().unwrap();
     assert_eq!((end.id, end.status, end.option), (1, STATUS_END, OPT_ERROR));
-    assert_eq!(st.tcp.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
-    assert_eq!(st.tcp.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
+    assert_eq!(st.tcp.depth.counts(), (0, 0));
 }
 
 /// The opening payload counts against the session budget like any other,
@@ -393,8 +459,10 @@ async fn an_opening_payload_that_crosses_the_budget_waits_and_is_delivered() {
         (0usize, MAX_SESSION_QUEUE, 1usize),
     ] {
         let st = empty_state();
-        st.tcp.queued.store(bytes, Ordering::Relaxed);
-        st.tcp.msgs.store(msgs, Ordering::Relaxed);
+        st.tcp
+            .depth
+            .0
+            .store((msgs as u64) << 32 | bytes as u64, Ordering::Relaxed);
         let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (a, p) = v4(sink.local_addr().unwrap().port());
         let (dl_tx, mut dl_rx) = mpsc::channel(8);
@@ -424,7 +492,6 @@ async fn an_opening_payload_that_crosses_the_budget_waits_and_is_delivered() {
         assert_eq!(got, vec![9u8; payload]);
         assert!(st.subs.borrow().contains_key(&5), "the stream must not be rejected");
         assert!(dl_rx.try_recv().is_err(), "no End may be sent");
-        assert_eq!(st.tcp.queued.load(Ordering::Relaxed), bytes);
-        assert_eq!(st.tcp.msgs.load(Ordering::Relaxed), msgs);
+        assert_eq!(st.tcp.depth.counts(), (bytes, msgs));
     }
 }
