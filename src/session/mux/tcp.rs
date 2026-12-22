@@ -74,10 +74,13 @@ pub(super) struct TcpSub {
 }
 
 impl TcpSub {
+    /// Report whether the uplink needs to wait. Check here while it already
+    /// has this sub-session, avoiding a second map lookup on every Keep.
     pub(super) fn enqueue(&self, data: Vec<u8>) -> bool {
         self.tx
             .as_ref()
             .is_some_and(|tx| tx.send(self.counters.charge(data)).is_ok())
+            && (self.counters.over_budget() || self.counters.session.over_budget())
     }
 
     pub(super) fn finish(&mut self) {
