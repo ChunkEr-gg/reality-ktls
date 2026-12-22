@@ -179,6 +179,41 @@ fn frame_codec_round_trip() {
 }
 
 #[test]
+fn uplink_borrows_complete_reads_and_keeps_only_the_split_frame() {
+    let mut wire = Vec::new();
+    codec::encode_tcp(&mut wire, 1, b"one");
+    codec::encode_udp(&mut wire, 2, &Address::Domain("example.org".into()), 53, None, b"two");
+    codec::encode_end(&mut wire, 1, 0);
+    for size in 1..=wire.len() {
+        let mut pending = Fragments::default();
+        let mut decoded = Vec::new();
+        for chunk in wire.chunks(size) {
+            let input = pending.join(chunk);
+            let mut start = 0;
+            while let Some((f, n)) = parse_frame(&input[start..]).unwrap() {
+                decoded.push((f.id, f.status, f.data));
+                start += n;
+            }
+            pending.consumed(chunk, start);
+        }
+        assert_eq!(
+            decoded,
+            [
+                (1, STATUS_KEEP, b"one".to_vec()),
+                (2, STATUS_KEEP, b"two".to_vec()),
+                (1, STATUS_END, vec![])
+            ],
+            "chunk size {size}"
+        );
+        assert!(pending.0.is_empty());
+        assert_eq!(pending.join(&wire).as_ptr(), wire.as_ptr());
+        if size == wire.len() {
+            assert_eq!(pending.0.capacity(), 0);
+        }
+    }
+}
+
+#[test]
 fn frame_new_with_global_id_and_trailing_bytes() {
     let f = frame(
         300,

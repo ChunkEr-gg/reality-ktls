@@ -350,27 +350,44 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
     }
 }
 
-async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Sender<Msg>) -> io::Result<()> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut start = 0usize;
-    loop {
-        {
-            let Some(chunk) = rx.read_chunk().await? else { break };
-            ctx.activity.touch();
-            ctx.count_up(chunk.len());
-            buf.extend_from_slice(chunk);
+/// Mux frames and length-prefixed UDP datagrams may cross plaintext reads.
+/// Borrow a whole read directly unless the previous one ended mid-frame.
+#[derive(Default)]
+struct Fragments(Vec<u8>);
+
+impl Fragments {
+    fn join<'a>(&'a mut self, chunk: &'a [u8]) -> &'a [u8] {
+        if self.0.is_empty() {
+            chunk
+        } else {
+            self.0.extend_from_slice(chunk);
+            &self.0
         }
-        while let Some((frame, n)) = parse_frame(&buf[start..])? {
+    }
+
+    /// Keep just the incomplete suffix of the joined input. A suffix moved
+    /// to the front stays there until the frame is complete.
+    fn consumed(&mut self, chunk: &[u8], n: usize) {
+        if self.0.is_empty() {
+            self.0.extend_from_slice(&chunk[n..]);
+        } else if n != 0 {
+            self.0.drain(..n);
+        }
+    }
+}
+
+async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Sender<Msg>) -> io::Result<()> {
+    let mut pending = Fragments::default();
+    while let Some(chunk) = rx.read_chunk().await? {
+        ctx.activity.touch();
+        ctx.count_up(chunk.len());
+        let input = pending.join(chunk);
+        let mut start = 0;
+        while let Some((frame, n)) = parse_frame(&input[start..])? {
             start += n;
             dispatch(ctx, st, &dl_tx, frame).await;
         }
-        if start == buf.len() {
-            buf.clear();
-            start = 0;
-        } else if start >= 64 * 1024 {
-            buf.drain(..start);
-            start = 0;
-        }
+        pending.consumed(chunk, start);
     }
     st.eof.set(true);
     // Outer uplink closed: drop every sub-session's uplink sender so queued
