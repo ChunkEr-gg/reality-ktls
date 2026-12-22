@@ -495,6 +495,44 @@ impl PlainWrite for CappedTx {
 }
 
 #[tokio::test]
+async fn plain_udp_preserves_order_across_send_batches_and_an_incomplete_tail() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let ctx = test_ctx();
+    let (up, rx) = unbounded_channel();
+    let (tx, _down) = unbounded_channel();
+    let mut rx = MockRx { rx, cur: vec![] };
+    let mut tx = MockTx(tx);
+    let script = async {
+        let mut wire = Vec::new();
+        // The estimate from the first packet is deliberately much too small.
+        let mut packets = vec![vec![0; 1200]];
+        packets.extend((1..=crate::net::GSO_MAX + 2).map(|i| vec![i as u8]));
+        packets.push(vec![]);
+        packets.push(b"last".to_vec());
+        for data in &packets {
+            wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            wire.extend_from_slice(data);
+        }
+        let tail = wire.split_off(wire.len() - 2);
+        up.send(wire).unwrap();
+        up.send(tail).unwrap();
+        for packet in packets {
+            let mut buf = [0; 1500];
+            let n = server.recv(&mut buf).await.unwrap();
+            assert_eq!(packet, &buf[..n]);
+        }
+        drop(up);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (r, ()) = tokio::join!(serve_udp(&ctx, &mut rx, &mut tx, v4(port)), script);
+        r.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn plain_udp_replies_that_wait_together_leave_together() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
