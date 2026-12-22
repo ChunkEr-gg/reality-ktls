@@ -58,7 +58,7 @@ pub async fn write_all(sock: &TcpStream, data: &[u8]) -> io::Result<()> {
 /// `write_all`, reporting each write's bytes as they go, so a write that
 /// fails part-way still accounts for what was sent.
 pub async fn write_all_counted(sock: &TcpStream, data: &[u8], sent: impl FnMut(u64)) -> io::Result<()> {
-    write_parts(sock, &mut [IoSlice::new(data)], sent).await
+    write_parts(sock, &mut [IoSlice::new(data)], false, sent).await
 }
 
 /// `write_all` over multiple slices using `writev(2)` to avoid copying
@@ -69,16 +69,24 @@ pub async fn write_vectored_all_counted(sock: &TcpStream, slices: &[&[u8]], sent
         for (part, slice) in parts.iter_mut().zip(slices) {
             *part = IoSlice::new(slice);
         }
-        write_parts(sock, &mut parts[..slices.len()], &sent).await?;
+        write_parts(sock, &mut parts[..slices.len()], false, &sent).await?;
     }
     Ok(())
 }
 
-/// Writes all of `parts`.
-async fn write_parts(sock: &TcpStream, mut parts: &mut [IoSlice<'_>], mut sent: impl FnMut(u64)) -> io::Result<()> {
+/// Writes all of `parts`. With `more`, which promises another write right
+/// after this one, what does not fill a packet waits for that: a batch is a
+/// little longer than the largest packet, and its end would go out alone.
+async fn write_parts(
+    sock: &TcpStream,
+    mut parts: &mut [IoSlice<'_>],
+    more: bool,
+    mut sent: impl FnMut(u64),
+) -> io::Result<()> {
     IoSlice::advance_slices(&mut parts, 0);
     while !parts.is_empty() {
         let written = match &*parts {
+            parts if more => crate::net::try_write_more(sock, parts),
             [one] => sock.try_write(one),
             parts => sock.try_write_vectored(parts),
         };
@@ -752,11 +760,11 @@ impl<'a> Tx<'a> {
             }
             let framed = self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed);
             let read = if framed || matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
-                from.try_read(&mut buf[..self.max_read_chunk()]).map(|n| (n, 0))
+                from.try_read(&mut buf[..self.max_read_chunk()]).map(|n| (n, 0, false))
             } else {
                 self.read_records(from, &mut buf, records)
             };
-            let (n, wire) = match read {
+            let (n, wire, more) = match read {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 read => read?,
             };
@@ -772,7 +780,7 @@ impl<'a> Tx<'a> {
                 // As it goes, not at the end: the caller may be dropped with
                 // several records on their way.
                 let mut left = n;
-                self.write_wire(&buf[..wire], |written| {
+                self.write_wire(&buf[..wire], more, |written| {
                     let part = left.min(written);
                     left -= part;
                     sent(part);
@@ -791,9 +799,9 @@ impl<'a> Tx<'a> {
     }
 
     /// Reads into the places the plaintext has in a row of up to `records`
-    /// records, and seals them there: nothing is copied. Returns the bytes read
-    /// and the length of the records.
-    fn read_records(&mut self, from: &TcpStream, buf: &mut [u8], records: usize) -> io::Result<(usize, usize)> {
+    /// records, and seals them there: nothing is copied. Returns the bytes read,
+    /// the length of the records, and whether more is already there to be read.
+    fn read_records(&mut self, from: &TcpStream, buf: &mut [u8], records: usize) -> io::Result<(usize, usize, bool)> {
         self.ensure_sealer()?;
         let records = records.min(self.max_read_chunk() / MAX_PLAINTEXT);
         let TxMode::Soft(sealer) = &mut self.mode else {
@@ -814,7 +822,7 @@ impl<'a> Tx<'a> {
             from.try_read_vectored(&mut places[..records])?
         };
         if n == 0 {
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         let mut left = self.prefix.take().map_or(0, |p| p.len()) + n;
         let mut wire = 0;
@@ -828,7 +836,7 @@ impl<'a> Tx<'a> {
                 .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
             left -= len;
         }
-        Ok((n, wire))
+        Ok((n, wire, n >= MAX_PLAINTEXT && crate::net::queued(from) > 0))
     }
 
     pub fn is_kernel(&self) -> bool {
@@ -894,14 +902,14 @@ impl<'a> Tx<'a> {
 
     async fn flush(&mut self) -> io::Result<()> {
         if !self.out.is_empty() {
-            self.write_wire(&self.out, |_| {}).await?;
+            self.write_wire(&self.out, false, |_| {}).await?;
             self.out.clear();
         }
         Ok(())
     }
 
-    async fn write_wire(&self, data: &[u8], mut sent: impl FnMut(usize)) -> io::Result<()> {
-        write_parts(self.sock, &mut [IoSlice::new(data)], |n| {
+    async fn write_wire(&self, data: &[u8], more: bool, mut sent: impl FnMut(usize)) -> io::Result<()> {
+        write_parts(self.sock, &mut [IoSlice::new(data)], more, |n| {
             sent(n as usize);
             if let Some(a) = self.activity {
                 a.touch();
@@ -1476,6 +1484,28 @@ mod tests {
         (sock, peer)
     }
 
+    /// What `sock` still keeps back of what was written to it.
+    fn unsent(sock: &TcpStream) -> usize {
+        let mut n = 0_i32;
+        // SAFETY: `SIOCOUTQNSD` writes one int.
+        assert_eq!(unsafe { libc::ioctl(sock.as_raw_fd(), 0x894B, &raw mut n) }, 0);
+        n as usize
+    }
+
+    #[tokio::test]
+    async fn a_full_read_waits_for_what_is_queued_behind_it() {
+        for (queued, kept) in [(0, &[false][..]), (10, &[true, false])] {
+            let (from, _origin) = holding(&vec![1; MAX_PLAINTEXT + queued]).await;
+            let (sock, _peer) = socket_pair().await;
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            let keeps = RefCell::new(Vec::new());
+            let sending = tx.send_from(&from, |_| keeps.borrow_mut().push(unsent(&sock) > 0));
+            assert!(timeout(Duration::from_millis(50), sending).await.is_err());
+            assert_eq!(*keeps.borrow(), kept, "{queued}");
+        }
+    }
+
     #[tokio::test]
     async fn one_read_fills_records_from_the_first_on() {
         let data: Vec<u8> = (0..MAX_PLAINTEXT + 100).map(|i| (i % 251) as u8).collect();
@@ -1487,7 +1517,7 @@ mod tests {
                 tx.set_prefix(prefix);
             }
             let mut buf = spare::take();
-            let (n, wire) = tx.read_records(&from, &mut buf, spare::RECORDS).unwrap();
+            let (n, wire, _) = tx.read_records(&from, &mut buf, spare::RECORDS).unwrap();
             assert_eq!(n, data.len());
             let (got, lens) = opened(buf[..wire].to_vec());
             assert!(got == [prefix, &data].concat());
