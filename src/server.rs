@@ -374,7 +374,12 @@ pub async fn serve(
     // tasks. Dropping the thread owner wakes all workers independently.
     let mut tasks = JoinSet::new();
     #[cfg(target_env = "gnu")]
-    tasks.spawn(trim_after_drains(workers.active.clone()));
+    {
+        let active = workers.active.clone();
+        tasks.spawn(crate::util::trim_after_drains(move || {
+            active.iter().map(|n| n.load(Ordering::Relaxed)).sum()
+        }));
+    }
     let mut prober = shared
         .reality
         .as_ref()
@@ -569,32 +574,6 @@ struct Workers {
     senders: Vec<tokio::sync::mpsc::Sender<Job>>,
     active: Vec<Arc<AtomicUsize>>,
     rejected: AtomicU64,
-}
-
-/// Small sessions can leave whole glibc arenas resident without ever growing
-/// a stream buffer. Sample existing worker counters off the connection path.
-#[cfg(target_env = "gnu")]
-async fn trim_after_drains(active: Vec<Arc<AtomicUsize>>) {
-    let mut peak = 0;
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let live = active.iter().map(|n| n.load(Ordering::Relaxed)).sum();
-        if significant_drain(&mut peak, live) {
-            crate::util::trim_heap_soon();
-        }
-    }
-}
-
-/// Require both a substantial drop and a halving of the live population.
-/// Remember the high point across a slow drain, then rearm at the new level.
-#[cfg(target_env = "gnu")]
-fn significant_drain(peak: &mut usize, live: usize) -> bool {
-    *peak = (*peak).max(live);
-    if *peak - live >= 512 && live <= *peak / 2 {
-        *peak = live;
-        return true;
-    }
-    false
 }
 
 impl Workers {
@@ -983,21 +962,6 @@ async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream, _slot:
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_env = "gnu")]
-    #[test]
-    fn trim_tracks_net_drains_instead_of_session_turnover() {
-        let mut peak = 0;
-        for live in [0, 511, 0, 1024, 900, 1024, 800, 513, 16384, 15000, 10000] {
-            assert!(!significant_drain(&mut peak, live));
-        }
-        assert!(significant_drain(&mut peak, 8192));
-        assert!(!significant_drain(&mut peak, 8192));
-        assert!(significant_drain(&mut peak, 0));
-        assert!(!significant_drain(&mut peak, 0));
-        assert!(!significant_drain(&mut peak, 512));
-        assert!(significant_drain(&mut peak, 0));
-    }
 
     fn test_config() -> Config {
         crate::config::parse(

@@ -401,6 +401,31 @@ pub fn random_below(upper: u32) -> u32 {
     }
 }
 
+/// Small sessions can leave whole glibc arenas resident without ever growing
+/// a stream buffer. Sample existing connection counts off the connection path.
+#[cfg(target_env = "gnu")]
+pub async fn trim_after_drains(live: impl Fn() -> usize) {
+    let mut peak = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if significant_drain(&mut peak, live()) {
+            trim_heap_soon();
+        }
+    }
+}
+
+/// Require both a substantial drop and a halving of the live population.
+/// Remember the high point across a slow drain, then rearm at the new level.
+#[cfg(target_env = "gnu")]
+fn significant_drain(peak: &mut usize, live: usize) -> bool {
+    *peak = (*peak).max(live);
+    if *peak - live >= 512 && live <= *peak / 2 {
+        *peak = live;
+        return true;
+    }
+    false
+}
+
 /// How long `trim_heap_soon` waits for more streams to go quiet.
 #[cfg(target_env = "gnu")]
 const TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -602,6 +627,21 @@ pub mod fairness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn trim_tracks_net_drains_instead_of_session_turnover() {
+        let mut peak = 0;
+        for live in [0, 511, 0, 1024, 900, 1024, 800, 513, 16384, 15000, 10000] {
+            assert!(!significant_drain(&mut peak, live));
+        }
+        assert!(significant_drain(&mut peak, 8192));
+        assert!(!significant_drain(&mut peak, 8192));
+        assert!(significant_drain(&mut peak, 0));
+        assert!(!significant_drain(&mut peak, 0));
+        assert!(!significant_drain(&mut peak, 512));
+        assert!(significant_drain(&mut peak, 0));
+    }
 
     #[cfg(target_env = "gnu")]
     #[tokio::test]

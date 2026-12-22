@@ -257,6 +257,15 @@ fn run_proxy(
             report: Rc::new(report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
         };
+        // This runtime lives exactly as long as the proxy. Both listeners and
+        // all UDP associations share the same budget, including idle tunnels.
+        #[cfg(target_env = "gnu")]
+        {
+            let limit = Arc::clone(&proxy.limit);
+            tokio::task::spawn_local(crate::util::trim_after_drains(move || {
+                opts.max_connections - limit.available_permits()
+            }));
+        }
         let socks = proxy.serve(socks_listener, Protocol::Socks);
         if let Some(listener) = http_listener {
             tokio::try_join!(socks, proxy.serve(listener, Protocol::Http)).map(|((), ())| ())
