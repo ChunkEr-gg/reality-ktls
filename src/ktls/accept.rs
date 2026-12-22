@@ -54,8 +54,8 @@ pub fn load_server_pair(cfg: &config::Ktls) -> Result<rustls::ServerConfig, Stri
 /// A server config for `certs` and the key at `cfg.key`, which must load and
 /// belong to the leaf.
 fn with_key(cfg: &config::Ktls, certs: Vec<CertificateDer<'static>>) -> Result<rustls::ServerConfig, String> {
-    let file = config::open_file(&cfg.key).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
-    let key = PrivateKeyDer::from_pem_reader(file).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
+    let key = PrivateKeyDer::from_pem_slice(&config::credential_bytes(&cfg.key)?)
+        .map_err(|e| format!("{}: {e}", cfg.key.display()))?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -90,8 +90,7 @@ fn covers_domains(leaf: &CertificateDer<'_>, domains: &[String]) -> Result<(), S
 
 /// The chain at `path`, its leaf checked against `domains`.
 fn load_chain(path: &std::path::Path, domains: &[String]) -> Result<Vec<CertificateDer<'static>>, String> {
-    let file = config::open_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let certs = CertificateDer::pem_reader_iter(file)
+    let certs = CertificateDer::pem_slice_iter(&config::credential_bytes(path)?)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if certs.is_empty() {

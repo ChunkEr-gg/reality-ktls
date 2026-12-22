@@ -134,7 +134,10 @@ creates a fresh file when replacing an existing configuration.
 For edits and reloads, the config path must resolve to a regular file. The same
 applies to certificate and private key files. This lets a reload reject a named
 pipe immediately and keep the previous settings. One-shot commands such as
-`check` can still read the config itself from a pipe.
+`check` can still read the config itself from a pipe. Configs, editor drafts and
+recovery snapshots are limited to 64 MiB each. Each certificate chain or
+private key file can contain up to 4 MiB. Larger inputs are rejected before
+parsing, so a partial file cannot become the active configuration.
 
 The generated service and renewal hook use the absolute config path you supplied,
 so relative certificate paths keep the same base directory through a config symlink.

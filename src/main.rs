@@ -304,7 +304,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 let listen = if opts.config_explicit {
                     config::load(&opts.config)?.listen
                 } else {
-                    match std::fs::read_to_string(&opts.config) {
+                    match std::fs::File::open(&opts.config).and_then(config::config_text) {
                         Ok(text) => {
                             let base = opts.config.parent().unwrap_or(std::path::Path::new("."));
                             config::parse(&text, base)?.listen

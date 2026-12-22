@@ -70,7 +70,7 @@ pub(super) fn same_copy(original: &Path, installed: &Path) -> std::io::Result<bo
 
 pub(super) fn read_draft(path: &Path) -> Res<String> {
     open_regular(path)
-        .and_then(std::io::read_to_string)
+        .and_then(crate::config::config_text)
         .map_err(|e| format!("reading edited draft {}: {e}", path.display()))
 }
 
@@ -135,6 +135,7 @@ fn write_snapshot(meta: &Metadata, bytes: &[u8], backup: &Path) -> Res<()> {
 }
 
 pub fn install(path: &Path, previous: Option<&[u8]>, text: &str) -> Res<()> {
+    crate::config::check_config_size(text)?;
     if let Some(before) = previous {
         return replace(path, Previous::Setup(before), text).map(drop);
     }
@@ -156,6 +157,7 @@ pub fn install(path: &Path, previous: Option<&[u8]>, text: &str) -> Res<()> {
 }
 
 pub fn edit(path: &Path, before: &str, text: &str) -> Res<PathBuf> {
+    crate::config::check_config_size(text)?;
     replace(path, Previous::Edit(before), text)
 }
 
@@ -300,15 +302,12 @@ fn editor_backup(path: &Path, previous: &str, meta: &Metadata) -> Res<PathBuf> {
 }
 
 fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
-    use std::io::Read;
     let error = |e: std::io::Error| format!("{}: {e}", backup.display());
-    let mut file = match crate::config::open_file(backup) {
-        Ok(file) => file,
+    let bytes = match crate::config::open_file(backup).and_then(crate::config::config_bytes) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(error(e)),
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(error)?;
     Ok(Some(
         std::str::from_utf8(&bytes).map_or(0, |text| config_tier(config_path, text)),
     ))
@@ -328,6 +327,20 @@ pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oversized_draft_or_backup_cannot_replace_the_live_config() {
+        let dir = crate::test_dir();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "old").unwrap();
+        let backup = backup_path(&path);
+        let size = (64 << 20) + 1;
+        File::create(&backup).unwrap().set_len(size).unwrap();
+        assert!(read_draft(&backup).unwrap_err().contains("64 MiB"));
+        assert!(edit(&path, "old", "new").unwrap_err().contains("64 MiB"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(fs::metadata(&backup).unwrap().len(), size);
+    }
 
     #[test]
     fn a_partial_staging_failure_leaves_the_installed_file_alone() {
