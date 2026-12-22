@@ -283,7 +283,7 @@ pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Interleaves address families, starting with the family of the first address.
-fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+pub(crate) fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     if addrs.len() <= 1 {
         return addrs;
     }
