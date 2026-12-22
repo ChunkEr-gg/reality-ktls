@@ -26,7 +26,7 @@ use crate::util::{spare, turn};
 
 /// Initial receive buffer size: fits VLESS headers and small requests without
 /// zero-filling the full buffer on short connections. Grows lazily up to `RX_BUF`.
-const RX_BUF_INIT: usize = 4096;
+const RX_BUF_INIT: usize = spare::SMALL;
 /// Room for up to 16 full-sized TLS 1.3 records in one read/recvmsg syscall.
 /// Only streams that keep filling the buffer grow to this.
 const RX_BUF: usize = MAX_RX_BATCH * (record::HEADER_LEN + record::MAX_CIPHERTEXT);
@@ -334,7 +334,7 @@ impl<'a> Rx<'a> {
             self.shrink(keep);
         }
         if self.start == self.end {
-            self.buf = Vec::new();
+            spare::give_small(std::mem::take(&mut self.buf));
             // The caller may be dropped here, and the next one starts over.
             self.start = 0;
             self.end = 0;
@@ -356,6 +356,9 @@ impl<'a> Rx<'a> {
                 self.buf.copy_within(self.start..self.end, 0);
                 self.end -= self.start;
                 self.start = 0;
+            }
+            if self.buf.is_empty() {
+                self.buf = spare::take_small();
             }
             let target = self.start + needed;
             if target > self.buf.len() {
@@ -431,7 +434,7 @@ impl<'a> Rx<'a> {
                 RxMode::Raw | RxMode::Kernel => {
                     self.wait(RX_BUF_INIT).await?;
                     if self.buf.is_empty() {
-                        self.buf.resize(RX_BUF_INIT, 0);
+                        self.buf = spare::take_small();
                     }
                     let read = if matches!(self.mode, RxMode::Raw) {
                         self.sock.try_read(&mut self.buf)
@@ -1345,6 +1348,36 @@ mod tests {
                 waits(&mut rx).await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_receivers_leave_their_small_buffer_to_others() {
+        for mode in [None, Some(RxMode::Raw)] {
+            let ((a, mut to_a), (b, mut to_b)) = (socket_pair().await, socket_pair().await);
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let new = |sock| Rx::new(sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            let (mut a, mut b) = (new(&a), new(&b));
+            if mode.is_some() {
+                (a.mode, b.mode) = (RxMode::Raw, RxMode::Raw);
+            }
+            for round in 0..2 {
+                for (rx, peer) in [(&mut a, &mut to_a), (&mut b, &mut to_b)] {
+                    peer.write_all(&records(round + 1, 100)[round * 122..]).await.unwrap();
+                    assert!(rx.read_chunk().await.unwrap().is_some());
+                    assert_eq!(spare::count_small(), 0);
+                    assert!(timeout(Duration::from_millis(5), rx.read_chunk()).await.is_err());
+                    assert_eq!(spare::count_small(), 1);
+                }
+            }
+            drop(spare::take_small());
+        }
+    }
+
+    #[test]
+    fn only_small_buffers_are_kept_as_such() {
+        spare::give_small(vec![0; 2 * spare::SMALL]);
+        spare::give_small(Vec::with_capacity(spare::SMALL));
+        assert_eq!(spare::count_small(), 0);
     }
 
     /// The first record comes with the handshake, so that the socket was never

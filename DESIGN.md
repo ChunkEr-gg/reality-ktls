@@ -251,8 +251,8 @@ is there, the write has `MSG_MORE`, so that their end shares a packet with the n
 write. Only bytes that are certain to follow count: not the end of the stream,
 and on the way in not a next record, which may turn out to be empty.
 
-`Rx` starts with a small buffer and doubles it while reads fill it. It waits
-without a buffer when nothing is buffered. One that has grown is kept for a
+`Rx` starts with a small buffer (4 KiB, also from the spares) and doubles it
+while reads fill it. It waits without a buffer when nothing is buffered. One that has grown is kept for a
 second of silence, so that a transfer does not start over at every pause;
 then `util::trim_heap_soon` returns the freed memory to the system: one
 `malloc_trim` on the blocking pool, five seconds later, for all streams that
