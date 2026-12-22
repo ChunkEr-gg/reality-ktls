@@ -95,7 +95,7 @@ impl ProfileForm {
         ScrollArea::vertical()
             .id_salt("profile-fields")
             .max_height((ui.ctx().content_rect().height() - 180.0).max(120.0))
-            .show(ui, |ui| self.fields(ui, editing));
+            .show(ui, |ui| self.fields(ui));
         dialog_actions(
             ui,
             &self.error,
@@ -104,21 +104,14 @@ impl ProfileForm {
         )
     }
 
-    fn fields(&mut self, ui: &mut Ui, editing: bool) {
+    fn fields(&mut self, ui: &mut Ui) {
         if let Some(params) = &mut self.params {
             ui.label("Profile name");
             ui.text_edit_singleline(&mut self.label);
             params.ui(ui);
             return;
         }
-        let label = field_label(
-            ui,
-            if editing {
-                "VLESS share link"
-            } else {
-                "VLESS share links"
-            },
-        );
+        let label = field_label(ui, "VLESS share links");
         let edit = ScrollArea::vertical()
             .id_salt("share-links")
             .max_height(132.0)
@@ -135,22 +128,18 @@ impl ProfileForm {
         if ui.memory(|memory| memory.focused().is_none()) {
             edit.request_focus();
         }
-        if editing {
-            self.options(ui);
-        } else {
-            ui.label(RichText::new("Paste one link per line.").size(13.0).color(MUTED));
-            ui.add_space(5.0);
-            CollapsingHeader::new(semibold("Profile options", 13.0, INK))
-                .default_open(false)
-                .show_unindented(ui, |ui| {
-                    ui.label(
-                        RichText::new("These options apply when importing one link.")
-                            .size(13.0)
-                            .color(MUTED),
-                    );
-                    self.options(ui);
-                });
-        }
+        ui.label(RichText::new("Paste one link per line.").size(13.0).color(MUTED));
+        ui.add_space(5.0);
+        CollapsingHeader::new(semibold("Profile options", 13.0, INK))
+            .default_open(false)
+            .show_unindented(ui, |ui| {
+                ui.label(
+                    RichText::new("These options apply when importing one link.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+                self.options(ui);
+            });
     }
 
     fn options(&mut self, ui: &mut Ui) {

@@ -37,6 +37,7 @@ impl RealityState {
     /// old prober is the caller's job: only once this generation is live.
     pub fn carry_over(&mut self, previous: &RealityState) {
         self.auth.inherit_replay(&previous.auth);
+        self.covers.inherit_profiles(&previous.covers);
     }
 
     fn build(cfg: &config::Reality, users: &[config::User]) -> Result<Self, String> {
@@ -225,12 +226,12 @@ mod tests {
         assert_eq!(est.tx.seq, 2);
         let (c_ap, s_ap) = sched.app_secrets(&th);
         assert_eq!(
-            est.rx.key,
-            DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &c_ap).key
+            est.rx.key_bytes(),
+            DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &c_ap).key_bytes()
         );
         assert_eq!(
-            est.tx.key,
-            DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &s_ap).key
+            est.tx.key_bytes(),
+            DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &s_ap).key_bytes()
         );
         // Two default tickets follow.
         let mut first = [0_u8; 5];

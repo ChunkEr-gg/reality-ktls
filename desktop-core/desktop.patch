@@ -16,7 +16,7 @@ index fecd99a..a81755f 100644
 +	"github.com/sagernet/sing-box/common/trafficcontrol"
 @@ -141,0 +144 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
 +		DesktopTraffic:             os.Getenv("RK_DESKTOP_EVENTS") == "1",
-@@ -170,0 +174,24 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
+@@ -170,0 +174,26 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
 +	if os.Getenv("RK_DESKTOP_EVENTS") == "1" {
 +		inbound, ok := instance.Inbound().Get("local")
 +		bound, isSOCKS := inbound.(interface{ DesktopAddress() string })
@@ -27,19 +27,21 @@ index fecd99a..a81755f 100644
 +		}
 +		fmt.Fprintln(os.Stdout, "READY", bound.DesktopAddress())
 +		traffic := service.PtrFromContext[trafficcontrol.Manager](ctx)
-+		go func() {
-+			tick := time.NewTicker(time.Second)
-+			defer tick.Stop()
-+			for {
-+				select {
-+				case <-ctx.Done():
-+					return
-+				case <-tick.C:
-+					up, down := traffic.Total()
-+					fmt.Fprintln(os.Stdout, "BYTES", up, down)
++		if traffic != nil {
++			go func() {
++				tick := time.NewTicker(time.Second)
++				defer tick.Stop()
++				for {
++					select {
++					case <-ctx.Done():
++						return
++					case <-tick.C:
++						up, down := traffic.Total()
++						fmt.Fprintln(os.Stdout, "BYTES", up, down)
++					}
 +				}
-+			}
-+		}()
++			}()
++		}
 +	}
 diff --git a/common/tls/client.go b/common/tls/client.go
 index 7b30368..8a1d700 100644

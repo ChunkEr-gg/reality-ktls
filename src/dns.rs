@@ -22,13 +22,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::OnceCell;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// How long a name that does not exist (or has no addresses) is remembered.
 const NEGATIVE_TTL: Duration = Duration::from_secs(10);
@@ -45,6 +46,13 @@ const EDNS_UDP: u16 = 1232;
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
 const QTYPE_CNAME: u16 = 5;
+const QTYPE_OPT: u16 = 41;
+/// Cap retained IPs per address family so a huge TCP DNS reply cannot cause
+/// O(N^2) deduplication or pass thousands of addresses to callers.
+const MAX_IPS_PER_FAMILY: usize = 32;
+/// Once one family returns addresses, wait at most this long for the other
+/// family (RFC 8305 resolution delay) instead of stalling for the full timeout.
+const FAMILY_WAIT_CAP: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsConfig {
@@ -94,14 +102,18 @@ type Slot = Arc<OnceCell<(Answer, Instant)>>;
 
 pub struct Resolver {
     cfg: DnsConfig,
-    cache: Mutex<HashMap<String, Slot>>,
+    cache: RwLock<HashMap<String, Slot>>,
+    /// Index of the most recently healthy server in `cfg.servers`, so a dead
+    /// primary server doesn't stall every subsequent cache miss.
+    preferred: AtomicUsize,
 }
 
 impl Resolver {
     pub fn new(cfg: DnsConfig) -> Self {
         Resolver {
             cfg,
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
+            preferred: AtomicUsize::new(0),
         }
     }
 
@@ -113,6 +125,9 @@ impl Resolver {
     /// it has a live answer.
     pub async fn lookup(&self, host: &str) -> io::Result<Arc<[IpAddr]>> {
         let host = host.trim_end_matches('.');
+        if host.is_empty() {
+            return Err(io::Error::from(Failure::NotFound));
+        }
         let key = if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
             Cow::Owned(host.to_ascii_lowercase())
         } else {
@@ -125,7 +140,14 @@ impl Resolver {
 
     fn slot(&self, key: &str) -> Slot {
         let now = Instant::now();
-        let Ok(mut map) = self.cache.lock() else {
+        // Fast path: shared read lock on cache hit.
+        if let Ok(map) = self.cache.read()
+            && let Some(s) = map.get(key)
+            && s.get().is_none_or(|(_, expires)| *expires > now)
+        {
+            return Arc::clone(s);
+        }
+        let Ok(mut map) = self.cache.write() else {
             // A poisoned cache still resolves, it just stops caching.
             return Arc::new(OnceCell::new());
         };
@@ -147,6 +169,13 @@ impl Resolver {
     }
 
     async fn resolve(&self, host: &str) -> (Answer, Instant) {
+        // RFC 6761: `localhost` and `*.localhost` always resolve to loopback
+        // directly, for both system and custom DNS server backends.
+        if host == "localhost" || host.ends_with(".localhost") {
+            let lo: [IpAddr; 2] = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+            let ttl = self.cfg.system_ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl);
+            return (Ok(lo.into()), Instant::now() + ttl);
+        }
         let (answer, ttl, partial) = if self.cfg.servers.is_empty() {
             let (answer, ttl) = self.resolve_system(host).await;
             (answer, ttl, false)
@@ -168,12 +197,6 @@ impl Resolver {
     }
 
     async fn resolve_system(&self, host: &str) -> (Answer, Duration) {
-        // RFC 6761: loopback, always, and never through a search list. Asked
-        // as absolute, glibc would not find it in /etc/hosts.
-        if host == "localhost" || host.ends_with(".localhost") {
-            let lo: [IpAddr; 2] = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
-            return (Ok(lo.into()), self.cfg.system_ttl);
-        }
         let Ok(permit) = system_lookups().clone().try_acquire_owned() else {
             crate::log!(1, "dns_resolver_busy", max = MAX_SYSTEM_LOOKUPS);
             return (Err(Failure::Failed), self.cfg.system_ttl);
@@ -199,10 +222,29 @@ impl Resolver {
             return (Err(Failure::NotFound), NEGATIVE_TTL, false);
         };
         let deadline = Instant::now() + self.cfg.timeout;
-        let (v6, v4) = tokio::join!(
-            query(&self.cfg.servers, &name, QTYPE_AAAA, deadline),
-            query(&self.cfg.servers, &name, QTYPE_A, deadline),
-        );
+        let q6 = query(&self.cfg.servers, &self.preferred, &name, QTYPE_AAAA, deadline);
+        let q4 = query(&self.cfg.servers, &self.preferred, &name, QTYPE_A, deadline);
+        tokio::pin!(q6, q4);
+        let (v6, v4) = tokio::select! {
+            r6 = &mut q6 => {
+                let d4 = if matches!(r6, TypeAnswer::Found(..)) {
+                    deadline.min(Instant::now() + FAMILY_WAIT_CAP)
+                } else {
+                    deadline
+                };
+                let r4 = timeout_at(d4, &mut q4).await.unwrap_or(TypeAnswer::Failed(Failure::Timeout));
+                (r6, r4)
+            }
+            r4 = &mut q4 => {
+                let d6 = if matches!(r4, TypeAnswer::Found(..)) {
+                    deadline.min(Instant::now() + FAMILY_WAIT_CAP)
+                } else {
+                    deadline
+                };
+                let r6 = timeout_at(d6, &mut q6).await.unwrap_or(TypeAnswer::Failed(Failure::Timeout));
+                (r6, r4)
+            }
+        };
         combine(v6, v4)
     }
 }
@@ -237,14 +279,18 @@ fn getaddrinfo(host: &str) -> Result<Vec<IpAddr>, Failure> {
         // SAFETY: a node of the list getaddrinfo returned, not yet freed.
         let ai = unsafe { &*p };
         let ip = match ai.ai_family {
-            libc::AF_INET if !ai.ai_addr.is_null() => {
-                // SAFETY: ai_family says ai_addr points to a sockaddr_in.
-                let sa = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in>() };
+            libc::AF_INET
+                if !ai.ai_addr.is_null() && (ai.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in>() =>
+            {
+                // SAFETY: ai_family and ai_addrlen verify a readable sockaddr_in.
+                let sa = unsafe { std::ptr::read_unaligned(ai.ai_addr.cast::<libc::sockaddr_in>()) };
                 Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))))
             }
-            libc::AF_INET6 if !ai.ai_addr.is_null() => {
-                // SAFETY: ai_family says ai_addr points to a sockaddr_in6.
-                let sa = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in6>() };
+            libc::AF_INET6
+                if !ai.ai_addr.is_null() && (ai.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in6>() =>
+            {
+                // SAFETY: ai_family and ai_addrlen verify a readable sockaddr_in6.
+                let sa = unsafe { std::ptr::read_unaligned(ai.ai_addr.cast::<libc::sockaddr_in6>()) };
                 Some(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)))
             }
             _ => None,
@@ -276,13 +322,25 @@ fn evict(map: &mut HashMap<String, Slot>, cap: usize, now: Instant) {
     if map.len() < cap {
         return;
     }
-    let mut by_expiry: Vec<(Instant, String)> = map
+    let target = cap - cap / 8;
+    let excess = (map.len() + 1).saturating_sub(target);
+    if excess == 0 {
+        return;
+    }
+    // Partition in O(N) without cloning all keys, then clone only the excess keys.
+    let mut entries: Vec<(Instant, &str)> = map
         .iter()
-        .filter_map(|(k, s)| s.get().map(|(_, e)| (*e, k.clone())))
+        .filter_map(|(k, s)| s.get().map(|(_, e)| (*e, k.as_str())))
         .collect();
-    by_expiry.sort_unstable();
-    let excess = map.len() + 1 - cap * 7 / 8;
-    for (_, k) in by_expiry.into_iter().take(excess) {
+    if entries.is_empty() {
+        return;
+    }
+    let take = excess.min(entries.len());
+    if take < entries.len() {
+        entries.select_nth_unstable_by_key(take - 1, |(e, _)| *e);
+    }
+    let doomed: Vec<String> = entries[..take].iter().map(|(_, k)| (*k).to_owned()).collect();
+    for k in doomed {
         map.remove(&k);
     }
 }
@@ -371,13 +429,62 @@ enum Parsed {
     ServerError,
 }
 
+/// Decodes a possibly compressed wire-format DNS name at `start`, returning
+/// `(uncompressed_wire_name, offset_after_start)`. Rejects compression loops
+/// and forward pointers (`ptr >= cur`).
+fn decode_name(msg: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(64);
+    let mut cur = start;
+    let mut next_after = None;
+    let mut jumps = 0_usize;
+    for _ in 0..128 {
+        let len = *msg.get(cur)?;
+        match len & 0xc0 {
+            0x00 if len == 0 => {
+                out.push(0);
+                return Some((out, next_after.unwrap_or(cur + 1)));
+            }
+            0x00 => {
+                let n = usize::from(len);
+                let label = msg.get(cur + 1..cur + 1 + n)?;
+                if out.len() + 1 + n >= 255 {
+                    return None;
+                }
+                out.push(len);
+                out.extend_from_slice(label);
+                cur += 1 + n;
+            }
+            0xc0 => {
+                let lo = *msg.get(cur + 1)?;
+                let ptr = (usize::from(len & 0x3f) << 8) | usize::from(lo);
+                if ptr >= cur || jumps >= 16 {
+                    return None;
+                }
+                if next_after.is_none() {
+                    next_after = Some(cur + 2);
+                }
+                cur = ptr;
+                jumps += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Skips a possibly compressed name starting at `at`; returns the offset after it.
 fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
     for _ in 0..128 {
         let len = *msg.get(at)?;
         match len & 0xc0 {
             0x00 if len == 0 => return Some(at + 1),
-            0x00 => at += 1 + usize::from(len),
+            0x00 => {
+                let next = at + 1 + usize::from(len);
+                if next > msg.len() {
+                    return None;
+                }
+                at = next;
+            }
             0xc0 => return (at + 2 <= msg.len()).then_some(at + 2),
             _ => return None,
         }
@@ -390,53 +497,66 @@ fn u16_at(msg: &[u8], at: usize) -> Option<u16> {
 }
 
 fn parse_reply(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Parsed {
-    parse_reply_inner(msg, id, name, qtype).unwrap_or(Parsed::Foreign)
+    // Phase 1: check whether this packet belongs to our query at all.
+    let Some(q_end) = validate_question(msg, id, name, qtype) else {
+        return Parsed::Foreign;
+    };
+    let flags = u16_at(msg, 2).unwrap_or(0);
+    if flags & 0x0200 != 0 {
+        return Parsed::Truncated;
+    }
+    // Phase 2: once matched to our query, malformed/truncated RRs are a server
+    // error (not a foreign packet to spin waiting past).
+    parse_reply_body(msg, flags, q_end, name, qtype).unwrap_or(Parsed::ServerError)
 }
 
-fn parse_reply_inner(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<Parsed> {
+fn validate_question(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<usize> {
     if u16_at(msg, 0)? != id {
-        return Some(Parsed::Foreign);
+        return None;
     }
     let flags = u16_at(msg, 2)?;
     if flags & 0x8000 == 0 || (flags >> 11) & 0xf != 0 {
-        return Some(Parsed::Foreign);
+        return None;
     }
     // The question must be ours: a matching id alone is 16 bits of guessing.
     if u16_at(msg, 4)? != 1 {
-        return Some(Parsed::Foreign);
+        return None;
     }
     let q_end = 12 + name.len();
     let echoed = msg.get(12..q_end)?;
     if !echoed.eq_ignore_ascii_case(name) || u16_at(msg, q_end)? != qtype || u16_at(msg, q_end + 2)? != 1 {
-        return Some(Parsed::Foreign);
+        return None;
     }
-    if flags & 0x0200 != 0 {
-        return Some(Parsed::Truncated);
-    }
-    match flags & 0xf {
-        0 => {}
-        3 => return Some(Parsed::Answer(TypeAnswer::NxDomain)),
-        _ => return Some(Parsed::ServerError),
-    }
+    Some(q_end + 4)
+}
+
+fn parse_reply_body(msg: &[u8], flags: u16, mut at: usize, name: &[u8], qtype: u16) -> Option<Parsed> {
     let ancount = u16_at(msg, 6)?;
-    let mut at = q_end + 4;
-    let mut ips = Vec::new();
-    let mut ttl = u32::MAX;
-    let mut alias_ttl = u32::MAX;
+    let nscount = u16_at(msg, 8)?;
+    let arcount = u16_at(msg, 10)?;
+
+    let mut cnames: Vec<(Vec<u8>, Vec<u8>, u32)> = Vec::new();
+    let mut records: Vec<(Vec<u8>, IpAddr, u32)> = Vec::new();
     for _ in 0..ancount {
-        at = skip_name(msg, at)?;
+        let (owner, next) = decode_name(msg, at)?;
+        at = next;
         let rtype = u16_at(msg, at)?;
         let class = u16_at(msg, at + 2)?;
         let rttl = u32::from_be_bytes(msg.get(at + 4..at + 8)?.try_into().ok()?);
         let rdlen = usize::from(u16_at(msg, at + 8)?);
-        let rdata = msg.get(at + 10..at + 10 + rdlen)?;
-        at += 10 + rdlen;
+        let rdata_start = at + 10;
+        let rdata_end = rdata_start.checked_add(rdlen)?;
+        let rdata = msg.get(rdata_start..rdata_end)?;
+        at = rdata_end;
         if class == 1 && rtype == QTYPE_CNAME {
-            // The answer is only as fresh as every alias leading to it.
-            alias_ttl = alias_ttl.min(rttl);
+            let (target, end) = decode_name(msg, rdata_start)?;
+            if end != rdata_end {
+                return None;
+            }
+            cnames.push((owner, target, rttl));
             continue;
         }
-        if class != 1 || rtype != qtype {
+        if class != 1 || rtype != qtype || records.len() >= MAX_IPS_PER_FAMILY {
             continue;
         }
         let ip = match (rtype, rdlen) {
@@ -444,6 +564,64 @@ fn parse_reply_inner(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<Par
             (QTYPE_AAAA, 16) => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(rdata).ok()?)),
             _ => continue,
         };
+        records.push((owner, ip, rttl));
+    }
+
+    // Skip Authority RRs and inspect Additional RRs for an EDNS(0) OPT record
+    // carrying upper extended-RCODE bits (RFC 6891 §6.1.3).
+    for _ in 0..nscount {
+        at = skip_name(msg, at)?;
+        let rdlen = usize::from(u16_at(msg, at + 8)?);
+        at = at.checked_add(10)?.checked_add(rdlen)?;
+        if at > msg.len() {
+            return None;
+        }
+    }
+    let mut ext_rcode = u16::from((flags & 0xf) as u8);
+    for _ in 0..arcount {
+        at = skip_name(msg, at)?;
+        let rtype = u16_at(msg, at)?;
+        let rttl = u32::from_be_bytes(msg.get(at + 4..at + 8)?.try_into().ok()?);
+        let rdlen = usize::from(u16_at(msg, at + 8)?);
+        at = at.checked_add(10)?.checked_add(rdlen)?;
+        if at > msg.len() {
+            return None;
+        }
+        if rtype == QTYPE_OPT {
+            ext_rcode |= u16::from((rttl >> 24) as u8) << 4;
+        }
+    }
+    match ext_rcode {
+        0 => {}
+        3 => return Some(Parsed::Answer(TypeAnswer::NxDomain)),
+        _ => return Some(Parsed::ServerError),
+    }
+
+    // Walk the CNAME chain from `name` (bounded to 16 hops) so only records
+    // belonging to the queried name or its canonical CNAME target are accepted.
+    let mut canonical: &[u8] = name;
+    let mut alias_ttl = u32::MAX;
+    for _ in 0..16 {
+        if let Some((_, target, rttl)) = cnames
+            .iter()
+            .find(|(owner, _, _)| owner.eq_ignore_ascii_case(canonical))
+        {
+            if target.eq_ignore_ascii_case(canonical) {
+                break;
+            }
+            alias_ttl = alias_ttl.min(*rttl);
+            canonical = target.as_slice();
+        } else {
+            break;
+        }
+    }
+
+    let mut ips = Vec::new();
+    let mut ttl = u32::MAX;
+    for (owner, ip, rttl) in records {
+        if !owner.eq_ignore_ascii_case(canonical) {
+            continue;
+        }
         if !ips.contains(&ip) {
             ips.push(ip);
         }
@@ -456,18 +634,35 @@ fn parse_reply_inner(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Option<Par
     }))
 }
 
-/// Asks each server in turn until one answers, all within `deadline`.
-async fn query(servers: &[SocketAddr], name: &[u8], qtype: u16, deadline: Instant) -> TypeAnswer {
+/// Asks each server in turn starting from `preferred` until one answers, all
+/// within `deadline`. Updates `preferred` when a backup server answers.
+async fn query(
+    servers: &[SocketAddr],
+    preferred: &AtomicUsize,
+    name: &[u8],
+    qtype: u16,
+    deadline: Instant,
+) -> TypeAnswer {
+    if servers.is_empty() {
+        return TypeAnswer::Failed(Failure::Failed);
+    }
+    let start = preferred.load(Ordering::Relaxed) % servers.len();
     let mut last = Failure::Timeout;
-    for (i, server) in servers.iter().enumerate() {
+    for i in 0..servers.len() {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
+        let idx = (start + i) % servers.len();
         // An even share of what is left, so one dead server cannot use it all.
         let share = (deadline - now) / (servers.len() - i) as u32;
-        match timeout(share, query_one(*server, name, qtype)).await {
-            Ok(Ok(answer)) => return answer,
+        match timeout(share, query_one(servers[idx], name, qtype, share)).await {
+            Ok(Ok(answer)) => {
+                if idx != start {
+                    preferred.store(idx, Ordering::Relaxed);
+                }
+                return answer;
+            }
             Ok(Err(f)) => last = f,
             Err(_) => last = Failure::Timeout,
         }
@@ -475,7 +670,7 @@ async fn query(servers: &[SocketAddr], name: &[u8], qtype: u16, deadline: Instan
     TypeAnswer::Failed(last)
 }
 
-async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAnswer, Failure> {
+async fn query_one(server: SocketAddr, name: &[u8], qtype: u16, share: Duration) -> Result<TypeAnswer, Failure> {
     // A fresh socket per query gives a random source port, and a random id on
     // top: the usual stub-resolver defence against off-path spoofing.
     let id = u16::from_le_bytes(crate::util::random_bytes::<2>());
@@ -488,14 +683,34 @@ async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAn
     let sock = UdpSocket::bind(bind).await.map_err(|_| Failure::Failed)?;
     sock.connect(server).await.map_err(|_| Failure::Failed)?;
     sock.send(&q).await.map_err(|_| Failure::Failed)?;
-    let mut buf = vec![0u8; usize::from(EDNS_UDP) + 512];
+    let mut buf = [0u8; 4096];
+    let mut resent = false;
+    let retry_at = Instant::now() + (share / 2).max(Duration::from_millis(200));
     loop {
-        let n = sock.recv(&mut buf).await.map_err(|_| Failure::Failed)?;
+        let n = if !resent {
+            match timeout_at(retry_at, sock.recv(&mut buf)).await {
+                Ok(res) => res.map_err(|_| Failure::Failed)?,
+                Err(_) => {
+                    resent = true;
+                    let _ = sock.send(&q).await;
+                    continue;
+                }
+            }
+        } else {
+            sock.recv(&mut buf).await.map_err(|_| Failure::Failed)?
+        };
+        if n == buf.len() {
+            drop(sock);
+            return query_tcp(server, name, qtype).await;
+        }
         match parse_reply(&buf[..n], id, name, qtype) {
             Parsed::Answer(a) => return Ok(a),
             Parsed::Foreign => continue,
             Parsed::ServerError => return Err(Failure::Failed),
-            Parsed::Truncated => return query_tcp(server, name, qtype).await,
+            Parsed::Truncated => {
+                drop(sock);
+                return query_tcp(server, name, qtype).await;
+            }
         }
     }
 }
@@ -585,15 +800,30 @@ pub mod tests {
     #[test]
     fn replies_are_parsed_and_foreign_ones_ignored() {
         let name = encode_name("example.com").unwrap();
+        let www_name = encode_name("www.example.com").unwrap();
+        let evil_name = encode_name("evil.example.com").unwrap();
         let q = build_query(0x1234, &name, QTYPE_A);
+        // Real CNAME chain: example.com -> www.example.com -> 1.2.3.4 / 1.2.3.5,
+        // plus an unrelated owner evil.example.com that must be ignored.
+        let qd_end = skip_name(&q, 12).unwrap() + 4;
+        let mut r = q[..qd_end].to_vec();
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[6..8].copy_from_slice(&4u16.to_be_bytes());
+        r[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        let mut push_rr = |owner: &[u8], rtype: u16, ttl: u32, rdata: &[u8]| {
+            r.extend_from_slice(owner);
+            r.extend_from_slice(&rtype.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&ttl.to_be_bytes());
+            r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            r.extend_from_slice(rdata);
+        };
         // The CNAME's 50 s bounds the answer, below either address's TTL.
-        let cname = (5u16, 50u32, b"\x03www\xc0\x0c".to_vec());
-        let r = reply(
-            &q,
-            0,
-            false,
-            &[cname, (QTYPE_A, 120, vec![1, 2, 3, 4]), (QTYPE_A, 60, vec![1, 2, 3, 5])],
-        );
+        push_rr(&[0xc0, 12], QTYPE_CNAME, 50, b"\x03www\xc0\x0c");
+        push_rr(&www_name, QTYPE_A, 120, &[1, 2, 3, 4]);
+        push_rr(&www_name, QTYPE_A, 60, &[1, 2, 3, 5]);
+        push_rr(&evil_name, QTYPE_A, 60, &[6, 6, 6, 6]);
         assert_eq!(
             parse_reply(&r, 0x1234, &name, QTYPE_A),
             Parsed::Answer(TypeAnswer::Found(
@@ -601,6 +831,11 @@ pub mod tests {
                 50
             ))
         );
+        // EDNS(0) BADVERS (extended RCODE 16) is a ServerError, not NoData.
+        let mut badvers = reply(&q, 0, false, &[]);
+        badvers[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+        badvers.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(parse_reply(&badvers, 0x1234, &name, QTYPE_A), Parsed::ServerError);
         assert_eq!(parse_reply(&r, 0x1235, &name, QTYPE_A), Parsed::Foreign, "wrong id");
         let other = encode_name("example.org").unwrap();
         assert_eq!(
@@ -777,7 +1012,7 @@ pub mod tests {
         for i in 0..20 {
             let _ = tokio::time::timeout(Duration::from_millis(5), r.lookup(&format!("n{i}.example"))).await;
         }
-        assert!(r.cache.lock().unwrap().len() <= 4, "cancelled lookups are evicted");
+        assert!(r.cache.read().unwrap().len() <= 4, "cancelled lookups are evicted");
         let held: Vec<_> = (0..8)
             .map(|i| {
                 let r = Arc::clone(&r);
@@ -786,7 +1021,7 @@ pub mod tests {
             .collect();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
-            r.cache.lock().unwrap().len() <= 4,
+            r.cache.read().unwrap().len() <= 4,
             "in-flight lookups stay within the size"
         );
         for h in held {
@@ -816,12 +1051,19 @@ pub mod tests {
         let name = encode_name("www.example").unwrap();
         let q = build_query(7, &name, QTYPE_A);
         let target = encode_name("cdn.example").unwrap();
-        let r = reply(
-            &q,
-            0,
-            false,
-            &[(QTYPE_CNAME, 30, target), (QTYPE_A, 300, vec![192, 0, 2, 9])],
-        );
+        let mut r = reply(&q, 0, false, &[]);
+        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+        for (owner, rtype, ttl, rdata) in [
+            (name.as_slice(), QTYPE_CNAME, 30u32, target.as_slice()),
+            (target.as_slice(), QTYPE_A, 300u32, &[192, 0, 2, 9][..]),
+        ] {
+            r.extend_from_slice(owner);
+            r.extend_from_slice(&rtype.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&ttl.to_be_bytes());
+            r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            r.extend_from_slice(rdata);
+        }
         assert_eq!(
             parse_reply(&r, 7, &name, QTYPE_A),
             Parsed::Answer(TypeAnswer::Found(vec!["192.0.2.9".parse().unwrap()], 30))

@@ -2,8 +2,10 @@
 //! cover's ServerHello and record shape, and the background prober that learns
 //! its post-Finished NewSessionTicket profile.
 
+use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,8 +22,16 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// a handshake's pre-Finished tickets.
 const FILL_NOW_MAX: usize = 8 * (HEADER_LEN + MAX_CIPHERTEXT);
 pub const FLIGHT_BUDGET: Duration = Duration::from_secs(3);
+/// After receiving a >= 512 B encrypted record (cert/finished), bound waiting
+/// for further positional records so 2- or 3-record covers don't stall 3s.
+const INTER_RECORD_BUDGET: Duration = Duration::from_millis(100);
 const COALESCED_THRESHOLD: usize = 512;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const COVER_DNS_TTL: Duration = Duration::from_secs(60);
+const COVER_HE_DELAY: Duration = Duration::from_millis(250);
+const REC_BUF_INIT: usize = 4096;
+
+static DEFAULT_TICKET_PROFILE: LazyLock<Arc<TicketProfile>> = LazyLock::new(|| Arc::new(TicketProfile::default()));
 
 /// Encrypted-handshake record layout of the cover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -66,51 +76,130 @@ pub enum ReadErr {
     Bad,
 }
 
-/// Splits a byte stream into whole TLS records, remembering what it over-read.
+/// Splits a byte stream into whole TLS records using a cursor buffer, reading
+/// directly into `buf` without per-record allocations or stack bounce buffers.
 #[derive(Default)]
 pub struct RecReader {
-    pub buf: Vec<u8>,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
 }
 
 impl RecReader {
-    pub fn take(&mut self) -> Result<Option<Vec<u8>>, ReadErr> {
-        if self.buf.len() < HEADER_LEN {
-            return Ok(None);
+    #[cfg(test)]
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        let filled = bytes.len();
+        Self {
+            buf: bytes,
+            pos: 0,
+            filled,
         }
-        let len = usize::from(u16::from_be_bytes([self.buf[3], self.buf[4]]));
-        if self.buf[1] != 3 || len == 0 || len > MAX_CIPHERTEXT {
-            return Err(ReadErr::Bad);
-        }
-        if self.buf.len() < HEADER_LEN + len {
-            return Ok(None);
-        }
-        let rest = self.buf.split_off(HEADER_LEN + len);
-        Ok(Some(std::mem::replace(&mut self.buf, rest)))
     }
 
-    pub async fn next(&mut self, sock: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, ReadErr> {
-        let mut tmp = [0_u8; 8192];
+    pub fn remaining(&self) -> &[u8] {
+        &self.buf[self.pos..self.filled]
+    }
+
+    pub fn into_remaining(mut self) -> Vec<u8> {
+        let len = self.filled - self.pos;
+        if len == 0 {
+            return Vec::new();
+        }
+        if self.pos > 0 {
+            self.buf.copy_within(self.pos..self.filled, 0);
+        }
+        self.buf.truncate(len);
+        self.buf
+    }
+
+    /// Consumes the next complete TLS record and returns its range inside `buf`.
+    pub fn take_range(&mut self) -> Result<Option<Range<usize>>, ReadErr> {
+        let avail = self.filled - self.pos;
+        if avail < HEADER_LEN {
+            return Ok(None);
+        }
+        let len = usize::from(u16::from_be_bytes([self.buf[self.pos + 3], self.buf[self.pos + 4]]));
+        if self.buf[self.pos + 1] != 3 || len == 0 || len > MAX_CIPHERTEXT {
+            return Err(ReadErr::Bad);
+        }
+        let total = HEADER_LEN + len;
+        if avail < total {
+            return Ok(None);
+        }
+        let start = self.pos;
+        self.pos += total;
+        Ok(Some(start..start + total))
+    }
+
+    fn ensure_read_space(&mut self) {
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        } else if self.pos > 0 && self.filled == self.buf.len() {
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.filled -= self.pos;
+            self.pos = 0;
+        }
+        let avail = self.filled - self.pos;
+        let need = if avail >= HEADER_LEN {
+            let len = usize::from(u16::from_be_bytes([self.buf[self.pos + 3], self.buf[self.pos + 4]]));
+            HEADER_LEN + len.min(MAX_CIPHERTEXT)
+        } else {
+            REC_BUF_INIT
+        };
+        let target = (self.pos + need).max(self.filled + REC_BUF_INIT);
+        if self.buf.len() < self.pos + need || self.filled == self.buf.len() {
+            let new_len = target.min(FILL_NOW_MAX).max(self.pos + need);
+            if new_len > self.buf.len() {
+                self.buf.resize(new_len, 0);
+            }
+        }
+    }
+
+    async fn next_range(&mut self, sock: &mut TcpStream, deadline: Instant) -> Result<Range<usize>, ReadErr> {
         loop {
-            if let Some(r) = self.take()? {
+            if let Some(r) = self.take_range()? {
                 return Ok(r);
             }
-            match timeout_at(deadline, sock.read(&mut tmp)).await {
+            self.ensure_read_space();
+            match timeout_at(deadline, sock.read(&mut self.buf[self.filled..])).await {
                 Err(_) => return Err(ReadErr::Timeout),
                 Ok(Err(_)) => return Err(ReadErr::Io),
                 Ok(Ok(0)) => return Err(ReadErr::Eof),
-                Ok(Ok(n)) => self.buf.extend_from_slice(&tmp[..n]),
+                Ok(Ok(n)) => self.filled += n,
             }
         }
+    }
+
+    pub async fn next_slice(&mut self, sock: &mut TcpStream, deadline: Instant) -> Result<&[u8], ReadErr> {
+        let range = self.next_range(sock, deadline).await?;
+        Ok(&self.buf[range])
+    }
+
+    pub async fn next_mut(&mut self, sock: &mut TcpStream, deadline: Instant) -> Result<&mut [u8], ReadErr> {
+        let range = self.next_range(sock, deadline).await?;
+        Ok(&mut self.buf[range])
     }
 
     /// Pulls what is already in the socket buffer without waiting, up to
     /// `FILL_NOW_MAX` buffered: with large receive buffers a cover that
     /// streams would otherwise be read for as long as it outruns the loop.
     pub fn fill_now(&mut self, sock: &TcpStream) {
-        let mut tmp = [0_u8; 16 * 1024];
-        while self.buf.len() < FILL_NOW_MAX {
-            match sock.try_read(&mut tmp) {
-                Ok(n @ 1..) => self.buf.extend_from_slice(&tmp[..n]),
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        } else if self.pos > 0 {
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.filled -= self.pos;
+            self.pos = 0;
+        }
+        while self.filled < FILL_NOW_MAX {
+            if self.filled == self.buf.len() {
+                let next = (self.buf.len().max(REC_BUF_INIT) * 2).min(FILL_NOW_MAX);
+                self.buf.resize(next, 0);
+            }
+            match sock.try_read(&mut self.buf[self.filled..]) {
+                Ok(n @ 1..) => self.filled += n,
                 _ => break,
             }
         }
@@ -123,7 +212,7 @@ pub async fn read_flight(sock: &mut TcpStream, hello: &ClientHello, budget: Dura
     let deadline = Instant::now() + budget;
     let mut rd = RecReader::default();
     let mut out = CoverFlight::default();
-    let Ok(rec) = rd.next(sock, deadline).await else {
+    let Ok(rec) = rd.next_slice(sock, deadline).await else {
         return out;
     };
     if rec[0] != CT_HANDSHAKE {
@@ -136,38 +225,55 @@ pub async fn read_flight(sock: &mut TcpStream, hello: &ClientHello, budget: Dura
     // Most servers send the compatibility CCS; assume so if we run out of time.
     out.emit_ccs = true;
 
-    let Ok(mut rec) = rd.next(sock, deadline).await else {
-        return out;
-    };
-    if rec[0] == CT_CHANGE_CIPHER_SPEC {
-        if rec[HEADER_LEN..] != [1] {
-            return out;
-        }
-        out.emit_ccs = true;
-        let Ok(next) = rd.next(sock, deadline).await else {
+    let (first_ct, first_len) = {
+        let Ok(rec) = rd.next_slice(sock, deadline).await else {
             return out;
         };
-        rec = next;
-    } else {
-        out.emit_ccs = false;
-    }
-    if rec[0] != CT_APPLICATION_DATA {
+        if rec[0] == CT_CHANGE_CIPHER_SPEC {
+            if rec[HEADER_LEN..] != [1] {
+                return out;
+            }
+            out.emit_ccs = true;
+            let Ok(next) = rd.next_slice(sock, deadline).await else {
+                return out;
+            };
+            (next[0], next.len())
+        } else {
+            out.emit_ccs = false;
+            (rec[0], rec.len())
+        }
+    };
+    if first_ct != CT_APPLICATION_DATA {
         return out;
     }
-    if rec.len() >= COALESCED_THRESHOLD {
-        out.shape = Shape::Coalesced { wire_len: rec.len() };
+    if first_len >= COALESCED_THRESHOLD {
+        out.shape = Shape::Coalesced { wire_len: first_len };
         return out;
     }
-    let mut wire_lens = [rec.len(), 0, 0, 0];
+    let mut wire_lens = [first_len, 0, 0, 0];
+    let mut total_enc = first_len;
     for slot in wire_lens.iter_mut().skip(1) {
-        match rd.next(sock, deadline).await {
-            Ok(r) if r[0] == CT_APPLICATION_DATA => *slot = r.len(),
+        // Once we have received >= COALESCED_THRESHOLD bytes of encrypted
+        // handshake data (the certificate), bound waiting for any remaining
+        // slots so 2- or 3-record covers degrade promptly instead of stalling
+        // for the full FLIGHT_BUDGET.
+        let step_deadline = if total_enc >= COALESCED_THRESHOLD {
+            deadline.min(Instant::now() + INTER_RECORD_BUDGET)
+        } else {
+            deadline
+        };
+        match rd.next_slice(sock, step_deadline).await {
+            Ok(r) if r[0] == CT_APPLICATION_DATA => {
+                *slot = r.len();
+                total_enc += r.len();
+            }
             _ => return out,
         }
     }
     rd.fill_now(sock);
-    let pre_cfin_nst = (rd.buf.len() >= HEADER_LEN && rd.buf[0] == CT_APPLICATION_DATA && rd.buf[1] == 3)
-        .then(|| usize::from(u16::from_be_bytes([rd.buf[3], rd.buf[4]])))
+    let rem = rd.remaining();
+    let pre_cfin_nst = (rem.len() >= HEADER_LEN && rem[0] == CT_APPLICATION_DATA && rem[1] == 3)
+        .then(|| usize::from(u16::from_be_bytes([rem[3], rem[4]])))
         .filter(|l| (1..=MAX_CIPHERTEXT).contains(l))
         .map(|l| HEADER_LEN + l);
     out.shape = Shape::Positional {
@@ -186,12 +292,15 @@ pub struct Covers {
     prober: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
+type CachedAddrs = RwLock<Option<(Vec<SocketAddr>, Instant)>>;
+
 struct Inner {
     list: Vec<String>,
     snis: Vec<String>,
+    addrs: Vec<CachedAddrs>,
     current: AtomicUsize,
     healthy: Vec<AtomicBool>,
-    profiles: Mutex<Vec<Option<TicketProfile>>>,
+    profiles: RwLock<Vec<Option<Arc<TicketProfile>>>>,
     started: AtomicBool,
 }
 
@@ -201,6 +310,12 @@ impl Covers {
             .iter()
             .find(|n| !n.starts_with("*."))
             .cloned()
+            .or_else(|| {
+                server_names
+                    .iter()
+                    .find_map(|n| n.strip_prefix("*."))
+                    .map(|suffix| format!("www.{suffix}"))
+            })
             .unwrap_or_default();
         let snis = covers
             .iter()
@@ -213,12 +328,30 @@ impl Covers {
             inner: Arc::new(Inner {
                 list: covers.to_vec(),
                 snis,
+                addrs: covers.iter().map(|_| RwLock::new(None)).collect(),
                 current: AtomicUsize::new(0),
                 healthy: covers.iter().map(|_| AtomicBool::new(true)).collect(),
-                profiles: Mutex::new(vec![None; covers.len()]),
+                profiles: RwLock::new(vec![None; covers.len()]),
                 started: AtomicBool::new(false),
             }),
             prober: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Carries learned ticket profiles for unchanged covers across SIGHUP reloads.
+    pub fn inherit_profiles(&self, previous: &Covers) {
+        let Ok(prev) = previous.inner.profiles.read() else {
+            return;
+        };
+        let Ok(mut cur) = self.inner.profiles.write() else {
+            return;
+        };
+        for (i, addr) in self.inner.list.iter().enumerate() {
+            if let Some(j) = previous.inner.list.iter().position(|p| p == addr)
+                && let Some(profile) = prev.get(j).and_then(|p| p.as_ref())
+            {
+                cur[i] = Some(Arc::clone(profile));
+            }
         }
     }
 
@@ -235,14 +368,14 @@ impl Covers {
             .unwrap_or_default()
     }
 
-    pub fn ticket_profile(&self) -> TicketProfile {
+    pub fn ticket_profile(&self) -> Arc<TicketProfile> {
         let i = self.inner.current.load(Ordering::Relaxed);
         self.inner
             .profiles
-            .lock()
+            .read()
             .ok()
-            .and_then(|p| p.get(i).cloned().flatten())
-            .unwrap_or_default()
+            .and_then(|p| p.get(i).and_then(|v| v.as_ref()).map(Arc::clone))
+            .unwrap_or_else(|| Arc::clone(&DEFAULT_TICKET_PROFILE))
     }
 
     fn pick_current(&self) {
@@ -261,7 +394,7 @@ impl Covers {
         let start = self.inner.current.load(Ordering::Relaxed);
         for k in 0..n {
             let i = (start + k) % n;
-            if let Some(s) = connect_to(&self.inner.list[i]).await {
+            if let Some(s) = self.connect_index(i).await {
                 if k > 0 {
                     self.inner.healthy[i].store(true, Ordering::Relaxed);
                     self.inner.current.store(i, Ordering::Relaxed);
@@ -273,6 +406,62 @@ impl Covers {
             crate::log!(1, "cover_connect_failed", index = i);
         }
         None
+    }
+
+    async fn connect_index(&self, i: usize) -> Option<TcpStream> {
+        let addr = &self.inner.list[i];
+        let (host, port) = split_host_port(addr)?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let s = timeout_at(deadline, TcpStream::connect(SocketAddr::new(ip, port)))
+                .await
+                .ok()?
+                .ok()?;
+            crate::net::tune_stream(&s);
+            return Some(s);
+        }
+        let now = Instant::now();
+        let cached = self
+            .inner
+            .addrs
+            .get(i)
+            .and_then(|cell| cell.read().ok())
+            .and_then(|g| g.as_ref().filter(|(_, exp)| *exp > now).map(|(a, _)| a.clone()));
+        let (addrs, from_cache) = match cached {
+            Some(a) if !a.is_empty() => (a, true),
+            _ => {
+                let resolved: Vec<SocketAddr> = timeout_at(deadline, tokio::net::lookup_host((host, port)))
+                    .await
+                    .ok()?
+                    .ok()?
+                    .collect();
+                if resolved.is_empty() {
+                    return None;
+                }
+                if let Some(cell) = self.inner.addrs.get(i)
+                    && let Ok(mut g) = cell.write()
+                {
+                    *g = Some((resolved.clone(), Instant::now() + COVER_DNS_TTL));
+                }
+                (resolved, false)
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match crate::net::race_connect(addrs, COVER_HE_DELAY, remaining).await {
+            Ok(s) => Some(s),
+            Err(_) => {
+                if from_cache
+                    && let Some(cell) = self.inner.addrs.get(i)
+                    && let Ok(mut g) = cell.write()
+                {
+                    *g = None;
+                }
+                None
+            }
+        }
     }
 
     /// Starts the background prober once. A no-op outside a tokio runtime.
@@ -288,12 +477,12 @@ impl Covers {
             loop {
                 let mut all_ok = true;
                 for i in 0..this.inner.list.len() {
-                    let result = probe(&this.inner.list[i], &this.inner.snis[i]).await;
+                    let result = probe_cover(&this, i).await;
                     this.inner.healthy[i].store(result.is_some(), Ordering::Relaxed);
                     match result {
                         Some(p) => {
-                            if let Ok(mut profiles) = this.inner.profiles.lock() {
-                                profiles[i] = Some(p);
+                            if let Ok(mut profiles) = this.inner.profiles.write() {
+                                profiles[i] = Some(Arc::new(p));
                             }
                         }
                         None => all_ok = false,
@@ -320,6 +509,7 @@ impl Covers {
     }
 }
 
+#[cfg(test)]
 async fn connect_to(addr: &str) -> Option<TcpStream> {
     let (host, port) = split_host_port(addr)?;
     let s = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
@@ -365,26 +555,45 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
-/// Completes a TLS 1.3 handshake with the cover and records the wire lengths
-/// of the encrypted records that follow our Finished. `None` = unusable cover.
-async fn probe(addr: &str, sni: &str) -> Option<TicketProfile> {
-    timeout(PROBE_TIMEOUT, probe_inner(addr, sni)).await.ok().flatten()
+/// Completes a TLS 1.3 handshake with cover `i` using Happy Eyeballs and
+/// records the wire lengths of post-Finished tickets. `None` = unusable cover.
+async fn probe_cover(covers: &Covers, i: usize) -> Option<TicketProfile> {
+    timeout(PROBE_TIMEOUT, async {
+        let started = Instant::now();
+        let sock = covers.connect_index(i).await?;
+        let rtt = started.elapsed();
+        probe_stream(sock, &covers.inner.snis[i], rtt).await
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-async fn probe_inner(addr: &str, sni: &str) -> Option<TicketProfile> {
+#[cfg(test)]
+async fn probe(addr: &str, sni: &str) -> Option<TicketProfile> {
+    timeout(PROBE_TIMEOUT, async {
+        let started = Instant::now();
+        let sock = connect_to(addr).await?;
+        let rtt = started.elapsed();
+        probe_stream(sock, sni, rtt).await
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn probe_stream(mut sock: TcpStream, sni: &str, rtt: Duration) -> Option<TicketProfile> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .ok()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
         .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let name = rustls::pki_types::ServerName::try_from(sni.to_owned()).ok()?;
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name).ok()?;
 
-    let started = Instant::now();
-    let mut sock = connect_to(addr).await?;
-    let rtt = started.elapsed();
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut rd = RecReader::default();
 
@@ -400,12 +609,12 @@ async fn probe_inner(addr: &str, sni: &str) -> Option<TicketProfile> {
         if !out.is_empty() {
             sock.write_all(&out).await.ok()?;
         }
-        let rec = rd.next(&mut sock, deadline).await.ok()?;
-        feed(&mut conn, &rec)?;
+        let rec = rd.next_slice(&mut sock, deadline).await.ok()?;
+        feed(&mut conn, rec)?;
     }
     // Records already here were sent before the server saw our Finished.
     rd.fill_now(&sock);
-    while rd.take().ok()?.is_some() {}
+    while rd.take_range().ok()?.is_some() {}
     let out = flush(&mut conn)?;
     sock.write_all(&out).await.ok()?;
 
@@ -413,7 +622,7 @@ async fn probe_inner(addr: &str, sni: &str) -> Option<TicketProfile> {
     let end = Instant::now() + window;
     let mut wire_lens = Vec::new();
     while wire_lens.len() < 8 {
-        match rd.next(&mut sock, end).await {
+        match rd.next_slice(&mut sock, end).await {
             Ok(rec) if rec[0] == CT_APPLICATION_DATA => wire_lens.push(rec.len()),
             Ok(_) => {}
             Err(_) => break,
@@ -556,8 +765,8 @@ mod tests {
             let mut rd = RecReader::default();
             let deadline = Instant::now() + Duration::from_secs(5);
             while conn.is_handshaking() {
-                let rec = rd.next(&mut s, deadline).await.unwrap();
-                let mut r = &rec[..];
+                let rec = rd.next_slice(&mut s, deadline).await.unwrap();
+                let mut r = rec;
                 while !r.is_empty() {
                     conn.read_tls(&mut r).unwrap();
                     conn.process_new_packets().unwrap();
@@ -583,15 +792,15 @@ mod tests {
 
     #[test]
     fn rec_reader_splits_and_rejects() {
-        let mut r = RecReader {
-            buf: [rec(23, 3), rec(22, 2)].concat(),
-        };
-        r.buf.extend_from_slice(&[23, 3]);
-        assert_eq!(r.take().unwrap().unwrap().len(), 8);
-        assert_eq!(r.take().unwrap().unwrap().len(), 7);
-        assert!(r.take().unwrap().is_none());
-        r.buf = vec![23, 4, 3, 0, 5];
-        assert!(r.take().is_err());
+        let mut raw = [rec(23, 3), rec(22, 2)].concat();
+        raw.extend_from_slice(&[23, 3]);
+        let mut r = RecReader::from_bytes(raw);
+        assert_eq!(r.take_range().unwrap().unwrap().len(), 8);
+        assert_eq!(r.take_range().unwrap().unwrap().len(), 7);
+        assert!(r.take_range().unwrap().is_none());
+        assert_eq!(r.into_remaining(), vec![23, 3]);
+        let mut r = RecReader::from_bytes(vec![23, 4, 3, 0, 5]);
+        assert!(r.take_range().is_err());
     }
 
     #[test]
@@ -605,6 +814,27 @@ mod tests {
         c.inner.healthy[0].store(false, Ordering::Relaxed);
         c.pick_current();
         assert_eq!(c.current(), "cover.test:443");
-        assert_eq!(c.ticket_profile(), TicketProfile::default());
+        assert_eq!(*c.ticket_profile(), TicketProfile::default());
+        // Wildcard-only server_names synthesize a valid SNI for IP covers.
+        let wild = Covers::new(&["1.2.3.4:443".into()], &["*.w.test".into()]);
+        assert_eq!(wild.inner.snis, vec!["www.w.test"]);
+    }
+
+    #[tokio::test]
+    async fn two_record_cover_degrades_promptly_instead_of_stalling_full_budget() {
+        let hello = client_hello();
+        let mut wire = hs_record(&server_hello_msg(&hello, 0x1301));
+        wire.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+        wire.extend(rec(23, 35)); // small EE
+        wire.extend(rec(23, 1800)); // coalesced Cert+CV+Fin
+        let started = std::time::Instant::now();
+        let f = run(wire, hello).await;
+        assert!(f.template.is_some());
+        assert_eq!(f.shape, Shape::None);
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

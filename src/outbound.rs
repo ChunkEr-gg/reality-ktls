@@ -5,6 +5,7 @@
 //! address policy (`allow_private_destinations`, the server's own addresses),
 //! the block list and the proxy rules cannot be bypassed by one call site.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -48,13 +49,14 @@ impl IpPolicy {
         match self {
             IpPolicy::Auto => {}
             IpPolicy::V4Only | IpPolicy::V6Only => addrs.retain(|addr| self.allows_family(addr.ip())),
-            IpPolicy::PreferV4 => addrs.sort_by_key(SocketAddr::is_ipv6),
-            IpPolicy::PreferV6 => addrs.sort_by_key(SocketAddr::is_ipv4),
+            IpPolicy::PreferV4 => addrs.sort_by_key(|a| a.ip().to_canonical().is_ipv6()),
+            IpPolicy::PreferV6 => addrs.sort_by_key(|a| a.ip().to_canonical().is_ipv4()),
         }
         addrs
     }
 
     fn allows_family(self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         match self {
             IpPolicy::V4Only => ip.is_ipv4(),
             IpPolicy::V6Only => ip.is_ipv6(),
@@ -68,8 +70,10 @@ impl IpPolicy {
 /// protocol.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
-    domains: Vec<String>,
-    nets: Vec<(IpAddr, u8)>,
+    domains: HashSet<String>,
+    /// Pre-masked `(network & mask, mask)` pairs for fast IP matching.
+    nets_v4: Vec<(u32, u32)>,
+    nets_v6: Vec<(u128, u128)>,
     ports: Vec<(u16, u16)>,
     pub bittorrent: bool,
 }
@@ -102,9 +106,9 @@ impl Rules {
                 if len > max {
                     return Err(bad("has a bad prefix length"));
                 }
-                r.nets.push(as_ipv4_net(ip, len));
+                r.push_net(as_ipv4_net(ip, len));
             } else if let Ok(ip) = s.parse::<IpAddr>() {
-                r.nets.push(as_ipv4_net(ip, if ip.is_ipv4() { 32 } else { 128 }));
+                r.push_net(as_ipv4_net(ip, if ip.is_ipv4() { 32 } else { 128 }));
             } else {
                 let d = s.strip_prefix("*.").unwrap_or(&s).trim_end_matches('.');
                 let ok = !d.is_empty()
@@ -114,34 +118,78 @@ impl Rules {
                 if !ok {
                     return Err(bad("is not a domain, IP, CIDR range, port:N or bittorrent"));
                 }
-                r.domains.push(d.to_owned());
+                r.domains.insert(d.to_owned());
             }
         }
         Ok(r)
     }
 
+    fn push_net(&mut self, (ip, len): (IpAddr, u8)) {
+        match ip {
+            IpAddr::V4(n) => {
+                let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
+                self.nets_v4.push((u32::from(n) & mask, mask));
+            }
+            IpAddr::V6(n) => {
+                let mask = if len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(len))
+                };
+                self.nets_v6.push((u128::from(n) & mask, mask));
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.domains.is_empty() && self.nets.is_empty() && self.ports.is_empty() && !self.bittorrent
+        self.domains.is_empty()
+            && self.nets_v4.is_empty()
+            && self.nets_v6.is_empty()
+            && self.ports.is_empty()
+            && !self.bittorrent
     }
 
     fn domain_hit(&self, host: &str) -> bool {
-        // Bytes, not `str` slices: a client's name can hold multi-byte
-        // characters, and slicing one in half panics.
-        let host = host.trim_end_matches('.').as_bytes();
-        self.domains.iter().any(|d| {
-            let d = d.as_bytes();
-            host.len() >= d.len()
-                && host[host.len() - d.len()..].eq_ignore_ascii_case(d)
-                && (host.len() == d.len() || host[host.len() - d.len() - 1] == b'.')
-        })
+        if self.domains.is_empty() {
+            return false;
+        }
+        let host = host.trim_end_matches('.');
+        let lower: std::borrow::Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(host)
+        };
+        let mut suffix = lower.as_ref();
+        loop {
+            if self.domains.contains(suffix) {
+                return true;
+            }
+            // '.' is ASCII 0x2e, so splitting at it is always on a UTF-8 char boundary.
+            match suffix.split_once('.') {
+                Some((_, rest)) => suffix = rest,
+                None => return false,
+            }
+        }
+    }
+
+    fn ip_hit_v4(&self, a: std::net::Ipv4Addr) -> bool {
+        let bits = u32::from(a);
+        self.nets_v4.iter().any(|&(net, mask)| bits & mask == net)
     }
 
     fn ip_hit(&self, ip: IpAddr) -> bool {
-        // An IPv4-mapped IPv6 address is the IPv4 address. Rules inside
-        // ::ffff:0:0/96 were turned into IPv4 rules when parsed, so both
-        // sides compare as IPv4, and an ordinary IPv6 rule (even ::/0)
-        // never matches an IPv4 destination.
-        self.nets.iter().any(|(net, len)| in_net(ip.to_canonical(), *net, *len))
+        // An IPv4-mapped IPv6 address is the IPv4 address. Also check IPv4
+        // addresses embedded in NAT64 / 6to4 / SIIT / ISATAP / IPv4-compatible
+        // transition addresses so they cannot bypass IPv4 block/proxy rules.
+        match ip.to_canonical() {
+            IpAddr::V4(a) => self.ip_hit_v4(a),
+            IpAddr::V6(a) => {
+                let bits = u128::from(a);
+                self.nets_v6.iter().any(|&(net, mask)| bits & mask == net)
+                    || (!self.nets_v4.is_empty()
+                        && net::embedded_v4s(a).as_slice().iter().any(|&v4| self.ip_hit_v4(v4)))
+            }
+        }
     }
 
     fn port_hit(&self, port: u16) -> bool {
@@ -158,24 +206,6 @@ fn as_ipv4_net(ip: IpAddr, len: u8) -> (IpAddr, u8) {
             None => (ip, len),
         },
         _ => (ip, len),
-    }
-}
-
-fn in_net(ip: IpAddr, net: IpAddr, len: u8) -> bool {
-    match (ip, net) {
-        (IpAddr::V4(a), IpAddr::V4(n)) => {
-            let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
-            u32::from(a) & mask == u32::from(n) & mask
-        }
-        (IpAddr::V6(a), IpAddr::V6(n)) => {
-            let mask = if len == 0 {
-                0
-            } else {
-                u128::MAX << (128 - u32::from(len))
-            };
-            u128::from(a) & mask == u128::from(n) & mask
-        }
-        _ => false,
     }
 }
 
@@ -258,13 +288,13 @@ impl Outbound {
             return Err(blocked("blocked by rule"));
         }
         let all: Vec<SocketAddr> = match literal {
-            Some(ip) => vec![SocketAddr::new(ip, port)],
+            Some(ip) => vec![SocketAddr::new(ip.to_canonical(), port)],
             None => self
                 .resolver
                 .lookup(bare)
                 .await?
                 .iter()
-                .map(|ip| SocketAddr::new(*ip, port))
+                .map(|ip| SocketAddr::new(ip.to_canonical(), port))
                 .collect(),
         };
         let mut ruled_out = false;
@@ -316,7 +346,9 @@ impl Outbound {
                 let Some(proxy) = &self.cfg.proxy else {
                     return Err(io::Error::other("no proxy"));
                 };
-                socks5_connect_any(proxy, &targets, Instant::now() + self.cfg.connect_timeout).await
+                let deadline = Instant::now() + self.cfg.connect_timeout;
+                let proxy_addrs = resolve_proxy_addrs(proxy, Some(&self.resolver), deadline).await?;
+                socks5_connect_resolved(Arc::new(proxy.clone()), Arc::from(proxy_addrs), &targets, deadline).await
             }
         }
     }
@@ -334,28 +366,29 @@ impl Outbound {
     ) -> io::Result<SocketAddr> {
         let ip = match address {
             Address::V4(ip) => Some(IpAddr::V4(*ip)),
-            Address::V6(ip) => Some(IpAddr::V6(*ip)),
+            Address::V6(ip) => Some(IpAddr::V6(*ip).to_canonical()),
             Address::Domain(_) => None,
         };
-        if let Some(ip) = ip
-            && self.cfg.proxy.is_none()
-        {
+        if let Some(ip) = ip {
             if self.cfg.block.port_hit(port) || self.cfg.block.ip_hit(ip) {
                 return Err(blocked("blocked by rule"));
             }
             if !self.cfg.ip.allows_family(ip) || net::is_blocked(ip, self.cfg.allow_private, local) {
                 return Err(blocked("destination not permitted"));
             }
+            if self.cfg.proxy.is_some() {
+                let rules = &self.cfg.via_proxy;
+                if rules.is_empty() || rules.port_hit(port) || rules.ip_hit(ip) {
+                    return Err(blocked("udp is not carried by the proxy"));
+                }
+            }
             return Ok(SocketAddr::new(ip, port));
         }
-        // Keep the full planner for names and proxy configurations, including
-        // existing matching of proxy domain rules against literal strings.
-        let host = match address {
-            Address::Domain(host) => std::borrow::Cow::Borrowed(host.as_str()),
-            _ => std::borrow::Cow::Owned(address.host()),
+        let Address::Domain(host) = address else {
+            unreachable!();
         };
-        let addrs = self.resolve(&host, port, local, None).await?;
-        let addrs = match self.route_resolved(&host, port, addrs) {
+        let addrs = self.resolve(host, port, local, None).await?;
+        let addrs = match self.route_resolved(host, port, addrs) {
             Plan::Direct(addrs) => addrs,
             Plan::Proxy(_) => return Err(blocked("udp is not carried by the proxy")),
         };
@@ -371,23 +404,69 @@ impl Outbound {
     }
 }
 
+async fn resolve_proxy_addrs(
+    proxy: &Proxy,
+    resolver: Option<&Resolver>,
+    deadline: Instant,
+) -> io::Result<Vec<SocketAddr>> {
+    let (host, port) = crate::config::split_host_port(&proxy.addr)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad proxy address"))?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
+    }
+    if let Some(resolver) = resolver {
+        let ips = tokio::time::timeout_at(deadline, resolver.lookup(host))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        return Ok(ips.iter().map(|ip| SocketAddr::new(ip.to_canonical(), port)).collect());
+    }
+    let resolved: Vec<SocketAddr> = tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+        .collect();
+    if resolved.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "proxy has no addresses"));
+    }
+    Ok(resolved)
+}
+
 /// Race permitted targets through the proxy within the same budget as direct dials.
+#[cfg(test)]
 async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
+    let proxy_addrs = resolve_proxy_addrs(proxy, None, deadline).await?;
+    socks5_connect_resolved(Arc::new(proxy.clone()), Arc::from(proxy_addrs), targets, deadline).await
+}
+
+async fn socks5_connect_resolved(
+    proxy: Arc<Proxy>,
+    proxy_addrs: Arc<[SocketAddr]>,
+    targets: &[SocketAddr],
+    deadline: Instant,
+) -> io::Result<TcpStream> {
     net::race_addresses(targets, deadline, Duration::MAX, |target| {
-        let proxy = proxy.clone();
-        async move { socks5_connect(&proxy, target).await }
+        let proxy = Arc::clone(&proxy);
+        let proxy_addrs = Arc::clone(&proxy_addrs);
+        async move { socks5_connect(&proxy, &proxy_addrs, target, deadline).await }
     })
     .await
 }
 
 /// SOCKS5 CONNECT to `target` through `proxy`. The caller bounds the time.
-async fn socks5_connect(proxy: &Proxy, target: SocketAddr) -> io::Result<TcpStream> {
-    let (host, port) = crate::config::split_host_port(&proxy.addr)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad proxy address"))?;
-    let mut s = TcpStream::connect((host, port)).await?;
-    crate::net::tune_stream(&s);
+async fn socks5_connect(
+    proxy: &Proxy,
+    proxy_addrs: &[SocketAddr],
+    target: SocketAddr,
+    deadline: Instant,
+) -> io::Result<TcpStream> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let mut s = net::race_connect(proxy_addrs.to_vec(), HE_DELAY, remaining).await?;
     let methods: &[u8] = if proxy.auth.is_some() {
-        &[5, 2, 0, 2]
+        // Never offer NO AUTH (0x00) when credentials are configured, so a
+        // proxy cannot silently downgrade authentication.
+        &[5, 1, 2]
     } else {
         &[5, 1, 0]
     };
@@ -399,34 +478,45 @@ async fn socks5_connect(proxy: &Proxy, target: SocketAddr) -> io::Result<TcpStre
         return Err(fail("not a SOCKS5 server"));
     }
     match (choice[1], &proxy.auth) {
-        (0, _) => {}
+        (0, None) => {}
         (2, Some((user, pass))) => {
-            let mut m = vec![1, user.len() as u8];
-            m.extend_from_slice(user.as_bytes());
-            m.push(pass.len() as u8);
-            m.extend_from_slice(pass.as_bytes());
-            s.write_all(&m).await?;
+            let mut m = [0_u8; 513];
+            let u = user.as_bytes();
+            let p = pass.as_bytes();
+            m[0] = 1;
+            m[1] = u.len() as u8;
+            let mut at = 2;
+            m[at..at + u.len()].copy_from_slice(u);
+            at += u.len();
+            m[at] = p.len() as u8;
+            at += 1;
+            m[at..at + p.len()].copy_from_slice(p);
+            at += p.len();
+            s.write_all(&m[..at]).await?;
             let mut status = [0u8; 2];
             s.read_exact(&mut status).await?;
-            if status[1] != 0 {
+            if status[0] != 1 || status[1] != 0 {
                 return Err(fail("authentication failed"));
             }
         }
         _ => return Err(fail("no acceptable authentication method")),
     }
-    let mut req = vec![5, 1, 0];
-    match target.ip() {
+    let mut req = [0_u8; 22];
+    req[..3].copy_from_slice(&[5, 1, 0]);
+    let at = match target.ip().to_canonical() {
         IpAddr::V4(a) => {
-            req.push(1);
-            req.extend_from_slice(&a.octets());
+            req[3] = 1;
+            req[4..8].copy_from_slice(&a.octets());
+            8
         }
         IpAddr::V6(a) => {
-            req.push(4);
-            req.extend_from_slice(&a.octets());
+            req[3] = 4;
+            req[4..20].copy_from_slice(&a.octets());
+            20
         }
-    }
-    req.extend_from_slice(&target.port().to_be_bytes());
-    s.write_all(&req).await?;
+    };
+    req[at..at + 2].copy_from_slice(&target.port().to_be_bytes());
+    s.write_all(&req[..at + 2]).await?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head).await?;
     if head[0] != 5 {
@@ -457,8 +547,8 @@ async fn socks5_connect(proxy: &Proxy, target: SocketAddr) -> io::Result<TcpStre
         }
         _ => return Err(fail("bad address type")),
     };
-    let mut skip = vec![0u8; rest];
-    s.read_exact(&mut skip).await?;
+    let mut skip = [0u8; 257];
+    s.read_exact(&mut skip[..rest]).await?;
     Ok(s)
 }
 
@@ -475,14 +565,20 @@ pub fn bittorrent_tcp(first: &[u8]) -> bool {
 /// Watches the start of a TCP stream for a BitTorrent handshake, which a
 /// client may split across as many writes as it likes.
 pub struct BtTcpSniff {
-    head: Vec<u8>,
+    /// Bytes of `BT_HANDSHAKE` matched so far (0..=20).
+    matched: u8,
     /// Still deciding.
     on: bool,
 }
 
 impl BtTcpSniff {
     pub fn new(on: bool) -> Self {
-        BtTcpSniff { head: Vec::new(), on }
+        BtTcpSniff { matched: 0, on }
+    }
+
+    /// True while the initial 20-byte BitTorrent handshake check is still pending.
+    pub fn active(&self) -> bool {
+        self.on
     }
 
     /// Feeds the next chunk of the stream; true once it has proved to be a
@@ -492,14 +588,14 @@ impl BtTcpSniff {
         if !self.on || chunk.is_empty() {
             return false;
         }
-        let take = chunk.len().min(BT_HANDSHAKE.len() - self.head.len());
-        self.head.extend_from_slice(&chunk[..take]);
-        if !BT_HANDSHAKE.starts_with(&self.head) {
+        let pos = usize::from(self.matched);
+        let take = chunk.len().min(BT_HANDSHAKE.len() - pos);
+        if chunk[..take] != BT_HANDSHAKE[pos..pos + take] {
             self.on = false;
-            self.head = Vec::new();
             return false;
         }
-        self.head.len() == BT_HANDSHAKE.len()
+        self.matched = (pos + take) as u8;
+        usize::from(self.matched) == BT_HANDSHAKE.len()
     }
 }
 
@@ -509,11 +605,13 @@ impl BtTcpSniff {
 /// always a long header.
 pub fn bittorrent_udp(pkt: &[u8], first: bool) -> bool {
     // DHT (BEP 5): a bencoded dictionary with a one-letter `y` message type.
-    let dht = pkt.starts_with(b"d1:") && pkt.windows(5).any(|w| w == b"1:y1:");
+    let dht = (pkt.starts_with(b"d1:") || pkt.starts_with(b"d2:ip")) && pkt.windows(5).any(|w| w == b"1:y1:");
     // UDP tracker (BEP 15) connect request: the protocol magic, action 0.
     let tracker = pkt.len() >= 16 && pkt[..12] == [0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0];
-    // uTP (BEP 29) ST_SYN, version 1, with a known extension type.
-    let utp_syn = first && pkt.len() >= 20 && pkt[0] == 0x41 && pkt[1] <= 2;
+    // uTP (BEP 29) ST_SYN, version 1, with zero timestamp_difference_microseconds
+    // and zero ack_nr (reduces false positives on random DNS IDs from ~1/21,845 to ~3/2^64).
+    let utp_syn =
+        first && pkt.len() >= 20 && pkt[0] == 0x41 && pkt[1] <= 2 && pkt[8..12] == [0; 4] && pkt[18..20] == [0; 2];
     dht || tracker || utp_syn
 }
 
@@ -553,6 +651,14 @@ mod tests {
         assert!(
             r.ip_hit("::ffff:10.1.0.1".parse().unwrap()),
             "mapped IPv4 matches the IPv4 range"
+        );
+        assert!(
+            r.ip_hit("64:ff9b::10.1.0.1".parse().unwrap()),
+            "NAT64 IPv4 matches the IPv4 range"
+        );
+        assert!(
+            r.ip_hit("2002:0a01:0001::1".parse().unwrap()),
+            "6to4 IPv4 matches the IPv4 range"
         );
         assert!(r.ip_hit("2001:db8:1::5".parse().unwrap()) && r.ip_hit("203.0.113.9".parse().unwrap()));
         assert!(r.port_hit(25) && r.port_hit(6885) && !r.port_hit(443));

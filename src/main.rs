@@ -30,10 +30,10 @@ USAGE:
   reality-ktls menu  [-c CONFIG]           manage users, the service and settings
   reality-ktls user  [-c CONFIG] list | add NAME [UUID] | remove NAME
   reality-ktls run   [-c CONFIG] [--no-kernel-tls]
-  reality-ktls check [-c CONFIG]
+  reality-ktls check [-c CONFIG] [--ignore-bind-overlap]
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
-  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--tls-pin SHA256]
+  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
   reality-ktls client gui                desktop client (requires the desktop feature)
   reality-ktls generate x25519 | uuid | short-id
   reality-ktls version
@@ -56,39 +56,127 @@ fn main() -> ExitCode {
 
 struct Opts {
     config: PathBuf,
+    config_explicit: bool,
     no_kernel: bool,
+    ignore_bind_overlap: bool,
+    help: bool,
     address: Option<String>,
     sni: Option<String>,
     port: Option<u16>,
     format: String,
+    format_explicit: bool,
     positional: Vec<String>,
+}
+
+fn parse_port(val: &str) -> Result<u16, String> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("--port: `{val}` is not a valid port (1..=65535)"));
+    }
+    let port: u16 = val
+        .parse()
+        .map_err(|_| format!("--port: `{val}` is not a valid port (1..=65535)"))?;
+    if port == 0 {
+        return Err("--port: must be at least 1".into());
+    }
+    Ok(port)
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         config: PathBuf::from("/etc/reality-ktls/config.toml"),
+        config_explicit: false,
         no_kernel: false,
+        ignore_bind_overlap: false,
+        help: false,
         address: None,
         sni: None,
         port: None,
         format: "uri".into(),
+        format_explicit: false,
         positional: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
-        match a.as_str() {
-            "-c" | "--config" => o.config = PathBuf::from(value(a)?),
-            "--no-kernel-tls" => o.no_kernel = true,
-            "--address" => o.address = Some(value(a)?),
-            "--sni" => o.sni = Some(value(a)?),
-            "--port" => o.port = Some(value(a)?.parse().map_err(|_| "--port: not a port")?),
-            "--format" => o.format = value(a)?,
-            s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
+        if a == "--" {
+            o.positional.extend(it.cloned());
+            break;
+        }
+        let (flag, inline_val) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with('-') => (k, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        let mut take_val = |name: &str| -> Result<String, String> {
+            match inline_val {
+                Some(v) => Ok(v.to_owned()),
+                None => it.next().cloned().ok_or_else(|| format!("{name} needs a value")),
+            }
+        };
+        match flag {
+            "-c" | "--config" => {
+                o.config = PathBuf::from(take_val(flag)?);
+                o.config_explicit = true;
+            }
+            "--no-kernel-tls" if inline_val.is_none() => o.no_kernel = true,
+            "--ignore-bind-overlap" if inline_val.is_none() => o.ignore_bind_overlap = true,
+            "-h" | "--help" if inline_val.is_none() => o.help = true,
+            "--address" => o.address = Some(take_val(flag)?),
+            "--sni" => o.sni = Some(take_val(flag)?),
+            "--port" => o.port = Some(parse_port(&take_val(flag)?)?),
+            "--format" => {
+                o.format = take_val(flag)?;
+                o.format_explicit = true;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}")),
             s => o.positional.push(s.to_owned()),
         }
     }
     Ok(o)
+}
+
+#[derive(Default)]
+struct AllowedFlags {
+    config: bool,
+    no_kernel: bool,
+    ignore_bind_overlap: bool,
+    address: bool,
+    sni: bool,
+    port: bool,
+    format: bool,
+}
+
+fn check_allowed(cmd: &str, o: &Opts, allowed: AllowedFlags) -> Result<(), String> {
+    if o.config_explicit && !allowed.config {
+        return Err(format!("{cmd}: -c/--config is not used by `{cmd}`"));
+    }
+    if o.no_kernel && !allowed.no_kernel {
+        return Err(format!("{cmd}: --no-kernel-tls is not used by `{cmd}`"));
+    }
+    if o.ignore_bind_overlap && !allowed.ignore_bind_overlap {
+        return Err(format!("{cmd}: --ignore-bind-overlap is not used by `{cmd}`"));
+    }
+    if o.address.is_some() && !allowed.address {
+        return Err(format!("{cmd}: --address is not used by `{cmd}`"));
+    }
+    if o.sni.is_some() && !allowed.sni {
+        return Err(format!("{cmd}: --sni is not used by `{cmd}`"));
+    }
+    if o.port.is_some() && !allowed.port {
+        return Err(format!("{cmd}: --port is not used by `{cmd}`"));
+    }
+    if o.format_explicit && !allowed.format {
+        return Err(format!("{cmd}: --format is not used by `{cmd}`"));
+    }
+    Ok(())
+}
+
+fn reject_positional(cmd: &str, o: &Opts, hint: Option<&str>) -> Result<(), String> {
+    if let Some(arg) = o.positional.first() {
+        return Err(match hint {
+            Some(h) => format!("{cmd}: unexpected argument `{arg}` ({h})"),
+            None => format!("{cmd}: unexpected argument `{arg}`"),
+        });
+    }
+    Ok(())
 }
 
 fn real_main(args: &[String]) -> Result<(), String> {
@@ -106,8 +194,23 @@ fn real_main(args: &[String]) -> Result<(), String> {
         return Err("client support was not built into this binary (enable the client feature)".into());
     }
     let opts = parse_opts(&args[1..])?;
+    if opts.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
     match command.as_str() {
         "run" | "check" => {
+            check_allowed(
+                command,
+                &opts,
+                AllowedFlags {
+                    config: true,
+                    no_kernel: command == "run",
+                    ignore_bind_overlap: command == "check",
+                    ..Default::default()
+                },
+            )?;
+            reject_positional(command, &opts, Some("pass the config path with -c <path>"))?;
             let activated = net::activated_listeners().map_err(|e| format!("socket activation: {e}"))?;
             let addresses = activated
                 .as_ref()
@@ -120,14 +223,29 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 .transpose()
                 .map_err(|e| format!("socket activation address: {e}"))?;
             let config = config::load_with_listeners(&opts.config, addresses.as_deref())?;
-            if activated.is_none() {
+            if activated.is_none() && !opts.ignore_bind_overlap {
                 config::check_monitor_bind(&config)?;
             }
             if command == "check" {
                 if activated.is_some()
+                    && !opts.ignore_bind_overlap
                     && let Some(addr) = config.metrics_listen
                 {
                     std::net::TcpListener::bind(addr).map_err(|e| format!("metrics_listen {addr}: {e}"))?;
+                }
+                if let Some(lf) = &config.log_file {
+                    if lf.path.is_dir() {
+                        return Err(format!("log_file: `{}` is a directory", lf.path.display()));
+                    }
+                    if let Some(parent) = lf.path.parent()
+                        && !parent.as_os_str().is_empty()
+                        && !parent.is_dir()
+                    {
+                        return Err(format!(
+                            "log_file: parent directory `{}` does not exist",
+                            parent.display()
+                        ));
+                    }
                 }
                 server::Shared::build(config, true, None)?;
                 println!("configuration OK");
@@ -139,19 +257,81 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             runtime.block_on(server::serve(opts.config.clone(), config, opts.no_kernel, activated))
         }
-        "setup" => cli::setup(&opts.config),
-        "menu" => cli::menu(&opts.config),
-        "user" | "users" => cli::user(&opts.config, &opts.positional),
+        "setup" => {
+            check_allowed(
+                "setup",
+                &opts,
+                AllowedFlags {
+                    config: true,
+                    ..Default::default()
+                },
+            )?;
+            reject_positional("setup", &opts, Some("pass the config path with -c <path>"))?;
+            cli::setup(&opts.config)
+        }
+        "menu" => {
+            check_allowed(
+                "menu",
+                &opts,
+                AllowedFlags {
+                    config: true,
+                    ..Default::default()
+                },
+            )?;
+            reject_positional("menu", &opts, Some("pass the config path with -c <path>"))?;
+            cli::menu(&opts.config)
+        }
+        "user" | "users" => {
+            check_allowed(
+                "user",
+                &opts,
+                AllowedFlags {
+                    config: true,
+                    ..Default::default()
+                },
+            )?;
+            cli::user(&opts.config, &opts.positional)
+        }
         "check-cover" => {
-            let targets = cover_targets(&opts)?;
-            // The listen addresses come from the config when there is one. A
-            // config that exists but does not load is an error: guessing :443
-            // would let a cover pointing back at this server on its real port
-            // pass the self-reference check.
-            let listen = if opts.config.exists() {
-                config::load(&opts.config)?.listen
+            check_allowed(
+                "check-cover",
+                &opts,
+                AllowedFlags {
+                    config: true,
+                    sni: true,
+                    ..Default::default()
+                },
+            )?;
+            let (targets, listen) = if !opts.positional.is_empty() {
+                let targets = cover_targets_positional(&opts)?;
+                let default_listen = vec![std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 443))];
+                let listen = if opts.config_explicit {
+                    config::load(&opts.config)?.listen
+                } else {
+                    match std::fs::read_to_string(&opts.config) {
+                        Ok(text) => {
+                            let base = opts.config.parent().unwrap_or(std::path::Path::new("."));
+                            config::parse(&text, base)?.listen
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_listen,
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            eprintln!(
+                                "warning: cannot read {} ({e}); assuming [::]:443 for self-loop check",
+                                opts.config.display()
+                            );
+                            default_listen
+                        }
+                        Err(e) => return Err(format!("{}: {e}", opts.config.display())),
+                    }
+                };
+                (targets, listen)
             } else {
-                vec![std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 443))]
+                let config = config::load(&opts.config)?;
+                let r = config
+                    .reality
+                    .as_ref()
+                    .ok_or("check-cover: the config has no [reality] section")?;
+                (check_cover::targets_from_config(r, opts.sni.as_deref()), config.listen)
             };
             let addrs = net::LocalAddrs::new();
             let own = check_cover::Own {
@@ -165,8 +345,23 @@ fn real_main(args: &[String]) -> Result<(), String> {
             }
         }
         "share" => {
-            let config = config::load(&opts.config)?;
+            check_allowed(
+                "share",
+                &opts,
+                AllowedFlags {
+                    config: true,
+                    address: true,
+                    sni: true,
+                    port: true,
+                    format: true,
+                    ..Default::default()
+                },
+            )?;
             let name = opts.positional.first().ok_or("share: which user?")?;
+            if let Some(extra) = opts.positional.get(1) {
+                return Err(format!("share: unexpected argument `{extra}`"));
+            }
+            let config = config::load(&opts.config)?;
             let links = share::links(
                 &config,
                 name,
@@ -185,8 +380,16 @@ fn real_main(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        "generate" => generate(opts.positional.first().map(String::as_str)),
+        "generate" => {
+            check_allowed("generate", &opts, AllowedFlags::default())?;
+            if let Some(extra) = opts.positional.get(1) {
+                return Err(format!("generate: unexpected argument `{extra}`"));
+            }
+            generate(opts.positional.first().map(String::as_str))
+        }
         "version" | "--version" | "-V" => {
+            check_allowed("version", &opts, AllowedFlags::default())?;
+            reject_positional("version", &opts, None)?;
             println!("reality-ktls {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
@@ -198,33 +401,23 @@ fn real_main(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// What `check-cover` probes: the targets named on the command line, or every
-/// configured cover with every SNI a client may send to it.
-fn cover_targets(o: &Opts) -> Result<Vec<check_cover::Target>, String> {
-    if !o.positional.is_empty() {
-        return o
-            .positional
-            .iter()
-            .map(|addr| {
-                let (host, _) =
-                    config::split_host_port(addr).ok_or(format!("check-cover: `{addr}` is not host:port"))?;
-                let sni = match &o.sni {
-                    Some(s) => s.clone(),
-                    None if host.parse::<std::net::IpAddr>().is_err() => host.to_owned(),
-                    None => return Err(format!("check-cover: `{addr}` is an IP address; pass --sni")),
-                };
-                Ok(check_cover::Target {
-                    addr: addr.clone(),
-                    sni,
-                })
+/// What `check-cover` probes when explicit `HOST:PORT` targets were passed.
+fn cover_targets_positional(o: &Opts) -> Result<Vec<check_cover::Target>, String> {
+    o.positional
+        .iter()
+        .map(|addr| {
+            let (host, _) = config::split_host_port(addr).ok_or(format!("check-cover: `{addr}` is not host:port"))?;
+            let sni = match &o.sni {
+                Some(s) => s.clone(),
+                None if host.parse::<std::net::IpAddr>().is_err() => host.to_owned(),
+                None => return Err(format!("check-cover: `{addr}` is an IP address; pass --sni")),
+            };
+            Ok(check_cover::Target {
+                addr: addr.clone(),
+                sni,
             })
-            .collect();
-    }
-    let config = config::load(&o.config)?;
-    let r = config
-        .reality
-        .ok_or("check-cover: the config has no [reality] section")?;
-    Ok(check_cover::targets_from_config(&r, o.sni.as_deref()))
+        })
+        .collect()
 }
 
 fn generate(what: Option<&str>) -> Result<(), String> {

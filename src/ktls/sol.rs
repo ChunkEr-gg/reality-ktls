@@ -3,12 +3,13 @@
 use std::cell::RefCell;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 use crate::session::ctx::Activity;
-use crate::tls::record::{Aead, DirectionKeys, Version};
+use crate::tls::record::{Aead, DirectionKeys, MAX_PLAINTEXT, Version};
 
 pub const SOL_TLS: libc::c_int = 282;
 pub const TCP_ULP: libc::c_int = 31;
@@ -27,13 +28,61 @@ pub const TLS_CIPHER_AES_GCM_256: u16 = 52;
 pub const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
 
 const CT_ALERT: u8 = 21;
+const CT_HANDSHAKE: u8 = 22;
 const CT_APPLICATION_DATA: u8 = 23;
 const CLOSE_NOTIFY: [u8; 2] = [1, 0];
+
+/// One or more TLS 1.3 NewSessionTicket handshake messages (type 4) packed
+/// back-to-back in a single record.
+pub fn is_session_tickets(mut message: &[u8]) -> bool {
+    if message.is_empty() {
+        return false;
+    }
+    while !message.is_empty() {
+        let Some(&[4, hi, mid, lo]) = message.first_chunk() else {
+            return false;
+        };
+        let len = u32::from_be_bytes([0, hi, mid, lo]) as usize;
+        let Some(rest) = message.get(4 + len..) else {
+            return false;
+        };
+        message = rest;
+    }
+    true
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Tx,
     Rx,
+}
+
+/// Per-AEAD kernel TLS support probed once at startup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelCaps {
+    pub aes128: bool,
+    pub aes256: bool,
+    pub chacha20: bool,
+}
+
+impl KernelCaps {
+    pub const NONE: Self = Self {
+        aes128: false,
+        aes256: false,
+        chacha20: false,
+    };
+
+    pub fn any(self) -> bool {
+        self.aes128 || self.aes256 || self.chacha20
+    }
+
+    pub fn supports(self, aead: Aead) -> bool {
+        match aead {
+            Aead::Aes128Gcm => self.aes128,
+            Aead::Aes256Gcm => self.aes256,
+            Aead::Chacha20Poly1305 => self.chacha20,
+        }
+    }
 }
 
 /// Serialises `keys` as the kernel's `struct tls12_crypto_info_*` (uapi
@@ -43,40 +92,40 @@ pub enum Direction {
 ///   aes_gcm_128: iv 8, key 16, salt 4, rec_seq 8 (40 bytes)
 ///   aes_gcm_256: iv 8, key 32, salt 4, rec_seq 8 (56 bytes)
 ///   chacha20_poly1305: iv 12, key 32, salt 0, rec_seq 8 (56 bytes)
-fn crypto_info(keys: &DirectionKeys) -> io::Result<Vec<u8>> {
+fn crypto_info(keys: &DirectionKeys) -> io::Result<([u8; 56], usize)> {
     if keys.version != Version::Tls13 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "kernel TLS: only TLS 1.3 is supported",
         ));
     }
-    if keys.key.len() != keys.aead.key_len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "kernel TLS: wrong key length",
-        ));
-    }
+    let key = keys.key_bytes();
     let cipher = match keys.aead {
         Aead::Aes128Gcm => TLS_CIPHER_AES_GCM_128,
         Aead::Aes256Gcm => TLS_CIPHER_AES_GCM_256,
         Aead::Chacha20Poly1305 => TLS_CIPHER_CHACHA20_POLY1305,
     };
-    let mut out = Vec::with_capacity(56);
-    out.extend_from_slice(&TLS_1_3_VERSION.to_ne_bytes());
-    out.extend_from_slice(&cipher.to_ne_bytes());
+    let mut out = [0_u8; 56];
+    let mut at = 0_usize;
+    let mut put = |src: &[u8]| {
+        out[at..at + src.len()].copy_from_slice(src);
+        at += src.len();
+    };
+    put(&TLS_1_3_VERSION.to_ne_bytes());
+    put(&cipher.to_ne_bytes());
     match keys.aead {
         Aead::Chacha20Poly1305 => {
-            out.extend_from_slice(&keys.iv);
-            out.extend_from_slice(&keys.key);
+            put(&keys.iv);
+            put(key);
         }
         _ => {
-            out.extend_from_slice(&keys.iv[4..12]);
-            out.extend_from_slice(&keys.key);
-            out.extend_from_slice(&keys.iv[..4]);
+            put(&keys.iv[4..12]);
+            put(key);
+            put(&keys.iv[..4]);
         }
     }
-    out.extend_from_slice(&keys.seq.to_be_bytes());
-    Ok(out)
+    put(&keys.seq.to_be_bytes());
+    Ok((out, at))
 }
 
 fn setsockopt(fd: RawFd, level: libc::c_int, name: libc::c_int, val: &[u8]) -> io::Result<()> {
@@ -100,51 +149,66 @@ fn probe_cipher(aead: Aead) -> io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let client = StdStream::connect(listener.local_addr()?)?;
     let (_server, _) = listener.accept()?;
-    let keys = DirectionKeys {
-        version: Version::Tls13,
-        aead,
-        key: vec![0x42; aead.key_len()],
-        iv: [0x24; 12],
-        seq: 0,
-    };
+    let key = [0x42_u8; 32];
+    let keys = DirectionKeys::from_bytes(Version::Tls13, aead, &key[..aead.key_len()], [0x24; 12], 0)
+        .expect("matching key length");
     install(&client, Direction::Tx, &keys)?;
     install(&client, Direction::Rx, &keys)
 }
 
-/// True when this kernel accepts TCP_ULP "tls" and TLS 1.3 keys for both
-/// directions (probed once on a loopback socket pair).
-pub fn probe() -> bool {
+/// Probes kernel TLS 1.3 support per AEAD (TX + RX) on loopback socket pairs.
+pub fn probe() -> KernelCaps {
+    let mut caps = KernelCaps::NONE;
     for aead in [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::Chacha20Poly1305] {
-        if let Err(e) = probe_cipher(aead) {
-            // Which cipher and why: "no tls module" (ENOENT on the ULP) and
-            // "the module lacks one AEAD" need different fixes.
-            crate::log!(3, "ktls_probe_failed", cipher = format!("{aead:?}"), error = e);
-            return false;
+        match probe_cipher(aead) {
+            Ok(()) => match aead {
+                Aead::Aes128Gcm => caps.aes128 = true,
+                Aead::Aes256Gcm => caps.aes256 = true,
+                Aead::Chacha20Poly1305 => caps.chacha20 = true,
+            },
+            Err(e) => {
+                // Which cipher and why: "no tls module" (ENOENT on the ULP) and
+                // "the module lacks one AEAD" need different fixes.
+                crate::log!(3, "ktls_probe_failed", cipher = format!("{aead:?}"), error = e);
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT) | Some(libc::EOPNOTSUPP) | Some(libc::EPERM)
+                ) {
+                    break;
+                }
+            }
         }
     }
-    true
+    caps
 }
+
+/// Cached flag so Linux < 6.0 kernels don't repeat a failing setsockopt on every RX install.
+static NO_PAD_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 /// Attaches the "tls" ULP if not yet attached, then installs one
 /// direction's TLS 1.3 keys at `keys.seq`. Only TLS 1.3 is supported.
 pub fn install(sock: &impl AsRawFd, dir: Direction, keys: &DirectionKeys) -> io::Result<()> {
-    let info = crypto_info(keys)?;
+    let (info, info_len) = crypto_info(keys)?;
     let fd = sock.as_raw_fd();
     attach_ulp(fd)?;
     let name = match dir {
         Direction::Tx => TLS_TX,
         Direction::Rx => TLS_RX,
     };
-    setsockopt(fd, SOL_TLS, name, &info)?;
+    setsockopt(fd, SOL_TLS, name, &info[..info_len])?;
     // Xray's clients (Go crypto/tls, uTLS) never pad records. Best effort:
     // older kernels refuse the option and decrypt as before.
     if dir == Direction::Rx
+        && NO_PAD_SUPPORTED.load(Ordering::Relaxed)
         && let Err(e) = setsockopt(fd, SOL_TLS, TLS_RX_EXPECT_NO_PAD, &1u32.to_ne_bytes())
     {
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if matches!(e.raw_os_error(), Some(libc::ENOPROTOOPT) | Some(libc::EOPNOTSUPP)) {
+            NO_PAD_SUPPORTED.store(false, Ordering::Relaxed);
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
         // Only spent once it is really written: a refusal while info lines
         // are filtered out must not silence the next one after a reload.
-        if crate::util::log_enabled(2) && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if crate::util::log_enabled(2) && !SAID.swap(true, Ordering::Relaxed) {
             crate::log!(2, "ktls_rx_no_pad_unavailable", error = e);
         }
     }
@@ -158,12 +222,12 @@ pub enum KernelRead {
     Eof,
 }
 
-/// 8-byte-aligned control buffer big enough for one cmsg with a 1-byte payload.
+/// 8-byte-aligned control buffer sized generously for TLS_GET_RECORD_TYPE cmsg.
 #[repr(C, align(8))]
-struct CmsgBuf([u8; 32]);
+struct CmsgBuf([u8; 64]);
 
-fn recv_with_type(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<u8>)> {
-    let mut ctrl = CmsgBuf([0; 32]);
+fn recv_with_type(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<u8>, bool)> {
+    let mut ctrl = CmsgBuf([0; 64]);
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -180,6 +244,13 @@ fn recv_with_type(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<u8>)> 
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kTLS control message truncated",
+        ));
+    }
+    let eor = (msg.msg_flags & libc::MSG_EOR) != 0;
     let mut ty = None;
     // SAFETY: msg was filled in by the kernel; CMSG_* walk only within
     // msg_control/msg_controllen, and the data pointer is read for 1 byte
@@ -196,15 +267,15 @@ fn recv_with_type(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<u8>)> 
             c = libc::CMSG_NXTHDR(&msg, c);
         }
     }
-    Ok((n as usize, ty))
+    Ok((n as usize, ty, eor))
 }
 
 /// Reads application data from a socket with TLS_RX installed, handling
 /// control records via recvmsg + TLS_GET_RECORD_TYPE: close_notify -> Eof;
-/// any other alert -> error; post-handshake handshake records -> error
-/// (KeyUpdate is not supported once in the kernel). Async: waits for
-/// readiness with `sock.readable()` + `try_io`.
-pub async fn read_kernel(sock: &TcpStream, buf: &mut [u8]) -> io::Result<KernelRead> {
+/// any other alert -> error; post-handshake handshake records -> skipped when
+/// `allow_tickets` is true and the record contains only NewSessionTickets,
+/// otherwise error (KeyUpdate is not supported once in the kernel).
+pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_tickets: bool) -> io::Result<KernelRead> {
     // A control record is delivered into `buf`; an alert needs 2 bytes, and
     // anything shorter could not tell close_notify from truncation.
     if buf.len() < 16 {
@@ -216,19 +287,24 @@ pub async fn read_kernel(sock: &TcpStream, buf: &mut [u8]) -> io::Result<KernelR
     let fd = sock.as_raw_fd();
     loop {
         sock.readable().await?;
-        let (n, ty) = match sock.try_io(Interest::READABLE, || recv_with_type(fd, buf)) {
+        let (n, ty, eor) = match sock.try_io(Interest::READABLE, || recv_with_type(fd, buf)) {
             Ok(v) => v,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        if n == 0 {
+        if n == 0 && ty.is_none() {
             return Ok(KernelRead::Eof);
         }
         match ty {
-            None | Some(CT_APPLICATION_DATA) => return Ok(KernelRead::Data(n)),
+            // Legal empty TLS 1.3 application data (e.g. padding-only record): skip.
+            Some(CT_APPLICATION_DATA) if n == 0 => continue,
+            Some(CT_APPLICATION_DATA) => return Ok(KernelRead::Data(n)),
+            None => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "missing kTLS record type"));
+            }
             Some(CT_ALERT) => {
-                return if buf[..n] == CLOSE_NOTIFY {
+                return if n == CLOSE_NOTIFY.len() && buf[..n] == CLOSE_NOTIFY {
                     Ok(KernelRead::Eof)
                 } else {
                     Err(io::Error::new(
@@ -236,6 +312,43 @@ pub async fn read_kernel(sock: &TcpStream, buf: &mut [u8]) -> io::Result<KernelR
                         "TLS alert received (or malformed alert)",
                     ))
                 };
+            }
+            Some(CT_HANDSHAKE) if allow_tickets && n > 0 => {
+                if eor && is_session_tickets(&buf[..n]) {
+                    continue;
+                }
+                if !eor {
+                    // A NewSessionTicket record larger than `buf` spans multiple
+                    // recvmsg calls until MSG_EOR. Accumulate up to MAX_PLAINTEXT.
+                    let mut acc = Vec::with_capacity(n.saturating_mul(2).min(MAX_PLAINTEXT));
+                    acc.extend_from_slice(&buf[..n]);
+                    let mut done = false;
+                    while !done {
+                        sock.readable().await?;
+                        let (m, next_ty, next_eor) = match sock.try_io(Interest::READABLE, || recv_with_type(fd, buf)) {
+                            Ok(v) => v,
+                            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if next_ty != Some(CT_HANDSHAKE) || m == 0 || acc.len().saturating_add(m) > MAX_PLAINTEXT {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unsupported post-handshake TLS record",
+                            ));
+                        }
+                        acc.extend_from_slice(&buf[..m]);
+                        done = next_eor;
+                    }
+                    if is_session_tickets(&acc) {
+                        continue;
+                    }
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported post-handshake TLS record",
+                ));
             }
             Some(_) => {
                 return Err(io::Error::new(
@@ -247,8 +360,15 @@ pub async fn read_kernel(sock: &TcpStream, buf: &mut [u8]) -> io::Result<KernelR
     }
 }
 
+/// Reads application data from a socket with TLS_RX installed, rejecting all
+/// post-handshake handshake records (server side).
+#[cfg(test)]
+pub async fn read_kernel(sock: &TcpStream, buf: &mut [u8]) -> io::Result<KernelRead> {
+    read_kernel_with_tickets(sock, buf, false).await
+}
+
 fn send_alert(fd: RawFd, alert: &[u8; 2]) -> io::Result<usize> {
-    let mut ctrl = CmsgBuf([0; 32]);
+    let mut ctrl = CmsgBuf([0; 64]);
     let mut iov = libc::iovec {
         iov_base: alert.as_ptr() as *mut libc::c_void,
         iov_len: alert.len(),
@@ -299,8 +419,11 @@ pub async fn send_close_notify(sock: &TcpStream) -> io::Result<()> {
 
 // ---------------------------------------------------------------- splice
 
-const PIPE_SIZE: usize = 512 * 1024;
-const POOL_MAX: usize = 64;
+const PIPE_SIZE: usize = 256 * 1024;
+const POOL_MAX_PER_WORKER: usize = 16;
+const POOL_MAX_GLOBAL: usize = 64;
+
+static POOLED_PIPES: AtomicUsize = AtomicUsize::new(0);
 
 struct Pipe {
     r: RawFd,
@@ -357,7 +480,10 @@ impl Lease {
     fn get() -> io::Result<Lease> {
         let pooled = POOL.try_with(|p| p.borrow_mut().pop()).ok().flatten();
         let pipe = match pooled {
-            Some(p) => p,
+            Some(p) => {
+                POOLED_PIPES.fetch_sub(1, Ordering::Relaxed);
+                p
+            }
             None => Pipe::new()?,
         };
         Ok(Lease {
@@ -373,6 +499,17 @@ impl Lease {
     }
 }
 
+fn try_reserve_global_pipe() -> bool {
+    let mut cur = POOLED_PIPES.load(Ordering::Relaxed);
+    while cur < POOL_MAX_GLOBAL {
+        match POOLED_PIPES.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(pipe) = self.pipe.take()
@@ -380,7 +517,7 @@ impl Drop for Lease {
         {
             let _ = POOL.try_with(|p| {
                 let mut p = p.borrow_mut();
-                if p.len() < POOL_MAX {
+                if p.len() < POOL_MAX_PER_WORKER && try_reserve_global_pipe() {
                     p.push(pipe);
                 }
             });
@@ -454,7 +591,6 @@ pub async fn splice_counted(
             }
         }
         lease.dirty = false;
-        activity.touch();
     }
 }
 
@@ -466,68 +602,62 @@ mod tests {
 
     fn keys(aead: Aead) -> DirectionKeys {
         let iv: [u8; 12] = std::array::from_fn(|i| 0xa0 + i as u8);
-        DirectionKeys {
-            version: Version::Tls13,
-            aead,
-            key: (0..aead.key_len() as u8).collect(),
-            iv,
-            seq: 0x0102_0304_0506_0708,
-        }
+        let key: Vec<u8> = (0..aead.key_len() as u8).collect();
+        DirectionKeys::from_bytes(Version::Tls13, aead, &key, iv, 0x0102_0304_0506_0708).unwrap()
     }
 
     #[test]
     fn struct_layouts_match_uapi() {
         let k = keys(Aead::Aes128Gcm);
-        let b = crypto_info(&k).unwrap();
+        let (buf, len) = crypto_info(&k).unwrap();
+        let b = &buf[..len];
         assert_eq!(b.len(), 40);
         assert_eq!(&b[0..2], &0x0304_u16.to_ne_bytes());
         assert_eq!(&b[2..4], &51_u16.to_ne_bytes());
         assert_eq!(&b[4..12], &k.iv[4..12]); // iv
-        assert_eq!(&b[12..28], &k.key[..]); // key
+        assert_eq!(&b[12..28], k.key_bytes()); // key
         assert_eq!(&b[28..32], &k.iv[..4]); // salt
         assert_eq!(&b[32..40], &[1, 2, 3, 4, 5, 6, 7, 8]); // rec_seq
 
         let k = keys(Aead::Aes256Gcm);
-        let b = crypto_info(&k).unwrap();
+        let (buf, len) = crypto_info(&k).unwrap();
+        let b = &buf[..len];
         assert_eq!(b.len(), 56);
         assert_eq!(&b[2..4], &52_u16.to_ne_bytes());
         assert_eq!(&b[4..12], &k.iv[4..12]);
-        assert_eq!(&b[12..44], &k.key[..]);
+        assert_eq!(&b[12..44], k.key_bytes());
         assert_eq!(&b[44..48], &k.iv[..4]);
         assert_eq!(&b[48..56], &k.seq.to_be_bytes());
 
         let k = keys(Aead::Chacha20Poly1305);
-        let b = crypto_info(&k).unwrap();
+        let (buf, len) = crypto_info(&k).unwrap();
+        let b = &buf[..len];
         assert_eq!(b.len(), 56);
         assert_eq!(&b[2..4], &54_u16.to_ne_bytes());
         assert_eq!(&b[4..16], &k.iv[..]);
-        assert_eq!(&b[16..48], &k.key[..]);
+        assert_eq!(&b[16..48], k.key_bytes());
         assert_eq!(&b[48..56], &k.seq.to_be_bytes());
     }
 
     #[test]
-    fn tls12_and_bad_key_rejected() {
+    fn tls12_rejected() {
         let mut k = keys(Aead::Aes128Gcm);
         k.version = Version::Tls12;
         assert_eq!(crypto_info(&k).unwrap_err().kind(), io::ErrorKind::Unsupported);
-        let mut k = keys(Aead::Aes256Gcm);
-        k.key.truncate(16);
-        assert_eq!(crypto_info(&k).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn probe_returns_without_panicking() {
-        let supported = probe();
+        let caps = probe();
         // This devbox kernel has no CONFIG_TLS: the ULP is refused.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let ulp = attach_ulp(c.as_raw_fd());
+        assert_eq!(caps.aes128, ulp.is_ok() && probe_cipher(Aead::Aes128Gcm).is_ok());
+        assert_eq!(caps.aes256, ulp.is_ok() && probe_cipher(Aead::Aes256Gcm).is_ok());
         assert_eq!(
-            supported,
-            ulp.is_ok()
-                && probe_cipher(Aead::Aes128Gcm).is_ok()
-                && probe_cipher(Aead::Aes256Gcm).is_ok()
-                && probe_cipher(Aead::Chacha20Poly1305).is_ok()
+            caps.chacha20,
+            ulp.is_ok() && probe_cipher(Aead::Chacha20Poly1305).is_ok()
         );
         if let Err(e) = ulp {
             assert!(
@@ -537,7 +667,7 @@ mod tests {
                 ),
                 "{e}"
             );
-            assert!(!supported);
+            assert!(!caps.any());
             let err = install(&c, Direction::Tx, &keys(Aead::Aes128Gcm)).unwrap_err();
             assert!(err.raw_os_error().is_some());
         }
@@ -601,5 +731,21 @@ mod tests {
             read_kernel(&s, &mut b).await.err().map(|e| e.kind()),
             Some(io::ErrorKind::InvalidInput)
         );
+    }
+
+    #[test]
+    fn session_ticket_classifier_handles_single_and_coalesced_tickets() {
+        let one = [4, 0, 0, 3, 0xaa, 0xbb, 0xcc];
+        assert!(is_session_tickets(&one));
+        let mut two = one.to_vec();
+        two.extend_from_slice(&[4, 0, 0, 2, 0x11, 0x22]);
+        assert!(is_session_tickets(&two));
+        assert!(!is_session_tickets(&[]));
+        assert!(!is_session_tickets(&one[..one.len() - 1]));
+        let mut trailing = one.to_vec();
+        trailing.push(0);
+        assert!(!is_session_tickets(&trailing));
+        // KeyUpdate (type 24) must never be treated as a session ticket.
+        assert!(!is_session_tickets(&[24, 0, 0, 1, 0]));
     }
 }

@@ -10,8 +10,10 @@ use tokio::time::Instant;
 
 pub const MAX_HELLO_BYTES: usize = 64 * 1024;
 
-/// Largest legal TLS record body we accept (2^14 plus the 256-byte allowance).
-const MAX_RECORD_BODY: usize = 16384 + 256;
+/// Largest legal plaintext TLS ClientHello record body (RFC 8446 §5.1).
+const MAX_RECORD_BODY: usize = 16384;
+/// Bound fragmented ClientHello records to prevent tiny-record syscall amplification.
+const MAX_HELLO_RECORDS: usize = 512;
 
 const GROUP_X25519: u16 = 0x001d;
 const GROUP_X25519_MLKEM768: u16 = 0x11ec;
@@ -36,11 +38,14 @@ pub struct ClientHello {
     pub server_name: Option<String>,
     pub alpn: Vec<Vec<u8>>,
     pub supported_versions: Vec<u16>,
+    #[cfg(test)]
     pub supported_groups: Vec<u16>,
+    #[cfg(test)]
     pub signature_algorithms: Vec<u16>,
     /// (group, key_exchange) in the client's order.
     pub key_shares: Vec<(u16, Vec<u8>)>,
     /// Extension types in wire order (for fingerprint-free diagnostics only).
+    #[cfg(test)]
     pub extension_types: Vec<u16>,
 }
 
@@ -82,14 +87,44 @@ impl ClientHello {
     }
     /// `raw` with the 32 session-id bytes zeroed (REALITY AEAD AAD). None
     /// unless the session id is exactly 32 bytes.
+    #[cfg(test)]
     pub fn reality_aad(&self) -> Option<Vec<u8>> {
+        let mut aad = Vec::new();
+        self.write_reality_aad(&mut aad)?;
+        Some(aad)
+    }
+
+    /// Writes the REALITY AEAD AAD (`raw` with the 32 session-id bytes zeroed)
+    /// into `dst`. Returns `None` unless the session id is exactly 32 bytes.
+    pub fn write_reality_aad(&self, dst: &mut Vec<u8>) -> Option<()> {
         if self.session_id.len() != 32 {
             return None;
         }
         let end = self.session_id_offset.checked_add(32)?;
-        let mut aad = self.raw().to_vec();
-        aad.get_mut(self.session_id_offset..end)?.fill(0);
-        Some(aad)
+        let raw = self.raw();
+        if end > raw.len() {
+            return None;
+        }
+        dst.clear();
+        dst.extend_from_slice(raw);
+        dst[self.session_id_offset..end].fill(0);
+        Some(())
+    }
+
+    /// Writes the REALITY AEAD AAD into a stack slice when it fits.
+    pub fn write_reality_aad_slice<'a>(&self, dst: &'a mut [u8]) -> Option<&'a [u8]> {
+        if self.session_id.len() != 32 {
+            return None;
+        }
+        let end = self.session_id_offset.checked_add(32)?;
+        let raw = self.raw();
+        if end > raw.len() || raw.len() > dst.len() {
+            return None;
+        }
+        let out = &mut dst[..raw.len()];
+        out.copy_from_slice(raw);
+        out[self.session_id_offset..end].fill(0);
+        Some(out)
     }
 }
 
@@ -100,35 +135,55 @@ pub enum ReadHello {
     /// Not a TLS ClientHello, malformed, too big, or the timeout hit. Holds
     /// every byte read so far so a fallback can replay it.
     NotHello(Vec<u8>),
+    /// Peer closed or reset the socket before sending a single byte.
+    Closed,
 }
 
 /// Why the incremental reader stopped without a hello.
 enum Stop {
-    /// Protocol violation, EOF or timeout.
+    /// Protocol violation or timeout (or partial bytes before close).
     Not,
+    /// Clean EOF or connection reset before any byte arrived.
+    Closed,
     Io(io::Error),
 }
 
-/// Grows `wire` until it holds `target` bytes, never reading past `target`.
-/// Cancel-safe: bytes are appended only after a read completes.
+/// Grows `wire` until it holds `target` bytes, reading directly into `wire`
+/// without a stack bounce buffer and never reading past `target`.
 async fn fill(sock: &mut TcpStream, wire: &mut Vec<u8>, target: usize, deadline: Instant) -> Result<(), Stop> {
-    let mut buf = [0u8; 4096];
-    while wire.len() < target {
-        let want = (target - wire.len()).min(buf.len());
-        match tokio::time::timeout_at(deadline, sock.read(&mut buf[..want])).await {
-            Err(_) => return Err(Stop::Not),
+    let mut filled = wire.len();
+    if target <= filled {
+        return Ok(());
+    }
+    wire.resize(target, 0);
+    while filled < target {
+        match tokio::time::timeout_at(deadline, sock.read(&mut wire[filled..target])).await {
+            Err(_) => {
+                wire.truncate(filled);
+                return Err(Stop::Not);
+            }
             Ok(Err(e)) => {
+                wire.truncate(filled);
                 // A reset mid-hello is the peer going away, not our failure.
                 return match e.kind() {
                     io::ErrorKind::ConnectionReset
                     | io::ErrorKind::ConnectionAborted
                     | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof => Err(Stop::Not),
+                    | io::ErrorKind::UnexpectedEof => {
+                        if filled == 0 {
+                            Err(Stop::Closed)
+                        } else {
+                            Err(Stop::Not)
+                        }
+                    }
                     _ => Err(Stop::Io(e)),
                 };
             }
-            Ok(Ok(0)) => return Err(Stop::Not),
-            Ok(Ok(n)) => wire.extend_from_slice(&buf[..n]),
+            Ok(Ok(0)) => {
+                wire.truncate(filled);
+                return if filled == 0 { Err(Stop::Closed) } else { Err(Stop::Not) };
+            }
+            Ok(Ok(n)) => filled += n,
         }
     }
     Ok(())
@@ -136,8 +191,13 @@ async fn fill(sock: &mut TcpStream, wire: &mut Vec<u8>, target: usize, deadline:
 
 async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant) -> Result<ClientHello, Stop> {
     let mut hs: Vec<u8> = Vec::new();
+    let mut records = 0_usize;
     loop {
         let pos = wire.len();
+        if records >= MAX_HELLO_RECORDS || pos + 5 > MAX_HELLO_BYTES {
+            return Err(Stop::Not);
+        }
+        records += 1;
         fill(sock, wire, pos + 5, deadline).await?;
         let (ty, major, len) = (
             wire[pos],
@@ -189,14 +249,16 @@ async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant)
 }
 
 /// Reads record by record (5-byte header, then exactly the body) so that
-/// nothing after the ClientHello is consumed from the kernel. EOF before a
-/// full hello and timeouts both yield `NotHello`.
+/// nothing after the ClientHello is consumed from the kernel. Timeouts and
+/// partial/malformed bytes yield `NotHello`; 0-byte EOF or reset yields `Closed`.
 pub async fn read_client_hello(sock: &mut TcpStream, timeout: Duration) -> io::Result<ReadHello> {
     let deadline = Instant::now() + timeout;
-    let mut wire = Vec::with_capacity(1024);
+    // Modern X25519MLKEM768 ClientHellos are ~1.5-1.8 KiB.
+    let mut wire = Vec::with_capacity(2048);
     match read_inner(sock, &mut wire, deadline).await {
         Ok(h) => Ok(ReadHello::Hello(h)),
         Err(Stop::Not) => Ok(ReadHello::NotHello(wire)),
+        Err(Stop::Closed) => Ok(ReadHello::Closed),
         Err(Stop::Io(e)) => Err(e),
     }
 }
@@ -253,6 +315,7 @@ fn u16_list(b: &[u8]) -> Option<Vec<u16>> {
 
 /// Parses a handshake message (header included). Fills every field but `wire`.
 #[cfg(any(feature = "client", test))]
+#[cfg(test)]
 pub fn parse_client_hello(raw: &[u8]) -> Option<ClientHello> {
     let mut hello = parse_hello_fields(raw)?;
     hello.reassembled = Some(raw.to_vec());
@@ -299,35 +362,59 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
         return None;
     }
     let mut e = Rd::new(ext_block);
-    // One bit per extension type: a 64 KiB block of 4-byte filler extensions
-    // must cost linear time, not a `contains` scan per extension.
-    let mut seen = [0u64; 1024];
+    // Avoid an 8 KiB stack memset for ordinary ClientHellos (typically 10-20
+    // extensions) while keeping O(1) duplicate checks for adversarial blocks.
+    let mut seen_small = [0u16; 32];
+    let mut seen_small_len = 0_usize;
+    let mut seen_big: Option<Box<[u64; 1024]>> = None;
     while e.left() > 0 {
         let ty = e.u16()?;
         let body = e.vec16()?;
-        let (word, bit) = (usize::from(ty >> 6), 1u64 << (ty & 63));
-        if seen[word] & bit != 0 {
+        if let Some(bits) = seen_big.as_deref_mut() {
+            let (word, bit) = (usize::from(ty >> 6), 1u64 << (ty & 63));
+            if bits[word] & bit != 0 {
+                return None;
+            }
+            bits[word] |= bit;
+        } else if seen_small[..seen_small_len].contains(&ty) {
             return None;
+        } else if seen_small_len < seen_small.len() {
+            seen_small[seen_small_len] = ty;
+            seen_small_len += 1;
+        } else {
+            let mut bits = Box::new([0u64; 1024]);
+            for prev in seen_small {
+                bits[usize::from(prev >> 6)] |= 1u64 << (prev & 63);
+            }
+            let (word, bit) = (usize::from(ty >> 6), 1u64 << (ty & 63));
+            bits[word] |= bit;
+            seen_big = Some(bits);
         }
-        seen[word] |= bit;
+        #[cfg(test)]
         h.extension_types.push(ty);
         match ty {
             0 => parse_sni(body, &mut h)?,
             10 => {
                 let mut b = Rd::new(body);
                 let l = b.vec16()?;
-                if b.left() != 0 {
+                if b.left() != 0 || !l.len().is_multiple_of(2) {
                     return None;
                 }
-                h.supported_groups = u16_list(l)?;
+                #[cfg(test)]
+                {
+                    h.supported_groups = u16_list(l)?;
+                }
             }
             13 => {
                 let mut b = Rd::new(body);
                 let l = b.vec16()?;
-                if b.left() != 0 {
+                if b.left() != 0 || !l.len().is_multiple_of(2) {
                     return None;
                 }
-                h.signature_algorithms = u16_list(l)?;
+                #[cfg(test)]
+                {
+                    h.signature_algorithms = u16_list(l)?;
+                }
             }
             16 => {
                 let mut b = Rd::new(body);
@@ -346,7 +433,7 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
             43 => {
                 let mut b = Rd::new(body);
                 let l = b.vec8()?;
-                if b.left() != 0 {
+                if b.left() != 0 || l.is_empty() {
                     return None;
                 }
                 h.supported_versions = u16_list(l)?;
@@ -360,6 +447,9 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
                 while l.left() > 0 {
                     let g = l.u16()?;
                     let k = l.vec16()?;
+                    if k.is_empty() || h.key_shares.iter().any(|(prev, _)| *prev == g) {
+                        return None;
+                    }
                     h.key_shares.push((g, k.to_vec()));
                 }
             }
@@ -371,22 +461,27 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
 
 fn parse_sni(body: &[u8], h: &mut ClientHello) -> Option<()> {
     let mut b = Rd::new(body);
-    let mut l = Rd::new(b.vec16()?);
-    if b.left() != 0 {
+    let list = b.vec16()?;
+    if b.left() != 0 || list.is_empty() {
         return None;
     }
+    let mut l = Rd::new(list);
+    let mut saw_host_name = false;
     while l.left() > 0 {
         let nt = l.u8()?;
         let name = l.vec16()?;
-        if nt == 0
-            && h.server_name.is_none()
-            && let Ok(s) = std::str::from_utf8(name)
-        {
-            let mut s = s.to_ascii_lowercase();
-            if s.ends_with('.') {
-                s.pop();
+        if nt == 0 {
+            if name.is_empty() || saw_host_name {
+                return None;
             }
-            h.server_name = Some(s);
+            saw_host_name = true;
+            if let Ok(s) = std::str::from_utf8(name) {
+                let mut s = s.to_ascii_lowercase();
+                if s.ends_with('.') {
+                    s.pop();
+                }
+                h.server_name = Some(s);
+            }
         }
     }
     Some(())
@@ -742,8 +837,9 @@ mod tests {
         for n in (0..wire.len()).step_by(7).chain([wire.len() - 1]) {
             let r = read_bytes(&wire[..n], true, Duration::from_secs(5)).await;
             match r {
-                ReadHello::NotHello(b) => assert_eq!(b, wire[..n], "n={n}"),
-                ReadHello::Hello(_) => panic!("hello from truncated {n}"),
+                ReadHello::Closed if n == 0 => {}
+                ReadHello::NotHello(b) if n > 0 => assert_eq!(b, wire[..n], "n={n}"),
+                other => panic!("unexpected result for truncated {n}: {other:?}"),
             }
         }
     }
@@ -757,7 +853,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(3));
         match r {
             ReadHello::NotHello(b) => assert_eq!(b, part),
-            ReadHello::Hello(_) => panic!(),
+            ReadHello::Hello(_) | ReadHello::Closed => panic!(),
         }
         // Silent peer: empty bytes.
         let r = read_bytes(&[], false, Duration::from_millis(50)).await;

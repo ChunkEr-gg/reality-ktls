@@ -11,6 +11,10 @@ use super::theme::{ButtonStyle, DANGER, INK, LINE, MUTED, PAPER, button, semibol
 
 const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const DOWNLOAD: &str = "https://speed.cloudflare.com/__down?bytes=5000000";
+#[cfg(windows)]
+const DEV_NULL: &str = "NUL";
+#[cfg(not(windows))]
+const DEV_NULL: &str = "/dev/null";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Test {
@@ -37,14 +41,33 @@ impl Test {
                 Ok(format!("{:.0} ms to first byte", seconds * 1000.0))
             }
             Self::Speed => {
-                let (bytes, rate) = output.trim().split_once(' ').ok_or("Missing download measurement.")?;
+                let mut parts = output.split_whitespace();
+                let bytes = parts.next().ok_or("Missing download measurement.")?;
+                let total: f64 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("Missing transfer duration.")?;
+                let ttfb: f64 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("Missing start-transfer time.")?;
+                let size: f64 = bytes.parse().map_err(|_| "Missing download size.")?;
                 if bytes != "5000000" {
                     return Err("The server returned an incomplete speed sample.".into());
                 }
-                let rate: f64 = rate.parse().map_err(|_| "Missing transfer rate.")?;
+                let transfer = if total > ttfb { total - ttfb } else { total }.max(0.001);
+                let rate = size / transfer;
                 Ok(format!("{:.1} Mbps download", rate * 8.0 / 1e6))
             }
-            Self::Url => Ok(format!("HTTP {}", output.trim())),
+            Self::Url => {
+                let code_str = output.trim();
+                let code: u16 = code_str
+                    .parse()
+                    .ok()
+                    .filter(|c| (100..=599).contains(c))
+                    .ok_or("The server did not return a valid HTTP status code.")?;
+                Ok(format!("HTTP {code}"))
+            }
             Self::Country => output
                 .lines()
                 .find_map(|line| line.strip_prefix("loc="))
@@ -66,23 +89,24 @@ impl Run {
         let output = tempfile::tempfile().map_err(|e| e.to_string())?;
         let error = tempfile::tempfile().map_err(|e| e.to_string())?;
         let mut cmd = Command::new("curl");
-        cmd.args([
-            "--disable",
-            "--silent",
-            "--show-error",
-            "--globoff",
-            "--noproxy",
-            "",
-            "--socks5-hostname",
-        ])
-        .arg(proxy.to_string())
-        .args(["--proto", "=https,http", "--connect-timeout", "8", "--max-time", "25"]);
+        cmd.env("LC_ALL", "C")
+            .args([
+                "--disable",
+                "--silent",
+                "--show-error",
+                "--globoff",
+                "--noproxy",
+                "",
+                "--socks5-hostname",
+            ])
+            .arg(proxy.to_string())
+            .args(["--proto", "=https,http", "--connect-timeout", "8", "--max-time", "25"]);
         match test {
             Test::Ping => {
                 cmd.args([
                     "--fail",
                     "--output",
-                    "/dev/null",
+                    DEV_NULL,
                     "--write-out",
                     "%{time_starttransfer}",
                     "--url",
@@ -95,21 +119,18 @@ impl Run {
                     "--max-filesize",
                     "5000000",
                     "--output",
-                    "/dev/null",
+                    DEV_NULL,
                     "--write-out",
-                    "%{size_download} %{speed_download}",
+                    "%{size_download} %{time_total} %{time_starttransfer}",
                     "--url",
                     DOWNLOAD,
                 ]);
             }
             Test::Url => {
-                if !url.starts_with("https://") && !url.starts_with("http://") {
-                    return Err("Enter a URL beginning with https:// or http://.".into());
-                }
                 cmd.args([
                     "--head",
                     "--output",
-                    "/dev/null",
+                    DEV_NULL,
                     "--write-out",
                     "%{response_code}",
                     "--url",
@@ -139,10 +160,11 @@ impl Run {
         } else {
             &mut self.error
         };
-        let mut message = String::new();
-        if let Err(e) = file.rewind().and_then(|_| file.take(4096).read_to_string(&mut message)) {
+        let mut raw = Vec::new();
+        if let Err(e) = file.rewind().and_then(|_| file.take(4096).read_to_end(&mut raw)) {
             return Some(Err(e.to_string()));
         }
+        let message = String::from_utf8_lossy(&raw);
         Some(if status.success() {
             test.result(&message)
         } else {
@@ -264,12 +286,30 @@ impl Panel {
                         }
                     } else if ui.add(button("Run test", ButtonStyle::Primary)).clicked() {
                         self.result = None;
-                        match Run::start(self.test, proxy, self.url.trim()) {
-                            Ok(run) => {
-                                self.run = Some(run);
-                                ctx.request_repaint();
+                        let url = self.url.trim();
+                        if self.test == Test::Url {
+                            if (!url.starts_with("https://") && !url.starts_with("http://"))
+                                || url.chars().any(|c| c.is_whitespace() || c.is_control())
+                            {
+                                // Local input validation error: do not overwrite the saved test badge.
+                                self.result = Some(Err("Enter a valid URL beginning with https:// or http://.".into()));
+                            } else {
+                                match Run::start(self.test, proxy, url) {
+                                    Ok(run) => {
+                                        self.run = Some(run);
+                                        ctx.request_repaint();
+                                    }
+                                    Err(e) => self.record(Err(e)),
+                                }
                             }
-                            Err(e) => self.record(Err(e)),
+                        } else {
+                            match Run::start(self.test, proxy, url) {
+                                Ok(run) => {
+                                    self.run = Some(run);
+                                    ctx.request_repaint();
+                                }
+                                Err(e) => self.record(Err(e)),
+                            }
                         }
                     }
                     if ui.add(button("Close", ButtonStyle::Secondary)).clicked() {

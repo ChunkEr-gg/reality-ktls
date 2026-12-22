@@ -355,6 +355,8 @@ pub struct VisionEncoder {
     records_sent: usize,
     mode: Mode,
     records: RecordProgress,
+    /// Reused framing buffer while in `Mode::Framed`, released once Vision ends.
+    scratch: Vec<u8>,
 }
 
 /// Plaintext cap of the next record under Go's slow-start behaviour.
@@ -373,34 +375,26 @@ impl VisionEncoder {
             records_sent: 0,
             mode: Mode::Framed,
             records: RecordProgress::default(),
+            scratch: Vec::new(),
         }
     }
 
-    /// Applies Xray's VisionWriter to one destination read: observes it into
-    /// `traffic`, reshapes, pads, picks Continue/End/Direct. Returns the
-    /// plaintext of each outer TLS record to send, in order (each <= the
-    /// slow-start cap 1186*(k+1), k = records sent so far, max 16384), and
-    /// the mode after this chunk. `prefix` (the VLESS response header) is
-    /// placed in front of the first frame inside the same record. In Direct
-    /// mode the caller writes later bytes raw; in Plain mode, as ordinary
-    /// records. Calling again after Plain/Direct is a logic error.
-    ///
-    /// A chunk that Xray's reader could not have produced (so that a padded
-    /// piece would exceed an 8192-byte frame) is `FrameTooLarge`; callers
-    /// read destinations in pieces of at most 8192 bytes. When the End command
-    /// is sent one packet early, the rest of the chunk follows unpadded as
-    /// ordinary records in the same return value.
-    pub fn encode_chunk(
+    /// Applies Xray's VisionWriter to one destination read and streams each
+    /// outer TLS record plaintext directly to `emit` without allocating a
+    /// `Vec<Vec<u8>>` per chunk.
+    pub fn encode_chunk_with<E>(
         &mut self,
         chunk: &[u8],
         traffic: &mut TrafficState,
         prefix: Option<&[u8]>,
-    ) -> Result<(Vec<Vec<u8>>, Mode), VisionError> {
-        let mut records = Vec::new();
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Result<Mode, E>, VisionError> {
         if self.mode != Mode::Framed {
             // Logic error by the caller; degrade to plain records.
-            self.push_raw(chunk, &mut records, prefix.unwrap_or(&[]));
-            return Ok((records, self.mode));
+            if let Err(e) = self.emit_raw(chunk, prefix.unwrap_or(&[]), &mut emit) {
+                return Ok(Err(e));
+            }
+            return Ok(Ok(self.mode));
         }
 
         traffic.observe(chunk);
@@ -436,7 +430,9 @@ impl VisionEncoder {
                 } else {
                     CMD_CONTINUE
                 };
-                self.push_frame(piece, command, true, prefix.take(), &mut records);
+                if let Err(e) = self.emit_frame(piece, command, true, prefix.take(), &mut emit) {
+                    return Ok(Err(e));
+                }
                 self.padding_active = false;
                 long_padding = false;
                 continue;
@@ -444,10 +440,15 @@ impl VisionEncoder {
 
             // A full-sized inner record can span several Vision reads. The
             // final frame still carries all bytes consumed in this read.
-            if last && enable_xtls && observed_app_data {
-                self.push_frame(piece, CMD_DIRECT, true, prefix.take(), &mut records);
+            if last && tls12_or_above && observed_app_data {
+                let command = if enable_xtls { CMD_DIRECT } else { CMD_END };
+                if let Err(e) = self.emit_frame(piece, command, true, prefix.take(), &mut emit) {
+                    return Ok(Err(e));
+                }
                 self.padding_active = false;
-                switch_direct = true;
+                if enable_xtls {
+                    switch_direct = true;
+                }
                 continue;
             }
 
@@ -455,7 +456,9 @@ impl VisionEncoder {
                 // Xray ends padding one packet early for compatibility with
                 // earlier Vision receivers; the rest goes out unpadded.
                 self.padding_active = false;
-                self.push_frame(piece, CMD_END, long_padding, prefix.take(), &mut records);
+                if let Err(e) = self.emit_frame(piece, CMD_END, long_padding, prefix.take(), &mut emit) {
+                    return Ok(Err(e));
+                }
                 ended_at = Some(index + 1);
                 break;
             }
@@ -465,36 +468,87 @@ impl VisionEncoder {
             } else {
                 CMD_CONTINUE
             };
-            self.push_frame(piece, command, long_padding, prefix.take(), &mut records);
+            if let Err(e) = self.emit_frame(piece, command, long_padding, prefix.take(), &mut emit) {
+                return Ok(Err(e));
+            }
         }
 
         if switch_direct {
             self.mode = Mode::Direct;
+            self.scratch = Vec::new();
         } else if !self.padding_active {
             if let Some(ended) = ended_at {
                 for piece in pieces.iter().take(piece_count).skip(ended) {
-                    self.push_raw(piece, &mut records, &[]);
+                    if let Err(e) = self.emit_raw(piece, &[], &mut emit) {
+                        return Ok(Err(e));
+                    }
                 }
             }
             self.mode = Mode::Plain;
+            self.scratch = Vec::new();
         }
-        Ok((records, self.mode))
+        Ok(Ok(self.mode))
+    }
+
+    #[cfg(test)]
+    pub fn encode_chunk(
+        &mut self,
+        chunk: &[u8],
+        traffic: &mut TrafficState,
+        prefix: Option<&[u8]>,
+    ) -> Result<(Vec<Vec<u8>>, Mode), VisionError> {
+        let mut records = Vec::new();
+        let mode =
+            match self.encode_chunk_with(chunk, traffic, prefix, |rec| -> Result<(), std::convert::Infallible> {
+                records.push(rec.to_vec());
+                Ok(())
+            })? {
+                Ok(mode) => mode,
+                Err(never) => match never {},
+            };
+        Ok((records, mode))
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    /// Builds one frame (response header in front of the first one) and cuts
-    /// it into records under the slow-start cap.
-    fn push_frame(
+    /// Emits a zero-content Vision frame carrying `prefix` (used to flush the
+    /// VLESS response header on Vision+Mux startup or zero-byte TCP close).
+    pub fn encode_empty_frame<E>(
+        &mut self,
+        end: bool,
+        prefix: Option<&[u8]>,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Mode, E> {
+        if self.mode != Mode::Framed {
+            if let Some(p) = prefix
+                && !p.is_empty()
+            {
+                self.emit_raw(&[], p, &mut emit)?;
+            }
+            return Ok(self.mode);
+        }
+        let command = if end { CMD_END } else { CMD_CONTINUE };
+        self.emit_frame(&[], command, false, prefix, &mut emit)?;
+        if end {
+            self.padding_active = false;
+            self.mode = Mode::Plain;
+            self.scratch = Vec::new();
+        }
+        Ok(self.mode)
+    }
+
+    /// Builds one frame (response header in front of the first one) into
+    /// `self.scratch` and emits it in slices under the slow-start cap.
+    fn emit_frame<E>(
         &mut self,
         content: &[u8],
         command: u8,
         long_padding: bool,
         prefix: Option<&[u8]>,
-        records: &mut Vec<Vec<u8>>,
-    ) {
+        emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let max_padding = FRAME_MAX - FRAME_OVERHEAD - content.len();
         let candidate = if content.len() < 900 && long_padding {
             crate::util::random_below(500) as usize + 900 - content.len()
@@ -503,37 +557,52 @@ impl VisionEncoder {
         };
         let padding = candidate.min(max_padding);
         let prefix = prefix.unwrap_or(&[]);
-        let mut buf = Vec::with_capacity(prefix.len() + 21 + content.len() + padding);
-        buf.extend_from_slice(prefix);
+        self.scratch.clear();
+        self.scratch.reserve(prefix.len() + 21 + content.len() + padding);
+        self.scratch.extend_from_slice(prefix);
         if self.first_frame {
-            buf.extend_from_slice(&self.uuid);
+            self.scratch.extend_from_slice(&self.uuid);
             self.first_frame = false;
         }
-        buf.push(command);
-        buf.extend_from_slice(&(content.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&(padding as u16).to_be_bytes());
-        buf.extend_from_slice(content);
-        buf.resize(buf.len() + padding, 0);
-        self.split_records(&buf, records);
+        self.scratch.push(command);
+        self.scratch.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        self.scratch.extend_from_slice(&(padding as u16).to_be_bytes());
+        self.scratch.extend_from_slice(content);
+        self.scratch.resize(self.scratch.len() + padding, 0);
+        let buf = std::mem::take(&mut self.scratch);
+        let res = self.emit_split(&buf, emit);
+        self.scratch = buf;
+        res
     }
 
-    fn push_raw(&mut self, content: &[u8], records: &mut Vec<Vec<u8>>, prefix: &[u8]) {
+    fn emit_raw<E>(
+        &mut self,
+        content: &[u8],
+        prefix: &[u8],
+        emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         if prefix.is_empty() {
-            self.split_records(content, records);
+            self.emit_split(content, emit)
         } else {
-            let mut buf = prefix.to_vec();
-            buf.extend_from_slice(content);
-            self.split_records(&buf, records);
+            self.scratch.clear();
+            self.scratch.reserve(prefix.len() + content.len());
+            self.scratch.extend_from_slice(prefix);
+            self.scratch.extend_from_slice(content);
+            let buf = std::mem::take(&mut self.scratch);
+            let res = self.emit_split(&buf, emit);
+            self.scratch = buf;
+            res
         }
     }
 
-    fn split_records(&mut self, mut data: &[u8], records: &mut Vec<Vec<u8>>) {
+    fn emit_split<E>(&mut self, mut data: &[u8], emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         while !data.is_empty() {
             let n = data.len().min(record_cap(self.records_sent));
-            records.push(data[..n].to_vec());
+            emit(&data[..n])?;
             self.records_sent += 1;
             data = &data[n..];
         }
+        Ok(())
     }
 }
 
@@ -843,6 +912,21 @@ mod tests {
         let (r, m) = run(&mut enc, &mut t, &app_data(100), None);
         assert_eq!(m, Mode::Plain);
         assert_eq!(command_of(false, &r[0]), CMD_END);
+    }
+
+    #[test]
+    fn tls12_ends_after_large_record_spanning_reads() {
+        let mut enc = VisionEncoder::new(UUID);
+        let mut t = TrafficState::new();
+        let (_, m) = run(&mut enc, &mut t, &server_hello(0xc02f, false), Some(&[0, 0]));
+        assert_eq!(m, Mode::Framed);
+        let big = app_data(16 * 1024);
+        let (_, m1) = run(&mut enc, &mut t, &big[..8192], None);
+        assert_eq!(m1, Mode::Framed);
+        let (_, m2) = run(&mut enc, &mut t, &big[8192..16384], None);
+        assert_eq!(m2, Mode::Framed);
+        let (_, m3) = run(&mut enc, &mut t, &big[16384..], None);
+        assert_eq!(m3, Mode::Plain);
     }
 
     #[test]

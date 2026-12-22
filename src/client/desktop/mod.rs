@@ -11,15 +11,16 @@ mod worker;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Align, Button, Color32, Frame, Label, Layout, Margin, Rect, ScrollArea, Stroke, TextEdit, Ui, Vec2, pos2,
-    vec2,
+    self, Align, Button, Color32, Frame, Label, Layout, Margin, Rect, ScrollArea, Stroke, TextEdit, TextureHandle, Ui,
+    Vec2, pos2, vec2,
 };
 
-use super::parse_listen;
 use crate::util;
 use dialogs::{Action, Dialog, ProfileForm};
 use engine::Event;
@@ -32,6 +33,7 @@ use worker::Worker;
 
 const FAILED_TEXT: Color32 = Color32::from_rgb(255, 174, 177);
 const MAX_LOG: usize = 80;
+const COPIED_DISPLAY: Duration = Duration::from_secs(2);
 
 pub fn run() -> Result<(), String> {
     let (store, book) = Store::open()?;
@@ -61,13 +63,15 @@ struct Desktop {
     selected: usize,
     query: String,
     activity_open: bool,
+    activity_flag: Arc<AtomicBool>,
     auto_start: bool,
     traffic: Traffic,
     tests: Option<tests_panel::Panel>,
     worker: Option<Worker>,
     listening: Option<SocketAddr>,
     start_failed: bool,
-    copied: bool,
+    copied_at: Option<Instant>,
+    dot_grid: Option<TextureHandle>,
     logs: VecDeque<LogEntry>,
     dialog: Option<Dialog>,
 }
@@ -88,14 +92,21 @@ impl Desktop {
             selected: 0,
             query: String::new(),
             activity_open: false,
+            activity_flag: Arc::new(AtomicBool::new(false)),
             tests: None,
             worker: None,
             listening: None,
             start_failed: false,
-            copied: false,
+            copied_at: None,
+            dot_grid: None,
             logs: VecDeque::new(),
             dialog: None,
         }
+    }
+
+    fn set_activity_open(&mut self, open: bool) {
+        self.activity_open = open;
+        self.activity_flag.store(open, Ordering::Relaxed);
     }
 
     fn log(&mut self, message: impl Into<String>, error: bool) {
@@ -123,7 +134,13 @@ impl Desktop {
         };
         self.start_failed = false;
         self.traffic = Traffic::default();
-        match Worker::start(profile, self.book.listen, self.book.settings.clone(), ctx.clone()) {
+        match Worker::start(
+            profile,
+            self.book.listen,
+            self.book.settings.clone(),
+            Arc::clone(&self.activity_flag),
+            ctx.clone(),
+        ) {
             Ok(worker) => {
                 self.log(format!("Starting {}", profile.label), false);
                 self.worker = Some(worker);
@@ -158,7 +175,7 @@ impl Desktop {
         let actions = Rect::from_min_size(pos2(rect.left() + 14.0, rect.bottom() - 106.0), vec2(36.0, 88.0));
         let mut bar = region(ui, "rail-actions", actions);
         if theme::icon_button(&mut bar, Icon::Activity, "Activity", true, true).clicked() {
-            self.activity_open = true;
+            self.set_activity_open(true);
         }
         if theme::icon_button(&mut bar, Icon::Settings, "Proxy settings", self.worker.is_none(), true).clicked() {
             self.dialog = Some(Dialog::Settings(settings::Form::new(&self.book)));
@@ -199,16 +216,17 @@ impl Desktop {
 
         self.search_field(ui);
         ui.add_space(13.0);
-        let query = self.query.trim().to_lowercase();
+        let query_trimmed = self.query.trim();
+        let query_lower = (!query_trimmed.is_empty()).then(|| query_trimmed.to_lowercase());
         let mut visible = false;
         let mut next = None;
         ScrollArea::vertical().id_salt("profiles").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (index, profile) in self.book.profiles.iter().enumerate() {
-                if !query.is_empty()
+                if let Some(q) = &query_lower
                     && ![&profile.label[..], &profile.details.endpoint, profile.details.security]
                         .iter()
-                        .any(|part| part.to_lowercase().contains(&query))
+                        .any(|part| contains_ignore_case(part, q))
                 {
                     continue;
                 }
@@ -259,7 +277,8 @@ impl Desktop {
     fn connection(&mut self, ui: &mut Ui, rect: Rect) {
         ui.painter().rect_filled(rect, 20, INK);
         let listening = self.listening.is_some();
-        draw_dot_grid(ui.painter(), rect);
+        let tex = self.dot_grid.get_or_insert_with(|| make_dot_grid_texture(ui.ctx()));
+        draw_dot_grid(ui.painter(), rect, tex);
         let content = rect.shrink(26.0);
         let (state, state_color) = match &self.worker {
             Some(worker) if worker.stopping() => ("Stopping", NIGHT_MUTED),
@@ -268,7 +287,11 @@ impl Desktop {
             None if self.start_failed => ("Start failed", FAILED_TEXT),
             None => ("Proxy offline", NIGHT_MUTED),
         };
-        let mut top = region(ui, "connection-details", content);
+        let top_rect = Rect::from_min_max(
+            content.min,
+            pos2(content.right(), (content.bottom() - 135.0).max(content.top() + 80.0)),
+        );
+        let mut top = region(ui, "connection-details", top_rect);
         top.set_width(content.width());
         top.allocate_ui_with_layout(
             vec2(content.width(), 36.0),
@@ -350,21 +373,35 @@ impl Desktop {
         );
         footer.add_space(14.0);
         let address = self.listening.unwrap_or(self.book.listen).to_string();
+        let copied = match self.copied_at {
+            Some(at) => match COPIED_DISPLAY.checked_sub(at.elapsed()) {
+                Some(rem) => {
+                    ui.ctx().request_repaint_after(rem);
+                    true
+                }
+                None => {
+                    self.copied_at = None;
+                    false
+                }
+            },
+            None => false,
+        };
         footer.allocate_ui_with_layout(
             vec2(content.width(), 41.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.vertical(|ui| detail(ui, "SOCKS5 address", &address));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if self.copied {
+                    let label = if copied {
                         "Address copied"
                     } else {
                         "Copy SOCKS5 address"
                     };
-                    let glyph = if self.copied { Icon::Check } else { Icon::Copy };
+                    let glyph = if copied { Icon::Check } else { Icon::Copy };
                     if theme::icon_button(ui, glyph, label, listening, true).clicked() {
                         ui.ctx().copy_text(address);
-                        self.copied = true;
+                        self.copied_at = Some(Instant::now());
+                        ui.ctx().request_repaint_after(COPIED_DISPLAY);
                     }
                 });
             },
@@ -439,7 +476,7 @@ impl Desktop {
                 .clicked()
             });
         if response.inner || response.should_close() {
-            self.activity_open = false;
+            self.set_activity_open(false);
         }
     }
 
@@ -464,6 +501,9 @@ impl Desktop {
                 }
                 Dialog::Remove { index, .. } => {
                     let mut book = self.book.clone();
+                    if *index >= book.profiles.len() {
+                        return;
+                    }
                     book.profiles.remove(*index);
                     let next = (*index).min(book.profiles.len().saturating_sub(1));
                     self.save(book).map(|()| {
@@ -492,10 +532,20 @@ impl Desktop {
             } else {
                 ""
             };
-            let profile = SavedProfile::new(&form.label, &link, pin)?;
+            let mut profile = SavedProfile::new(&form.label, &link, pin)?;
             let mut book = self.book.clone();
+            if let Some(existing) = book.profiles.get(index)
+                && existing.link == profile.link
+                && existing.pin == profile.pin
+            {
+                profile.results = existing.results.clone();
+            }
             book.insert(profile, Some(index))?;
-            return self.save(book);
+            self.save(book)?;
+            if self.selected == index {
+                self.start_failed = false;
+            }
+            return Ok(());
         }
         let mut links = form
             .links
@@ -522,6 +572,16 @@ impl Desktop {
         self.start_failed = false;
         Ok(())
     }
+    fn apply_event(&mut self, event: Event) {
+        match event {
+            Event::Listening(address) => {
+                self.listening = Some(address);
+                self.log(format!("SOCKS5 listening on {address}"), false);
+            }
+            Event::Log(line, error) => self.log(line, error),
+            Event::Bytes(at, up, down) => self.traffic.sample(at, up, down),
+        }
+    }
 }
 
 impl eframe::App for Desktop {
@@ -534,9 +594,13 @@ impl eframe::App for Desktop {
         };
         let mut events = Vec::new();
         let mut disconnected = false;
+        let mut drained = 0usize;
         for _ in 0..64 {
             match worker.events.try_recv() {
-                Ok(event) => events.push(event),
+                Ok(event) => {
+                    events.push(event);
+                    drained += 1;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     disconnected = true;
@@ -545,24 +609,23 @@ impl eframe::App for Desktop {
             }
         }
         let finished = worker.finished();
-        if worker.stopping() || self.listening.is_none() || disconnected {
+        if drained == 64 {
+            ctx.request_repaint();
+        } else if worker.stopping() || self.listening.is_none() || disconnected {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
         for event in events {
-            match event {
-                Event::Listening(address) => {
-                    self.listening = Some(address);
-                    self.log(format!("SOCKS5 listening on {address}"), false);
-                }
-                Event::Log(line, error) => self.log(line, error),
-                Event::Bytes(up, down) => self.traffic.sample(up, down),
-            }
+            self.apply_event(event);
         }
         if finished {
             let worker = self.worker.take().expect("worker checked above");
             let was_listening = self.listening.take().is_some();
-            self.copied = false;
-            match worker.finish() {
+            self.copied_at = None;
+            let (events_rx, result) = worker.finish();
+            while let Ok(ev) = events_rx.try_recv() {
+                self.apply_event(ev);
+            }
+            match result {
                 Ok(()) => self.log("Proxy stopped", false),
                 Err(e) => {
                     self.start_failed = !was_listening;
@@ -675,7 +738,15 @@ fn profile_row(ui: &mut Ui, profile: &SavedProfile, selected: bool, selectable: 
     );
 
     let row_mode = if mode == "REALITY + Vision" { "Vision" } else { mode };
-    let values: Vec<_> = profile.results.iter().filter(|value| !value.is_empty()).collect();
+    let mut values_buf: [&str; 4] = [""; 4];
+    let mut n_values = 0;
+    for v in &profile.results {
+        if !v.is_empty() {
+            values_buf[n_values] = v.as_str();
+            n_values += 1;
+        }
+    }
+    let values = &values_buf[..n_values];
     let right = rect.right() - 13.0;
     let mut available_right = right;
     if values.is_empty() {
@@ -699,7 +770,7 @@ fn profile_row(ui: &mut Ui, profile: &SavedProfile, selected: bool, selectable: 
                 let bounds = painter.text(
                     pos2(available_right, y),
                     egui::Align2::RIGHT_CENTER,
-                    value,
+                    *value,
                     egui::FontId::proportional(12.0),
                     if value.ends_with("failed") { DANGER } else { INK },
                 );
@@ -729,35 +800,67 @@ fn profile_row(ui: &mut Ui, profile: &SavedProfile, selected: bool, selectable: 
             Stroke::new(1.0, LINE),
         );
     }
-    response.on_hover_text(format!("{} · {}", name, profile.details.security))
+    if response.hovered() {
+        response.on_hover_text(format!("{} · {}", name, profile.details.security))
+    } else {
+        response
+    }
 }
 
-fn draw_dot_grid(painter: &egui::Painter, panel: Rect) {
-    let spacing = 14.0;
-    let bounds = panel.shrink(spacing * 0.5);
-    let mut y = bounds.top();
-    while y <= bounds.bottom() {
-        let mut x = bounds.left();
-        while x <= bounds.right() {
-            painter.circle_filled(pos2(x, y), 0.85, Color32::from_gray(55));
-            x += spacing;
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.is_empty() {
+            return true;
         }
-        y += spacing;
+        h.windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
     }
+}
+
+fn make_dot_grid_texture(ctx: &egui::Context) -> TextureHandle {
+    const TILE: usize = 14;
+    let mut pixels = vec![0u8; TILE * TILE * 4];
+    // 2x2 centered subtle dot matching the original 0.85px radius grey(55) dot.
+    for (x, y, a) in [(6, 6, 220u8), (7, 6, 220), (6, 7, 220), (7, 7, 220)] {
+        let idx = (y * TILE + x) * 4;
+        pixels[idx] = 55;
+        pixels[idx + 1] = 55;
+        pixels[idx + 2] = 55;
+        pixels[idx + 3] = a;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([TILE, TILE], &pixels);
+    let opts = egui::TextureOptions {
+        magnification: egui::TextureFilter::Nearest,
+        minification: egui::TextureFilter::Nearest,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    ctx.load_texture("connection-dot-grid", image, opts)
+}
+
+fn draw_dot_grid(painter: &egui::Painter, panel: Rect, tex: &TextureHandle) {
+    let bounds = panel.shrink(7.0);
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return;
+    }
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(bounds.width() / 14.0, bounds.height() / 14.0));
+    painter.image(tex.id(), bounds, uv, Color32::WHITE);
 }
 
 #[derive(Default)]
 struct Traffic {
     samples: VecDeque<(f32, f32)>,
-    previous: Option<(std::time::Instant, u64, u64)>,
+    previous: Option<(Instant, u64, u64)>,
 }
 impl Traffic {
-    fn sample(&mut self, up: u64, down: u64) {
-        let now = std::time::Instant::now();
-        let (elapsed, old_up, old_down) = self
-            .previous
-            .replace((now, up, down))
-            .map_or((1.0, 0, 0), |(t, u, d)| ((now - t).as_secs_f32().max(0.001), u, d));
+    fn sample(&mut self, at: Instant, up: u64, down: u64) {
+        let (elapsed, old_up, old_down) = self.previous.replace((at, up, down)).map_or((1.0, 0, 0), |(t, u, d)| {
+            (at.saturating_duration_since(t).as_secs_f32().max(0.001), u, d)
+        });
         if self.samples.len() == 60 {
             self.samples.pop_front();
         }
@@ -769,8 +872,8 @@ impl Traffic {
     fn draw(&self, ui: &mut Ui) {
         let (up, down) = self.samples.back().copied().unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(semibold(&format!("Upload  {:.1} KB/s", up / 1000.0), 13.0, INK));
-            ui.label(semibold(&format!("Download  {:.1} KB/s", down / 1000.0), 13.0, DANGER));
+            ui.label(semibold(format!("Upload  {:.1} KB/s", up / 1000.0), 13.0, INK));
+            ui.label(semibold(format!("Download  {:.1} KB/s", down / 1000.0), 13.0, DANGER));
         });
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), egui::Sense::hover());
         let painter = ui.painter();

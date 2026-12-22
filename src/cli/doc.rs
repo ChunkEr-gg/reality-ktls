@@ -51,7 +51,7 @@ fn header(line: &str) -> Option<Header<'_>> {
     t.strip_prefix('[')?.strip_suffix(']').map(|n| Header::Table(n.trim()))
 }
 
-/// The bare key of an uncommented `key = value` line.
+/// The bare or dotted key of an uncommented `key = value` line.
 fn key_of(line: &str) -> Option<&str> {
     let t = line.trim_start();
     if t.starts_with('#') || t.starts_with('[') {
@@ -59,7 +59,10 @@ fn key_of(line: &str) -> Option<&str> {
     }
     let (k, _) = t.split_once('=')?;
     let k = k.trim();
-    (!k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')).then_some(k)
+    (!k.is_empty()
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    .then_some(k)
 }
 
 impl Doc {
@@ -119,6 +122,15 @@ impl Doc {
     /// existing entry in place or adding one after the section's last key. A
     /// missing table is created before the first `[[users]]`.
     pub fn set(&mut self, section: Option<&str>, key: &str, value: &str) {
+        if let Some(sec) = section {
+            let dotted = format!("{sec}.{key}");
+            if let Some((_, start, end)) = self.section(None)
+                && let Some((i, j)) = self.find_key(start, end, &dotted)
+            {
+                self.lines.splice(i..j, [format!("{dotted} = {value}")]);
+                return;
+            }
+        }
         let line = format!("{key} = {value}");
         match self.section(section) {
             Some((header, start, end)) => {
@@ -156,6 +168,15 @@ impl Doc {
 
     /// Removes `key` from `section`; false when it was not there.
     pub fn unset(&mut self, section: Option<&str>, key: &str) -> bool {
+        if let Some(sec) = section {
+            let dotted = format!("{sec}.{key}");
+            if let Some((_, start, end)) = self.section(None)
+                && let Some((i, j)) = self.find_key(start, end, &dotted)
+            {
+                self.lines.drain(i..j);
+                return true;
+            }
+        }
         let Some((_, start, end)) = self.section(section) else {
             return false;
         };
