@@ -254,9 +254,11 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   past the session's 1 MiB UDP backlog (each queued datagram is charged until sent). The
   downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
   destination for 5 s. Named destinations honor the shared DNS cache TTL.
-  TCP is charged per queued frame to its sub-session *and* to the session as a whole
-  (bytes and messages; a 9-byte frame costs ~57 bytes of allocator bookkeeping, so a
-  byte-only cap would let one session pin gigabytes). Over either budget the uplink
+  Each queued TCP frame counts against the byte and message limits of its
+  sub-session and the session as a whole. The frame owns this charge until
+  its write completes or the frame is dropped, including failed sends and
+  cancelled writes. Counting messages bounds the memory used by many tiny
+  frames. Over either budget the uplink
   **waits** for the destination: Mux.Cool has no per-stream flow control, so not
   reading the stream is the only way to slow the client, and it is what Xray's own
   server does. The cost is head-of-line blocking: while it waits, the other

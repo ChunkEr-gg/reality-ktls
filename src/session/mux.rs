@@ -420,16 +420,29 @@ enum Msg {
     Wake,
 }
 
-#[derive(Clone)]
 struct TcpSub {
     /// `None` once the client has sent End: the task then drains what is
     /// already queued, shuts the socket down and reports Done.
-    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    tx: Option<mpsc::UnboundedSender<QueuedFrame>>,
     /// Queued, not yet written, bytes and messages.
-    counters: Counters,
+    counters: Arc<Counters>,
     /// Set when the client sent End, so the task does not answer with an End
     /// of its own: the sub-session is already finished from its side.
     client_ended: Arc<AtomicBool>,
+}
+
+impl TcpSub {
+    fn enqueue(&self, data: Vec<u8>) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(self.counters.charge(data)).is_ok())
+    }
+
+    /// Publish the end flag before closing the channel wakes the writer.
+    fn finish(&mut self) {
+        self.client_ended.store(true, Ordering::Relaxed);
+        self.tx = None;
+    }
 }
 
 enum SubKind {
@@ -540,8 +553,9 @@ struct SessionBacklog {
     cap: AtomicUsize,
 }
 
-/// Per-TCP-sub-session backlog accounting behind a single `Arc`.
-struct SubCounters {
+/// One TCP sub-session's backlog, and its share of the session's.
+struct Counters {
+    session: Arc<SessionBacklog>,
     bytes: AtomicUsize,
     msgs: AtomicUsize,
     /// `now_ms()` when the backlog last moved: a write completed, or the queue
@@ -582,7 +596,7 @@ impl State {
     /// stuck one.
     fn draining(&self, now: u64) -> bool {
         self.subs.borrow().values().any(|s| match &s.kind {
-            SubKind::Tcp(t) => t.counters.sub.msgs.load(Ordering::Relaxed) > 0 && !t.counters.stalled(now),
+            SubKind::Tcp(t) => t.counters.msgs.load(Ordering::Relaxed) > 0 && !t.counters.stalled(now),
             SubKind::Udp { .. } => false,
         })
     }
@@ -593,46 +607,40 @@ impl State {
     }
 }
 
-/// One TCP sub-session's backlog, and its share of the session's.
-#[derive(Clone)]
-struct Counters {
-    sub: Arc<SubCounters>,
-    session: Arc<SessionBacklog>,
-}
-
 impl Counters {
-    fn new(st: &State) -> Self {
-        Counters {
-            sub: Arc::new(SubCounters {
-                bytes: AtomicUsize::new(0),
-                msgs: AtomicUsize::new(0),
-                moved: AtomicU64::new(now_ms()),
-            }),
+    fn new(st: &State) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: AtomicUsize::new(0),
+            msgs: AtomicUsize::new(0),
+            moved: AtomicU64::new(now_ms()),
             session: Arc::clone(&st.session),
-        }
+        })
     }
 
-    /// Charges one frame. Every call must pair with exactly one `Charge` drop.
-    fn charge(&self, n: usize) {
-        if self.sub.msgs.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.sub.moved.store(now_ms(), Ordering::Relaxed);
+    fn charge(self: &Arc<Self>, data: Vec<u8>) -> QueuedFrame {
+        let n = data.len();
+        if self.msgs.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.moved.store(now_ms(), Ordering::Relaxed);
         }
-        self.sub.bytes.fetch_add(n, Ordering::Relaxed);
+        self.bytes.fetch_add(n, Ordering::Relaxed);
         self.session.queued.fetch_add(n, Ordering::Relaxed);
         self.session.msgs.fetch_add(1, Ordering::Relaxed);
+        QueuedFrame {
+            data,
+            counters: Arc::clone(self),
+        }
     }
 
     /// Some of the backlog reached the destination.
     fn wrote(&self) {
         let now = now_ms();
-        self.sub.moved.store(now, Ordering::Relaxed);
+        self.moved.store(now, Ordering::Relaxed);
         self.session.progress.store(now, Ordering::Relaxed);
     }
 
-    /// Undoes one `charge` without owning it (the shed/rollback paths).
     fn release(&self, n: usize) {
-        self.sub.bytes.fetch_sub(n, Ordering::Relaxed);
-        self.sub.msgs.fetch_sub(1, Ordering::Relaxed);
+        self.bytes.fetch_sub(n, Ordering::Relaxed);
+        self.msgs.fetch_sub(1, Ordering::Relaxed);
         self.session.queued.fetch_sub(n, Ordering::Relaxed);
         self.session.msgs.fetch_sub(1, Ordering::Relaxed);
         if self.session.waiters.load(Ordering::Acquire) > 0 {
@@ -641,26 +649,28 @@ impl Counters {
     }
 
     fn over_budget(&self) -> bool {
-        self.sub.bytes.load(Ordering::Relaxed) > MAX_TCP_BACKLOG
-            || self.sub.msgs.load(Ordering::Relaxed) > MAX_TCP_QUEUE
+        self.bytes.load(Ordering::Relaxed) > MAX_TCP_BACKLOG || self.msgs.load(Ordering::Relaxed) > MAX_TCP_QUEUE
     }
 
     /// Holding a backlog that has not moved for `STALL_GRACE`.
     fn stalled(&self, now: u64) -> bool {
-        self.sub.msgs.load(Ordering::Relaxed) > 0
-            && now.saturating_sub(self.sub.moved.load(Ordering::Relaxed)) >= STALL_GRACE.as_millis() as u64
+        self.msgs.load(Ordering::Relaxed) > 0
+            && now.saturating_sub(self.moved.load(Ordering::Relaxed)) >= STALL_GRACE.as_millis() as u64
     }
 }
 
-/// Owns the charge for one frame and gives it back on drop without cloning `Arc`s.
-struct Charge<'a> {
-    counters: &'a Counters,
-    n: usize,
+/// Attach accounting to the frame before sending. A receiver's last
+/// try_recv can race a concurrent send, so draining in Drop is insufficient.
+/// Dropping a failed send, a pending write or the whole queue releases each
+/// frame exactly once.
+struct QueuedFrame {
+    data: Vec<u8>,
+    counters: Arc<Counters>,
 }
 
-impl Drop for Charge<'_> {
+impl Drop for QueuedFrame {
     fn drop(&mut self) {
-        self.counters.release(self.n);
+        self.counters.release(self.data.len());
     }
 }
 
@@ -669,21 +679,6 @@ struct WaiterGuard<'a>(&'a AtomicUsize);
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// The sub-session's queue. Draining on drop releases frames the task never
-/// dequeued, which is what an aborted sub-session leaves behind.
-struct QueuedRx {
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    counters: Counters,
-}
-
-impl Drop for QueuedRx {
-    fn drop(&mut self) {
-        while let Ok(d) = self.rx.try_recv() {
-            self.counters.release(d.len());
-        }
     }
 }
 
@@ -864,10 +859,7 @@ async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Se
     // FDs/leases until `idle_timeout` (or forever on noisy UDP peers).
     for s in st.subs.borrow_mut().values_mut() {
         match &mut s.kind {
-            SubKind::Tcp(t) => {
-                t.tx = None;
-                t.client_ended.store(true, Ordering::Relaxed);
-            }
+            SubKind::Tcp(t) => t.finish(),
             SubKind::Udp { tx, .. } => {
                 *tx = None;
             }
@@ -931,8 +923,8 @@ async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
                 let ended = t.client_ended.load(Ordering::Relaxed);
                 Some((
                     id,
-                    t.counters.sub.bytes.load(Ordering::Relaxed),
-                    t.counters.sub.msgs.load(Ordering::Relaxed),
+                    t.counters.bytes.load(Ordering::Relaxed),
+                    t.counters.msgs.load(Ordering::Relaxed),
                     ended || t.counters.over_budget(),
                     ended,
                 ))
@@ -1017,8 +1009,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                 if has_data && !f.data.is_empty() {
                     // Queued like any KEEP payload, and waited on below, so an
                     // opening payload counts against the same budgets.
-                    counters.charge(f.data.len());
-                    let _ = tx.send(f.data);
+                    let _ = tx.send(counters.charge(f.data));
                 }
                 let handle = tokio::spawn(tcp_task(
                     permit,
@@ -1026,11 +1017,8 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                     f.id,
                     gen_id,
                     dest,
-                    QueuedRx {
-                        rx,
-                        counters: counters.clone(),
-                    },
-                    counters.clone(),
+                    rx,
+                    Arc::clone(&counters),
                     Arc::clone(&client_ended),
                     dl_tx.clone(),
                 ));
@@ -1082,46 +1070,41 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
             }
         }
         STATUS_KEEP => {
-            enum Target {
-                Tcp(TcpSub, u64),
-                Udp(Option<mpsc::Sender<Datagram>>, Option<(Address, u16)>),
-            }
-            let target = match st.subs.borrow().get(&f.id) {
-                Some(Sub {
-                    kind: SubKind::Tcp(t),
-                    gen_id,
-                    ..
-                }) => Some(Target::Tcp(t.clone(), *gen_id)),
-                Some(Sub {
-                    kind: SubKind::Udp { tx, dest },
-                    ..
-                }) => Some(Target::Udp(tx.clone(), dest.clone())),
-                None => None,
-            };
-            match target {
-                None => send_end(dl_tx, f.id, 0).await,
-                Some(_) if !has_data || f.data.is_empty() => {}
-                Some(Target::Tcp(t, gen_id)) => {
-                    // Data after the client's own End: drop it. The drain owns
-                    // what is queued, and `reap` watches that it finishes.
-                    let Some(tx) = t.tx.clone() else { return };
-                    let n = f.data.len();
-                    t.counters.charge(n);
-                    if tx.send(f.data).is_err() {
-                        t.counters.release(n);
+            // Enqueue under the borrow. No channel or sub-session handle
+            // needs cloning, and the borrow ends before either await.
+            let queued = {
+                let subs = st.subs.borrow();
+                match subs.get(&f.id) {
+                    None => None,
+                    Some(_) if !has_data || f.data.is_empty() => return,
+                    Some(Sub {
+                        kind: SubKind::Tcp(t),
+                        gen_id,
+                        ..
+                    }) => {
+                        if !t.enqueue(f.data) {
+                            return;
+                        }
+                        Some(*gen_id)
+                    }
+                    Some(Sub {
+                        kind: SubKind::Udp { tx, dest },
+                        ..
+                    }) => {
+                        if let Some(sender) = tx
+                            && let Some((a, p)) = f.dest.or_else(|| dest.clone())
+                            && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
+                        {
+                            let _ = sender.try_send((a, p, f.data, c));
+                        }
                         return;
                     }
-                    backpressure(st, dl_tx, f.id, gen_id).await;
                 }
-                Some(Target::Udp(Some(t), default)) => {
-                    if let Some((a, p)) = f.dest.or(default)
-                        && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
-                    {
-                        // Datagrams are dropped when the queue is full.
-                        let _ = t.try_send((a, p, f.data, c));
-                    }
-                }
-                Some(Target::Udp(None, _)) => {}
+            };
+            if let Some(gen_id) = queued {
+                backpressure(st, dl_tx, f.id, gen_id).await;
+            } else {
+                send_end(dl_tx, f.id, 0).await;
             }
         }
         STATUS_END => {
@@ -1133,18 +1116,10 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                 let mut subs = st.subs.borrow_mut();
                 match subs.get_mut(&f.id).map(|s| &mut s.kind) {
                     Some(SubKind::Tcp(t)) => {
-                        if has_data
-                            && !f.data.is_empty()
-                            && let Some(tx) = &t.tx
-                        {
-                            let n = f.data.len();
-                            t.counters.charge(n);
-                            if tx.send(f.data).is_err() {
-                                t.counters.release(n);
-                            }
+                        if has_data && !f.data.is_empty() {
+                            t.enqueue(f.data);
                         }
-                        t.tx = None;
-                        t.client_ended.store(true, Ordering::Relaxed);
+                        t.finish();
                         true
                     }
                     Some(SubKind::Udp { tx, dest }) => {
@@ -1195,8 +1170,8 @@ async fn tcp_task(
     id: u16,
     gen_id: u64,
     dest: (Address, u16),
-    data_rx: QueuedRx,
-    counters: Counters,
+    mut data_rx: mpsc::UnboundedReceiver<QueuedFrame>,
+    counters: Arc<Counters>,
     client_ended: Arc<AtomicBool>,
     dl_tx: mpsc::Sender<Msg>,
 ) {
@@ -1204,23 +1179,15 @@ async fn tcp_task(
         let stream = shared.outbound.dial_tcp(&dest.0.host(), dest.1, &shared.local).await?;
         let (mut r, mut w) = stream.into_split();
         let up = async {
-            let mut data_rx = data_rx;
             let mut sniff = crate::outbound::BtTcpSniff::new(shared.outbound.block_bittorrent());
-            while let Some(d) = data_rx.rx.recv().await {
-                // Gives the charge back when this frame is written, when the
-                // write fails or is refused, or when the task is aborted
-                // mid-write. Borrows `counters` directly: zero Arc clones/frame.
-                let _charge = Charge {
-                    counters: &counters,
-                    n: d.len(),
-                };
-                if sniff.blocks(&d) {
+            while let Some(frame) = data_rx.recv().await {
+                if sniff.blocks(&frame.data) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
                 }
                 // Stamped after every partial write, not once per frame: a
                 // destination taking a large frame a little at a time is slow,
                 // not stalled, and `reap` must not cut off the rest.
-                let mut rest = &d[..];
+                let mut rest = &frame.data[..];
                 while !rest.is_empty() {
                     let n = w.write(rest).await?;
                     if n == 0 {
@@ -1261,8 +1228,6 @@ async fn tcp_task(
         }
     }
     .await;
-    // Anything still queued is released by `QueuedRx`'s drop, which also runs
-    // when the sub-session is shed and its task aborted.
     // The client ended this sub-session: it has no stream to be told about, so
     // an End here would be a frame for a session it already removed.
     if !client_ended.load(Ordering::Relaxed) {
@@ -2017,6 +1982,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn frame_charges_follow_failed_sends_writes_and_queue_shutdown() {
+        let st = empty_state();
+        let counters = Counters::new(&st);
+        let (tx, mut rx) = unbounded_channel();
+        let check = |bytes, msgs| {
+            assert_eq!(st.session.queued.load(Ordering::Relaxed), bytes);
+            assert_eq!(st.session.msgs.load(Ordering::Relaxed), msgs);
+            assert_eq!(counters.bytes.load(Ordering::Relaxed), bytes);
+            assert_eq!(counters.msgs.load(Ordering::Relaxed), msgs);
+        };
+
+        tx.send(counters.charge(vec![1; 10])).unwrap();
+        let writing = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        // Race ordering that used to leak: the sender enqueues after the
+        // receiver's last empty poll and before the channel is closed.
+        tx.send(counters.charge(vec![2; 20])).unwrap();
+        check(30, 2);
+        drop(rx);
+        check(10, 1);
+        assert!(tx.send(counters.charge(vec![3; 30])).is_err());
+        check(10, 1);
+        drop(writing);
+        check(0, 0);
+    }
+
     /// Installs TCP sub-session `id` (generation `id`) whose task holds its
     /// queue without writing, like a destination that is not reading.
     /// `backlog` bytes are queued in one frame, and the backlog last moved
@@ -2028,27 +2020,20 @@ mod tests {
         backlog: usize,
         idle_ms: u64,
         ended: bool,
-    ) -> (Counters, tokio::sync::oneshot::Sender<()>) {
-        let (tx, rx) = unbounded_channel();
+    ) -> (Arc<Counters>, tokio::sync::oneshot::Sender<()>) {
+        let (tx, mut rx) = unbounded_channel();
         let counters = Counters::new(st);
         if backlog > 0 {
-            counters.charge(backlog);
-            tx.send(vec![0u8; backlog]).unwrap();
+            tx.send(counters.charge(vec![0u8; backlog])).unwrap();
         }
         counters
-            .sub
             .moved
             .store(now_ms().saturating_sub(idle_ms), Ordering::Relaxed);
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut queued = QueuedRx {
-            rx,
-            counters: counters.clone(),
-        };
         let handle = tokio::spawn(async move {
             if go_rx.await.is_ok() {
-                while let Ok(d) = queued.rx.try_recv() {
-                    queued.counters.sub.moved.store(now_ms(), Ordering::Relaxed);
-                    queued.counters.release(d.len());
+                while let Ok(frame) = rx.try_recv() {
+                    frame.counters.wrote();
                 }
             }
             std::future::pending::<()>().await;
