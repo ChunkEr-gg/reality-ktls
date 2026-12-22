@@ -97,6 +97,20 @@ pub(super) struct Out {
     buf: Vec<u8>,
 }
 impl Out {
+    // TCP does not preserve the destination's write boundaries. Collect by
+    // stream ID until all expected bytes have arrived, in any frame order.
+    async fn tcp_bytes(&mut self, mut remaining: usize) -> HashMap<u16, Vec<u8>> {
+        let mut replies = HashMap::new();
+        while remaining > 0 {
+            let f = self.next().await;
+            assert_eq!((f.status, f.option), (STATUS_KEEP, OPT_DATA));
+            assert!((1..=remaining).contains(&f.data.len()));
+            remaining -= f.data.len();
+            replies.entry(f.id).or_insert_with(Vec::new).extend(f.data);
+        }
+        replies
+    }
+
     pub(super) async fn next(&mut self) -> Frame {
         loop {
             if let Some((f, n)) = parse_frame(&self.buf).unwrap() {
@@ -230,18 +244,23 @@ async fn tcp_sessions_with_nonzero_ids() {
             Some(b"two"),
         ))
         .unwrap();
-        let mut got = HashMap::new();
-        while got.len() < 2 {
-            let f = out.next().await;
-            assert_eq!((f.status, f.option), (STATUS_KEEP, OPT_DATA));
-            got.insert(f.id, f.data);
-        }
+        let got = out.tcp_bytes(6).await;
         assert_eq!(got[&5], b"one");
         assert_eq!(got[&60000], b"two");
         up.send(frame(5, STATUS_KEEP, OPT_DATA, None, &[], Some(b"more")))
             .unwrap();
-        let f = out.next().await;
-        assert_eq!((f.id, f.data.as_slice()), (5, &b"more"[..]));
+        assert_eq!(out.tcp_bytes(4).await[&5], b"more");
+        // Force each echo across multiple read buffers, with different
+        // lengths and contents so a swapped or stale tail is detectable.
+        let first: Vec<u8> = (0..32779).map(|i| (i % 251) as u8).collect();
+        let second: Vec<u8> = (0..24019).map(|i| (i % 239) as u8 ^ 0xaa).collect();
+        for (id, data) in [(5, &first), (60000, &second)] {
+            up.send(frame(id, STATUS_KEEP, OPT_DATA, None, &[], Some(data)))
+                .unwrap();
+        }
+        let got = out.tcp_bytes(first.len() + second.len()).await;
+        assert_eq!(got[&5], first);
+        assert_eq!(got[&60000], second);
         // Unknown session gets End.
         up.send(frame(77, STATUS_KEEP, OPT_DATA, None, &[], Some(b"?")))
             .unwrap();
@@ -282,8 +301,7 @@ async fn tcp_remote_close_sends_end() {
     run_mux(&ctx, |up, mut out| async move {
         up.send(frame(3, STATUS_NEW, 0, Some((NET_TCP, v4(port).0, port)), &[], None))
             .unwrap();
-        let f = out.next().await;
-        assert_eq!(f.data, b"bye");
+        assert_eq!(out.tcp_bytes(3).await[&3], b"bye");
         let f = out.next().await;
         assert_eq!((f.id, f.status), (3, STATUS_END));
     })
