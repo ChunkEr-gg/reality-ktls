@@ -303,10 +303,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                     config::load(&opts.config)?.listen
                 } else {
                     match std::fs::File::open(&opts.config).and_then(config::config_text) {
-                        Ok(text) => {
-                            let base = opts.config.parent().unwrap_or(std::path::Path::new("."));
-                            config::parse(&text, base)?.listen
-                        }
+                        Ok(text) => config::parse_at(&text, &opts.config, None)?.listen,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_listen,
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                             util::diagnostic(format_args!(

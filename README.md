@@ -319,7 +319,9 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
   or `detail=failed … error=…` when it ended badly. No client addresses are logged.
 - **Log file:** `log_file` writes to a file (0600) instead of stderr and rotates by size
   (`log_file_max_mb`, `log_file_keep`). It is reopened on reload, and its directory is
-  created if missing. Only a directly named regular file is rotated. A pipe with
+  created if missing. Keep the log and its numbered rotations separate from the
+  configuration, certificate and key files. The server checks for conflicts before
+  startup and reload. Only a directly named regular file is rotated. A pipe with
   no reader fails to open immediately. A full pipe sends the line to stderr.
 - **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes,
   taken once the ClientHello has arrived (reading it is bounded by

@@ -282,7 +282,7 @@ pub fn read_file(path: &Path) -> Result<String, String> {
 /// Keep the exact source with the settings it produced for stale-edit checks.
 pub fn snapshot(path: &Path, active: Option<&[SocketAddr]>) -> Result<(String, Config), String> {
     let text = read_file(path)?;
-    let config = parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)?;
+    let config = parse_at(&text, path, active)?;
     Ok((text, config))
 }
 
@@ -292,7 +292,7 @@ pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result
     let text = File::open(path)
         .and_then(config_text)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)
+    parse_at(&text, path, active)
 }
 
 /// The uuid that ships in `deploy/config.example.toml`. `parse_uuid` keeps the
@@ -390,6 +390,31 @@ pub fn valid_server_name(s: &str) -> bool {
     s.len() <= 253 && !host.ends_with('.') && !host.contains('_') && rustls::pki_types::DnsName::try_from(host).is_ok()
 }
 
+/// Parse a live config or a draft at its intended destination. Check the log
+/// against the inputs before opening it for append or changing its mode.
+pub fn parse_at(text: &str, path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
+    let mut config = parse_with_listeners(text, path.parent().unwrap_or(Path::new(".")), active)?;
+    if let Some(log) = &mut config.log_file {
+        log.inputs.push(("configuration file", path.to_owned()));
+        if let Some(key) = config.reality.as_ref().and_then(|r| r.private_key_file.as_ref()) {
+            log.inputs.push(("reality.private_key_file", key.clone()));
+        }
+        if let Some(ktls) = &config.ktls {
+            log.inputs.push(("ktls.cert", ktls.cert.clone()));
+            log.inputs.push(("ktls.key", ktls.key.clone()));
+        }
+        // Creating a missing directory can make a previously invalid
+        // "missing/../config.toml" point at an existing file.
+        if log.path.ancestors().any(|p| p.ends_with("..") && !p.is_dir()) {
+            return Err("log_file: cannot resolve parent traversal through a missing directory".into());
+        }
+        log.check_inputs(log.path.metadata().ok().as_ref())
+            .map_err(|e| format!("log_file: {e}"))?;
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     parse_with_listeners(text, base, None)
 }
@@ -655,6 +680,7 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
                 return Err("log_file: path must not be empty".into());
             }
             Some(LogFile {
+                inputs: Vec::new(),
                 path: resolve(path),
                 max_bytes: raw.log_file_max_mb.unwrap_or(16).saturating_mul(1024 * 1024),
                 keep: raw.log_file_keep.unwrap_or(5),
@@ -893,6 +919,56 @@ mod tests {
             error.contains("private_key_file") && error.contains("regular file"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn logs_and_rotations_do_not_overwrite_configuration_or_keys() {
+        let dir = crate::test_dir();
+        let dir = dir.path();
+        let path = dir.join("config.toml");
+        let private = dir.join("private");
+        std::fs::write(&private, KEY).unwrap();
+        std::fs::hard_link(&private, dir.join("same-key")).unwrap();
+        std::os::unix::fs::symlink("config.toml", dir.join("redirect")).unwrap();
+        let text = |log: &str| {
+            format!(
+                r#"log_file = "{log}"
+log_file_keep = 3
+[reality]
+private_key_file = "private"
+covers = ["www.example.com:443"]
+server_names = ["www.example.com"]
+[[users]]
+name = "a"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#
+            )
+        };
+        for log in [
+            "config.toml",
+            "./redirect",
+            "private",
+            "same-key",
+            "missing/../config.toml",
+        ] {
+            std::fs::write(&path, text(log)).unwrap();
+            let error = load(&path).unwrap_err();
+            assert!(error.contains("log_file") && !error.contains(KEY), "{log}: {error}");
+            assert!(snapshot(&path, Some(&[])).is_err());
+        }
+        assert!(!dir.join("missing").exists());
+        std::fs::create_dir(dir.join("existing")).unwrap();
+        std::fs::write(&path, text("existing/../logs/service.log")).unwrap();
+        assert!(load(&path).is_ok());
+        let log = dir.join("server");
+        for suffix in ["1", "3", "4", "03", "+2", "0"] {
+            let source = log.with_added_extension(suffix);
+            std::fs::write(&source, text("server")).unwrap();
+            assert_eq!(load(&source).is_err(), matches!(suffix, "1" | "3"), "{suffix}");
+        }
+        std::fs::write(&path, text("logs/private")).unwrap();
+        assert!(load(&path).is_ok());
+        assert!(!dir.join("logs").exists());
     }
 
     #[test]

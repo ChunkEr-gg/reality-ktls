@@ -108,8 +108,7 @@ pub fn check_edit_bindings<R: BufRead, W: Write>(
 /// edit returns None. A draft saved despite a failed check stays manual.
 pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<EditApply>> {
     let text = doc.text();
-    let base = path.parent().unwrap_or(Path::new("."));
-    let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
+    let config = crate::config::parse_at(&text, path, None).map_err(|e| format!("not saved: {e}"))?;
     let action = check_edit_bindings(t, &config, doc.source())?;
     if action == EditApply::Manual {
         return Err("use the editor to stage this repair and check the live listeners before restarting".into());

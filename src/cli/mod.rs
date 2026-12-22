@@ -109,7 +109,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
         _ => return Err("user: list | add NAME [UUID] | remove NAME".into()),
     };
     let proposed = d.text();
-    let new = crate::config::parse(&proposed, config_path.parent().unwrap_or(Path::new(".")))?;
+    let new = crate::config::parse_at(&proposed, config_path, None)?;
     crate::server::preflight(&new)?;
     files::edit(config_path, d.source(), &proposed)?;
     if action.0 == "add" {

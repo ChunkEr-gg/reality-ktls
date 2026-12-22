@@ -445,9 +445,8 @@ pub fn command(config_path: &Path) -> Res<()> {
         return Ok(());
     };
     let text = render(&answers);
-    let base = config_path.parent().unwrap_or(Path::new("."));
-    let config =
-        crate::config::parse(&text, base).map_err(|e| format!("setup produced an invalid config (a bug): {e}"))?;
+    let config = crate::config::parse_at(&text, config_path, None)
+        .map_err(|e| format!("setup cannot save this configuration: {e}"))?;
     let new_dir = config_path
         .parent()
         .is_some_and(|d| !d.as_os_str().is_empty() && !d.exists());

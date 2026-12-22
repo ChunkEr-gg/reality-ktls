@@ -505,8 +505,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &mut
         t.note("No changes.");
         return Ok(());
     }
-    let base = path.parent().unwrap_or(Path::new("."));
-    let result = crate::config::parse(&after, base).and_then(|config| {
+    let result = crate::config::parse_at(&after, path, None).and_then(|config| {
         let apply = actions::check_edit_bindings(t, &config, &before)?;
         crate::server::preflight(&config)?;
         Ok(apply)
