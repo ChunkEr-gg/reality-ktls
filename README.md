@@ -130,6 +130,11 @@ file atomically, following symlinks and preserving owner, group and mode.
 Readers with an open file descriptor keep the previous contents. Other hard
 links continue to refer to the old file. Setup also uses atomic writes and
 creates a fresh file when replacing an existing configuration.
+The generated service and renewal hook use the absolute config path you supplied,
+so relative certificate paths keep the same base directory through a config symlink.
+Service installation adjusts permissions only on regular, single-link certificate
+and key files in the managed directories. For linked files, make sure the service
+account already has read access.
 
 Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be
 reloaded. A repair can recover the previous socket settings even when unrelated
