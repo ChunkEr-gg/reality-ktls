@@ -1,6 +1,7 @@
 //! The interactive side: `setup`, `menu` and `user`.
 
 mod actions;
+mod args;
 mod doc;
 mod files;
 mod menu;
@@ -15,6 +16,7 @@ use crate::check_cover::{Line, Verdict};
 use crate::config::check_public_address as valid_address;
 use term::{Color, Res, Term};
 
+pub(crate) use args::Arguments;
 pub use menu::command as menu;
 pub use setup::command as setup;
 pub use term::stdin_is_tty;

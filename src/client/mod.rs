@@ -52,16 +52,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut http_listen = None;
     let mut no_kernel = false;
     let mut opts = ClientOptions::default();
-    let mut args = args.iter().map(String::as_str);
-    while let Some(option) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{option} needs a value"));
+    let mut args = crate::cli::Arguments::new(args);
+    while let Some((option, inline)) = args.next() {
+        let mut value = || args.value(option, inline);
         match option {
             "--link-file" => link_file = Some(value()?),
             "--tls-pin" => pin = Some(value()?),
             "--listen" => listen = parse_listen("--listen", value()?)?,
             "--http-listen" => http_listen = Some(parse_listen("--http-listen", value()?)?),
-            "--no-kernel-tls" => no_kernel = true,
-            "--xudp" => opts.xudp = true,
+            "--no-kernel-tls" if inline.is_none() => no_kernel = true,
+            "--xudp" if inline.is_none() => opts.xudp = true,
             "--max-connections" => {
                 let n: usize = value()?
                     .parse()
@@ -86,8 +86,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .ok_or("--idle-timeout must be 1..=86400 seconds")?;
                 opts.idle_timeout = Duration::from_secs(s);
             }
-            "--help" | "-h" => return crate::cli::print_line(USAGE),
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
+            "--help" | "-h" if inline.is_none() => return crate::cli::print_line(USAGE),
+            other if other.starts_with('-') => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
+            // A misplaced positional argument could be a complete share link.
+            _ => return Err(format!("client expects --link-file FILE or --link-file -\n\n{USAGE}")),
         }
     }
     let file = link_file.ok_or(USAGE)?;
@@ -272,6 +274,26 @@ mod tests {
     use rustls::pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    #[test]
+    fn cli_rejects_ambiguous_values_without_opening_a_link_or_echoing_it() {
+        for (argv, hint) in [
+            (&["--link-file", "one", "--link-file=two"][..], "more than once"),
+            (&["--link-file", "--help"], "needs a value"),
+            (&["--tls-pin", ""], "needs a value"),
+            (&["--listen=127.0.0.1:0", "--listen", "127.0.0.1:1"], "more than once"),
+            (&["--idle-timeout=0"], "1..=86400"),
+            (&["vless://private-value@localhost:1234"], "--link-file"),
+            (&["--link=private-value"], "unknown option"),
+        ] {
+            let args = argv.iter().copied().map(String::from).collect::<Vec<_>>();
+            let error = run(&args).unwrap_err();
+            assert!(
+                error.contains(hint) && !error.contains("private-value"),
+                "{argv:?}: {error}"
+            );
+        }
+    }
 
     fn loopback_profile() -> Profile {
         Profile::parse(
