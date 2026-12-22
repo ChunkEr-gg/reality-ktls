@@ -22,12 +22,13 @@ use crate::ktls::sol::{self, Direction, KernelRead};
 use crate::tls::record::{self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, Sealer, Version};
 
 /// Initial receive buffer size: fits VLESS headers and small requests without
-/// zero-filling 66 KiB on short connections. Grows lazily up to `RX_BUF`.
+/// zero-filling the full buffer on short connections. Grows lazily up to `RX_BUF`.
 const RX_BUF_INIT: usize = 4096;
-/// Room for up to 4 full-sized TLS 1.3 records in one read/recvmsg syscall.
-const RX_BUF: usize = 4 * (record::HEADER_LEN + record::MAX_CIPHERTEXT);
+/// Room for up to 16 full-sized TLS 1.3 records in one read/recvmsg syscall.
+/// Only streams that keep filling the buffer grow to this.
+const RX_BUF: usize = MAX_RX_BATCH * (record::HEADER_LEN + record::MAX_CIPHERTEXT);
 /// Maximum userspace TLS records opened in one vectored batch.
-const MAX_RX_BATCH: usize = 4;
+const MAX_RX_BATCH: usize = 16;
 
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
@@ -517,12 +518,11 @@ impl<'a> Rx<'a> {
         if !self.next_chunk().await? {
             return Ok(None);
         }
-        let mut ranges = [0..0, 0..0, 0..0, 0..0];
+        let mut ranges: [_; MAX_RX_BATCH] = std::array::from_fn(|_| 0..0);
         let Some(first) = self.chunk.clone() else {
-            return Ok(Some(RxBatch {
-                slices: [&self.plain, &[], &[], &[]],
-                len: 1,
-            }));
+            let mut slices = [&[][..]; MAX_RX_BATCH];
+            slices[0] = &self.plain;
+            return Ok(Some(RxBatch { slices, len: 1 }));
         };
         ranges[0] = first;
         let mut count = 1;
@@ -979,13 +979,120 @@ impl PlainWrite for Tx<'_> {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::Hash;
     use crate::tls::record::Aead;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
+    fn keys() -> DirectionKeys {
+        DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7u8; 32])
+    }
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (a, b) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        (a, b.0)
+    }
+
+    async fn read_soon(sock: &TcpStream, buf: &mut [u8]) -> usize {
+        timeout(Duration::from_secs(5), read_some(sock, buf))
+            .await
+            .expect("no wakeup")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn normal_data_after_an_urgent_byte_is_still_readable() {
+        let (a, mut b) = socket_pair().await;
+        b.write_all(b"one").await.unwrap();
+        // SAFETY: b is a live socket and the urgent byte is valid for one read.
+        let n = unsafe { libc::send(b.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+        assert_eq!(n, 1);
+        b.write_all(b"two").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut buf = [0; 64];
+        let n = read_soon(&a, &mut buf).await;
+        assert_eq!(&buf[..n], b"one");
+        let n = timeout(Duration::from_secs(1), read_some(&a, &mut buf))
+            .await
+            .expect("ordinary data beyond the urgent byte is already queued")
+            .unwrap();
+        assert_eq!(&buf[..n], b"two");
+    }
+
+    fn records(count: usize, len: usize) -> Vec<u8> {
+        let mut sealer = Sealer::new(keys()).unwrap();
+        let mut wire = Vec::new();
+        for i in 0..count {
+            sealer
+                .seal(CT_APPLICATION_DATA, &vec![i as u8; len], 0, &mut wire)
+                .unwrap();
+        }
+        wire
+    }
+
+    #[tokio::test]
+    async fn read_batch_opens_every_buffered_record_up_to_the_limit() {
+        let (sock, _peer) = socket_pair().await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), records(40, 10), false, &traffic, &activity).unwrap();
+        let mut seen = Vec::new();
+        for expected in [16, 16, 8] {
+            let batch = rx.read_batch().await.unwrap().unwrap();
+            assert_eq!(batch.as_slices().len(), expected);
+            for s in batch.as_slices() {
+                assert!(s.len() == 10 && s.iter().all(|b| *b == s[0]));
+                seen.push(s[0]);
+            }
+        }
+        assert_eq!(seen, (0..40).collect::<Vec<u8>>());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_stream_arrives_intact_in_large_batches() {
+        let (sock, mut peer) = socket_pair().await;
+        let (count, len) = (256, MAX_PLAINTEXT);
+        let wire = records(count, len);
+        let send = tokio::spawn(async move {
+            peer.write_all(&wire).await.unwrap();
+            peer
+        });
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        // Reads what `writev` with one entry per record passes on.
+        let (out, mut sink) = socket_pair().await;
+        let forward = async {
+            let (mut done, mut largest) = (0, 0);
+            while done < count * len {
+                let batch = rx.read_batch().await.unwrap().unwrap();
+                largest = largest.max(batch.as_slices().len());
+                done += batch.as_slices().iter().map(|s| s.len()).sum::<usize>();
+                write_vectored_all_counted(&out, batch.as_slices(), |_| {})
+                    .await
+                    .unwrap();
+            }
+            largest
+        };
+        let mut got = vec![0; count * len];
+        let (largest, _) = tokio::join!(forward, async {
+            tokio::io::AsyncReadExt::read_exact(&mut sink, &mut got).await.unwrap()
+        });
+        assert!(
+            got.chunks(len)
+                .enumerate()
+                .all(|(i, c)| c.iter().all(|b| *b == i as u8))
+        );
+        assert!(largest > 4, "largest batch: {largest}");
+        drop(send.await.unwrap());
+    }
+
+    #[cfg(feature = "client")]
     #[tokio::test]
     async fn tx_hold_kernel_keeps_userspace_for_vision_header() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
