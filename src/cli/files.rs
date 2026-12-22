@@ -19,6 +19,25 @@ pub fn backup_path(path: &Path) -> PathBuf {
     path.with_added_extension("bak")
 }
 
+/// Read the named file itself. Validate the opened descriptor so a
+/// replacement between checking the name and opening it cannot block us.
+pub(super) fn open_regular(path: &Path) -> std::io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+pub(super) fn read_draft(path: &Path) -> Res<String> {
+    open_regular(path)
+        .and_then(std::io::read_to_string)
+        .map_err(|e| format!("reading edited draft {}: {e}", path.display()))
+}
+
 /// fsyncs `path`'s directory, so a rename into it survives a crash. Best
 /// effort where it cannot be done: a directory this user may write but not
 /// read (no fd to sync), or a filesystem that cannot sync one (EINVAL). A

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::process::Command;
 
 use super::doc::Doc;
 use super::system::{self, SERVICE};
@@ -161,7 +162,7 @@ pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             "2" => share(t, path),
             "3" => add_user(t, path),
             "4" => remove_user(t, path),
-            "5" => system::run_foreground("systemctl", &["status", SERVICE, "--no-pager"]),
+            "5" => system::run_foreground(Command::new("systemctl").args(["status", SERVICE, "--no-pager"])),
             "6" => actions::start_service(t),
             "7" => service(t, "stop"),
             "8" => service(t, "restart"),
@@ -201,8 +202,8 @@ fn service<R: BufRead, W: Write>(t: &mut Term<R, W>, verb: &str) -> Res<()> {
 
 fn logs(path: &Path) -> Res<()> {
     match crate::config::load(path).ok().and_then(|c| c.log_file) {
-        Some(f) => system::run_foreground("tail", &["-n", "50", "-F", "--", &f.path.display().to_string()]),
-        None => system::run_foreground("journalctl", &["-u", SERVICE, "-n", "50", "-f", "-o", "cat"]),
+        Some(f) => system::run_foreground(Command::new("tail").args(["-n", "50", "-F", "--"]).arg(f.path)),
+        None => system::run_foreground(Command::new("journalctl").args(["-u", SERVICE, "-n", "50", "-f", "-o", "cat"])),
     }
 }
 
@@ -454,11 +455,11 @@ fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> R
 }
 
 fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .ok()
+    let editor = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
         .map(|e| e.trim().to_owned())
-        .filter(|e| !e.is_empty())
+        .find(|e| !e.is_empty())
         .or_else(|| {
             ["nano", "vim", "vi"]
                 .into_iter()
@@ -466,10 +467,13 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
                 .map(str::to_owned)
         })
         .ok_or("no editor found; set EDITOR")?;
-    edit_with(t, path, &editor)
+    // EDITOR can name a program with arguments ("code --wait").
+    let mut parts = editor.split_whitespace();
+    let cmd = parts.next().ok_or("empty editor command")?;
+    edit_with(t, path, Command::new(cmd).args(parts))
 }
 
-fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str) -> Res<()> {
+fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &mut Command) -> Res<()> {
     let before = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // Isolate swap files and editor-created backups along with the draft.
     // The config parser still resolves paths relative to the live config.
@@ -489,14 +493,10 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
             .map_err(|e| e.to_string())?;
         file.write_all(before.as_bytes()).map_err(|e| e.to_string())?;
     }
-    // EDITOR may carry arguments ("code --wait").
-    let mut parts = editor.split_whitespace();
-    let cmd = parts.next().unwrap_or("vi");
-    let mut args: Vec<String> = parts.map(str::to_owned).collect();
-    args.push(draft.display().to_string());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    system::run_foreground_checked(cmd, &refs)?;
-    let after = std::fs::read_to_string(&draft).map_err(|e| format!("{}: {e}", path.display()))?;
+    system::run_foreground_checked(editor.arg(&draft))?;
+    // Editors can save by rename. Open the replacement itself and never
+    // follow a symlink or wait for a writer on a pipe.
+    let after = files::read_draft(&draft)?;
     if after == before {
         t.note("No changes.");
         return Ok(());
@@ -600,6 +600,7 @@ mod tests {
     /// failing assertion (which unwinds before any explicit cleanup) leaves
     /// nothing behind in the temp directory.
     struct TempConfig {
+        _dir: tempfile::TempDir,
         path: std::path::PathBuf,
     }
 
@@ -616,27 +617,20 @@ mod tests {
         }
     }
 
-    impl Drop for TempConfig {
-        fn drop(&mut self) {
-            if let Some(dir) = self.path.parent() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-    }
-
     fn temp_config(name: &str) -> TempConfig {
-        let dir = std::env::temp_dir().join(format!("rk-menu-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rk-menu {name} "))
+            .tempdir()
+            .unwrap();
         let (private, _) = crate::crypto::generate_x25519();
         let text = format!(
             "listen = [\"[::]:443\"]\npublic_address = \"203.0.113.7\"\n\n[reality]\nprivate_key = \"{}\"\ncovers = [\"127.0.0.1:1\"]\nserver_names = [\"cover.test\"]\n\n[[users]]\nname = \"alice\"\nuuid = \"{}\"\n",
             util::base64url_encode(&private),
             util::format_uuid(&util::random_uuid())
         );
-        let path = dir.join("config.toml");
+        let path = dir.path().join("config.toml");
         std::fs::write(&path, text).unwrap();
-        TempConfig { path }
+        TempConfig { _dir: dir, path }
     }
 
     #[test]
@@ -695,34 +689,47 @@ mod tests {
     #[test]
     fn external_edits_are_private_and_never_overwrite_a_concurrent_change() {
         let path = temp_config("external-conflict");
-        let editor = path.with_extension("sh");
-        std::fs::write(
-            &editor,
-            r#"set -eu
+        let script = r#"set -eu
 test "$1" != "$2"
 test "$(stat -c %a "$2")" = 600
 echo '# editor' >> "$2"
 echo '# another writer' >> "$1"
-"#,
-        )
-        .unwrap();
+"#;
         let mut t = scripted("n\n");
-        let result = edit_with(&mut t, &path, &format!("sh {} {}", editor.display(), path.display()));
+        let result = edit_with(
+            &mut t,
+            &path,
+            Command::new("sh").args(["-c", script, "editor"]).arg(path.as_ref()),
+        );
         assert!(result.unwrap_err().contains("changed since it was read"));
         let live = std::fs::read_to_string(&path).unwrap();
         assert!(live.contains("another writer") && !live.contains("# editor"));
         assert!(!files::backup_path(&path).exists());
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
     fn a_failed_editor_cannot_modify_the_live_config() {
         let path = temp_config("editor-failed");
         let before = std::fs::read(&path).unwrap();
-        let editor = path.with_extension("sh");
-        std::fs::write(&editor, "echo '# unsaved' >> \"$1\"\nexit 1\n").unwrap();
         let mut t = scripted("n\n");
-        assert!(edit_with(&mut t, &path, &format!("sh {}", editor.display())).is_err());
+        let mut editor = Command::new("sh");
+        editor.args(["-c", "echo '# unsaved' >> \"$1\"; exit 1", "editor"]);
+        assert!(edit_with(&mut t, &path, &mut editor).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!files::backup_path(&path).exists());
+    }
+
+    #[test]
+    fn a_replaced_draft_must_be_a_regular_file() {
+        let path = temp_config("editor-link");
+        let before = std::fs::read(&path).unwrap();
+        for script in [r#"rm -- "$2" && ln -s -- "$1" "$2""#, r#"rm -- "$2" && mkfifo "$2""#] {
+            let mut editor = Command::new("sh");
+            editor.args(["-c", script, "editor"]).arg(path.as_ref());
+            let error = edit_with(&mut scripted(""), &path, &mut editor).unwrap_err();
+            assert!(error.contains("reading edited draft"), "{error}");
+        }
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!files::backup_path(&path).exists());
     }
@@ -814,7 +821,6 @@ echo '# another writer' >> "$1"
         let names: Vec<&str> = c.users.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["bob"]);
         assert!(files::backup_path(&path).exists());
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -868,12 +874,10 @@ echo '# another writer' >> "$1"
         let mut t = scripted("");
         check(&mut t, &path).unwrap();
         assert!(output(&t).contains("Standalone startup would fail"), "{}", output(&t));
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn unchanged_activated_bindings_warn_and_preserve_unrelated_edits() {
-        use std::os::unix::fs::PermissionsExt;
         let path = temp_config("activated-menu-edit");
         let source = std::fs::read_to_string(&path).unwrap();
         let source = format!("metrics_listen = \"127.0.0.1:443\"\n{source}");
@@ -894,11 +898,8 @@ echo '# another writer' >> "$1"
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(files::backup_path(&path), &standalone).unwrap();
-        let editor = path.with_extension("sh");
-        std::fs::write(&editor, "#!/bin/sh\nsed -i 's/debug/info/' \"$1\"\n").unwrap();
-        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut t = scripted("n\n");
-        edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
+        edit_with(&mut t, &path, Command::new("sed").args(["-i", "s/debug/info/"])).unwrap();
         assert!(output(&t).contains("Standalone startup would fail"));
         assert!(!output(&t).contains("Keep the previous version"));
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), standalone);
@@ -907,18 +908,13 @@ echo '# another writer' >> "$1"
             previous
         );
         assert!(std::fs::read_to_string(&path).unwrap().contains("log_level = \"info\""));
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn replace_in_editor(path: &Path, next: &str, answers: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let input = path.with_extension("fixture");
-        let editor = path.with_extension("sh");
         std::fs::write(&input, next).unwrap();
-        std::fs::write(&editor, "#!/bin/sh\ncp \"$1\" \"$2\"\n").unwrap();
-        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut t = scripted(answers);
-        edit_with(&mut t, path, &format!("{} {}", editor.display(), input.display())).unwrap();
+        edit_with(&mut t, path, Command::new("cp").arg(input)).unwrap();
         output(&t)
     }
 
@@ -946,7 +942,6 @@ echo '# another writer' >> "$1"
             Some(actions::EditApply::Reload)
         );
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -971,7 +966,6 @@ echo '# another writer' >> "$1"
             std::fs::read_to_string(path.with_added_extension("draft")).unwrap(),
             another
         );
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1016,7 +1010,6 @@ echo '# another writer' >> "$1"
             std::fs::read_to_string(path.with_added_extension("incomplete")).unwrap(),
             with_cert("first")
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1040,7 +1033,6 @@ echo '# another writer' >> "$1"
         second.set(None, "log_level", "info").unwrap();
         assert!(actions::save(&mut scripted(""), &path, &second).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1068,29 +1060,21 @@ echo '# another writer' >> "$1"
         assert!(!out.contains("Restart"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn editor_refuses_a_monitor_on_an_occupied_undeclared_socket() {
-        use std::os::unix::fs::PermissionsExt;
         let path = temp_config("inherited-port-edit");
         let before = std::fs::read_to_string(&path).unwrap();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = held.local_addr().unwrap();
-        let editor = path.with_extension("sh");
-        std::fs::write(
-            &editor,
-            format!("#!/bin/sh\nsed -i '1i metrics_listen = \"{addr}\"' \"$1\"\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut t = scripted("y\n");
-        edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
+        let mut editor = Command::new("sed");
+        editor.arg("-i").arg(format!("1i metrics_listen = \"{addr}\""));
+        edit_with(&mut t, &path, &mut editor).unwrap();
         assert!(output(&t).contains("cannot bind proposed metrics_listen"));
         assert!(!output(&t).contains("Restart"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1112,44 +1096,24 @@ echo '# another writer' >> "$1"
         let mut t = scripted("15\n-\n\n0\n");
         run(&mut t, &path).unwrap();
         assert_eq!(crate::config::load(&path).unwrap().public_address, None);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// Two invalid edits kept in a row: the backup still holds the last
     /// valid version, not the first invalid one.
     #[test]
     fn a_second_invalid_edit_keeps_the_good_backup() {
-        use std::os::unix::fs::PermissionsExt;
         let path = temp_config("edit");
         let good = std::fs::read_to_string(&path).unwrap();
-        let dir = path.parent().unwrap();
-        let editor = dir.join("break.sh");
-        std::fs::write(&editor, "#!/bin/sh\necho \"listen = [\\\"[::]:$$\\\"]\" > \"$1\"\n").unwrap();
-        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for _ in 0..2 {
-            // Decline the restore both times.
-            let mut t = scripted("n\n");
-            edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
-            assert!(output(&t).contains("the edited config is invalid"), "{}", output(&t));
+        for draft in ["listen = [", "listen = ]"] {
+            let out = replace_in_editor(&path, draft, "n\n");
+            assert!(out.contains("the edited config is invalid"), "{out}");
         }
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         // A valid repair next: the invalid draft it replaces is not backed up
         // over the good copy either.
-        let fixed = dir.join("good.toml");
-        std::fs::write(&fixed, format!("{good}# repaired\n")).unwrap();
-        let repair = dir.join("repair.sh");
-        std::fs::write(&repair, format!("#!/bin/sh\ncp {} \"$1\"\n", fixed.display())).unwrap();
-        std::fs::set_permissions(&repair, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // "n": never reload a real service from a test.
-        let mut t = scripted("n\n");
-        edit_with(&mut t, &path, repair.to_str().unwrap()).unwrap();
-        assert!(
-            output(&t).contains("the edited config passed validation"),
-            "{}",
-            output(&t)
-        );
+        let out = replace_in_editor(&path, &format!("{good}# repaired\n"), "n\n");
+        assert!(out.contains("the edited config passed validation"), "{out}");
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A backup that only parses (its certificate moved) is not replaced
@@ -1173,7 +1137,6 @@ echo '# another writer' >> "$1"
         std::fs::write(&path, &again).unwrap();
         files::edit(&path, &again, "next").unwrap();
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), again);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// With no backup yet, the replaced version is kept even if it no longer
@@ -1186,7 +1149,6 @@ echo '# another writer' >> "$1"
         std::fs::write(&path, stale).unwrap();
         files::edit(&path, stale, "next").unwrap();
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), stale);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1195,7 +1157,6 @@ echo '# another writer' >> "$1"
         let mut t = scripted("22\n\n0\n");
         run(&mut t, &path).unwrap();
         assert!(output(&t).contains("REALITY needs no certificate"), "{}", output(&t));
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// Listeners on different ports are changed one at a time, and a change
@@ -1227,7 +1188,6 @@ echo '# another writer' >> "$1"
         let c = crate::config::load(&path).unwrap();
         let ports: Vec<u16> = c.listen.iter().map(|a| a.port()).collect();
         assert_eq!(ports, [443, 9443]);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1236,6 +1196,5 @@ echo '# another writer' >> "$1"
         let mut t = scripted("4\n\n0\n");
         run(&mut t, &path).unwrap();
         assert!(output(&t).contains("only user"));
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

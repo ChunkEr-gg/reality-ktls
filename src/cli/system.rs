@@ -62,36 +62,38 @@ pub fn run(cmd: &str, args: &[&str]) -> Res<String> {
 
 /// Runs a command on this terminal. Ctrl+C stops the command and returns to
 /// the caller instead of ending it too.
-pub fn run_foreground(cmd: &str, args: &[&str]) -> Res<()> {
-    foreground_status(cmd, args).map(drop)
+pub fn run_foreground(command: &mut Command) -> Res<()> {
+    foreground_status(command).map(drop)
 }
 
-pub fn run_foreground_checked(cmd: &str, args: &[&str]) -> Res<()> {
-    let status = foreground_status(cmd, args)?;
+pub fn run_foreground_checked(command: &mut Command) -> Res<()> {
+    let status = foreground_status(command)?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("{cmd}: {status}"))
+        Err(format!("{}: {status}", command.get_program().to_string_lossy()))
     }
 }
 
-fn foreground_status(cmd: &str, args: &[&str]) -> Res<std::process::ExitStatus> {
+fn foreground_status(command: &mut Command) -> Res<std::process::ExitStatus> {
+    // The signal disposition is shared by every thread. Overlapping calls
+    // could otherwise restore SIG_IGN after the last child exits.
+    static FOREGROUND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = FOREGROUND.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: changing a signal disposition; restored below.
     let old = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-    let mut c = Command::new(cmd);
-    c.args(args);
     // SAFETY: only async-signal-safe calls between fork and exec. An ignored
     // signal stays ignored across exec, so the child gets the default back.
     unsafe {
-        c.pre_exec(|| {
+        command.pre_exec(|| {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             Ok(())
         });
     }
-    let r = c.status();
+    let r = command.status();
     // SAFETY: restores the disposition saved above.
     unsafe { libc::signal(libc::SIGINT, old) };
-    r.map_err(|e| format!("{cmd}: {e}"))
+    r.map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))
 }
 
 pub struct Status {
@@ -761,8 +763,8 @@ mod tests {
 
     #[test]
     fn checked_foreground_command_reports_failed_exit() {
-        assert!(run_foreground_checked("/bin/true", &[]).is_ok());
-        assert!(run_foreground_checked("/bin/false", &[]).is_err());
+        assert!(run_foreground_checked(&mut Command::new("/bin/true")).is_ok());
+        assert!(run_foreground_checked(&mut Command::new("/bin/false")).is_err());
     }
 
     /// A fresh directory as root: `create_dir` refuses an existing path

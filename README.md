@@ -113,7 +113,8 @@ introduces or retains an overlap, confirm that compatible inherited listeners
 are configured. A changed monitor address must also be available to bind while
 the existing service is running. To transfer a port from the proxy to the monitor,
 first move the proxy and restart, then configure the monitor. The editor opens
-a private draft. If validation fails, you can discard it or save it for repair
+a private draft. It can save by renaming a regular file over the draft. The menu
+rejects symlinks and pipes in its place. If validation fails, you can discard it or save it for repair
 without reloading the running service. Standalone `check` and `run` reject the overlap.
 
 Menu changes normally save the previous file to `config.toml.bak`. If that backup
