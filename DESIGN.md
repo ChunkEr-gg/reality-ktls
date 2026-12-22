@@ -83,7 +83,8 @@ and SNI in `server_names` (exact match, or `*.suffix` wildcard). **Replay cache*
 `hello.random`, TTL = `cfg.replay_retention()`, 16 keyed shards (`[Mutex<Replay>; 16]` with a
 random per-instance salt inherited across reloads) with periodic purge, capped at 1,000,000
 entries total (when full, reject: fail closed to the cover). Also a per-user token bucket
-(burst 64, 16/s). Insert only after full auth succeeds.
+(`handshake_burst` 512, `handshake_rate` 128/s by default; one proxied TCP connection is
+one handshake). Insert only after full auth succeeds.
 
 **Cert** (`cert.rs`). At startup, generate one Ed25519 key pair
 (`aws_lc_rs::signature::Ed25519KeyPair`) and hand-build a DER X.509 v3 certificate

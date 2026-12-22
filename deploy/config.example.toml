@@ -57,6 +57,11 @@ private_key_file = "/etc/reality-ktls/x25519.key"   # or private_key = "..." (re
 covers = ["www.example.com:443"]
 server_names = ["www.example.com"]
 # max_time_diff_ms = 90000
+# Handshakes one user may make at once, then per second. Every proxied TCP
+# connection is one handshake; past the limit the client only sees the cover
+# site. Lower these to slow down a leaked account.
+# handshake_burst = 512
+# handshake_rate = 128
 
 # kTLS: a real certificate for your own domain. VLESS clients are recognised
 # from their first record; anything else goes to the fallback (or a built-in
