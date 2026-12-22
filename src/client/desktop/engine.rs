@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::oneshot;
 
 use super::super::profile::Security;
@@ -142,7 +142,10 @@ async fn shutdown_child(child: &mut Child) {
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
-        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_ok() {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), child.wait()).await,
+            Ok(Ok(_))
+        ) {
             return;
         }
     }
@@ -195,59 +198,87 @@ async fn supervise(
     mut child: Child,
     payload: &[u8],
     listen: SocketAddr,
+    cancel: oneshot::Receiver<()>,
+    emit: impl Fn(Event),
+) -> Result<(), String> {
+    let mut output = BufReader::new(child.stdout.take().expect("stdout piped"));
+    let mut errors = BufReader::new(child.stderr.take().expect("stderr piped"));
+    let result = watch_core(&mut child, &mut output, &mut errors, payload, listen, cancel, emit).await;
+    if child.id().is_some() {
+        // A core cleaning up its routes may still log. Keep draining both
+        // pipes until the child exits, even when the UI has stopped reading.
+        async fn discard(mut reader: impl AsyncRead + Unpin) {
+            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+        }
+        let stop = shutdown_child(&mut child);
+        tokio::pin!(stop);
+        tokio::select! {
+            () = &mut stop => {}
+            _ = async { tokio::join!(discard(output), discard(errors)) } => stop.await,
+        }
+    }
+    result
+}
+
+async fn watch_core(
+    child: &mut Child,
+    output: &mut BufReader<ChildStdout>,
+    errors: &mut BufReader<ChildStderr>,
+    payload: &[u8],
+    listen: SocketAddr,
     mut cancel: oneshot::Receiver<()>,
     emit: impl Fn(Event),
 ) -> Result<(), String> {
-    // Feed credentials only over the pipe. Stop also interrupts a stalled write.
+    // Drain startup diagnostics while feeding the config. Neither pipe
+    // should have to fit the entire exchange before the other can proceed.
     let mut stdin = child.stdin.take().expect("stdin piped");
-    let written = tokio::select! {
-        _ = &mut cancel => None,
-        result = tokio::time::timeout(Duration::from_secs(5), stdin.write_all(payload)) => Some(result),
-    };
-    drop(stdin);
-    if !matches!(written, Some(Ok(Ok(())))) {
-        shutdown_child(&mut child).await;
-        return if written.is_none() {
-            Ok(())
-        } else {
-            Err("Could not send configuration to desktop core.".into())
-        };
-    }
-    let mut output = BufReader::new(child.stdout.take().expect("stdout piped"));
-    let mut errors = BufReader::new(child.stderr.take().expect("stderr piped"));
+    let write = tokio::time::timeout(Duration::from_secs(5), async move { stdin.write_all(payload).await });
+    let mut writing = true;
     let mut out_buf = Vec::with_capacity(256);
     let mut err_buf = Vec::with_capacity(256);
     let mut reading_out = true;
     let mut reading_err = true;
     let mut ready = false;
+    let mut exited = None;
     let deadline = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(deadline);
+    tokio::pin!(write, deadline);
     loop {
+        if let Some(status) = exited
+            && ((!reading_out && !reading_err) || deadline.is_elapsed())
+        {
+            return Err(format!("Desktop core exited ({status}). See Activity for details."));
+        }
         tokio::select! {
-            _ = &mut cancel => {
-                shutdown_child(&mut child).await;
-                return Ok(());
+            _ = &mut cancel => return Ok(()),
+            result = &mut write, if writing => {
+                if !matches!(result, Ok(Ok(()))) {
+                    return Err("Could not send configuration to desktop core.".into());
+                }
+                writing = false;
             }
-            // Drain both pipes on exit, but stay cancellable if the core
-            // closes them while it is still alive.
-            status = child.wait(), if !reading_out && !reading_err => {
-                let status = status.map_err(|e| e.to_string())?;
-                return Err(format!("Desktop core exited ({status}). See Activity for details."));
+            status = child.wait(), if exited.is_none() => {
+                exited = Some(status.map_err(|e| e.to_string())?);
+                writing = false;
+                // Drain final diagnostics but never wait indefinitely for
+                // an inherited writer to close after the core is gone.
+                deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(250));
             }
-            _ = &mut deadline, if !ready => {
-                shutdown_child(&mut child).await;
-                return Err("Desktop core did not report a listener within 20 seconds.".into());
+            _ = &mut deadline, if !ready || exited.is_some() => {
+                if exited.is_none() {
+                    return Err("Desktop core did not report a listener within 20 seconds.".into());
+                }
             }
-            line = read_line_lossy(&mut output, &mut out_buf), if reading_out => match line.map_err(|e| e.to_string())? {
+            line = read_line_lossy(output, &mut out_buf), if reading_out => match line.map_err(|e| e.to_string())? {
                 None => reading_out = false,
                 Some(line) => {
                     if !ready && let Some(addr) = line.strip_prefix("READY ") {
+                        if exited.is_some() {
+                            continue;
+                        }
                         let Ok(address) = addr.trim().parse::<SocketAddr>() else {
-                            shutdown_child(&mut child).await;
                             return Err("Malformed core address".into());
                         };
                         if address.port() == 0 || address.ip() != listen.ip() || (listen.port() != 0 && address.port() != listen.port()) {
-                            shutdown_child(&mut child).await;
                             return Err("Unexpected core listener address".into());
                         }
                         ready = true;
@@ -261,7 +292,7 @@ async fn supervise(
                     }
                 }
             },
-            line = read_line_lossy(&mut errors, &mut err_buf), if reading_err => match line.map_err(|e| e.to_string())? {
+            line = read_line_lossy(errors, &mut err_buf), if reading_err => match line.map_err(|e| e.to_string())? {
                 None => reading_err = false,
                 Some(line) => emit(log_line(line)),
             },
@@ -312,15 +343,92 @@ mod tests {
         assert!(tls.get("reality").is_none());
     }
 
-    fn fake_core(script: &str) -> Child {
-        Command::new("sh")
+    fn core_command(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command
             .args(["-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
+            .kill_on_drop(true);
+        command
+    }
+
+    fn fake_core(script: &str) -> Child {
+        core_command(script).spawn().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_core_exit_is_reported_even_if_a_writer_keeps_the_pipe_open() {
+        use std::os::fd::AsRawFd;
+        let child = fake_core("cat >/dev/null; echo READY 127.0.0.1:1234; echo FATAL final >&2; exit 23");
+        // Simulate a helper inheriting stderr without leaving a background process.
+        let fd = child.stderr.as_ref().unwrap().as_raw_fd();
+        let _writer = std::fs::File::options()
+            .write(true)
+            .open(format!("/proc/self/fd/{fd}"))
+            .unwrap();
+        let (_stop, cancel) = oneshot::channel();
+        let listen = "127.0.0.1:1234".parse().unwrap();
+        let logged = std::cell::Cell::new(false);
+        let run = supervise(child, b"{}", listen, cancel, |event| {
+            if matches!(event, Event::Log(line, true) if line == "FATAL final") {
+                logged.set(true);
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("waiting for pipe EOF");
+        assert!(result.unwrap_err().contains("23"));
+        assert!(logged.get(), "the final diagnostic was lost");
+    }
+
+    #[tokio::test]
+    async fn a_core_can_log_before_reading_a_large_config() {
+        let child = fake_core("printf '%2097152d\\n' 0 >&2; cat >/dev/null; echo READY 127.0.0.1:1234; exec sleep 60");
+        stop_on_ready(child, &vec![0; 2 * 1024 * 1024]).await;
+    }
+
+    #[tokio::test]
+    async fn a_core_can_flush_logs_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = core_command(
+            r#"
+            trap 'i=0; while [ "$i" -lt 512 ]; do
+                printf "%4096d\n" "$i" >&2
+                i=$((i+1))
+            done; echo done > stopped; exit 0' TERM
+            cat >/dev/null
+            echo READY 127.0.0.1:1234
+            while :; do :; done
+        "#,
+        )
+        .current_dir(dir.path())
+        .spawn()
+        .unwrap();
+        stop_on_ready(child, b"{}").await;
+        assert!(dir.path().join("stopped").is_file());
+    }
+
+    async fn stop_on_ready(child: Child, payload: &[u8]) {
+        let (stop, cancel) = oneshot::channel();
+        let ready = tokio::sync::Notify::new();
+        let listen = "127.0.0.1:1234".parse().unwrap();
+        let run = supervise(child, payload, listen, cancel, |event| {
+            if matches!(event, Event::Listening(_)) {
+                ready.notify_one();
+            }
+        });
+        let shutdown = async {
+            ready.notified().await;
+            stop.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(run, shutdown);
+            result.unwrap();
+        })
+        .await
+        .expect("core stalled on a pipe");
     }
 
     #[tokio::test]
