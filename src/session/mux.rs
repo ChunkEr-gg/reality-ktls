@@ -1,4 +1,4 @@
-//! OWNER: agent `mux`. Mux.Cool with XUDP (VLESS command 3) and plain VLESS
+//! Mux.Cool with XUDP (VLESS command 3) and plain VLESS
 //! UDP (command 2). See DESIGN.md "Agent `mux`".
 //!
 //! Layout of one Mux session (all inside the caller's task):

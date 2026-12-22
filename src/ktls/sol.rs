@@ -1,4 +1,4 @@
-//! OWNER: agent `ktls`. Kernel TLS (SOL_TLS) and splice(2).
+//! Kernel TLS (SOL_TLS) and splice(2).
 
 use std::cell::RefCell;
 use std::io;

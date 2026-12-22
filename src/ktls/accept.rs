@@ -1,4 +1,4 @@
-//! OWNER: agent `ktls`. rustls (aws-lc-rs, X25519MLKEM768 first, TLS 1.3 +
+//! rustls (aws-lc-rs, X25519MLKEM768 first, TLS 1.3 +
 //! 1.2) handshake driven one TLS record at a time.
 
 use std::io;

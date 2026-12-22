@@ -1,4 +1,4 @@
-//! OWNER: agent `reality`. REALITY authentication, cover mirroring, and the
+//! REALITY authentication, cover mirroring, and the
 //! server-side TLS 1.3 handshake.
 
 pub mod auth;

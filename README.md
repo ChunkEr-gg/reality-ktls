@@ -275,8 +275,9 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
   created if missing.
 - **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes,
   taken once the ClientHello has arrived (reading it is bounded by
-  `client_hello_timeout_ms`); each handshake has `handshake_timeout_ms`. Connections that
-  find no slot are reset, so a flood of slow handshakes cannot use up `max_connections`.
+  `client_hello_timeout_ms`). A connection waits up to `handshake_timeout_ms` for a
+  slot before it is reset. Once admitted, the handshake has its own
+  `handshake_timeout_ms` deadline. Waiting connections count toward `max_connections`.
   Relays to the cover (probes, unknown SNIs, failed authentication) may use at most half
   of `max_connections`; past that they are reset without dialling the cover.
 - **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
@@ -306,8 +307,8 @@ worker (active connections plus queued jobs) and tries other workers before
 closing a connection and counting a rejection. `/metrics` exposes
 `reality_ktls_ready`, `reality_ktls_admitted_connections`,
 `reality_ktls_queue_depth`, `reality_ktls_queue_capacity`,
-`reality_ktls_queue_rejections_total`, `reality_ktls_handshakes_inflight`,
-`reality_ktls_covers_inflight`, `reality_ktls_sessions_total{path,outcome}`,
+`reality_ktls_queue_rejections_total`, `reality_ktls_handshakes_active`,
+`reality_ktls_cover_relays_active`, `reality_ktls_sessions_total{path,outcome}`,
 and `reality_ktls_bytes_total{direction}`. Direct and SOCKS5 address races allow
 four concurrent attempts per request.
 

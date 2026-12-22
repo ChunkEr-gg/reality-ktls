@@ -1,4 +1,4 @@
-//! OWNER: agent `vision`. XTLS Vision padding (server side), behaviourally
+//! XTLS Vision padding (server side), behaviourally
 //! matching Xray-core proxy/proxy.go. See DESIGN.md "Vision".
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

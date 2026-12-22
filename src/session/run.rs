@@ -1,4 +1,4 @@
-//! OWNER: lead. From an established outer TLS session to a running VLESS
+//! From an established outer TLS session to a running VLESS
 //! command: request decoding, user lookup, Vision setup, dispatch.
 
 use std::cell::RefCell;

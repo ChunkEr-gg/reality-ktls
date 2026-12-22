@@ -1,4 +1,4 @@
-//! OWNER: agent `hello`. Reads one TLS ClientHello from a socket without
+//! Reads one TLS ClientHello from a socket without
 //! over-reading, and parses it.
 
 use std::io;

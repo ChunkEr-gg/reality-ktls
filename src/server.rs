@@ -1,4 +1,4 @@
-//! OWNER: lead. Listener, ClientHello router, shared state, reload.
+//! Listener, ClientHello router, shared state, reload.
 
 mod monitor;
 
@@ -242,26 +242,18 @@ impl Limiter {
         new != old
     }
 
-    /// Waits for a slot. Never `None`; the `Option` keeps the call sites'
-    /// shape from when this was a closable semaphore.
-    async fn admit(self: &Arc<Self>) -> Option<Admission> {
-        if let Some(a) = self.try_admit() {
-            return Some(a);
+    /// Waits until a slot is available. Only the caller can cancel this wait.
+    async fn admit(self: &Arc<Self>) -> Admission {
+        if let Some(slot) = self.try_admit() {
+            return slot;
         }
         loop {
-            // Registered before the check, so a slot freed in between still
-            // wakes this waiter.
+            // Register before rechecking to avoid missing a release.
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            {
-                let mut s = self.slots();
-                if s.used < s.max {
-                    s.used += 1;
-                    return Some(Admission {
-                        limiter: Arc::clone(self),
-                    });
-                }
+            if let Some(slot) = self.try_admit() {
+                return slot;
             }
             freed.await;
         }
@@ -689,9 +681,7 @@ async fn accept_loop(
                 Err(_would_block) => continue,
             }
         };
-        let Some(permit) = limiter.admit().await else {
-            return;
-        };
+        let permit = limiter.admit().await;
         let shared = match current.read() {
             Ok(s) => Arc::clone(&s),
             Err(_) => continue,
@@ -713,8 +703,8 @@ async fn accept_loop(
 /// handshake that does not finish in time.
 async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Admission> {
     match tokio::time::timeout(shared.config.handshake_timeout, handshakes.admit()).await {
-        Ok(Some(slot)) => Some(slot),
-        _ => {
+        Ok(slot) => Some(slot),
+        Err(_) => {
             crate::log!(1, "handshake_slots_exhausted", max = shared.config.max_handshakes);
             None
         }
@@ -947,7 +937,7 @@ mod tests {
         let limiter = Limiter::new(4);
         let mut live: Vec<Admission> = Vec::new();
         for _ in 0..4 {
-            live.push(limiter.admit().await.unwrap());
+            live.push(limiter.admit().await);
         }
         assert!(limiter.resize(2));
         assert!(!limiter.resize(2), "an unchanged limit is not a change");
@@ -965,26 +955,26 @@ mod tests {
     #[tokio::test]
     async fn raising_the_limit_admits_waiters_and_cancels_debt() {
         let limiter = Limiter::new(1);
-        let first = limiter.admit().await.unwrap();
+        let first = limiter.admit().await;
         let waiter = tokio::spawn({
             let limiter = Arc::clone(&limiter);
-            async move { limiter.admit().await.is_some() }
+            async move { limiter.admit().await }
         });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
         limiter.resize(2);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), waiter)
-                .await
-                .unwrap()
-                .unwrap()
-        );
+        let second = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(limiter.available(), 0);
+        drop(second);
         drop(first);
 
         let limiter = Limiter::new(4);
         let mut live = Vec::new();
         for _ in 0..4 {
-            live.push(limiter.admit().await.unwrap());
+            live.push(limiter.admit().await);
         }
         limiter.resize(2);
         limiter.resize(3);
@@ -999,7 +989,7 @@ mod tests {
         let limiter = Limiter::new(8);
         let mut live = Vec::new();
         for _ in 0..8 {
-            live.push(limiter.admit().await.unwrap());
+            live.push(limiter.admit().await);
         }
         let waiter = tokio::spawn({
             let limiter = Arc::clone(&limiter);
@@ -1012,7 +1002,7 @@ mod tests {
         assert!(!waiter.is_finished(), "admitted with seven live under a limit of four");
         live.truncate(3);
         let admitted = tokio::time::timeout(Duration::from_secs(5), waiter).await;
-        let _held = admitted.unwrap().unwrap().expect("admitted once under the limit");
+        let _held = admitted.expect("admitted once under the limit").unwrap();
         assert_eq!(limiter.available(), 0, "three live plus the waiter is the limit");
     }
 

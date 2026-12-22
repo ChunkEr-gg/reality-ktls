@@ -1,4 +1,4 @@
-//! OWNER: agent `net`. Outbound dialing with destination policy, PROXY
+//! Outbound dialing with destination policy, PROXY
 //! protocol v2, socket options, and systemd integration.
 
 use std::io;
