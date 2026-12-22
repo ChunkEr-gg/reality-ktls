@@ -1,5 +1,8 @@
 //! TOML configuration: schema, defaults and validation into [`Config`].
 
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,7 +12,7 @@ use serde::Deserialize;
 use crate::crypto;
 use crate::dns::DnsConfig;
 use crate::outbound::{IpPolicy, OutboundConfig, Proxy, Rules};
-use crate::util::{LogFile, base64_decode, parse_uuid, unhex};
+use crate::util::{LogFile, base64_decode, decode_hex, parse_uuid};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +102,8 @@ struct RawReality {
     server_names: Vec<String>,
     #[serde(default)]
     max_time_diff_ms: Option<u64>,
+    handshake_burst: Option<u32>,
+    handshake_rate: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -153,6 +158,10 @@ pub struct Reality {
     pub covers: Vec<String>,
     pub server_names: Vec<String>,
     pub max_time_diff: Duration,
+    /// Per-user limit on authenticated handshakes: this many at once, then
+    /// `handshake_rate` per second. Past it a client is relayed to the cover.
+    pub handshake_burst: u32,
+    pub handshake_rate: u32,
 }
 
 impl Reality {
@@ -208,11 +217,88 @@ pub fn load(path: &Path) -> Result<Config, String> {
     load_with_listeners(path, None)
 }
 
+const MIB: u64 = 1024 * 1024;
+const CONFIG_LIMIT: u64 = 64 * MIB;
+const CREDENTIAL_LIMIT: u64 = 4 * MIB;
+
+fn check_size(bytes: u64, limit: u64) -> io::Result<()> {
+    if bytes > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds the {} MiB limit", limit / MIB),
+        ));
+    }
+    Ok(())
+}
+
+// Reject oversized regular files before allocating. A pipe has no known
+// length and even a regular file can grow after the metadata check.
+fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    check_size(size, limit)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size as usize)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    check_size(bytes.len() as u64, limit)?;
+    Ok(bytes)
+}
+
+/// A replacement must still be readable on the next load.
+pub fn check_config_size(text: &str) -> Result<(), String> {
+    check_size(text.len() as u64, CONFIG_LIMIT).map_err(|e| e.to_string())
+}
+
+/// Setup and recovery preserve the exact source, even when it isn't UTF-8.
+pub fn config_bytes(file: File) -> io::Result<Vec<u8>> {
+    read_bounded(file, CONFIG_LIMIT)
+}
+
+pub fn config_text(file: File) -> io::Result<String> {
+    String::from_utf8(config_bytes(file)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+}
+
+pub fn credential_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    open_file(path)
+        .and_then(|file| read_bounded(file, CREDENTIAL_LIMIT))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Settings and credentials reopened by the running service must be files.
+/// Follow links (including certbot's), but check the opened descriptor so a
+/// replacement with a FIFO cannot stall reload, shutdown or a pending edit.
+pub fn open_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+pub fn read_file(path: &Path) -> Result<String, String> {
+    open_file(path)
+        .and_then(config_text)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Keep the exact source with the settings it produced for stale-edit checks.
+pub fn snapshot(path: &Path, active: Option<&[SocketAddr]>) -> Result<(String, Config), String> {
+    let text = read_file(path)?;
+    let config = parse_at(&text, path, active)?;
+    Ok((text, config))
+}
+
 /// Already-open sockets are authoritative on activation and reload. Their
 /// bind properties (including IPV6_V6ONLY) are enforced by the kernel.
 pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)
+    let text = File::open(path)
+        .and_then(config_text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_at(&text, path, active)
 }
 
 /// The uuid that ships in `deploy/config.example.toml`. `parse_uuid` keeps the
@@ -221,7 +307,7 @@ pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result
 const EXAMPLE_UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
 
 /// 1-based line and column (in characters) of byte `at` in `text`.
-fn line_column(text: &str, at: usize) -> (usize, usize) {
+pub(crate) fn line_column(text: &str, at: usize) -> (usize, usize) {
     let before = &text[..text.floor_char_boundary(at.min(text.len()))];
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     (
@@ -289,16 +375,15 @@ pub fn check_monitor_bind(config: &Config) -> Result<(), String> {
 /// `public_address`: a host name or IP address, without a port. Shared with
 /// the setup prompts, so an answer they take is one the config takes.
 pub fn check_public_address(a: &str) -> Result<(), String> {
-    if a.is_empty() || a.contains(|c: char| c.is_whitespace() || c.is_control() || "/?#@[]".contains(c)) {
-        return Err(format!("`{a}` is not a host name or IP address"));
+    // Use the client parser's host grammar so a link we export can also
+    // be imported. Keep a specific diagnostic for host:port input.
+    if rustls::pki_types::ServerName::try_from(a).is_ok() {
+        return Ok(());
     }
-    // Links add the port themselves (the listen port, or `share --port`).
-    if a.contains(':') && a.parse::<std::net::Ipv6Addr>().is_err() {
-        return Err(format!(
-            "`{a}` carries a port; give the host only (links use the listen port, or share --port)"
-        ));
+    if split_host_port(a).is_some() {
+        return Err("give the host without a port (links use the listen port or share --port)".into());
     }
-    Ok(())
+    Err("expected a DNS name or IP address without brackets or a port".into())
 }
 
 /// Validates a configured server name or domain (optional leading `*.`, valid
@@ -306,21 +391,36 @@ pub fn check_public_address(a: &str) -> Result<(), String> {
 /// metacharacters).
 pub fn valid_server_name(s: &str) -> bool {
     let host = s.strip_prefix("*.").unwrap_or(s);
-    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    // rustls accepts underscores and a final dot. Configured certificate
+    // names use a narrower syntax, and a wildcard needs space for a label.
+    s.len() <= 253 && !host.ends_with('.') && !host.contains('_') && rustls::pki_types::DnsName::try_from(host).is_ok()
 }
 
+/// Parse a live config or a draft at its intended destination. Check the log
+/// against the inputs before opening it for append or changing its mode.
+pub fn parse_at(text: &str, path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
+    let mut config = parse_with_listeners(text, path.parent().unwrap_or(Path::new(".")), active)?;
+    if let Some(log) = &mut config.log_file {
+        log.inputs.push(("configuration file", path.to_owned()));
+        if let Some(key) = config.reality.as_ref().and_then(|r| r.private_key_file.as_ref()) {
+            log.inputs.push(("reality.private_key_file", key.clone()));
+        }
+        if let Some(ktls) = &config.ktls {
+            log.inputs.push(("ktls.cert", ktls.cert.clone()));
+            log.inputs.push(("ktls.key", ktls.key.clone()));
+        }
+        // Creating a missing directory can make a previously invalid
+        // "missing/../config.toml" point at an existing file.
+        if log.path.ancestors().any(|p| p.ends_with("..") && !p.is_dir()) {
+            return Err("log_file: cannot resolve parent traversal through a missing directory".into());
+        }
+        log.check_inputs(log.path.metadata().ok().as_ref())
+            .map_err(|e| format!("log_file: {e}"))?;
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     parse_with_listeners(text, base, None)
 }
@@ -389,10 +489,13 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             let key_file = r.private_key_file.clone().map(resolve);
             let encoded = match (r.private_key, &key_file) {
                 (Some(k), None) => k,
-                (None, Some(f)) => std::fs::read_to_string(f)
-                    .map_err(|e| format!("reality.private_key_file {}: {e}", f.display()))?
-                    .trim()
-                    .to_owned(),
+                (None, Some(f)) => {
+                    let bytes = credential_bytes(f).map_err(|e| format!("reality.private_key_file {e}"))?;
+                    std::str::from_utf8(&bytes)
+                        .map_err(|_| format!("reality.private_key_file {}: invalid UTF-8", f.display()))?
+                        .trim()
+                        .to_owned()
+                }
                 _ => return Err("reality: set exactly one of private_key, private_key_file".into()),
             };
             let private_key: [u8; 32] = base64_decode(&encoded)
@@ -420,12 +523,22 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
                             what makes replay protection complete)"
                     .into());
             }
+            // One proxied TCP connection is one handshake, so these also bound
+            // how fast one user can open connections.
+            let limit = |key: &str, value: Option<u32>, default: u32| match value.unwrap_or(default) {
+                n @ 1..=100_000 => Ok(n),
+                _ => Err(format!("reality.{key}: must be within 1..=100000")),
+            };
+            let handshake_burst = limit("handshake_burst", r.handshake_burst, 512)?;
+            let handshake_rate = limit("handshake_rate", r.handshake_rate, 128)?;
             Some(Reality {
                 private_key,
                 private_key_file: key_file,
                 covers: r.covers,
                 server_names: r.server_names.iter().map(|s| s.to_ascii_lowercase()).collect(),
                 max_time_diff: Duration::from_millis(ms),
+                handshake_burst,
+                handshake_rate,
             })
         }
     };
@@ -493,6 +606,11 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
         return Err("users: at least one [[users]] entry is required".into());
     }
 
+    // Only used during parsing. Retain configuration order and keep runtime
+    // user matching independent of these temporary indices.
+    let mut names = HashSet::with_capacity(raw.users.len());
+    let mut uuids = HashSet::with_capacity(raw.users.len());
+    let mut short_ids = HashSet::with_capacity(if reality.is_some() { raw.users.len() } else { 0 });
     let mut users = Vec::with_capacity(raw.users.len());
     for u in raw.users {
         if u.name.is_empty() || u.name.starts_with('-') || u.name.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -501,7 +619,7 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
                 u.name
             ));
         }
-        let uuid = parse_uuid(&u.uuid).ok_or(format!("user `{}`: bad uuid", u.name))?;
+        let uuid = parse_uuid(&u.uuid).ok_or_else(|| format!("user `{}`: bad uuid", u.name))?;
         if uuid == [0; 16] || uuid == EXAMPLE_UUID {
             // Refusing both turns a copy-and-deploy with a publicly known
             // credential into a startup error rather than a silent open proxy.
@@ -511,22 +629,20 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             ));
         }
         let short_id = match (&u.short_id, &reality) {
-            (Some(s), _) => decode_short_id(s).ok_or(format!(
-                "user `{}`: short_id must be 1 to 16 hex digits, even length",
-                u.name
-            ))?,
+            (Some(s), _) => decode_short_id(s)
+                .ok_or_else(|| format!("user `{}`: short_id must be 1 to 16 hex digits, even length", u.name))?,
             (None, Some(r)) => derive_short_id(&r.private_key, &uuid),
             (None, None) => [0; 8],
         };
         // Names identify users to the operator (logs, share links, the menu
         // and `user remove`), so two of one name would be ambiguous there.
-        if users.iter().any(|o: &User| o.name == u.name) {
+        if !names.insert(u.name.clone()) {
             return Err(format!("user `{}`: duplicate name", u.name));
         }
-        if users.iter().any(|o: &User| o.uuid == uuid) {
+        if !uuids.insert(uuid) {
             return Err(format!("user `{}`: duplicate uuid", u.name));
         }
-        if reality.is_some() && users.iter().any(|o: &User| o.short_id == short_id) {
+        if reality.is_some() && !short_ids.insert(short_id) {
             return Err(format!("user `{}`: duplicate short_id", u.name));
         }
         users.push(User {
@@ -574,14 +690,20 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             return Err(format!("{key}: must be at least 1"));
         }
     }
+    let max_bytes = raw
+        .log_file_max_mb
+        .unwrap_or(16)
+        .checked_mul(1024 * 1024)
+        .ok_or("log_file_max_mb: size in bytes is too large")?;
     let log_file = match raw.log_file {
         Some(path) => {
             if path.as_os_str().is_empty() {
                 return Err("log_file: path must not be empty".into());
             }
             Some(LogFile {
+                inputs: Vec::new(),
                 path: resolve(path),
-                max_bytes: raw.log_file_max_mb.unwrap_or(16).saturating_mul(1024 * 1024),
+                max_bytes,
                 keep: raw.log_file_keep.unwrap_or(5),
             })
         }
@@ -666,9 +788,9 @@ fn parse_dns(raw: RawDns) -> Result<DnsConfig, String> {
 fn parse_outbound(raw: RawOutbound) -> Result<OutboundConfig, String> {
     let ip = match raw.ip.as_deref() {
         None => IpPolicy::Auto,
-        Some(s) => IpPolicy::parse(s).ok_or(format!(
-            "outbound.ip: `{s}` is not one of auto, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only"
-        ))?,
+        Some(s) => IpPolicy::parse(s).ok_or_else(|| {
+            format!("outbound.ip: `{s}` is not one of auto, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only")
+        })?,
     };
     let block = Rules::parse(&raw.block, "outbound.block", true)?;
     let via_proxy = Rules::parse(&raw.via_proxy, "outbound.via_proxy", false)?;
@@ -707,9 +829,8 @@ pub fn decode_short_id(s: &str) -> Option<[u8; 8]> {
     if s.is_empty() || s.len() > 16 {
         return None;
     }
-    let bytes = unhex(s)?;
     let mut out = [0; 8];
-    out[..bytes.len()].copy_from_slice(&bytes);
+    decode_hex(s.bytes(), &mut out[..s.len() / 2])?;
     Some(out)
 }
 
@@ -760,6 +881,139 @@ mod tests {
     use super::*;
 
     const KEY: &str = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY";
+
+    #[test]
+    fn a_stream_at_the_limit_is_complete_and_one_extra_byte_is_an_error() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let stream = |data| {
+            let (mut input, output) = UnixStream::pair().unwrap();
+            input.write_all(data).unwrap();
+            File::from(OwnedFd::from(output))
+        };
+        assert_eq!(read_bounded(stream(b"data"), 4).unwrap(), b"data");
+        let e = read_bounded(stream(b"extra"), 4).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let e = config_text(stream(&[0xff])).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(config_bytes(stream(&[0xff])).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn oversized_configs_and_credentials_fail_before_parsing() {
+        let dir = crate::test_dir();
+        let path = dir.path().join("sparse");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((64 << 20) + 1).unwrap();
+        assert!(matches!(read_file(&path), Err(e) if e.contains("64 MiB")));
+        assert!(matches!(load(&path), Err(e) if e.contains("64 MiB")));
+        file.set_len((4 << 20) + 1).unwrap();
+        let text = "[reality]\nprivate_key_file='sparse'\ncovers=['a.example:443']\nserver_names=['a.example']\n";
+        assert!(matches!(parse(text, dir.path()), Err(e) if e.contains("4 MiB") && e.contains("private_key_file")));
+        assert!(matches!(crate::ktls::accept::cert_covers(&path, &[]), Err(e) if e.contains("4 MiB")));
+    }
+
+    #[test]
+    fn a_settings_link_must_still_point_to_a_file_on_reload() {
+        let dir = crate::test_dir();
+        let source = dir.path().join("source");
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink("source", &link).unwrap();
+        std::fs::write(&source, KEY).unwrap();
+        assert_eq!(read_file(&link).unwrap(), KEY);
+        std::fs::remove_file(&source).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Keep both ends open so a regression fails without hanging the test.
+        let _pipe = std::fs::File::options().read(true).write(true).open(&source).unwrap();
+        assert!(open_file(&link).unwrap_err().to_string().contains("regular file"));
+        let text = "[reality]\nprivate_key_file='linked'\ncovers=['a.example:443']\nserver_names=['a.example']\n";
+        let error = parse(text, dir.path()).unwrap_err();
+        assert!(
+            error.contains("private_key_file") && error.contains("regular file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn log_rotation_size_must_fit_in_bytes() {
+        let config = |size, path| {
+            let text = format!(
+                "{path}\nlog_file_max_mb = {size}\n\
+                 [reality]\nprivate_key = '{KEY}'\ncovers = ['a:443']\nserver_names = ['a']\n\
+                 [[users]]\nname = 'alice'\nuuid = 'b831381d-6324-4d53-ad4f-8cda48b30811'\n"
+            );
+            parse(&text, Path::new("/"))
+        };
+        let max = u64::MAX / (1024 * 1024);
+        let path = "log_file = 'service.log'";
+        assert_eq!(
+            config(max, path).unwrap().log_file.unwrap().max_bytes,
+            max * 1024 * 1024
+        );
+        for path in ["", path] {
+            for size in [0, max + 1, i64::MAX as u64] {
+                assert!(matches!(config(size, path), Err(e) if e.contains("log_file_max_mb")));
+            }
+        }
+    }
+
+    #[test]
+    fn logs_and_rotations_do_not_overwrite_configuration_or_keys() {
+        let dir = crate::test_dir();
+        let dir = dir.path();
+        let path = dir.join("config.toml");
+        let private = dir.join("private");
+        std::fs::write(&private, KEY).unwrap();
+        std::fs::hard_link(&private, dir.join("same-key")).unwrap();
+        std::os::unix::fs::symlink("config.toml", dir.join("redirect")).unwrap();
+        let text = |log: &str| {
+            format!(
+                r#"log_file = "{log}"
+log_file_keep = 3
+[reality]
+private_key_file = "private"
+covers = ["www.example.com:443"]
+server_names = ["www.example.com"]
+[[users]]
+name = "a"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#
+            )
+        };
+        for log in [
+            "config.toml",
+            "./redirect",
+            "private",
+            "same-key",
+            "missing/../config.toml",
+        ] {
+            std::fs::write(&path, text(log)).unwrap();
+            let error = load(&path).unwrap_err();
+            assert!(error.contains("log_file") && !error.contains(KEY), "{log}: {error}");
+            assert!(snapshot(&path, Some(&[])).is_err());
+        }
+        assert!(!dir.join("missing").exists());
+        std::fs::create_dir(dir.join("existing")).unwrap();
+        std::fs::write(&path, text("existing/../logs/service.log")).unwrap();
+        assert!(load(&path).is_ok());
+        let log = dir.join("server");
+        for suffix in ["1", "3", "4", "03", "+2", "0"] {
+            let source = log.with_added_extension(suffix);
+            std::fs::write(&source, text("server")).unwrap();
+            assert_eq!(load(&source).is_err(), matches!(suffix, "1" | "3"), "{suffix}");
+        }
+        std::fs::write(&path, text("logs/private")).unwrap();
+        assert!(load(&path).is_ok());
+        assert!(!dir.join("logs").exists());
+    }
 
     #[test]
     fn minimal_config_parses_with_derived_short_id() {
@@ -878,6 +1132,30 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
     }
 
     #[test]
+    fn handshake_limits_have_defaults_and_bounds() {
+        let with = |extra: &str| {
+            let text = format!(
+                "[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n{extra}\n\
+                 [[users]]\nname=\"a\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+            );
+            parse(&text, Path::new("/")).map(|c| {
+                let r = c.reality.unwrap();
+                (r.handshake_burst, r.handshake_rate)
+            })
+        };
+        assert_eq!(with(""), Ok((512, 128)));
+        assert_eq!(with("handshake_burst=64\nhandshake_rate=16"), Ok((64, 16)));
+        for (key, value) in [
+            ("handshake_burst", "0"),
+            ("handshake_rate", "0"),
+            ("handshake_rate", "100001"),
+        ] {
+            let err = with(&format!("{key}={value}")).unwrap_err();
+            assert!(err.contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
     fn zero_time_window_is_refused() {
         let text = format!(
             "[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n\
@@ -925,6 +1203,42 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         );
         assert_eq!(line_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_column("é=", 2), (1, 2));
+        assert_eq!(line_column("é=", 1), (1, 1));
+        assert_eq!(line_column("first\r\n🦀", usize::MAX), (2, 2));
+    }
+
+    #[test]
+    fn short_ids_are_exact_hex_pairs_padded_on_the_right() {
+        for n in 1..=8 {
+            let mut expected = [0_u8; 8];
+            expected[..n].fill(0xab);
+            assert_eq!(decode_short_id(&"aB".repeat(n)), Some(expected));
+            assert_eq!(decode_short_id(&format!("{}0", "ab".repeat(n - 1))), None);
+        }
+        for invalid in ["", "+8", "-8", "é", "010203040506070809"] {
+            assert_eq!(decode_short_id(invalid), None);
+        }
+    }
+
+    #[test]
+    fn duplicate_checks_preserve_error_order_and_ignore_tls_only_short_ids() {
+        let first = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let second = "c831381d-6324-4d53-ad4f-8cda48b30811";
+        let user = |name, uuid| format!("[[users]]\nname=\"{name}\"\nuuid=\"{uuid}\"\nshort_id=\"ab\"\n");
+        let reality = format!("[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n");
+        let one = user("alice", first);
+        for (name, uuid, error) in [
+            ("alice", first, "duplicate name"),
+            ("bob", first, "duplicate uuid"),
+            ("bob", second, "duplicate short_id"),
+        ] {
+            let text = format!("{reality}{one}{}", user(name, uuid));
+            assert!(parse(&text, Path::new(".")).unwrap_err().contains(error));
+        }
+        let tls = "[ktls]\ndomains=[\"vpn.example.org\"]\ncert=\"cert.pem\"\nkey=\"key.pem\"\n";
+        let cfg = parse(&format!("{tls}{one}{}", user("bob", second)), Path::new(".")).unwrap();
+        assert_eq!(cfg.users[0].name, "alice");
+        assert_eq!(cfg.users[1].name, "bob");
     }
 
     #[test]
@@ -987,6 +1301,9 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         assert!(!valid_server_name("example.com."));
         assert!(!valid_server_name("bad host.com"));
         assert!(!valid_server_name("1.2.3.4"));
+        assert!(!valid_server_name("edge.123"));
+        assert!(!valid_server_name("*.123"));
+        assert!(!valid_server_name("with_underscore.org"));
         assert!(!valid_server_name("example.com;rm"));
 
         let base = format!(

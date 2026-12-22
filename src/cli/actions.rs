@@ -3,8 +3,10 @@
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 
 use super::doc::Doc;
+use super::files;
 use super::system::{self, SERVICE};
 use super::term::{Color, Res, Term};
 use crate::config::Config;
@@ -13,30 +15,45 @@ const CERTBOT_HOOK: &str = include_str!("../../deploy/certbot-deploy-hook.sh");
 pub const HOOK_PATH: &str = "/etc/letsencrypt/renewal-hooks/deploy/reality-ktls.sh";
 const CERT_DIR: &str = "/etc/reality-ktls";
 
-/// Prints a user's links, coloured and labelled.
-pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, name: &str, address: Option<&str>) {
+/// Print one user's links, or everyone's in configuration order.
+pub fn print_links<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config: &Config,
+    name: Option<&str>,
+    address: Option<&str>,
+) {
     let opts = crate::share::Opts {
         address,
         sni: None,
         port: None,
         format: "uri",
     };
-    match crate::share::links(config, name, &opts) {
-        Ok(links) => {
-            for n in &links.notes {
-                t.warn(n);
-            }
-            for (label, link) in &links.lines {
-                let head = t.paint(Color::Bold, &format!("{name} ({label})"));
-                t.say(&head);
-                let link = t.paint(Color::Green, link);
-                t.say(&format!("  {link}"));
-            }
+    let users = match name {
+        Some(name) => match crate::share::find_user(config, name) {
+            Ok(user) => std::slice::from_ref(user),
+            Err(e) => return t.err(&e),
+        },
+        None => &config.users,
+    };
+    let export = match crate::share::prepare(config, &opts) {
+        Ok(export) => export,
+        Err(e) => return t.err(&e),
+    };
+    for user in users {
+        let links = export.for_user(user);
+        for n in &links.notes {
+            t.warn(n);
         }
-        Err(e) => t.err(&e),
+        for (label, link) in &links.lines {
+            let head = t.paint(Color::Bold, &format!("{} ({label})", user.name));
+            t.say(&head);
+            let link = t.paint(Color::Green, link);
+            t.say(&format!("  {link}"));
+        }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditApply {
     Reload,
     Restart,
@@ -87,154 +104,117 @@ pub fn check_edit_bindings<R: BufRead, W: Write>(
     })
 }
 
-/// Prefer the usual recovery files, but never evict a stronger configuration
-/// from either one. Overflow snapshots are separate for each weaker tier.
-pub fn editor_backup(path: &Path, previous: &str) -> Res<std::path::PathBuf> {
-    let tier = config_tier(path, previous);
-    for backup in [system::backup_path(path), path.with_added_extension("previous")] {
-        match snapshot_tier(path, &backup)? {
-            Some(saved) if saved > tier => continue,
-            _ => return Ok(backup),
-        }
-    }
-    let suffix = match tier {
-        0 => "draft",
-        1 => "incomplete",
-        // Only a standalone configuration can outrank this one in both files.
-        _ => "activated",
-    };
-    let overflow = path.with_added_extension(suffix);
-    let mut candidate = overflow.clone();
-    for index in 1_u64.. {
-        // Installing a certificate can make an old snapshot usable without
-        // changing its bytes. Recheck every destination, including numbered ones.
-        if snapshot_tier(path, &candidate)?.is_none_or(|saved| saved <= tier) {
-            return Ok(candidate);
-        }
-        candidate = overflow.with_added_extension(index.to_string());
-    }
-    Err(format!("no available recovery path for {}", path.display()))
-}
-
-fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let error = |e: std::io::Error| format!("{}: {e}", backup.display());
-    let mut file = match std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(backup)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(error(e)),
-    };
-    if !file.metadata().map_err(error)?.is_file() {
-        return Err(format!("{}: expected a regular backup file", backup.display()));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(error)?;
-    Ok(Some(
-        std::str::from_utf8(&bytes).map_or(0, |text| config_tier(config_path, text)),
-    ))
-}
-
-pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
-    let Ok(c) = crate::config::parse(text, path.parent().unwrap_or(Path::new("."))) else {
-        return 0;
-    };
-    let standalone = crate::config::check_monitor_bind(&c).is_ok();
-    if crate::server::Shared::build(c, true, None).is_err() {
-        return 1;
-    }
-    if standalone { 3 } else { 2 }
-}
-
-/// Outcome of `save_for_apply`: `None` if cancelled, `Some(true)` if saved and
-/// passes full server validation, `Some(false)` if saved after "Save anyway?".
-pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<bool>> {
+/// Returns the action appropriate for the validated bindings. A cancelled
+/// edit returns None. A draft saved despite a failed check stays manual.
+pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<EditApply>> {
     let text = doc.text();
-    let base = path.parent().unwrap_or(Path::new("."));
-    let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
-    if matches!(check_edit_bindings(t, &config, doc.source())?, EditApply::Manual) {
+    let config = crate::config::parse_at(&text, path, None).map_err(|e| format!("not saved: {e}"))?;
+    let action = check_edit_bindings(t, &config, doc.source())?;
+    if action == EditApply::Manual {
         return Err("use the editor to stage this repair and check the live listeners before restarting".into());
     }
-    unchanged_since(path, doc)?;
-    let runnable = match crate::server::Shared::build(config, true, None) {
-        Ok(_) => true,
+    let action = match crate::server::preflight(&config) {
+        Ok(()) => action,
         Err(e) => {
             t.warn(&format!("the server would refuse this config: {e}"));
             if !t.confirm("Save anyway?", false)? {
                 return Ok(None);
             }
-            false
+            EditApply::Manual
         }
     };
-    let backup = editor_backup(path, doc.source())?;
-    system::write_config_with_backup(path, &text, &backup)?;
+    let backup = files::edit(path, doc.source(), &text)?;
     t.ok(&format!(
         "saved {} (the previous version is in {})",
         path.display(),
         backup.display()
     ));
-    Ok(Some(runnable))
+    Ok(Some(action))
 }
 
-/// Validates `doc` like `check` does and writes it. False when the user
-/// chose not to save a config that fails the full check.
-pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
-    Ok(save_for_apply(t, path, doc)?.is_some())
-}
-
-/// Refuses to save over a file that changed after `doc` was read from it: a
-/// menu left at a prompt must not silently undo a `user add` or `user remove`
-/// (a revocation) made in the meantime.
-pub fn unchanged_since(path: &Path, doc: &Doc) -> Res<()> {
-    match std::fs::read_to_string(path) {
-        Ok(now) if now != doc.source() => Err(format!(
-            "not saved: {} changed since it was read; nothing was written, so read it again and redo the change",
-            path.display()
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("not saved: could not re-read {}: {e}", path.display())),
-    }
-}
-
-/// Offers to apply a saved change to the running service. Listen addresses
-/// change only on restart; everything else reloads without dropping
-/// connections.
-pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, restart: bool) -> Res<()> {
-    let running = system::status().is_some_and(|s| s.active == "active");
-    if !running {
-        t.note("The service is not running; the change applies when it starts.");
-        return Ok(());
-    }
-    let (q, verb) = if restart {
-        ("Restart the service now (open connections are closed)?", "restart")
-    } else {
-        ("Reload the service now (connections stay up)?", "reload")
-    };
-    if t.confirm(q, true)? {
-        match system::systemctl(&[verb, SERVICE]) {
-            Ok(()) => t.ok(&format!("{verb}ed")),
-            Err(e) => t.err(&e),
+/// Check the running process, including when the installed unit has been
+/// modified since startup. Never guess which config a service uses.
+fn running_config<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Option<system::Status> {
+    match system::status() {
+        Some(status) if status.active == "active" => {
+            if status.uses_config(path) {
+                return Some(status);
+            }
+            t.warn(&format!(
+                "Could not verify that the running service uses {}. No service action was taken.",
+                path.display()
+            ));
         }
+        _ => t.note("No active systemd service found. Apply this configuration when starting the server."),
+    }
+    None
+}
+
+pub fn reload<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    use crate::net::Reload;
+    let Some(status) = running_config(t, path) else {
+        return Ok(());
+    };
+    match status.request_reload()? {
+        Some(Reload::Applied) => t.ok("The service confirmed the reload."),
+        Some(Reload::LogFileFailed) => t.warn("The service reloaded but could not open the new log. The previous log remains active."),
+        Some(Reload::Rejected) => return Err("The service rejected the reload. Its previous configuration is still active. Check the server log for reload_failed.".into()),
+        Some(Reload::Ready) | None => t.note("Reload requested. Check the server log for reloaded or reload_failed to confirm the result."),
     }
     Ok(())
 }
 
-/// Makes a key or certificate readable by the service group (root:group 0640).
+pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, action: EditApply) -> Res<()> {
+    if action == EditApply::Manual || running_config(t, path).is_none() {
+        return Ok(());
+    }
+    if action == EditApply::Restart {
+        if t.confirm("Restart the service now (open connections are closed)?", true)?
+            && running_config(t, path).is_some()
+        {
+            system::systemctl(&["restart", SERVICE])?;
+            t.ok("restarted");
+        }
+    } else if t.confirm("Reload the service now (connections stay up)?", true)? {
+        reload(t, path)?;
+    }
+    Ok(())
+}
+
+/// Never change permissions on a certificate managed through another path.
+/// Change the group and permissions on the same open file, even if a renewal
+/// replaces its directory entry in between.
 fn share_file<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
-    if !path.exists() {
-        return;
+    use std::os::unix::fs::{MetadataExt, fchown};
+
+    let share = || -> std::io::Result<()> {
+        let file = match files::open_regular(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if file.metadata()?.nlink() != 1 {
+            return Err(std::io::Error::other("expected a regular file with a single link"));
+        }
+        if system::is_root()
+            && let Some(gid) = system::group_id(system::ACCOUNT)
+        {
+            fchown(&file, None, Some(gid))?;
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o640))
+    };
+    if let Err(e) = share() {
+        t.warn(&format!(
+            "{}: {e}. Check that the service can read this file.",
+            path.display()
+        ));
     }
-    let r = system::give_group(path, system::ACCOUNT).and_then(|()| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).map_err(|e| e.to_string())
-    });
-    if let Err(e) = r {
-        t.warn(&format!("{}: {e}", path.display()));
-    }
+}
+
+/// Setup, the service and certbot must all resolve relative certificate and
+/// key paths against the same directory, including for a linked config.
+fn absolute_path(path: &Path) -> Res<std::path::PathBuf> {
+    std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Installs the account, binary and unit and enables the service; does not
@@ -258,13 +238,17 @@ pub fn install_service<R: BufRead, W: Write>(
     }
     let bin = system::install_binary()?;
     t.ok(&format!("binary at {}", bin.display()));
-    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-    let _ = system::give_group(&config_path, system::ACCOUNT);
+    let config_path = absolute_path(config_path)?;
+    if let Err(e) = system::give_group(&config_path, system::ACCOUNT) {
+        t.warn(&e);
+    }
     // Only our own directory is regrouped; a directory shared with other
     // files keeps its group.
     if let Some(dir) = config_path.parent() {
         if own_dir || Path::new(system::DEFAULT_CONFIG).parent() == Some(dir) {
-            let _ = system::give_group(dir, system::ACCOUNT);
+            if let Err(e) = system::give_group(dir, system::ACCOUNT) {
+                t.warn(&e);
+            }
         } else if std::fs::metadata(dir).is_ok_and(|m| {
             use std::os::unix::fs::MetadataExt;
             let ours = system::group_id(system::ACCOUNT) == Some(m.gid());
@@ -281,8 +265,10 @@ pub fn install_service<R: BufRead, W: Write>(
     // config directory (or /etc/reality-ktls); never alter permissions on files
     // managed by another service elsewhere on the host.
     let owned_file = |p: &Path| {
-        let dir = p.parent();
-        dir == config_path.parent() || dir == Some(Path::new(CERT_DIR))
+        absolute_path(p).is_ok_and(|path| {
+            let dir = path.parent();
+            dir == config_path.parent() || dir == Some(Path::new(CERT_DIR))
+        })
     };
     if let Some(f) = config
         .and_then(|c| c.reality.as_ref())
@@ -312,7 +298,10 @@ pub fn install_service<R: BufRead, W: Write>(
     }
     if !system::tuning_installed() {
         t.note("Network tuning for a proxy: BBR congestion control, larger socket buffers,");
-        t.note(&format!("longer accept queues ({}; system-wide).", system::SYSCTL_PATH));
+        t.note(&format!(
+            "longer accept queues, more pipe memory ({}; system-wide).",
+            system::SYSCTL_PATH
+        ));
         if t.confirm("Install the network tuning now?", true)? {
             match system::install_tuning() {
                 Ok(()) => {
@@ -493,7 +482,7 @@ fn renew_args(lineage: &str, conf: Option<&str>) -> Vec<String> {
 }
 
 fn renewal_conf(lineage: &str) -> Option<String> {
-    std::fs::read_to_string(Path::new("/etc/letsencrypt/renewal").join(format!("{lineage}.conf"))).ok()
+    crate::config::read_file(&Path::new("/etc/letsencrypt/renewal").join(format!("{lineage}.conf"))).ok()
 }
 
 fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res<()> {
@@ -502,20 +491,19 @@ fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res
         t.note("It was validated by hand, which `certbot renew` cannot repeat;");
         t.note("certbot will ask for the challenge again.");
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    system::run_foreground_checked("certbot", &refs)
+    system::run_foreground_checked(Command::new("certbot").args(args))
 }
 
-fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
+fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> Res<String> {
     // Absolute: certbot runs hooks from its own working directory.
-    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let config_path = absolute_path(config_path)?;
     let quote = |p: &Path| p.display().to_string().replace('\'', "'\\''");
     let (domain, config, bin) = (shell_word(domain), quote(&config_path), quote(bin));
-    CERTBOT_HOOK.replacen(
+    Ok(CERTBOT_HOOK.replacen(
         "set -eu\n",
         &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\nBIN=${{BIN:-'{bin}'}}\n"),
         1,
-    )
+    ))
 }
 
 pub fn offer_certbot_hook<R: BufRead, W: Write>(
@@ -588,7 +576,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         if system::run("certbot", &["--version"]).is_ok_and(|v| system::certbot_has_key_type(&v)) {
             args.extend(["--key-type", "ecdsa"]);
         }
-        system::run_foreground_checked("certbot", &args)?;
+        system::run_foreground_checked(Command::new("certbot").args(args))?;
         if !live.exists() {
             return Err("certbot did not produce a certificate".into());
         }
@@ -660,43 +648,15 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         system::give_group(cert_dir, system::ACCOUNT)?;
         let _ = std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750));
     }
-    let hook = hook_for(domain, config_path, &bin);
+    let hook = hook_for(domain, config_path, &bin)?;
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let tmp = Path::new(HOOK_PATH).with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            crate::util::hex(&crate::util::random_bytes::<4>())
-        ));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(&tmp)
-            .map_err(|e| format!("{HOOK_PATH}: {e}"))?;
-        let res = (|| -> std::io::Result<()> {
-            f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-            f.write_all(hook.as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, HOOK_PATH)
-        })();
-        if let Err(e) = res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{HOOK_PATH}: {e}"));
-        }
-    }
+    system::write_system_file(HOOK_PATH, &hook, 0o755)?;
     t.ok(&format!("installed the renewal hook {HOOK_PATH}"));
     // `certbot renew` runs the hook itself after a renewal; a pair that is
     // already the lineage's is not copied (and the service reloaded) again.
-    let same = |name: &str| {
-        matches!(
-            (std::fs::read(live.join(name)), std::fs::read(cert_dir.join(name))),
-            (Ok(a), Ok(b)) if a == b
-        )
-    };
+    let same = |name: &str| files::same_copy(&live.join(name), &cert_dir.join(name)).unwrap_or(false);
     // The hook also gives the files to the service group (0640): a copy made
     // by hand that root alone can read still needs it.
     let in_place = same("fullchain.pem") && same("privkey.pem") && check_pair(k).is_ok();
@@ -773,8 +733,54 @@ fn unreadable_by_service(k: &crate::config::Ktls) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::term::tests::{output, scripted};
 
-    /// A save over a file that changed since it was read is refused.
+    #[test]
+    fn sharing_a_certificate_leaves_external_files_and_directories_untouched() {
+        let dir = crate::test_dir();
+        let external = dir.path().join("managed-by-another-service");
+        let link = dir.path().join("linked.pem");
+        let alias = dir.path().join("alias.pem");
+        let subdir = dir.path().join("subdir");
+        let local = dir.path().join("local.pem");
+        std::fs::write(&external, "external").unwrap();
+        std::fs::write(&local, "ours").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        for path in [&external, &local] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        std::fs::hard_link(&external, &alias).unwrap();
+        let mut t = scripted("");
+        share_file(&mut t, &local);
+        assert_eq!(mode(&local), 0o640);
+        share_file(&mut t, &dir.path().join("missing.pem"));
+        assert!(output(&t).is_empty());
+        for path in [&link, &alias, &subdir] {
+            share_file(&mut t, path);
+            assert_eq!(mode(&external), 0o600);
+            assert_eq!(mode(&subdir), 0o700);
+            assert!(output(&t).contains(path.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn the_hook_and_service_keep_the_config_directory_for_relative_certificate_paths() {
+        let dir = crate::test_dir();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let target = elsewhere.join("current.toml");
+        std::fs::write(&target, "settings").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let hook = hook_for("vpn.example.org", &link, Path::new("/bin/true")).unwrap();
+        assert_eq!(absolute_path(&link).unwrap(), link);
+        assert!(hook.contains(link.to_str().unwrap()));
+        assert!(!hook.contains(target.to_str().unwrap()));
+    }
+
     /// One lineage for every domain; wildcards make it a DNS-01 request and
     /// name it after their parent when there is no exact name.
     #[test]
@@ -867,26 +873,14 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_save_over_a_changed_file_is_refused() {
-        let path = std::env::temp_dir().join(format!("rk-stale-{}.toml", std::process::id()));
-        std::fs::write(&path, "a = 1\n").unwrap();
-        let doc = Doc::new("a = 1\n");
-        assert!(unchanged_since(&path, &doc).is_ok());
-        std::fs::write(&path, "a = 1\nb = 2\n").unwrap();
-        assert!(
-            unchanged_since(&path, &doc)
-                .unwrap_err()
-                .contains("changed since it was read")
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
     fn run_hook(script: &str, dest: &Path, lineage: &Path) -> std::process::Output {
         let group = std::process::Command::new("id").arg("-gn").output().unwrap();
         std::process::Command::new("sh")
             .arg("-c")
-            .arg(script)
+            .arg(format!("systemctl() {{ return 1; }}\n{script}"))
+            .env_remove("DOMAIN")
+            .env_remove("CONFIG")
+            .env_remove("BIN")
             .env("DEST", dest)
             .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
             .env("RENEWED_LINEAGE", lineage)
@@ -894,12 +888,100 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn the_renewal_hook_asks_the_binary_to_reload_only_the_checked_config() {
+        let dir = crate::test_dir();
+        let dest = dir.path().join("dest");
+        let live = dir.path().join("vpn.example.org");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        std::fs::write(live.join("fullchain.pem"), "renewed cert").unwrap();
+        std::fs::write(live.join("privkey.pem"), "renewed key").unwrap();
+        let bin = dir.path().join("service helper");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$DEST/actions\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("operator's file.toml");
+        let hook = hook_for("vpn.example.org", &config, &bin).unwrap();
+        let out = run_hook(&hook, &dest, &live);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let actions = std::fs::read_to_string(dest.join("actions")).unwrap();
+        let name = config.to_str().unwrap();
+        assert_eq!(
+            actions.lines().collect::<Vec<_>>(),
+            ["check", "--ignore-bind-overlap", "-c", name, "reload", "-c", name,]
+        );
+    }
+
+    #[test]
+    fn the_hook_rolls_back_a_failed_second_rename_and_preserves_linked_originals() {
+        let dir = crate::test_dir();
+        let dest = dir.path().join("certificate directory");
+        let live = dir.path().join("vpn.example.org");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        let cert = dest.join("fullchain.pem");
+        let key = dest.join("privkey.pem");
+        std::fs::write(live.join("fullchain.pem"), "new cert").unwrap();
+        std::fs::write(live.join("privkey.pem"), "new key").unwrap();
+        std::fs::write(dest.join("old cert"), "old cert").unwrap();
+        std::os::unix::fs::symlink("old cert", &cert).unwrap();
+        std::fs::write(&key, "old key").unwrap();
+        let hook = hook_for("vpn.example.org", &dest.join("config.toml"), Path::new("/bin/true")).unwrap();
+        let fail_key = r#"
+mv() {
+    case "$*" in
+        *privkey.pem.new*) echo "simulated key failure" >&2; return 1 ;;
+        *) command mv "$@" ;;
+    esac
+}
+"#;
+        let failed = run_hook(&format!("{fail_key}\n{hook}"), &dest, &live);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("simulated key failure"));
+        assert_eq!(std::fs::read_to_string(&cert).unwrap(), "old cert");
+        assert_eq!(std::fs::read_link(&cert).unwrap(), Path::new("old cert"));
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "old key");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn renewal_uses_private_staging_and_leaves_existing_scratch_names_alone() {
+        let dir = crate::test_dir();
+        let dest = dir.path().join("dest");
+        let live = dir.path().join("vpn.example.org");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        let marker = dest.join("unrelated");
+        std::fs::write(&marker, "leave alone").unwrap();
+        std::os::unix::fs::symlink(&marker, dest.join("privkey.pem.old")).unwrap();
+        std::fs::write(dest.join("fullchain.pem.new"), "unrelated").unwrap();
+        for file in ["fullchain.pem", "privkey.pem"] {
+            std::fs::write(live.join(file), format!("renewed {file}")).unwrap();
+            std::fs::write(dest.join(file), "old").unwrap();
+        }
+        let hook = hook_for("vpn.example.org", &dest.join("config.toml"), Path::new("/bin/true")).unwrap();
+        let renewed = run_hook(&hook, &dest, &live);
+        assert!(renewed.status.success(), "{:?}", renewed.stderr);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "leave alone");
+        assert!(dest.join("privkey.pem.old").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("fullchain.pem.new")).unwrap(),
+            "unrelated"
+        );
+        for file in ["fullchain.pem", "privkey.pem"] {
+            let installed = dest.join(file);
+            assert_eq!(std::fs::read_to_string(&installed).unwrap(), format!("renewed {file}"));
+            assert_eq!(installed.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        }
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 5);
+    }
+
     /// The installed hook names its lineage and config, and the hook leaves
     /// the certificate alone for any other lineage, or with no DOMAIN at all.
     #[test]
     fn the_hook_renews_only_its_own_lineage() {
-        let dir = std::env::temp_dir().join(format!("rk-hook-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let (dest, other) = (dir.join("dest"), dir.join("live/web.example.org"));
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::create_dir_all(&other).unwrap();
@@ -909,7 +991,7 @@ mod tests {
         let config = dest.join("config.toml");
         std::fs::write(&config, "").unwrap();
 
-        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false")).unwrap();
         assert!(hook.contains("DOMAIN=${DOMAIN:-vpn.example.org}"), "{hook}");
         assert!(
             hook.contains(&format!("CONFIG=${{CONFIG:-'{}'}}", config.display())),
@@ -925,15 +1007,14 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
         assert!(!dest.join("fullchain.pem.new").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A pair that `check` rejects is never left in place: the previous pair
     /// comes back, and with none, nothing stays (so setup copies again later).
     #[test]
     fn a_rejected_certificate_is_rolled_back() {
-        let dir = std::env::temp_dir().join(format!("rk-hook-rb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let (dest, live) = (dir.join("dest"), dir.join("live/vpn.example.org"));
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::create_dir_all(&live).unwrap();
@@ -941,7 +1022,7 @@ mod tests {
         std::fs::write(live.join("privkey.pem"), "wrong").unwrap();
         let config = dest.join("config.toml");
         std::fs::write(&config, "").unwrap();
-        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false")).unwrap();
         let run = |bin: &str| {
             let group = std::process::Command::new("id").arg("-gn").output().unwrap();
             std::process::Command::new("sh")
@@ -981,6 +1062,5 @@ mod tests {
         assert_eq!(names(&dest), ["config.toml", "fullchain.pem", "privkey.pem"]);
         assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
         assert_eq!(std::fs::read_to_string(dest.join("privkey.pem")).unwrap(), "ours");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

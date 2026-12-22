@@ -33,52 +33,61 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-# Write next to the target and rename, so the server never reads a half-written
-# file, and the key is never readable by others even for a moment. Each file is
-# backed up independently until the new pair has passed `check`; if a file was
-# absent before, a rejected one is removed again so a later run starts afresh.
+# Serialize setup and certbot renewals of this directory, including validation
+# and reload. The directory lock disappears when the process exits.
 umask 077
-trap 'rm -f "$DEST/fullchain.pem.new" "$DEST/privkey.pem.new"' EXIT
-install -m 640 -g "$GROUP" "$RENEWED_LINEAGE/fullchain.pem" "$DEST/fullchain.pem.new"
-install -m 640 -g "$GROUP" "$RENEWED_LINEAGE/privkey.pem" "$DEST/privkey.pem.new"
-had_cert=
-had_key=
-if [ -e "$DEST/fullchain.pem" ]; then
-  cp -p "$DEST/fullchain.pem" "$DEST/fullchain.pem.old"
-  had_cert=1
-fi
-if [ -e "$DEST/privkey.pem" ]; then
-  cp -p "$DEST/privkey.pem" "$DEST/privkey.pem.old"
-  had_key=1
-fi
-mv -f "$DEST/fullchain.pem.new" "$DEST/fullchain.pem"
-mv -f "$DEST/privkey.pem.new" "$DEST/privkey.pem"
+exec 9<"$DEST"
+flock -w 30 9 || { echo "reality-ktls: could not lock $DEST for renewal" >&2; exit 1; }
 
-# `check` loads the pair and refuses one that does not cover the configured
-# kTLS domains, so a wrong certificate is put back before any reload.
-# `--ignore-bind-overlap` permits configs whose listeners come from systemd
-# socket activation.
-if "$BIN" check --ignore-bind-overlap -c "$CONFIG"; then
-  rm -f "$DEST/fullchain.pem.old" "$DEST/privkey.pem.old"
-  # Only when the unit is installed; otherwise the next start loads the pair.
-  if systemctl cat reality-ktls >/dev/null 2>&1; then
-    systemctl try-reload-or-restart reality-ktls
+# Stage on the destination filesystem. Private names leave unrelated .new
+# and .old files alone, including links left by earlier installations.
+work=$(mktemp -d -- "$DEST/.renew-XXXXXXXX")
+rollback=no
+cleanup() {
+  status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [ "$rollback" = yes ]; then
+    failed=no
+    for file in fullchain.pem privkey.pem; do
+      if [ -e "$work/$file.old" ] || [ -L "$work/$file.old" ]; then
+        mv -fT -- "$work/$file.old" "$DEST/$file" || failed=yes
+      else
+        rm -f -- "$DEST/$file" || failed=yes
+      fi
+    done
+    if [ "$failed" = yes ]; then
+      echo "reality-ktls: rollback incomplete. Recovery files remain in $work" >&2
+      exit 1
+    fi
   fi
-else
-  if [ -n "$had_cert" ]; then
-    mv -f "$DEST/fullchain.pem.old" "$DEST/fullchain.pem"
-  else
-    rm -f "$DEST/fullchain.pem"
+  rm -f -- "$work/fullchain.pem.new" "$work/privkey.pem.new" \
+           "$work/fullchain.pem.old" "$work/privkey.pem.old"
+  rmdir -- "$work"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+for file in fullchain.pem privkey.pem; do
+  install -m 640 -g "$GROUP" -- "$RENEWED_LINEAGE/$file" "$work/$file.new"
+  if [ -L "$DEST/$file" ] || [ -f "$DEST/$file" ]; then
+    cp -a -- "$DEST/$file" "$work/$file.old"
+  elif [ -e "$DEST/$file" ]; then
+    echo "reality-ktls: expected a regular file at $DEST/$file" >&2
+    exit 1
   fi
-  if [ -n "$had_key" ]; then
-    mv -f "$DEST/privkey.pem.old" "$DEST/privkey.pem"
-  else
-    rm -f "$DEST/privkey.pem"
-  fi
-  if [ -n "$had_cert" ] || [ -n "$had_key" ]; then
-    echo "reality-ktls: check failed with the new certificate; kept the previous file(s)" >&2
-  else
-    echo "reality-ktls: check failed with the new certificate; nothing was installed" >&2
-  fi
+done
+
+# A failed second rename, interrupted check or rejected pair restores both
+# entries. A failed reload leaves the validated pair ready for the next start.
+rollback=yes
+mv -fT -- "$work/fullchain.pem.new" "$DEST/fullchain.pem"
+mv -fT -- "$work/privkey.pem.new" "$DEST/privkey.pem"
+if ! "$BIN" check --ignore-bind-overlap -c "$CONFIG" 9<&-; then
+  echo "reality-ktls: check failed with the new certificate. Restoring previous files." >&2
   exit 1
 fi
+rollback=no
+# The service may be running a different configuration on this host.
+"$BIN" reload -c "$CONFIG" 9<&-

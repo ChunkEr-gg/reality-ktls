@@ -10,31 +10,43 @@
 //! receive) nothing buffered past a record boundary.
 
 use std::cell::RefCell;
-use std::io::{self, IoSlice};
+use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::AsRawFd;
+use std::pin::pin;
+use std::time::Duration;
 
 use tokio::net::TcpStream;
 
 use super::ctx::Activity;
 use super::io::{PlainRead, PlainWrite};
 use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncoder};
-use crate::ktls::sol::{self, Direction, KernelRead};
+use crate::ktls::sol::{self, Direction};
 use crate::tls::record::{self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, Sealer, Version};
+use crate::util::{spare, turn};
 
 /// Initial receive buffer size: fits VLESS headers and small requests without
-/// zero-filling 66 KiB on short connections. Grows lazily up to `RX_BUF`.
+/// zero-filling the full buffer on short connections. Grows lazily up to `RX_BUF`.
 const RX_BUF_INIT: usize = 4096;
-/// Room for up to 4 full-sized TLS 1.3 records in one read/recvmsg syscall.
-const RX_BUF: usize = 4 * (record::HEADER_LEN + record::MAX_CIPHERTEXT);
+/// Room for up to 16 full-sized TLS 1.3 records in one read/recvmsg syscall.
+/// Only streams that keep filling the buffer grow to this.
+const RX_BUF: usize = MAX_RX_BATCH * (record::HEADER_LEN + record::MAX_CIPHERTEXT);
 /// Maximum userspace TLS records opened in one vectored batch.
-const MAX_RX_BATCH: usize = 4;
+const MAX_RX_BATCH: usize = 16;
 
+/// Silence after which a stream gives back buffers that grew during a transfer.
+const IDLE: Duration = Duration::from_secs(1);
+
+#[cfg(any(feature = "client", test))]
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
-        sock.readable().await?;
+        turn::readable(sock).await?;
         match sock.try_read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            other => return other,
+            Err(e) => return Err(e),
+            Ok(n) => {
+                turn::spend(n / turn::BYTES);
+                return Ok(n);
+            }
         }
     }
 }
@@ -45,7 +57,7 @@ pub async fn write_all(sock: &TcpStream, data: &[u8]) -> io::Result<()> {
 
 /// `write_all`, reporting each write's bytes as they go, so a write that
 /// fails part-way still accounts for what was sent.
-pub async fn write_all_counted(sock: &TcpStream, mut data: &[u8], sent: impl Fn(u64)) -> io::Result<()> {
+pub async fn write_all_counted(sock: &TcpStream, mut data: &[u8], mut sent: impl FnMut(u64)) -> io::Result<()> {
     while !data.is_empty() {
         sock.writable().await?;
         match sock.try_write(data) {
@@ -182,13 +194,11 @@ impl<'a> Rx<'a> {
         activity: &'a Activity,
     ) -> io::Result<Self> {
         let kernel_ok = kernel_ok && keys.version == Version::Tls13;
-        let mut buf = leftover;
-        let end = buf.len();
-        buf.resize(RX_BUF_INIT.max(end), 0);
+        let end = leftover.len();
         Ok(Rx {
             sock,
             mode: RxMode::Pending(keys),
-            buf,
+            buf: leftover,
             start: 0,
             end,
             plain: Vec::new(),
@@ -335,51 +345,91 @@ impl<'a> Rx<'a> {
         }
     }
 
-    /// Reads more ciphertext. Record-exact while the kernel may still take
-    /// over, so the kernel's queue starts at a record boundary.
-    async fn fill(&mut self) -> io::Result<usize> {
+    /// Waits until there may be something to read. An empty buffer is released
+    /// meanwhile, one larger than `keep` only after a while.
+    async fn wait(&mut self, keep: usize) -> io::Result<()> {
+        let mut waiting = pin!(turn::readable(self.sock));
+        if let Some(ready) = turn::at_once(&mut waiting).await {
+            return ready;
+        }
+        if self.buf.capacity() > keep {
+            if let Ok(ready) = tokio::time::timeout(IDLE, &mut waiting).await {
+                return ready;
+            }
+            self.shrink(keep);
+        }
         if self.start == self.end {
+            self.buf = Vec::new();
+            // The caller may be dropped here, and the next one starts over.
             self.start = 0;
             self.end = 0;
-        } else if self.start > 0 && self.buf.len() - self.end < record::HEADER_LEN + record::MAX_CIPHERTEXT {
-            self.buf.copy_within(self.start..self.end, 0);
-            self.end -= self.start;
-            self.start = 0;
         }
-        let limit = if self.kernel_ok && matches!(self.mode, RxMode::Pending(_) | RxMode::Soft(_)) {
-            let have = self.end - self.start;
-            match record::record_len(&self.buf[self.start..self.end]) {
-                Ok(Some(total)) => {
-                    if self.start + total > self.buf.len() {
-                        let new_len = (self.start + total).max(self.buf.len() * 2).min(RX_BUF);
-                        self.buf.resize(new_len.max(self.start + total), 0);
-                    }
-                    total - have
+        waiting.await
+    }
+
+    /// Reads more ciphertext. Record-exact while the kernel may still take
+    /// over, so the kernel's queue starts at a record boundary.
+    async fn fill(&mut self, needed: usize) -> io::Result<usize> {
+        let have = self.end - self.start;
+        debug_assert!(needed > have);
+        loop {
+            self.wait(RX_BUF_INIT.max(needed)).await?;
+            if have == 0 {
+                self.start = 0;
+                self.end = 0;
+            } else if self.start > 0 && self.buf.len() - self.end < record::HEADER_LEN + record::MAX_CIPHERTEXT {
+                self.buf.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            let target = self.start + needed;
+            if target > self.buf.len() {
+                let len = target.max(RX_BUF_INIT).max((self.buf.len() * 2).min(RX_BUF));
+                self.buf.resize(len, 0);
+            }
+            let limit = if self.kernel_ok {
+                needed - have
+            } else {
+                self.buf.len() - self.end
+            };
+            match self.sock.try_read(&mut self.buf[self.end..][..limit]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                read => {
+                    let n = read?;
+                    turn::spend(n / turn::BYTES);
+                    return Ok(self.filled(n));
                 }
-                Ok(None) => record::HEADER_LEN - have,
-                Err(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad record header")),
             }
-        } else {
-            if let Ok(Some(total)) = record::record_len(&self.buf[self.start..self.end])
-                && self.start + total > self.buf.len()
-            {
-                let new_len = (self.start + total).max(self.buf.len() * 2).min(RX_BUF);
-                self.buf.resize(new_len.max(self.start + total), 0);
-            }
-            self.buf.len() - self.end
-        };
-        let end = self.end;
-        let n = read_some(self.sock, &mut self.buf[end..end + limit]).await?;
+        }
+    }
+
+    /// A quiet stream may still hold a prefix of the next record. Keep it
+    /// at the front of the smaller buffer with space to finish that record.
+    fn shrink(&mut self, size: usize) {
+        let pending = &self.buf[self.start..self.end];
+        let mut buf = Vec::new();
+        if !pending.is_empty() {
+            buf.resize(size, 0);
+            buf[..pending.len()].copy_from_slice(pending);
+        }
+        self.end = pending.len();
+        self.start = 0;
+        self.buf = buf;
+        crate::util::trim_heap_soon();
+    }
+
+    /// Accounts for `n` bytes just read behind `end`.
+    fn filled(&mut self, n: usize) -> usize {
         self.end += n;
         if n > 0 {
             self.touch();
             // Grow lazily toward `RX_BUF` once a stream sustains bulk traffic.
-            if n == limit && !self.kernel_ok && self.buf.len() < RX_BUF {
+            if self.end == self.buf.len() && !self.kernel_ok && self.buf.len() < RX_BUF {
                 let next = (self.buf.len() * 2).min(RX_BUF);
                 self.buf.resize(next, 0);
             }
         }
-        Ok(n)
+        n
     }
 
     async fn next_chunk(&mut self) -> io::Result<bool> {
@@ -398,13 +448,26 @@ impl<'a> Rx<'a> {
         }
         loop {
             match self.mode {
-                RxMode::Raw => {
-                    if self.start < self.end {
-                        self.chunk = Some(self.start..self.end);
-                        self.start = self.end;
-                        return Ok(true);
+                RxMode::Raw if self.start < self.end => {
+                    self.chunk = Some(self.start..self.end);
+                    self.start = self.end;
+                    return Ok(true);
+                }
+                RxMode::Raw | RxMode::Kernel => {
+                    self.wait(RX_BUF_INIT).await?;
+                    if self.buf.is_empty() {
+                        self.buf.resize(RX_BUF_INIT, 0);
                     }
-                    let n = read_some(self.sock, &mut self.buf).await?;
+                    let read = if matches!(self.mode, RxMode::Raw) {
+                        self.sock.try_read(&mut self.buf)
+                    } else {
+                        sol::try_read_kernel(self.sock, &mut self.buf, self.allow_server_tickets).await
+                    };
+                    let n = match read {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        read => read?,
+                    };
+                    turn::spend(n / turn::BYTES);
                     if n == 0 {
                         self.eof = true;
                         return Ok(false);
@@ -412,37 +475,24 @@ impl<'a> Rx<'a> {
                     self.touch();
                     self.start = 0;
                     self.end = 0;
+                    if n == self.buf.len() && self.buf.len() < RX_BUF {
+                        // Next read gets a bigger buffer without moving `0..n`.
+                        let next = (self.buf.len() * 2).min(RX_BUF);
+                        self.buf.resize(next, 0);
+                    }
                     self.chunk = Some(0..n);
                     return Ok(true);
-                }
-                RxMode::Kernel => {
-                    match sol::read_kernel_with_tickets(self.sock, &mut self.buf, self.allow_server_tickets).await? {
-                        KernelRead::Eof => {
-                            self.eof = true;
-                            return Ok(false);
-                        }
-                        KernelRead::Data(n) => {
-                            self.touch();
-                            if n == self.buf.len() && self.buf.len() < RX_BUF {
-                                // Next read gets a bigger buffer without moving `0..n`.
-                                let next = (self.buf.len() * 2).min(RX_BUF);
-                                self.buf.resize(next, 0);
-                            }
-                            self.chunk = Some(0..n);
-                            return Ok(true);
-                        }
-                    }
                 }
                 RxMode::Pending(_) | RxMode::Soft(_) => {
                     let avail = &self.buf[self.start..self.end];
                     let total = match record::record_len(avail) {
                         Ok(Some(total)) if total <= avail.len() => total,
-                        Ok(_) => {
+                        Ok(needed) => {
                             self.try_kernel();
                             if matches!(self.mode, RxMode::Kernel) {
                                 continue;
                             }
-                            if self.fill().await? == 0 {
+                            if self.fill(needed.unwrap_or(record::HEADER_LEN)).await? == 0 {
                                 if self.start == self.end {
                                     // FIN without close_notify: treat as end of stream.
                                     self.eof = true;
@@ -517,12 +567,11 @@ impl<'a> Rx<'a> {
         if !self.next_chunk().await? {
             return Ok(None);
         }
-        let mut ranges = [0..0, 0..0, 0..0, 0..0];
+        let mut ranges: [_; MAX_RX_BATCH] = std::array::from_fn(|_| 0..0);
         let Some(first) = self.chunk.clone() else {
-            return Ok(Some(RxBatch {
-                slices: [&self.plain, &[], &[], &[]],
-                len: 1,
-            }));
+            let mut slices = [&[][..]; MAX_RX_BATCH];
+            slices[0] = &self.plain;
+            return Ok(Some(RxBatch { slices, len: 1 }));
         };
         ranges[0] = first;
         let mut count = 1;
@@ -709,6 +758,112 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// Sends what arrives on `from`, reporting to `sent` how much went out,
+    /// until it ends or the caller may splice the rest. Whether it ended; the
+    /// stream is closed then.
+    pub async fn send_from(&mut self, from: &TcpStream, sent: impl Fn(usize)) -> io::Result<bool> {
+        if self.bypasses_userspace() {
+            return Ok(false);
+        }
+        // Empty while there is nothing to send.
+        let mut buf = Vec::new();
+        let mut records = 1;
+        while !self.bypasses_userspace() {
+            let mut waiting = pin!(turn::readable(from));
+            match turn::at_once(&mut waiting).await {
+                Some(ready) => ready?,
+                None => {
+                    if !buf.is_empty() {
+                        spare::give(std::mem::take(&mut buf));
+                    }
+                    self.out = Vec::new();
+                    waiting.await?;
+                }
+            }
+            if buf.is_empty() {
+                buf = spare::take();
+            }
+            let framed = self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed);
+            let read = if framed || matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
+                from.try_read(&mut buf[..self.max_read_chunk()]).map(|n| (n, 0))
+            } else {
+                self.read_records(from, &mut buf, records)
+            };
+            let (n, wire) = match read {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                read => read?,
+            };
+            turn::spend(n / turn::BYTES);
+            // Reading into several places costs small messages more.
+            records = if n < MAX_PLAINTEXT { 1 } else { spare::RECORDS };
+            if n == 0 {
+                spare::give(buf);
+                self.close().await?;
+                return Ok(true);
+            }
+            if wire > 0 {
+                // As it goes, not at the end: the caller may be dropped with
+                // several records on their way.
+                let mut left = n;
+                self.write_wire(&buf[..wire], |written| {
+                    let part = left.min(written);
+                    left -= part;
+                    sent(part);
+                })
+                .await?;
+                self.try_kernel();
+            } else {
+                self.write_chunk(&buf[..n]).await?;
+                sent(n);
+            }
+        }
+        if !buf.is_empty() {
+            spare::give(buf);
+        }
+        Ok(false)
+    }
+
+    /// Reads into the places the plaintext has in a row of up to `records`
+    /// records, and seals them there: nothing is copied. Returns the bytes read
+    /// and the length of the records.
+    fn read_records(&mut self, from: &TcpStream, buf: &mut [u8], records: usize) -> io::Result<(usize, usize)> {
+        self.ensure_sealer()?;
+        let records = records.min(self.max_read_chunk() / MAX_PLAINTEXT);
+        let TxMode::Soft(sealer) = &mut self.mode else {
+            unreachable!();
+        };
+        let lead = sealer.lead();
+        let size = sealer.overhead() + MAX_PLAINTEXT;
+        let prefix = self.prefix.as_ref().map_or(&[][..], |p| p);
+        buf[lead..][..prefix.len()].copy_from_slice(prefix);
+        let mut taken = prefix.len();
+        let mut places: [_; spare::RECORDS] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
+        for (place, record) in places.iter_mut().zip(buf.chunks_exact_mut(size)) {
+            *place = IoSliceMut::new(&mut record[lead..][..MAX_PLAINTEXT][std::mem::take(&mut taken)..]);
+        }
+        let n = if records == 1 {
+            from.try_read(&mut places[0])?
+        } else {
+            from.try_read_vectored(&mut places[..records])?
+        };
+        if n == 0 {
+            return Ok((0, 0));
+        }
+        let mut left = self.prefix.take().map_or(0, |p| p.len()) + n;
+        let mut wire = 0;
+        for record in buf.chunks_exact_mut(size) {
+            if left == 0 {
+                break;
+            }
+            let len = left.min(MAX_PLAINTEXT);
+            wire += sealer
+                .seal_in_place(CT_APPLICATION_DATA, record, len)
+                .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
+            left -= len;
+        }
+        Ok((n, wire))
+    }
+
     pub fn is_kernel(&self) -> bool {
         matches!(self.mode, TxMode::Kernel)
     }
@@ -772,16 +927,20 @@ impl<'a> Tx<'a> {
 
     async fn flush(&mut self) -> io::Result<()> {
         if !self.out.is_empty() {
-            let activity = self.activity;
-            write_all_counted(self.sock, &self.out, |_| {
-                if let Some(a) = activity {
-                    a.touch();
-                }
-            })
-            .await?;
+            self.write_wire(&self.out, |_| {}).await?;
             self.out.clear();
         }
         Ok(())
+    }
+
+    async fn write_wire(&self, data: &[u8], mut sent: impl FnMut(usize)) -> io::Result<()> {
+        write_all_counted(self.sock, data, |n| {
+            sent(n as usize);
+            if let Some(a) = self.activity {
+                a.touch();
+            }
+        })
+        .await
     }
 
     /// Writes the pending response header alone (Mux/UDP sessions whose
@@ -979,13 +1138,531 @@ impl PlainWrite for Tx<'_> {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
     use crate::crypto::Hash;
     use crate::tls::record::Aead;
-    use tokio::net::TcpListener;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::time::timeout;
 
+    use crate::util::fairness;
+
+    fn keys() -> DirectionKeys {
+        DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7u8; 32])
+    }
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (a, b) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        (a, b.0)
+    }
+
+    async fn read_soon(sock: &TcpStream, buf: &mut [u8]) -> usize {
+        timeout(Duration::from_secs(5), read_some(sock, buf))
+            .await
+            .expect("no wakeup")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn normal_data_after_an_urgent_byte_is_still_readable() {
+        let (a, mut b) = socket_pair().await;
+        b.write_all(b"one").await.unwrap();
+        // SAFETY: b is a live socket and the urgent byte is valid for one read.
+        let n = unsafe { libc::send(b.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+        assert_eq!(n, 1);
+        b.write_all(b"two").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut buf = [0; 64];
+        let n = read_soon(&a, &mut buf).await;
+        assert_eq!(&buf[..n], b"one");
+        let n = timeout(Duration::from_secs(1), read_some(&a, &mut buf))
+            .await
+            .expect("ordinary data beyond the urgent byte is already queued")
+            .unwrap();
+        assert_eq!(&buf[..n], b"two");
+    }
+
+    fn records(count: usize, len: usize) -> Vec<u8> {
+        let mut sealer = Sealer::new(keys()).unwrap();
+        let mut wire = Vec::new();
+        for i in 0..count {
+            sealer
+                .seal(CT_APPLICATION_DATA, &vec![i as u8; len], 0, &mut wire)
+                .unwrap();
+        }
+        wire
+    }
+
+    #[tokio::test]
+    async fn read_batch_opens_every_buffered_record_up_to_the_limit() {
+        let (sock, _peer) = socket_pair().await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), records(40, 10), false, &traffic, &activity).unwrap();
+        let mut seen = Vec::new();
+        for expected in [16, 16, 8] {
+            let batch = rx.read_batch().await.unwrap().unwrap();
+            assert_eq!(batch.as_slices().len(), expected);
+            for s in batch.as_slices() {
+                assert!(s.len() == 10 && s.iter().all(|b| *b == s[0]));
+                seen.push(s[0]);
+            }
+        }
+        assert_eq!(seen, (0..40).collect::<Vec<u8>>());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_stream_arrives_intact_in_large_batches() {
+        let (sock, mut peer) = socket_pair().await;
+        let (count, len) = (256, MAX_PLAINTEXT);
+        let wire = records(count, len);
+        let send = tokio::spawn(async move {
+            peer.write_all(&wire).await.unwrap();
+            peer
+        });
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        // Reads what `writev` with one entry per record passes on.
+        let (out, mut sink) = socket_pair().await;
+        let forward = async {
+            let (mut done, mut largest) = (0, 0);
+            while done < count * len {
+                let batch = rx.read_batch().await.unwrap().unwrap();
+                largest = largest.max(batch.as_slices().len());
+                done += batch.as_slices().iter().map(|s| s.len()).sum::<usize>();
+                write_vectored_all_counted(&out, batch.as_slices(), |_| {})
+                    .await
+                    .unwrap();
+            }
+            largest
+        };
+        let mut got = vec![0; count * len];
+        let (largest, _) = tokio::join!(forward, async {
+            tokio::io::AsyncReadExt::read_exact(&mut sink, &mut got).await.unwrap()
+        });
+        assert!(
+            got.chunks(len)
+                .enumerate()
+                .all(|(i, c)| c.iter().all(|b| *b == i as u8))
+        );
+        assert!(largest > 4, "largest batch: {largest}");
+        drop(send.await.unwrap());
+    }
+
+    /// Threads that keep both ends of a relay busy: one sends `wire`, one
+    /// takes whatever comes.
+    fn busy_ends(source: TcpStream, wire: Vec<u8>, sink: TcpStream) {
+        let blocking = |sock: TcpStream| {
+            let sock = sock.into_std().unwrap();
+            sock.set_nonblocking(false).unwrap();
+            sock
+        };
+        let (mut source, mut sink) = (blocking(source), blocking(sink));
+        std::thread::spawn(move || std::io::Write::write_all(&mut source, &wire));
+        std::thread::spawn(move || std::io::copy(&mut sink, &mut std::io::sink()));
+    }
+
+    const BUSY: usize = 64 * 1024 * 1024;
+    /// Most a connection may move before the others get their turn.
+    const TURN: usize = 1024 * 1024;
+
+    #[tokio::test]
+    async fn a_busy_download_lets_others_run() {
+        let ((from, source), (sock, sink)) = (socket_pair().await, socket_pair().await);
+        busy_ends(source, vec![7; BUSY], sink);
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let sent = Rc::new(Cell::new(0));
+        let count = Rc::clone(&sent);
+        let work = async { tx.send_from(&from, |n| count.set(count.get() + n)).await.unwrap() };
+        let longest = fairness::longest(Rc::clone(&sent), work).await;
+        assert_eq!(sent.get(), BUSY);
+        assert!(longest <= TURN, "{longest} bytes in one turn");
+    }
+
+    #[tokio::test]
+    async fn a_busy_upload_lets_others_run() {
+        let ((sock, source), (out, sink)) = (socket_pair().await, socket_pair().await);
+        let total = BUSY / MAX_PLAINTEXT * MAX_PLAINTEXT;
+        busy_ends(source, records(BUSY / MAX_PLAINTEXT, MAX_PLAINTEXT), sink);
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let sent = Rc::new(Cell::new(0));
+        let count = Rc::clone(&sent);
+        let work = async {
+            while count.get() < total {
+                let batch = rx.read_batch().await.unwrap().unwrap();
+                let add = |n| count.set(count.get() + n as usize);
+                write_vectored_all_counted(&out, batch.as_slices(), add).await.unwrap();
+            }
+        };
+        let longest = fairness::longest(Rc::clone(&sent), work).await;
+        assert!(longest <= TURN, "{longest} bytes in one turn");
+    }
+
+    /// Runs `idle` with the clock paused for two seconds of silence.
+    async fn two_quiet_seconds(idle: impl Future) {
+        tokio::time::pause();
+        assert!(timeout(Duration::from_secs(2), idle).await.is_err());
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn an_idle_partial_record_keeps_only_its_own_bytes() {
+        let wire = records(2, MAX_PLAINTEXT);
+        let first = wire.len() / 2;
+        for kernel_ok in [false, true] {
+            for fragment in [1, 4, 5, 5000, first - 1] {
+                let (sock, mut peer) = socket_pair().await;
+                let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+                let split = first + fragment;
+                let mut rx = Rx::new(&sock, keys(), wire[..split].to_vec(), kernel_ok, &traffic, &activity).unwrap();
+                rx.hold_kernel();
+                rx.buf.resize(RX_BUF, 0);
+                assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![0; MAX_PLAINTEXT]);
+                two_quiet_seconds(rx.read_chunk()).await;
+                assert!(
+                    rx.buf.capacity() <= record::HEADER_LEN + record::MAX_CIPHERTEXT,
+                    "fragment {fragment} held {} bytes",
+                    rx.buf.capacity()
+                );
+                assert_eq!(&rx.buf[rx.start..rx.end], &wire[first..split]);
+                peer.write_all(&wire[split..]).await.unwrap();
+                assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![1; MAX_PLAINTEXT]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_receiver_holds_no_buffer() {
+        async fn waits(rx: &mut Rx<'_>) {
+            assert!(timeout(Duration::from_millis(20), rx.read_chunk()).await.is_err());
+            assert_eq!(rx.buf.capacity(), 0);
+        }
+        let wire = records(2, 1000);
+        for mode in [None, Some(RxMode::Raw), Some(RxMode::Kernel)] {
+            let (sock, mut peer) = socket_pair().await;
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            let (soft, kernel) = (mode.is_none(), matches!(mode, Some(RxMode::Kernel)));
+            if let Some(mode) = mode {
+                rx.mode = mode;
+            }
+            waits(&mut rx).await;
+            // Without TLS_RX on the socket there is nothing to read this way.
+            if kernel {
+                continue;
+            }
+            for (i, record) in wire.chunks(wire.len() / 2).enumerate() {
+                peer.write_all(record).await.unwrap();
+                let expected = if soft { vec![i as u8; 1000] } else { record.to_vec() };
+                let mut got = Vec::new();
+                while got.len() < expected.len() {
+                    got.extend_from_slice(rx.read_chunk().await.unwrap().unwrap());
+                }
+                assert_eq!(got, expected);
+                waits(&mut rx).await;
+            }
+        }
+    }
+
+    /// The first record comes with the handshake, so that the socket was never
+    /// found readable when the wait is cancelled.
+    #[tokio::test]
+    async fn a_cancelled_wait_leaves_the_receiver_usable() {
+        let wire = records(2, 1000);
+        let (first, second) = wire.split_at(wire.len() / 2);
+        let (sock, mut peer) = socket_pair().await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), first.to_vec(), false, &traffic, &activity).unwrap();
+        assert_eq!(rx.read_chunk().await.unwrap().unwrap(), [0; 1000]);
+        for _ in 0..2 {
+            assert!(timeout(Duration::from_millis(20), rx.read_batch()).await.is_err());
+        }
+        peer.write_all(second).await.unwrap();
+        assert_eq!(rx.read_chunk().await.unwrap().unwrap(), [1; 1000]);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_takes_its_turn_in_every_mode() {
+        for mode in [None, Some(RxMode::Raw), Some(RxMode::Kernel)] {
+            let (sock, mut peer) = socket_pair().await;
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            if let Some(mode) = mode {
+                rx.mode = mode;
+            }
+            peer.write_all(&records(1, 1000)).await.unwrap();
+            sock.readable().await.unwrap();
+            assert!(fairness::ends_with_the_budget(rx.read_chunk()).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_receiver_gives_its_grown_buffer_back() {
+        let (sock, mut peer) = socket_pair().await;
+        let len = MAX_PLAINTEXT;
+        let wire = records(128, len);
+        let send = tokio::spawn(async move {
+            peer.write_all(&wire).await.unwrap();
+            peer
+        });
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        for _ in 0..127 {
+            rx.read_chunk().await.unwrap().unwrap();
+        }
+        assert!(rx.buf.len() > RX_BUF_INIT);
+        assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![127; len]);
+        two_quiet_seconds(rx.read_chunk()).await;
+        assert_eq!(rx.buf.capacity(), 0);
+        // The next transfer finds a working stream.
+        let mut peer = send.await.unwrap();
+        let mut next = keys();
+        next.seq = 128;
+        let mut sealer = Sealer::new(next).unwrap();
+        let mut wire = Vec::new();
+        for i in 0..64 {
+            sealer.seal(CT_APPLICATION_DATA, &vec![i; len], 0, &mut wire).unwrap();
+        }
+        let send = tokio::spawn(async move { peer.write_all(&wire).await });
+        for i in 0..64 {
+            assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![i; len]);
+        }
+        send.await.unwrap().unwrap();
+    }
+
+    /// Everything `wire` carries, and the plaintext length of each record.
+    fn opened(mut wire: Vec<u8>) -> (Vec<u8>, Vec<usize>) {
+        let (mut opener, mut data, mut lens) = (Opener::new(keys()).unwrap(), Vec::new(), Vec::new());
+        let mut rest = &mut wire[..];
+        while let Some(len) = record::record_len(rest).unwrap() {
+            let (record, next) = rest.split_at_mut(len);
+            let (ct, plain) = opener.open(record).unwrap();
+            if ct == CT_APPLICATION_DATA {
+                data.extend_from_slice(&record[plain.clone()]);
+                lens.push(plain.len());
+            }
+            rest = next;
+        }
+        (data, lens)
+    }
+
+    #[tokio::test]
+    async fn a_download_arrives_whole() {
+        let data: Vec<u8> = (0..1_000_003_u32).map(|i| (i % 251) as u8).collect();
+        for prefix in [&[][..], &[0; 2]] {
+            let ((from, mut origin), (sock, mut peer)) = (socket_pair().await, socket_pair().await);
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            if let Ok(prefix) = prefix.try_into() {
+                tx.set_prefix(prefix);
+            }
+            let sent = Cell::new(0);
+            let mut wire = Vec::new();
+            let transfer = async {
+                tokio::join!(
+                    tx.send_from(&from, |n| sent.set(sent.get() + n)),
+                    async {
+                        origin.write_all(&data).await.unwrap();
+                        drop(origin);
+                    },
+                    tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire),
+                )
+            };
+            let (ended, ..) = timeout(Duration::from_secs(10), transfer).await.unwrap();
+            assert!(ended.unwrap());
+            assert_eq!(sent.get(), data.len());
+            assert!(opened(wire).0 == [prefix, &data].concat());
+        }
+    }
+
+    /// A connection whose buffer sizes do not depend on the system's defaults.
+    async fn tuned_pair(ours: impl Fn(&TcpSocket), theirs: impl Fn(&TcpSocket)) -> (TcpStream, TcpStream) {
+        let (sock, listener) = (TcpSocket::new_v4().unwrap(), TcpSocket::new_v4().unwrap());
+        ours(&sock);
+        theirs(&listener);
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let sock = sock.connect(listener.local_addr().unwrap()).await.unwrap();
+        (sock, listener.accept().await.unwrap().0)
+    }
+
+    /// A socket with all of `data` in its receive buffer, and its peer.
+    async fn holding(data: &[u8]) -> (TcpStream, TcpStream) {
+        let room = 2 * data.len() as u32;
+        let (sock, mut peer) = tuned_pair(|s| s.set_recv_buffer_size(room).unwrap(), |_| {}).await;
+        peer.write_all(data).await.unwrap();
+        let mut buf = vec![0; data.len()];
+        let all_there = async {
+            while sock.peek(&mut buf).await.unwrap() < data.len() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), all_there).await.unwrap();
+        (sock, peer)
+    }
+
+    #[tokio::test]
+    async fn one_read_fills_records_from_the_first_on() {
+        let data: Vec<u8> = (0..MAX_PLAINTEXT + 100).map(|i| (i % 251) as u8).collect();
+        for prefix in [&[][..], &[0; 2]] {
+            let ((sock, _peer), (from, _origin)) = (socket_pair().await, holding(&data).await);
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            if let Ok(prefix) = prefix.try_into() {
+                tx.set_prefix(prefix);
+            }
+            let mut buf = spare::take();
+            let (n, wire) = tx.read_records(&from, &mut buf, spare::RECORDS).unwrap();
+            assert_eq!(n, data.len());
+            let (got, lens) = opened(buf[..wire].to_vec());
+            assert!(got == [prefix, &data].concat());
+            assert_eq!(lens, [MAX_PLAINTEXT, 100 + prefix.len()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_go_past_one_record_once_one_is_filled() {
+        let data = vec![1; 3 * MAX_PLAINTEXT];
+        let (from, mut origin) = holding(&data).await;
+        // What is read at once is also written at once.
+        let room = 2 * data.len() as u32;
+        let (sock, peer) = tuned_pair(|s| s.set_send_buffer_size(room).unwrap(), |_| {}).await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let reads = RefCell::new(Vec::new());
+        let mut sending = pin!(tx.send_from(&from, |n| reads.borrow_mut().push(n)));
+        let drain = tokio::spawn(async move { tokio::io::copy(&mut { peer }, &mut tokio::io::sink()).await });
+        let short = async {
+            while reads.borrow().iter().sum::<usize>() < data.len() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            origin.write_all(&[1; 10]).await.unwrap();
+            while reads.borrow().last() != Some(&10) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            r = &mut sending => panic!("ended early: {r:?}"),
+            r = timeout(Duration::from_secs(5), short) => r.unwrap(),
+        }
+        assert_eq!(*reads.borrow(), [MAX_PLAINTEXT, 2 * MAX_PLAINTEXT, 10]);
+        drain.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_batch_counts_what_arrived() {
+        // Too much for the buffers in between: the sender is still busy with a
+        // batch when the peer has read some of its records.
+        let data = vec![7; 6 * MAX_PLAINTEXT - 2];
+        let (from, _origin) = holding(&data).await;
+        let small = 4096;
+        let (sock, mut peer) = tuned_pair(
+            |s| s.set_send_buffer_size(small).unwrap(),
+            |s| s.set_recv_buffer_size(small).unwrap(),
+        )
+        .await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        tx.set_prefix([0; 2]);
+        let sent = Cell::new(0);
+        let mut wire = vec![0; 3 * (MAX_PLAINTEXT + 22)];
+        let receive = tokio::io::AsyncReadExt::read_exact(&mut peer, &mut wire);
+        tokio::select! {
+            r = tx.send_from(&from, |n| sent.set(sent.get() + n)) => panic!("ended early: {r:?}"),
+            r = timeout(Duration::from_secs(5), receive) => r.unwrap().unwrap(),
+        };
+        let arrived = opened(wire).0.len() - 2;
+        assert_eq!(arrived, 3 * MAX_PLAINTEXT - 2);
+        let sent = sent.get();
+        assert!(
+            (arrived..data.len()).contains(&sent),
+            "{arrived} bytes arrived, {sent} counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_senders_hold_no_read_buffer() {
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut ends = [
+            (socket_pair().await, socket_pair().await),
+            (socket_pair().await, socket_pair().await),
+        ];
+        let [
+            ((from_a, origin_a), (sock_a, peer_a)),
+            ((from_b, origin_b), (sock_b, peer_b)),
+        ] = &mut ends;
+        let [mut a, mut b] = [sock_a, sock_b].map(|s| Tx::new(s, keys(), false, &traffic, &activity).unwrap());
+        let mut sending = pin!(async { tokio::join!(a.send_from(from_a, |_| {}), b.send_from(from_b, |_| {})) });
+        let (mut wire_a, mut wire_b) = (Vec::new(), Vec::new());
+        for round in 1..=2_u8 {
+            // A sender goes back to waiting in the same poll that writes.
+            let exchange = async {
+                for (origin, peer, wire) in [
+                    (&mut *origin_a, &mut *peer_a, &mut wire_a),
+                    (&mut *origin_b, &mut *peer_b, &mut wire_b),
+                ] {
+                    origin.write_all(&[round; 1000]).await.unwrap();
+                    let mut record = vec![0; 1000 + 22];
+                    tokio::io::AsyncReadExt::read_exact(peer, &mut record).await.unwrap();
+                    wire.extend(record);
+                }
+            };
+            tokio::select! {
+                r = &mut sending => panic!("ended early: {r:?}"),
+                r = timeout(Duration::from_secs(5), exchange) => r.unwrap(),
+            }
+            assert_eq!(spare::count(), 1, "round {round}");
+        }
+        for wire in [wire_a, wire_b] {
+            assert_eq!(opened(wire).0, [[1; 1000], [2; 1000]].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_sender_gives_its_buffers_back() {
+        let (from, mut origin) = socket_pair().await;
+        let (sock, mut peer) = socket_pair().await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let drain = tokio::spawn(async move {
+            let mut wire = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire)
+                .await
+                .unwrap();
+            wire.len()
+        });
+        let sent = std::cell::Cell::new(0);
+        let count = |n| sent.set(sent.get() + n);
+        {
+            let send = tx.send_from(&from, count);
+            tokio::pin!(send);
+            let total = 4 << 20;
+            let data = vec![1; total];
+            tokio::select! {
+                r = &mut send => panic!("ended early: {r:?}"),
+                r = origin.write_all(&data) => r.unwrap(),
+            }
+            while sent.get() < total {
+                let _ = timeout(Duration::from_millis(10), &mut send).await;
+            }
+            two_quiet_seconds(&mut send).await;
+        }
+        assert_eq!(tx.out.capacity(), 0);
+        origin.write_all(b"more").await.unwrap();
+        drop(origin);
+        assert!(tx.send_from(&from, count).await.unwrap());
+        assert!(drain.await.unwrap() > sent.get());
+    }
+
+    #[cfg(feature = "client")]
     #[tokio::test]
     async fn tx_hold_kernel_keeps_userspace_for_vision_header() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

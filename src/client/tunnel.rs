@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::io;
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,27 +12,23 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
+use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
-use super::{reality, socks};
+use super::reality;
+use super::socks::{self, Answers, Destination};
 use crate::ktls::sol;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
+use crate::session::mux::codec;
+pub(crate) use crate::session::mux::codec::MAX_UDP_PAYLOAD as MAX_XUDP_PAYLOAD;
 use crate::session::stream::{Rx, Tx, read_some, shutdown_write, write_all, write_vectored_all_counted};
 use crate::session::vision::TrafficState;
-use crate::session::vless::{Address, RESPONSE_HEADER, read_port_addr, write_port_addr};
+use crate::session::vless::{Address, RESPONSE_HEADER, write_port_addr};
 use crate::tls::record::{DirectionKeys, Version};
 
 const HE_DELAY: Duration = Duration::from_millis(250);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
-pub const MAX_XUDP_PAYLOAD: usize = 8192;
-const MUX_STATUS_NEW: u8 = 1;
-const MUX_STATUS_KEEP: u8 = 2;
-const MUX_STATUS_END: u8 = 3;
-const MUX_STATUS_KEEPALIVE: u8 = 4;
-const MUX_OPT_DATA: u8 = 1;
-const MUX_NET_UDP: u8 = 2;
-
 pub enum TcpReply {
     Socks5,
     HttpConnect,
@@ -45,19 +43,15 @@ pub enum Job {
     },
     Udp {
         send: mpsc::Receiver<Vec<u8>>,
-        receive: socks::DatagramReply,
+        answers: Answers,
     },
 }
 
-pub async fn run(profile: &Profile, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
+pub async fn run(dialer: &Rc<Dialer>, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
-    match timeout_at(deadline, open(profile, allow_vision, deadline))
-        .await
-        .map_err(timed_out)
-        .and_then(|r| r)
-    {
-        Ok(opened) => opened.run(profile, opts, job, dest, deadline).await,
+    match dialer.open(allow_vision, deadline).await {
+        Ok(opened) => opened.run(dialer.uuid(), opts, job, dest, deadline).await,
         Err(e) => job.started(Err(e)).await,
     }
 }
@@ -65,25 +59,22 @@ pub async fn run(profile: &Profile, opts: ClientOptions, mut job: Job, dest: &(A
 /// Multiplexes all UDP destinations of one SOCKS5 UDP ASSOCIATE over a single
 /// VLESS Mux.Cool/XUDP session with a shared 8-byte GlobalID (full-cone NAT).
 pub async fn run_xudp(
-    profile: &Profile,
+    dialer: &Rc<Dialer>,
     opts: ClientOptions,
     global_id: [u8; 8],
-    mut send: mpsc::Receiver<(Address, u16, Vec<u8>)>,
-    mut receive: socks::XudpReply,
+    mut send: mpsc::Receiver<(Destination, Vec<u8>)>,
+    mut answers: Answers,
 ) -> io::Result<()> {
     let first = loop {
         let Some(pkt) = send.recv().await else {
             return Ok(());
         };
-        if pkt.2.len() <= MAX_XUDP_PAYLOAD {
+        if pkt.1.len() <= MAX_XUDP_PAYLOAD {
             break pkt;
         }
     };
     let deadline = Instant::now() + opts.connect_timeout;
-    let opened = timeout_at(deadline, open(profile, false, deadline))
-        .await
-        .map_err(timed_out)
-        .and_then(|r| r)?;
+    let opened = dialer.open(false, deadline).await?;
     let sock = opened.sock;
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
@@ -106,12 +97,17 @@ pub async fn run_xudp(
     tx.kernel_now();
 
     let sub_id: u16 = 1;
-    let last_dest: Rc<RefCell<Option<(Address, u16)>>> = Rc::new(RefCell::new(Some((first.0.clone(), first.1))));
+    // Where the last datagram went: what an answer without a source came from.
+    let (dest, data) = first;
+    let last_dest = RefCell::new(dest);
 
     // Coalesce VLESS Mux header + first XUDP NEW frame into one TLS record.
-    let req = mux_request(&profile.uuid);
-    let mut first_frame = Vec::with_capacity(64 + first.2.len());
-    encode_xudp_new(&mut first_frame, sub_id, &first.0, first.1, &global_id, &first.2);
+    let req = mux_request(dialer.uuid());
+    let mut first_frame = Vec::with_capacity(64 + data.len());
+    {
+        let (addr, port) = &*last_dest.borrow();
+        codec::encode_udp(&mut first_frame, sub_id, addr, *port, Some(&global_id), &data);
+    }
     timeout_at(deadline, tx.write_prefixed(&req, &first_frame))
         .await
         .map_err(timed_out)
@@ -119,21 +115,19 @@ pub async fn run_xudp(
     drop(first_frame);
 
     let idle = Activity::new();
-    let upload_last = Rc::clone(&last_dest);
-    let download_last = last_dest;
 
     let upload = async {
         let mut frame = Vec::with_capacity(2048);
-        let mut pending: Option<(Address, u16, Vec<u8>)> = None;
+        let mut pending: Option<(Destination, Vec<u8>)> = None;
         let max_batch = tx.max_chunk();
         loop {
-            let (addr, port, data) = match pending.take() {
+            let (dest, data) = match pending.take() {
                 Some(pkt) => pkt,
                 None => match send.recv().await {
                     Some(pkt) => pkt,
                     None => {
                         frame.clear();
-                        encode_mux_end(&mut frame, sub_id);
+                        codec::encode_end(&mut frame, sub_id, 0);
                         let _ = tx.write_chunk(&frame).await;
                         return tx.close().await;
                     }
@@ -143,22 +137,23 @@ pub async fn run_xudp(
                 continue;
             }
             frame.clear();
-            *upload_last.borrow_mut() = Some((addr.clone(), port));
-            encode_xudp_keep(&mut frame, sub_id, &addr, port, &data);
+            codec::encode_udp(&mut frame, sub_id, &dest.0, dest.1, None, &data);
+            last_dest.replace(dest);
             // Coalesce additional already-queued packets into one TLS record.
             while frame.len() < max_batch {
                 match send.try_recv() {
                     Ok(next) => {
-                        if next.2.len() > MAX_XUDP_PAYLOAD {
+                        if next.1.len() > MAX_XUDP_PAYLOAD {
                             continue;
                         }
-                        let approx = 32 + next.2.len();
+                        let approx = 32 + next.1.len();
                         if frame.len() + approx > max_batch {
                             pending = Some(next);
                             break;
                         }
-                        *upload_last.borrow_mut() = Some((next.0.clone(), next.1));
-                        encode_xudp_keep(&mut frame, sub_id, &next.0, next.1, &next.2);
+                        let (dest, data) = next;
+                        codec::encode_udp(&mut frame, sub_id, &dest.0, dest.1, None, &data);
+                        last_dest.replace(dest);
                     }
                     Err(_) => break,
                 }
@@ -172,31 +167,15 @@ pub async fn run_xudp(
         let mut pending = read_response(&mut rx).await?;
         let mut start = 0_usize;
         loop {
-            while let Some(frame) = parse_xudp_frame(&pending[start..])? {
-                match frame {
-                    XudpFrame::Data {
-                        source,
-                        payload,
-                        consumed,
-                    } => {
-                        let target = source.or_else(|| download_last.borrow().clone());
-                        if let Some((addr, port)) = target {
-                            let bytes = &pending[start + payload.start..start + payload.end];
-                            receive.send(&addr, port, bytes).await;
-                            idle.touch();
-                        }
-                        start += consumed;
-                    }
-                    XudpFrame::KeepAlive { consumed } => {
-                        idle.touch();
-                        start += consumed;
-                    }
-                    XudpFrame::Control { consumed } => {
-                        start += consumed;
-                    }
-                    XudpFrame::End => return Ok(()),
-                }
+            let (read, end) = take_answers(&pending[start..], &last_dest.borrow(), &mut answers);
+            if read > 0 {
+                idle.touch();
+                answers.send().await;
             }
+            if let Some(end) = end {
+                return end;
+            }
+            start += read;
             if start == pending.len() {
                 pending.clear();
                 start = 0;
@@ -226,13 +205,35 @@ pub async fn run_xudp(
     res
 }
 
-struct Opened {
+/// Collects the answers in complete XUDP `frames`, `last` being the source of
+/// those that name none. Returns the length of what it read, and how the
+/// session ended if it did.
+fn take_answers(frames: &[u8], last: &Destination, answers: &mut Answers) -> (usize, Option<io::Result<()>>) {
+    let mut read = 0;
+    loop {
+        let (frame, consumed) = match codec::parse_reply(&frames[read..]) {
+            Ok(Some(next)) => next,
+            Ok(None) => return (read, None),
+            Err(e) => return (read, Some(Err(e))),
+        };
+        read += consumed;
+        if frame.status == codec::STATUS_END {
+            return (read, Some(Ok(())));
+        }
+        if frame.status != codec::STATUS_KEEPALIVE && frame.option & codec::OPT_DATA != 0 {
+            answers.add(frame.dest.as_ref().unwrap_or(last), frame.data);
+        }
+    }
+}
+
+/// A tunnel past its TLS handshake that has not sent a request yet.
+pub struct Opened {
     sock: TcpStream,
     keys: reality::Keys,
     vision: bool,
 }
 
-async fn connect_addrs(addrs: Vec<std::net::SocketAddr>, deadline: Instant) -> io::Result<TcpStream> {
+async fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(io::Error::new(
@@ -248,59 +249,56 @@ async fn connect_addrs(addrs: Vec<std::net::SocketAddr>, deadline: Instant) -> i
         crate::net::enable_keepalive(&s);
         Ok(s)
     } else {
-        crate::net::race_connect(addrs, HE_DELAY, remaining).await
+        crate::net::race_connect(addrs.to_vec(), HE_DELAY, remaining).await
     }
 }
 
-async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStream, bool)> {
-    let (addrs, from_cache) = profile.resolve_server(deadline).await?;
-    match connect_addrs(addrs, deadline).await {
-        Ok(s) => Ok((s, from_cache)),
-        Err(_) if from_cache && Instant::now() < deadline => {
-            // Cached server IP may have rotated; invalidate and retry once.
-            profile.invalidate_server_dns();
-            let (fresh, _) = profile.resolve_server(deadline).await?;
-            let s = connect_addrs(fresh, deadline).await?;
-            Ok((s, false))
-        }
-        Err(e) => {
-            if from_cache {
-                profile.invalidate_server_dns();
+async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStream, Option<Arc<[SocketAddr]>>)> {
+    let (addrs, from_cache) = profile.addrs.get(deadline).await?;
+    match connect_addrs(&addrs, deadline).await {
+        Ok(sock) => Ok((sock, from_cache.then_some(addrs))),
+        Err(error) if from_cache => {
+            // A cached IP may have rotated. Retry the TCP connection once,
+            // sharing the original deadline and any concurrent refresh.
+            profile.addrs.forget(&addrs);
+            if Instant::now() >= deadline {
+                return Err(error);
             }
-            Err(e)
+            let (fresh, _) = profile.addrs.get(deadline).await?;
+            Ok((connect_addrs(&fresh, deadline).await?, None))
         }
+        Err(error) => Err(error),
     }
+}
+
+/// Opens a tunnel, giving up at `deadline` wherever it got to.
+pub async fn open_by(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
+    timeout_at(deadline, open(profile, allow_vision, deadline))
+        .await
+        .unwrap_or_else(|elapsed| Err(timed_out(elapsed)))
 }
 
 async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
-    let (mut sock, from_cache) = dial_server(profile, deadline).await?;
-    let res = match &profile.transport {
+    let (mut sock, cached) = dial_server(profile, deadline).await?;
+    let (keys, vision) = match &profile.transport {
         Transport::Reality {
             sni,
             public_key,
             short_id,
             vision,
-        } => {
-            let keys = reality::connect(&mut sock, sni, public_key, short_id, deadline).await?;
-            Ok(Opened {
-                sock,
-                keys,
-                vision: *vision && allow_vision,
-            })
-        }
-        Transport::Tls { name, config } => {
-            let keys = tls_handshake(&mut sock, name.clone(), Arc::clone(config), deadline).await?;
-            Ok(Opened {
-                sock,
-                keys,
-                vision: false,
-            })
-        }
-    };
-    if res.is_err() && from_cache {
-        profile.invalidate_server_dns();
+        } => reality::connect(&mut sock, sni, public_key, short_id, deadline)
+            .await
+            .map(|keys| (keys, *vision && allow_vision)),
+        Transport::Tls { name, config } => tls_handshake(&mut sock, name.clone(), Arc::clone(config), deadline)
+            .await
+            .map(|keys| (keys, false)),
     }
-    res
+    .inspect_err(|_| {
+        if let Some(addrs) = cached {
+            profile.addrs.forget(&addrs);
+        }
+    })?;
+    Ok(Opened { sock, keys, vision })
 }
 
 async fn flush_rustls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
@@ -373,9 +371,51 @@ async fn tls_handshake(
 }
 
 impl Opened {
-    async fn run(
+    /// Spares are opened before it is known what they will carry.
+    pub fn restrict_vision(mut self, allowed: bool) -> Self {
+        self.vision &= allowed;
+        self
+    }
+
+    /// Whether the server still holds its side open. Session tickets may be
+    /// waiting to be read, so this asks for the socket's state, not its data.
+    pub fn is_live(&self) -> bool {
+        let mut fd = libc::pollfd {
+            fd: self.sock.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of a call that does not block.
+        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+    }
+
+    /// Ends a tunnel that was never used: close_notify, then a FIN. Session
+    /// tickets may be waiting or still on their way, and a socket closed on
+    /// unread data sends a reset, so they are read until the server closes too.
+    pub async fn discard(self) {
+        const WAIT: Duration = Duration::from_secs(1);
+        const MAX_UNREAD: usize = 64 * 1024;
+        let Opened { sock, keys, .. } = self;
+        let end = async {
+            let activity = Activity::new();
+            let traffic = RefCell::new(TrafficState::new());
+            Tx::new(&sock, keys.tx, false, &traffic, &activity)?.close().await?;
+            let mut buf = [0; 1024];
+            let mut unread = 0;
+            while unread < MAX_UNREAD {
+                match read_some(&sock, &mut buf).await? {
+                    0 => break,
+                    n => unread += n,
+                }
+            }
+            io::Result::Ok(())
+        };
+        let _ = tokio::time::timeout(WAIT, end).await;
+    }
+
+    pub async fn run(
         self,
-        profile: &Profile,
+        uuid: &[u8; 16],
         opts: ClientOptions,
         mut job: Job,
         dest: &(Address, u16),
@@ -384,7 +424,7 @@ impl Opened {
         let vision = self.vision;
         let sock = self.sock;
         let is_udp = matches!(&job, Job::Udp { .. });
-        let request = request(&profile.uuid, dest, is_udp, vision);
+        let request = request(uuid, dest, is_udp, vision);
         let activity = Activity::new();
         let traffic = RefCell::new(TrafficState::new());
         let rx_ktls = opts.kernel_tls.supports(self.keys.rx.aead);
@@ -431,13 +471,13 @@ impl Opened {
         };
         job.started(write_res).await?;
         if vision {
-            tx.set_vision(profile.uuid);
+            tx.set_vision(*uuid);
             tx.release_kernel();
         }
         match job {
             Job::Tcp { local, initial, .. } => {
                 let r = tokio::select! {
-                    r = relay_tcp(&sock, &local, &mut rx, &mut tx, &activity, profile.uuid, vision, initial, sent_initial) => r,
+                    r = relay_tcp(&sock, &local, &mut rx, &mut tx, &activity, *uuid, vision, initial, sent_initial) => r,
                     _ = activity.idle_expired(opts.idle_timeout) => {
                         Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
                     }
@@ -448,8 +488,8 @@ impl Opened {
                 }
                 r
             }
-            Job::Udp { send, receive } => {
-                let r = relay_udp(&mut rx, &mut tx, send, receive).await;
+            Job::Udp { send, answers } => {
+                let r = relay_udp(&mut rx, &mut tx, send, dest, answers).await;
                 if r.is_err() {
                     crate::net::set_linger_zero(&sock);
                 }
@@ -482,22 +522,8 @@ async fn relay_tcp(
             }
         }
         drop(initial);
-        if !tx.bypasses_userspace() {
-            let init_cap = tx.max_read_chunk().min(16 * 1024);
-            let mut buf = vec![0_u8; init_cap];
-            while !tx.bypasses_userspace() {
-                let max_cap = tx.max_read_chunk();
-                let cap = buf.len().min(max_cap);
-                let n = read_some(local, &mut buf[..cap]).await?;
-                if n == 0 {
-                    return tx.close().await;
-                }
-                tx.write_chunk(&buf[..n]).await?;
-                if n == cap && buf.len() < max_cap {
-                    let next = (buf.len() * 2).min(max_cap);
-                    buf.resize(next, 0);
-                }
-            }
+        if tx.send_from(local, |_| {}).await? {
+            return Ok(());
         }
         tx.release_splice_buffers();
         crate::net::restore_default_notsent_lowat(sock);
@@ -542,7 +568,8 @@ async fn relay_udp(
     rx: &mut Rx<'_>,
     tx: &mut Tx<'_>,
     mut send: mpsc::Receiver<Vec<u8>>,
-    mut receive: socks::DatagramReply,
+    dest: &Destination,
+    mut answers: Answers,
 ) -> io::Result<()> {
     let idle = Activity::new();
     let upload = async {
@@ -587,11 +614,14 @@ async fn relay_udp(
                 let Some(packet) = pending.get(start + 2..end) else {
                     break;
                 };
-                receive.send(packet).await;
-                idle.touch();
+                answers.add(dest, packet);
                 start = end;
             }
-            pending.drain(..start);
+            if start > 0 {
+                idle.touch();
+                answers.send().await;
+                pending.drain(..start);
+            }
             let Some(chunk) = rx.read_chunk().await? else {
                 return if pending.is_empty() {
                     Ok(())
@@ -653,116 +683,6 @@ fn mux_request(uuid: &[u8; 16]) -> Vec<u8> {
     header
 }
 
-fn encode_xudp_new(out: &mut Vec<u8>, id: u16, addr: &Address, port: u16, global_id: &[u8; 8], data: &[u8]) {
-    let start = out.len();
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.push(MUX_STATUS_NEW);
-    out.push(MUX_OPT_DATA);
-    out.push(MUX_NET_UDP);
-    write_port_addr(out, addr, port);
-    out.extend_from_slice(global_id);
-    let mlen = (out.len() - start - 2) as u16;
-    out[start..start + 2].copy_from_slice(&mlen.to_be_bytes());
-    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    out.extend_from_slice(data);
-}
-
-fn encode_xudp_keep(out: &mut Vec<u8>, id: u16, addr: &Address, port: u16, data: &[u8]) {
-    let start = out.len();
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.push(MUX_STATUS_KEEP);
-    out.push(MUX_OPT_DATA);
-    out.push(MUX_NET_UDP);
-    write_port_addr(out, addr, port);
-    let mlen = (out.len() - start - 2) as u16;
-    out[start..start + 2].copy_from_slice(&mlen.to_be_bytes());
-    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    out.extend_from_slice(data);
-}
-
-fn encode_mux_end(out: &mut Vec<u8>, id: u16) {
-    out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&id.to_be_bytes());
-    out.push(MUX_STATUS_END);
-    out.push(0);
-}
-
-enum XudpFrame {
-    Data {
-        source: Option<(Address, u16)>,
-        payload: std::ops::Range<usize>,
-        consumed: usize,
-    },
-    KeepAlive {
-        consumed: usize,
-    },
-    Control {
-        consumed: usize,
-    },
-    End,
-}
-
-/// Parses one downlink Mux.Cool frame from the front of `buf`.
-fn parse_xudp_frame(buf: &[u8]) -> io::Result<Option<XudpFrame>> {
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let mlen = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
-    if !(4..=512).contains(&mlen) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "xudp: bad metadata length"));
-    }
-    if buf.len() < 2 + mlen {
-        return Ok(None);
-    }
-    let meta = &buf[2..2 + mlen];
-    let status = meta[2];
-    let option = meta[3];
-    if !matches!(
-        status,
-        MUX_STATUS_NEW | MUX_STATUS_KEEP | MUX_STATUS_END | MUX_STATUS_KEEPALIVE
-    ) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "xudp: unknown frame status"));
-    }
-    let mut source = None;
-    if matches!(status, MUX_STATUS_NEW | MUX_STATUS_KEEP) && mlen > 5 && meta[4] == MUX_NET_UDP {
-        let (addr_port, _) =
-            read_port_addr(&meta[5..]).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xudp: bad address"))?;
-        source = Some(addr_port);
-    }
-    let mut total = 2 + mlen;
-    let payload = if option & MUX_OPT_DATA != 0 {
-        if buf.len() < total + 2 {
-            return Ok(None);
-        }
-        let dlen = usize::from(u16::from_be_bytes([buf[total], buf[total + 1]]));
-        total += 2;
-        if buf.len() < total + dlen {
-            return Ok(None);
-        }
-        let r = total..total + dlen;
-        total += dlen;
-        Some(r)
-    } else {
-        None
-    };
-    if status == MUX_STATUS_END {
-        return Ok(Some(XudpFrame::End));
-    }
-    if status == MUX_STATUS_KEEPALIVE {
-        return Ok(Some(XudpFrame::KeepAlive { consumed: total }));
-    }
-    match payload {
-        Some(payload) => Ok(Some(XudpFrame::Data {
-            source,
-            payload,
-            consumed: total,
-        })),
-        None => Ok(Some(XudpFrame::Control { consumed: total })),
-    }
-}
-
 async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream) -> io::Result<()> {
     let mut at = 0;
     while let Some(chunk) = rx.read_chunk().await? {
@@ -808,6 +728,135 @@ async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
     ))
 }
 
-fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
+pub fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "timed out opening the VLESS tunnel")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Hash;
+    use crate::tls::record::Aead;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// A tunnel nobody used, and the server's side of its connection.
+    async fn unused() -> (Opened, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sock, (peer, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let keys = || DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7; 32]);
+        let keys = reality::Keys {
+            rx: keys(),
+            tx: keys(),
+            buffered: Vec::new(),
+        };
+        let vision = false;
+        (Opened { sock, keys, vision }, peer)
+    }
+
+    #[tokio::test]
+    async fn a_discarded_tunnel_takes_what_the_server_still_sends() {
+        let (tunnel, mut peer) = unused().await;
+        let server = async {
+            peer.read_to_end(&mut Vec::new()).await.unwrap();
+            // Tickets that crossed the close. A closed socket answers the
+            // first with a reset, which fails the second.
+            for _ in 0..2 {
+                peer.write_all(&[0; 64]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            drop(peer);
+        };
+        tokio::join!(tunnel.discard(), server);
+    }
+
+    #[tokio::test]
+    async fn a_discarded_tunnel_does_not_wait_for_a_server_that_keeps_it_open() {
+        let limit = Duration::from_secs(3);
+        let (tunnel, silent) = unused().await;
+        let (busy, mut peer) = unused().await;
+        let flood = async { while peer.write_all(&[0; 16 * 1024]).await.is_ok() {} };
+        let both = async { tokio::join!(tunnel.discard(), busy.discard(), flood) };
+        tokio::time::timeout(limit, both).await.unwrap();
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn the_server_uses_the_cipher_that_costs_this_client_least() {
+        crate::client::tests::with_test_server(async |_, link, pin| {
+            let profile = Profile::parse(&link, Some(&pin)).unwrap();
+            let tunnel = open(&profile, false, Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            let cheapest = if crate::client::profile::has_aes() {
+                Aead::Aes128Gcm
+            } else {
+                Aead::Chacha20Poly1305
+            };
+            assert_eq!((tunnel.keys.rx.aead, tunnel.keys.tx.aead), (cheapest, cheapest));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_handshake_invalidates_cached_server_addresses() {
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let link =
+            format!("vless://eeeeeeee-1111-4111-8111-111111111111@localhost:{port}/?sni=server.test&security=tls");
+        let profile = Profile::parse(&link, Some(&"cd".repeat(32))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(!profile.addrs.get(deadline).await.unwrap().1);
+        assert!(profile.addrs.get(deadline).await.unwrap().1);
+        let gone = async {
+            let (sock, _) = peer.accept().await.unwrap();
+            drop(sock);
+        };
+        let (result, ()) = timeout_at(deadline, async { tokio::join!(open(&profile, false, deadline), gone) })
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            !profile.addrs.get(deadline).await.unwrap().1,
+            "the next connection must resolve again"
+        );
+    }
+
+    /// The server can answer and end the session in one record. What came
+    /// before the end still goes to the app.
+    #[tokio::test]
+    async fn answers_before_the_end_of_the_session_are_kept() {
+        let v4 = |last| Address::V4([192, 0, 2, last].into());
+        let last = (v4(1), 53);
+        let mut wire = Vec::new();
+        codec::encode_udp(&mut wire, 1, &v4(2), 5353, None, b"named");
+        // Without a source: id 1, Keep (2), data.
+        wire.extend_from_slice(&[0, 4, 0, 1, 2, codec::OPT_DATA, 0, 7]);
+        wire.extend_from_slice(b"unnamed");
+        let open = wire.len();
+        codec::encode_end(&mut wire, 1, 0);
+
+        let mut answers = Answers::for_test();
+        let (read, end) = take_answers(&wire[..open + 3], &last, &mut answers);
+        assert_eq!(read, open, "a frame cut short stays");
+        assert!(end.is_none());
+        let expected = [
+            &b"\0\0\0\x01\xc0\0\x02\x02\x14\xe9named"[..],
+            b"\0\0\0\x01\xc0\0\x02\x01\0\x35unnamed",
+        ];
+        assert_eq!(answers.list(), expected);
+
+        let mut answers = Answers::for_test();
+        let (read, end) = take_answers(&wire, &last, &mut answers);
+        assert_eq!(read, wire.len());
+        end.unwrap().unwrap();
+        assert_eq!(answers.list(), expected);
+
+        wire[open..open + 2].copy_from_slice(&[0, 1]);
+        let mut answers = Answers::for_test();
+        let (_, end) = take_answers(&wire, &last, &mut answers);
+        end.unwrap().unwrap_err();
+        assert_eq!(answers.list(), expected);
+    }
 }

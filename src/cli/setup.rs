@@ -1,12 +1,13 @@
 //! `reality-ktls setup`: a guided first configuration.
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::net::IpAddr;
 use std::path::Path;
 
 use super::doc::{string, strings};
 use super::term::{Color, Res, Term};
-use super::{actions, show_cover_report, system, valid_address, valid_user_name};
+use super::{actions, files, show_cover_report, system, valid_address, valid_user_name};
 use crate::check_cover::{Line, Target};
 use crate::config::split_host_port;
 use crate::{crypto, util};
@@ -190,18 +191,20 @@ fn ask_ktls<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, reality_name: O
 }
 
 fn ask_users<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<Vec<(String, String)>> {
-    let mut users: Vec<(String, String)> = Vec::new();
+    let mut users = Vec::new();
+    let mut taken = HashSet::new();
     loop {
-        let default = format!("user{}", users.len() + 1);
+        let default = super::suggest_user(users.len() + 1, |name| taken.contains(name));
         let name = t.ask_valid("User name", Some(&default), |s| {
             valid_user_name(s)?;
-            if users.iter().any(|(n, _)| n == s) {
+            if taken.contains(s) {
                 return Err(format!("`{s}` is already added"));
             }
             Ok(s.to_owned())
         })?;
         let uuid = util::format_uuid(&util::random_uuid());
         t.ok(&format!("{name}: {uuid}"));
+        taken.insert(name.clone());
         users.push((name, uuid));
         if !t.confirm("Add another user?", false)? {
             return Ok(users);
@@ -389,7 +392,13 @@ pub fn command(config_path: &Path) -> Res<()> {
             return Ok(());
         }
     }
-    if config_path.exists() {
+    let previous = if config_path
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", config_path.display()))?
+    {
+        let before = crate::config::open_file(config_path)
+            .and_then(crate::config::config_bytes)
+            .map_err(|e| format!("{}: {e}", config_path.display()))?;
         t.warn(&format!("{} already exists.", config_path.display()));
         match t.choose(
             "What now?",
@@ -400,11 +409,13 @@ pub fn command(config_path: &Path) -> Res<()> {
             ],
             1,
         )? {
-            0 => {}
+            0 => Some(before),
             1 => return super::menu::run(&mut t, config_path),
             _ => return Ok(()),
         }
-    }
+    } else {
+        None
+    };
 
     let local = crate::net::LocalAddrs::new();
     let nobody = crate::net::LocalAddrs::with_addrs(vec![]);
@@ -434,31 +445,12 @@ pub fn command(config_path: &Path) -> Res<()> {
         return Ok(());
     };
     let text = render(&answers);
-    let base = config_path.parent().unwrap_or(Path::new("."));
-    let config =
-        crate::config::parse(&text, base).map_err(|e| format!("setup produced an invalid config (a bug): {e}"))?;
+    let config = crate::config::parse_at(&text, config_path, None)
+        .map_err(|e| format!("setup cannot save this configuration: {e}"))?;
     let new_dir = config_path
         .parent()
         .is_some_and(|d| !d.as_os_str().is_empty() && !d.exists());
-    if config_path.exists() {
-        // Replace means a fresh file with fresh permissions, after a backup.
-        let bak = system::backup_path(config_path);
-        std::fs::rename(config_path, &bak).map_err(|e| format!("{}: {e}", bak.display()))?;
-        if let Err(e) = system::write_config(config_path, &text) {
-            // Without a config the service cannot start, and the menu would
-            // offer setup again: a new key, and every client broken.
-            let _ = std::fs::remove_file(config_path);
-            return Err(match std::fs::rename(&bak, config_path) {
-                Ok(()) => format!("{e}; the previous config was put back"),
-                Err(r) => format!(
-                    "{e}; the previous config is {} (could not move it back: {r})",
-                    bak.display()
-                ),
-            });
-        }
-    } else {
-        system::write_config(config_path, &text)?;
-    }
+    files::install(config_path, previous.as_deref(), &text)?;
     t.ok(&format!("wrote {}", config_path.display()));
 
     // The service account first: the certificate hook hands files to its group.
@@ -493,15 +485,13 @@ pub fn command(config_path: &Path) -> Res<()> {
     }
 
     t.heading("Share links");
-    for (name, _) in &answers.users {
-        actions::print_links(&mut t, &config, name, None);
-    }
+    actions::print_links(&mut t, &config, None, None);
     t.blank();
     t.say(&format!(
         "Manage users and the service any time with {}.",
         t.paint(Color::Bold, "reality-ktls menu")
     ));
-    Ok(())
+    t.flush().map_err(|e| format!("configuration saved, {e}"))
 }
 
 #[cfg(test)]
@@ -509,6 +499,15 @@ mod tests {
     use super::*;
     use crate::check_cover::Verdict;
     use crate::cli::term::tests::{output, scripted};
+
+    #[test]
+    fn setup_suggests_a_free_name_after_a_manual_choice() {
+        let mut t = scripted("user2\ny\n\nn\n");
+        let users = ask_users(&mut t).unwrap();
+        assert_eq!(users[0].0, "user2");
+        assert_eq!(users[1].0, "user3");
+        assert!(!output(&t).contains("already added"));
+    }
 
     fn env<'a>(probe: &'a dyn Fn(&Target, u16) -> Option<Vec<Line>>, exists: &'a dyn Fn(&str) -> bool) -> Env<'a> {
         Env {

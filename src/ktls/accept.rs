@@ -23,18 +23,7 @@ pub struct KtlsState {
 
 impl KtlsState {
     pub fn new(cfg: &config::Ktls) -> Result<Self, String> {
-        let certs = load_chain(&cfg.cert, &cfg.domains)?;
-        // Not refused: a restart that refuses it would take REALITY down too,
-        // and a renewal plus reload fixes it. Said loudly instead.
-        if let Err(e) = still_valid(&certs[0], unix_now()) {
-            crate::log!(
-                0,
-                "ktls_certificate_expired",
-                path = cfg.cert.display(),
-                note = format!("{e}; verifying clients fail until it is renewed and reloaded")
-            );
-        }
-        let mut server_config = with_key(cfg, certs)?;
+        let mut server_config = load_server_pair(cfg)?;
         server_config.alpn_protocols = cfg.alpn.clone();
         server_config.enable_secret_extraction = true;
         server_config.send_tls13_tickets = 2;
@@ -46,10 +35,27 @@ impl KtlsState {
     }
 }
 
+/// Validate server credentials without starting a ticket service or session cache.
+pub fn load_server_pair(cfg: &config::Ktls) -> Result<rustls::ServerConfig, String> {
+    let certs = load_chain(&cfg.cert, &cfg.domains)?;
+    // Not refused: a restart that refuses it would take REALITY down too,
+    // and a renewal plus reload fixes it. Said loudly instead.
+    if let Err(e) = still_valid(&certs[0], unix_now()) {
+        crate::log!(
+            0,
+            "ktls_certificate_expired",
+            path = cfg.cert.display(),
+            note = format!("{e}; verifying clients fail until it is renewed and reloaded")
+        );
+    }
+    with_key(cfg, certs)
+}
+
 /// A server config for `certs` and the key at `cfg.key`, which must load and
 /// belong to the leaf.
 fn with_key(cfg: &config::Ktls, certs: Vec<CertificateDer<'static>>) -> Result<rustls::ServerConfig, String> {
-    let key = PrivateKeyDer::from_pem_file(&cfg.key).map_err(|e| format!("{}: {e}", cfg.key.display()))?;
+    let key = PrivateKeyDer::from_pem_slice(&config::credential_bytes(&cfg.key)?)
+        .map_err(|e| format!("{}: {e}", cfg.key.display()))?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -84,8 +90,7 @@ fn covers_domains(leaf: &CertificateDer<'_>, domains: &[String]) -> Result<(), S
 
 /// The chain at `path`, its leaf checked against `domains`.
 fn load_chain(path: &std::path::Path, domains: &[String]) -> Result<Vec<CertificateDer<'static>>, String> {
-    let certs = CertificateDer::pem_file_iter(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
+    let certs = CertificateDer::pem_slice_iter(&config::credential_bytes(path)?)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if certs.is_empty() {
@@ -278,6 +283,13 @@ async fn handshake_inner(
 
 #[cfg(test)]
 pub(crate) mod fixture {
+    pub(crate) fn write_pair() -> tempfile::TempDir {
+        let dir = crate::test_dir();
+        std::fs::write(dir.path().join("cert.pem"), CERT).unwrap();
+        std::fs::write(dir.path().join("key.pem"), KEY).unwrap();
+        dir
+    }
+
     pub(crate) const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBljCCATygAwIBAgIUAgviEJu1C7RWYWzuP6g5CPjHb9MwCgYIKoZIzj0EAwIw\nFTETMBEGA1UEAwwKdGVzdC5sb2NhbDAeFw0yNjExMjEwMDUxMTNaFw0zNjExMTgw\nMDUxMTNaMBUxEzARBgNVBAMMCnRlc3QubG9jYWwwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAASmelznfL0J8P8n/8HZ+lZ9ImONOgffSZy7iv+boXQNuCuZ8nry0A1s\nT9xo7O9D6U1WqPO5ToIJALgOyiv4TdkDo2owaDAdBgNVHQ4EFgQU40965MFTbHTy\nTyyARZ/zLca+eI8wHwYDVR0jBBgwFoAU40965MFTbHTyTyyARZ/zLca+eI8wDwYD\nVR0TAQH/BAUwAwEB/zAVBgNVHREEDjAMggp0ZXN0LmxvY2FsMAoGCCqGSM49BAMC\nA0gAMEUCIQCVhdZyzJI8FDhMP9hNLs3AahxiSl0kZxPz97XI/FPUYgIgKp/+rKgo\nbRaHmScut1npCvkGhhvyhdqmwVHzQti25L0=\n-----END CERTIFICATE-----\n";
     pub(crate) const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoZy/7RDo0eE8PZWa\nMfTV7JZeZ1BV3lusvjzX6ucu94yhRANCAASmelznfL0J8P8n/8HZ+lZ9ImONOgff\nSZy7iv+boXQNuCuZ8nry0A1sT9xo7O9D6U1WqPO5ToIJALgOyiv4TdkD\n-----END PRIVATE KEY-----\n";
 }
@@ -293,7 +305,7 @@ mod tests {
     use std::io::{Read, Write};
     use tokio::net::TcpListener;
 
-    use super::fixture::{CERT, KEY};
+    use super::fixture::{CERT, write_pair};
 
     #[derive(Debug)]
     struct NoVerify;
@@ -349,21 +361,16 @@ mod tests {
         Arc::new(cfg)
     }
 
-    fn state(tag: &str) -> KtlsState {
-        let dir = std::env::temp_dir().join(format!("ktls-test-{}-{tag}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("c.pem"), CERT).unwrap();
-        std::fs::write(dir.join("k.pem"), KEY).unwrap();
-        let s = KtlsState::new(&state_config(&dir)).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-        s
+    fn state() -> KtlsState {
+        let dir = write_pair();
+        KtlsState::new(&state_config(dir.path())).unwrap()
     }
 
     fn state_config(dir: &std::path::Path) -> config::Ktls {
         config::Ktls {
             domains: vec!["test.local".into()],
-            cert: dir.join("c.pem"),
-            key: dir.join("k.pem"),
+            cert: dir.join("cert.pem"),
+            key: dir.join("key.pem"),
             alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             kernel: false,
             fallback: config::Fallback {
@@ -420,10 +427,9 @@ mod tests {
     }
 
     async fn run_case(
-        tag: &str,
         cfg: Arc<rustls::ClientConfig>,
     ) -> (NamedGroup, rustls::ProtocolVersion, Option<Vec<u8>>, Version) {
-        let st = state(tag);
+        let st = state();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = tokio::spawn(run_client(cfg, addr));
@@ -466,7 +472,7 @@ mod tests {
     #[tokio::test]
     async fn tls13_handshake_keys_and_mlkem() {
         let cfg = client_config(&[&rustls::version::TLS13], None);
-        let (g, v, alpn, ver) = run_case("t13", cfg).await;
+        let (g, v, alpn, ver) = run_case(cfg).await;
         assert_eq!(g, NamedGroup::X25519MLKEM768);
         assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
         assert_eq!(ver, Version::Tls13);
@@ -476,7 +482,7 @@ mod tests {
     #[tokio::test]
     async fn tls12_handshake_keys() {
         let cfg = client_config(&[&rustls::version::TLS12], None);
-        let (_, v, _, ver) = run_case("t12", cfg).await;
+        let (_, v, _, ver) = run_case(cfg).await;
         assert_eq!(v, rustls::ProtocolVersion::TLSv1_2);
         assert_eq!(ver, Version::Tls12);
     }
@@ -487,13 +493,13 @@ mod tests {
             &[&rustls::version::TLS13],
             Some(vec![rustls::crypto::aws_lc_rs::kx_group::X25519]),
         );
-        let (g, ..) = run_case("x25519", cfg).await;
+        let (g, ..) = run_case(cfg).await;
         assert_eq!(g, NamedGroup::X25519);
     }
 
     #[tokio::test]
     async fn garbage_after_hello_is_invalid_data() {
-        let st = state("garbage");
+        let st = state();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = tokio::spawn(async move {
@@ -527,7 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_times_out() {
-        let st = state("timeout");
+        let st = state();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = tokio::spawn(async move {
@@ -580,11 +586,8 @@ mod tests {
     #[test]
     fn a_key_for_another_certificate_is_refused() {
         use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
-        let dir = std::env::temp_dir().join(format!("ktls-test-{}-pair", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("c.pem"), CERT).unwrap();
-        std::fs::write(dir.join("k.pem"), KEY).unwrap();
-        let mut cfg = state_config(&dir);
+        let dir = write_pair();
+        let mut cfg = state_config(dir.path());
         assert!(check_pair(&cfg).is_ok());
         let rng = aws_lc_rs::rand::SystemRandom::new();
         let other = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
@@ -600,17 +603,16 @@ mod tests {
             b64.push('=');
         }
         std::fs::write(
-            dir.join("other.pem"),
+            dir.path().join("other.pem"),
             format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n"),
         )
         .unwrap();
-        cfg.key = dir.join("other.pem");
+        cfg.key = dir.path().join("other.pem");
         assert!(cert_covers(&cfg.cert, &cfg.domains).is_ok());
         match check_pair(&cfg) {
             Err(CertIssue::Unusable(e)) => assert!(e.contains("certificate/key"), "{e}"),
             _ => panic!("a mismatched key passed"),
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

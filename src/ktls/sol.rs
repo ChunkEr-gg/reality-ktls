@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::io::Interest;
@@ -10,6 +11,7 @@ use tokio::net::TcpStream;
 
 use crate::session::ctx::Activity;
 use crate::tls::record::{Aead, DirectionKeys, MAX_PLAINTEXT, Version};
+use crate::util::turn;
 
 pub const SOL_TLS: libc::c_int = 282;
 pub const TCP_ULP: libc::c_int = 31;
@@ -215,13 +217,6 @@ pub fn install(sock: &impl AsRawFd, dir: Direction, keys: &DirectionKeys) -> io:
     Ok(())
 }
 
-pub enum KernelRead {
-    /// n plaintext bytes of application data were read into the buffer.
-    Data(usize),
-    /// close_notify alert or TCP FIN.
-    Eof,
-}
-
 /// 8-byte-aligned control buffer sized generously for TLS_GET_RECORD_TYPE cmsg.
 #[repr(C, align(8))]
 struct CmsgBuf([u8; 64]);
@@ -270,42 +265,41 @@ fn recv_with_type(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<u8>, b
     Ok((n as usize, ty, eor))
 }
 
-/// Reads application data from a socket with TLS_RX installed, handling
-/// control records via recvmsg + TLS_GET_RECORD_TYPE: close_notify -> Eof;
-/// any other alert -> error; post-handshake handshake records -> skipped when
+/// Reads application data from a ready socket with TLS_RX installed, or fails
+/// with `WouldBlock`. Returns 0 at the end of the stream. Handles control
+/// records via recvmsg + TLS_GET_RECORD_TYPE: close_notify -> 0; any other
+/// alert -> error; post-handshake handshake records -> skipped when
 /// `allow_tickets` is true and the record contains only NewSessionTickets,
 /// otherwise error (KeyUpdate is not supported once in the kernel).
-pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_tickets: bool) -> io::Result<KernelRead> {
+pub async fn try_read_kernel(sock: &TcpStream, buf: &mut [u8], allow_tickets: bool) -> io::Result<usize> {
     // A control record is delivered into `buf`; an alert needs 2 bytes, and
     // anything shorter could not tell close_notify from truncation.
     if buf.len() < 16 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "read_kernel buffer too small",
+            "kernel TLS read buffer too small",
         ));
     }
     let fd = sock.as_raw_fd();
     loop {
-        sock.readable().await?;
         let (n, ty, eor) = match sock.try_io(Interest::READABLE, || recv_with_type(fd, buf)) {
             Ok(v) => v,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
         if n == 0 && ty.is_none() {
-            return Ok(KernelRead::Eof);
+            return Ok(0);
         }
         match ty {
             // Legal empty TLS 1.3 application data (e.g. padding-only record): skip.
-            Some(CT_APPLICATION_DATA) if n == 0 => continue,
-            Some(CT_APPLICATION_DATA) => return Ok(KernelRead::Data(n)),
+            Some(CT_APPLICATION_DATA) if n == 0 => turn::next().await,
+            Some(CT_APPLICATION_DATA) => return Ok(n),
             None => {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "missing kTLS record type"));
             }
             Some(CT_ALERT) => {
                 return if n == CLOSE_NOTIFY.len() && buf[..n] == CLOSE_NOTIFY {
-                    Ok(KernelRead::Eof)
+                    Ok(0)
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
@@ -315,6 +309,7 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
             }
             Some(CT_HANDSHAKE) if allow_tickets && n > 0 => {
                 if eor && is_session_tickets(&buf[..n]) {
+                    turn::next().await;
                     continue;
                 }
                 if !eor {
@@ -342,6 +337,7 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
                         done = next_eor;
                     }
                     if is_session_tickets(&acc) {
+                        turn::next().await;
                         continue;
                     }
                 }
@@ -358,13 +354,6 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
             }
         }
     }
-}
-
-/// Reads application data from a socket with TLS_RX installed, rejecting all
-/// post-handshake handshake records (server side).
-#[cfg(test)]
-pub async fn read_kernel(sock: &TcpStream, buf: &mut [u8]) -> io::Result<KernelRead> {
-    read_kernel_with_tickets(sock, buf, false).await
 }
 
 fn send_alert(fd: RawFd, alert: &[u8; 2]) -> io::Result<usize> {
@@ -466,7 +455,16 @@ impl Drop for Pipe {
 }
 
 thread_local! {
-    static POOL: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+    static POOL: RefCell<Pool> = const { RefCell::new(Pool(Vec::new())) };
+}
+
+/// A worker's empty pipes, each counted in `POOLED_PIPES`.
+struct Pool(Vec<Pipe>);
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        POOLED_PIPES.fetch_sub(self.0.len(), Ordering::Relaxed);
+    }
 }
 
 /// A pipe on loan from the pool; goes back only if it is known to be empty.
@@ -478,7 +476,7 @@ struct Lease {
 
 impl Lease {
     fn get() -> io::Result<Lease> {
-        let pooled = POOL.try_with(|p| p.borrow_mut().pop()).ok().flatten();
+        let pooled = POOL.try_with(|p| p.borrow_mut().0.pop()).ok().flatten();
         let pipe = match pooled {
             Some(p) => {
                 POOLED_PIPES.fetch_sub(1, Ordering::Relaxed);
@@ -516,7 +514,7 @@ impl Drop for Lease {
             && !self.dirty
         {
             let _ = POOL.try_with(|p| {
-                let mut p = p.borrow_mut();
+                let p = &mut p.borrow_mut().0;
                 if p.len() < POOL_MAX_PER_WORKER && try_reserve_global_pipe() {
                     p.push(pipe);
                 }
@@ -543,9 +541,9 @@ fn splice_raw(fd_in: RawFd, fd_out: RawFd, len: usize, flags: libc::c_uint) -> i
 
 /// Moves bytes from `from` to `to` with splice(2) through a pipe until EOF
 /// on `from`, touching `activity` on progress. Returns bytes moved. Does not
-/// shut down `to`. `from` must not have TLS_RX installed (use read_kernel);
+/// shut down `to`. `from` must not have TLS_RX installed (use try_read_kernel);
 /// `to` may have TLS_TX installed. Pipes come from a thread-local pool and
-/// are returned only when empty.
+/// go back when empty before waiting for more, so an idle splice has none.
 pub async fn splice(from: &TcpStream, to: &TcpStream, activity: &Activity) -> io::Result<u64> {
     splice_counted(from, to, activity, &|_| {}).await
 }
@@ -558,16 +556,24 @@ pub async fn splice_counted(
     activity: &Activity,
     moved: &dyn Fn(usize),
 ) -> io::Result<u64> {
-    let mut lease = Lease::get()?;
-    let (pr, pw, cap) = {
-        let p = lease.pipe();
-        (p.r, p.w, p.cap)
-    };
+    let mut held = None;
     let (from_fd, to_fd) = (from.as_raw_fd(), to.as_raw_fd());
     let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
     let mut total = 0_u64;
     loop {
-        from.readable().await?;
+        let mut waiting = pin!(turn::readable(from));
+        match turn::at_once(&mut waiting).await {
+            Some(ready) => ready?,
+            None => {
+                held = None;
+                waiting.await?;
+            }
+        }
+        let lease = match &mut held {
+            Some(lease) => lease,
+            None => held.insert(Lease::get()?),
+        };
+        let Pipe { r: pr, w: pw, cap } = *lease.pipe();
         let n = match from.try_io(Interest::READABLE, || splice_raw(from_fd, pw, cap, flags)) {
             Ok(0) => return Ok(total),
             Ok(n) => n,
@@ -591,12 +597,18 @@ pub async fn splice_counted(
             }
         }
         lease.dirty = false;
+        // Nothing is decrypted or copied here, so a byte is much cheaper.
+        turn::spend(n / (4 * turn::BYTES));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
+    use crate::util::fairness;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -710,9 +722,84 @@ mod tests {
         // (current_thread reports a constant 1), so it silently disabled the
         // whole check.
         assert!(
-            POOL.with(|p| !p.borrow().is_empty()),
+            POOL.with(|p| !p.borrow().0.is_empty()),
             "a fully drained pipe must be returned to the pool"
         );
+    }
+
+    /// Neither a long splice nor a read from a socket that has more keeps
+    /// the worker to itself.
+    #[tokio::test]
+    async fn a_busy_connection_lets_others_run() {
+        const TOTAL: usize = 512 * 1024 * 1024;
+        let ((from, source), (to, sink)) = (pair().await, pair().await);
+        let blocking = |sock: TcpStream| {
+            let sock = sock.into_std().unwrap();
+            sock.set_nonblocking(false).unwrap();
+            sock
+        };
+        let (mut source, mut sink) = (blocking(source), blocking(sink));
+        std::thread::spawn(move || {
+            let block = vec![7; 1024 * 1024];
+            for _ in 0..TOTAL / block.len() {
+                std::io::Write::write_all(&mut source, &block).unwrap();
+            }
+        });
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 1024 * 1024];
+            while std::io::Read::read(&mut sink, &mut buf).unwrap() > 0 {}
+        });
+        let moved = Rc::new(Cell::new(0));
+        let count = Rc::clone(&moved);
+        let activity = Activity::new();
+        let work = async {
+            let add = |n| count.set(count.get() + n);
+            splice_counted(&from, &to, &activity, &add).await.unwrap()
+        };
+        let longest = fairness::longest(Rc::clone(&moved), work).await;
+        assert_eq!(moved.get(), TOTAL);
+        assert!(longest <= 4 * 1024 * 1024, "{longest} bytes in one turn");
+    }
+
+    #[test]
+    fn a_worker_that_ends_gives_back_its_share_of_the_pool() {
+        let lend_and_return = || drop(Lease::get().unwrap());
+        for _ in 0..POOL_MAX_GLOBAL {
+            std::thread::spawn(lend_and_return).join().unwrap();
+        }
+        lend_and_return();
+        assert_eq!(POOL.with_borrow(|p| p.0.len()), 1);
+    }
+
+    /// Pipes are a scarce resource: past 16,384 pages the kernel gives a user
+    /// tiny ones.
+    #[tokio::test]
+    async fn waiting_splices_hold_no_pipe() {
+        let spare = || POOL.with_borrow(|p| p.0.len());
+        let ((mut in_a, from_a), (to_a, mut out_a)) = (pair().await, pair().await);
+        let ((mut in_b, from_b), (to_b, mut out_b)) = (pair().await, pair().await);
+        let activity = Activity::new();
+        let both = async { tokio::join!(splice(&from_a, &to_a, &activity), splice(&from_b, &to_b, &activity)) };
+        let mut both = std::pin::pin!(both);
+        for round in 1..=2_u8 {
+            // A splice goes back to waiting in the same poll that writes.
+            let exchange = async {
+                for (input, output) in [(&mut in_a, &mut out_a), (&mut in_b, &mut out_b)] {
+                    let mut got = [0; 1000];
+                    input.write_all(&[round; 1000]).await.unwrap();
+                    output.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, [round; 1000]);
+                }
+            };
+            tokio::select! {
+                r = &mut both => panic!("ended early: {r:?}"),
+                r = tokio::time::timeout(std::time::Duration::from_secs(5), exchange) => r.unwrap(),
+            }
+            assert_eq!(spare(), 1, "round {round}");
+        }
+        drop((in_a, in_b));
+        let (a, b) = both.await;
+        assert_eq!((a.unwrap(), b.unwrap()), (2000, 2000));
     }
 
     #[tokio::test]
@@ -724,11 +811,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_kernel_rejects_tiny_buffer() {
+    async fn a_kernel_read_rejects_a_tiny_buffer() {
         let (_c, s) = pair().await;
         let mut b = [0_u8; 4];
         assert_eq!(
-            read_kernel(&s, &mut b).await.err().map(|e| e.kind()),
+            try_read_kernel(&s, &mut b, false).await.err().map(|e| e.kind()),
             Some(io::ErrorKind::InvalidInput)
         );
     }

@@ -139,30 +139,35 @@ pub fn targets_from_config(r: &crate::config::Reality, sni: Option<&str>) -> Vec
     targets
 }
 
-/// Probes every target, prints a report, and returns true when no check
-/// failed (warnings do not count).
-pub fn run(targets: &[Target], own: &Own) -> bool {
+/// Probes every target and reports failed checks or output errors.
+pub fn run(targets: &[Target], own: &Own) -> Result<(), String> {
+    use crate::cli::print_line;
+
     let (trusted, reports) = check(targets, own);
     if !trusted {
-        println!("WARN  no system CA bundle found; certificates are not checked for trust");
+        print_line("WARN  no system CA bundle found; certificates are not checked for trust")?;
     }
     let mut failed = 0;
     for (t, lines) in targets.iter().zip(&reports) {
-        println!("{} (sni {})", t.addr, t.sni);
+        print_line(format_args!("{} (sni {})", t.addr, t.sni))?;
         for l in lines {
             let tag = match l.verdict {
                 Verdict::Ok => "OK  ",
                 Verdict::Warn => "WARN",
                 Verdict::Fail => "FAIL",
             };
-            println!("  {tag}  {}", l.text);
+            print_line(format_args!("  {tag}  {}", l.text))?;
         }
         if lines.iter().any(|l| l.verdict == Verdict::Fail) {
             failed += 1;
         }
     }
-    println!("{} target(s): {failed} with failures", targets.len());
-    failed == 0
+    print_line(format_args!("{} target(s): {failed} with failures", targets.len()))?;
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err("check-cover: some checks failed".into())
+    }
 }
 
 /// Probes every target; also returns whether a CA bundle was found (without

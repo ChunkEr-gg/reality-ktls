@@ -112,20 +112,44 @@ reloaded by a socket-activated service. To save a change to the sockets that
 introduces or retains an overlap, confirm that compatible inherited listeners
 are configured. A changed monitor address must also be available to bind while
 the existing service is running. To transfer a port from the proxy to the monitor,
-first move the proxy and restart, then configure the monitor. If validation fails after an editor session,
-you can restore the previous file or leave the draft on disk for repair. Keeping
-the draft leaves the running service alone. Standalone `check` and `run` reject the overlap.
+first move the proxy and restart, then configure the monitor. The editor opens
+a private draft. It can save by renaming a regular file over the draft. The menu
+rejects symlinks and pipes in its place. If validation fails, you can discard it or save it for repair
+without reloading the running service. Standalone `check` and `run` reject the overlap.
 
-Menu changes normally save the previous file to `config.toml.bak`. If that backup
-passes stricter startup checks than the file being replaced, the menu keeps the backup
-and tries `config.toml.previous` under the same rule. If both recovery files
-pass stricter checks, the menu writes the displaced version to a separate file.
-The suffix is `.draft` for an unparseable configuration, `.incomplete` for one
-that parses but fails server setup, or `.activated` for one that requires
-compatible inherited sockets. The menu rechecks these files before each save.
-If a snapshot has become usable, for example after certificate installation,
-the menu preserves it and checks numbered copies such as `.incomplete.1` in order. Menu changes require a successful backup. An external editor writes the
-file itself, so the menu reports any subsequent backup error.
+Menu changes and scripted user edits back up the old configuration before
+replacing it. They normally use `config.toml.bak`, then `config.toml.previous`.
+They skip paths used by the old or proposed configuration for a log, key or
+certificate. They also preserve snapshots that pass stricter startup checks
+than the file being replaced. Setup promises a specific `.bak` file and
+stops before saving if it would overwrite a referenced file.
+
+If neither name is available, the menu and scripted edits use `.draft` for
+an unparseable configuration, `.incomplete` if server setup fails, `.activated`
+if compatible inherited sockets are required, or `.bak.1` for a standalone
+configuration. They check numbered alternatives such as `.incomplete.1` in
+order. Every save rechecks existing snapshots because installing a certificate
+can make a previously incomplete configuration usable.
+
+These edits lock the original file, check for intervening changes and
+require a durable backup. They replace the
+file atomically, following symlinks and preserving owner, group and mode.
+Readers with an open file descriptor keep the previous contents. Other hard
+links continue to refer to the old file. Setup also uses atomic writes and
+creates a fresh file when replacing an existing configuration.
+For edits and reloads, the config path must resolve to a regular file. The same
+applies to certificate and private key files. This lets a reload reject a named
+pipe immediately and keep the previous settings. One-shot commands such as
+`check` can still read the config itself from a pipe. Configs, editor drafts and
+recovery snapshots are limited to 64 MiB each. Each certificate chain or
+private key file can contain up to 4 MiB. Larger inputs are rejected before
+parsing, so a partial file cannot become the active configuration.
+
+The generated service and renewal hook use the absolute config path you supplied,
+so relative certificate paths keep the same base directory through a config symlink.
+Service installation adjusts permissions only on regular, single-link certificate
+and key files in the managed directories. For linked files, make sure the service
+account already has read access.
 
 Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be
 reloaded. A repair can recover the previous socket settings even when unrelated
@@ -133,6 +157,18 @@ fields were invalid. If broken TOML obscures the previous settings and the propo
 monitor address is occupied, the menu saves the repair and leaves the decision to
 restart to the operator after checking the live listeners.
 For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
+After an edit, the menu and root-run user command check the active service's
+arguments in `/proc` before applying the change. If the running configuration
+cannot be matched, the file stays saved and the service is left alone.
+
+The renewal hook and scripts can use `reality-ktls reload -c CONFIG` to request
+a reload of the matching active service. If there is no such service, the
+command explains why it skipped the reload and leaves other services alone.
+The server reports each reload through systemd's `StatusText`. A rejected reload
+keeps the previous configuration. If only the log file failed to open, the
+new configuration runs with the old log sink. When the result cannot be
+confirmed, check the server log for `reloaded` or `reload_failed` before
+assuming a change took effect.
 
 ## Use
 
@@ -143,7 +179,12 @@ reality-ktls check -c /etc/reality-ktls/config.toml [--ignore-bind-overlap]
 reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
 reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--port PORT] [--format xray]
 reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
+reality-ktls reload -c /etc/reality-ktls/config.toml
 ```
+
+Options that take a value accept either `--option value` or `--option=value`.
+Supply each once. For a filename starting with a dash, use `--config=-name` or
+`--link-file=-name`. A single `-` still selects stdin for the client link.
 
 - **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml). `public_address`
   is the address (a host or IP, no port: links use the listen port) that `share` puts in
@@ -161,7 +202,10 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
   `deploy/config.example.toml` fails `check` until you generate a real one.
 - **kTLS certificates from Let's Encrypt:** there is no built-in ACME. Use certbot with
   [`deploy/certbot-deploy-hook.sh`](deploy/certbot-deploy-hook.sh), which copies each
-  renewed certificate where the service user can read it and reloads. Set `DOMAIN` in it
+  renewed certificate where the service user can read it and reloads. The hook uses
+  `flock` from util-linux to serialize renewals in the destination directory. It stages
+  both files privately and restores the previous pair if a rename or validation fails.
+  Set `DOMAIN` in it
   (the lineage name; `setup` fills it in): certbot runs every hook for every renewal, and
   the hook refuses to run without it. It keeps the old pair if `check` rejects the new
   one (or removes the new one if there was none), touches nothing if the
@@ -208,16 +252,26 @@ SOCKS5 address to the application that should use it. The desktop app supports
 REALITY and TLS profiles, including an optional TLS certificate pin. **Activity**
 shows core logs and live upload/download rates. Use **Edit profile** in the profile menu to change connection fields. **Settings** controls startup, connection timeout, routing exceptions and DNS. Closing the window stops the proxy.
 
+At startup, the desktop app resolves the server name before it enables any
+TUN routes. If several addresses are available, the core can try another
+address when the first one fails. Restart the proxy to refresh this list.
+
 While the proxy is listening, open **Connection tests** to measure HTTPS latency,
 download a 5 MB speed sample, check an HTTP(S) URL’s status, or look up the exit
 country code. These checks use the system `curl` executable and send hostnames
 through SOCKS5. Ping, speed and country checks contact Cloudflare. The URL test
-sends a HEAD request to the address you enter. Closing the dialog cancels a running test.
+sends a HEAD request to the address you enter. The app passes the URL to curl
+through standard input to keep it out of the process list. Closing the dialog
+cancels a running test.
 
 Profiles and the listener address are saved to
 `$XDG_CONFIG_HOME/reality-ktls/client.toml` (defaults to
 `~/.config/reality-ktls/client.toml`). The file is private to the current user.
-The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Test results appear beside the profile name and are saved locally.
+If you manage your profiles with symlinks, link the whole `reality-ktls` directory
+so all windows share its lock. The app can read a linked `client.toml` but
+declines edits that would break the link.
+
+The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Direct domain suffixes apply to both DNS and routing. They match the domain and its subdomains regardless of capitalization or a final dot. Test results appear beside the profile name and are saved locally.
 
 ### Command line
 
@@ -225,6 +279,9 @@ Build the client with `cargo build --locked --release`. That binary accepts
 the `vless://` links printed by `share`. Save **one** link
 to a file on the client machine. If the server offers both paths, select the link
 with `security=reality` or `security=tls`. The link contains the user's credentials.
+The native client reads up to 16 KiB per file, including the final newline.
+If an individual `ktls.alpn` protocol contains a comma, the URI format cannot
+preserve it. Use `share --format xray` to export that protocol list for Xray.
 
 ```sh
 # On the server, export the REALITY link for alice using its public address.
@@ -242,8 +299,14 @@ The client listens on `127.0.0.1:1080` by default. Options:
 - `--http-listen LOOPBACK:PORT`: optional local HTTP/1.1 proxy supporting `CONNECT` and plain `http://` request forwarding.
 - `--link-file FILE`: read one `vless://` link from `FILE`, or `-` for stdin.
 - `--tls-pin SHA256`: 64-hex leaf certificate SHA-256 fingerprint for TLS links.
-- `--xudp`: multiplex SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram); without `--xudp`, UDP uses plain VLESS datagrams with one tunnel per destination.
+- `--xudp` multiplexes SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram). Without it, each destination gets a separate plain VLESS UDP tunnel. One live tunnel shares the UDP association's connection slot. Each additional tunnel uses one slot from `--max-connections` until it closes.
 - `--no-kernel-tls`: keep TLS in userspace even when kernel `SOL_TLS` is available.
+- `--spare-tunnels N`: most tunnels to open ahead of use (0..=256, default 16). A new
+  connection that finds a spare skips the TCP and TLS handshakes to the server. The
+  client opens as many as its busiest second of the last half minute needed, closes
+  them after 3 s unused, keeps one warm for that half minute, and holds none while
+  idle. Unused spares are extra handshakes the server and the cover see; 0 turns this
+  off.
 - `--max-connections N`, `--connect-timeout SECS`, `--idle-timeout SECS`: bound local concurrency (1..=65536, default 1024), handshake deadline (default 15 s) and idle TCP tunnel lifetime (default 300 s).
 
 Configure applications to resolve destination names through SOCKS5 (or HTTP `CONNECT`) so that the backend performs the DNS lookup. SOCKS5 supports TCP CONNECT and UDP ASSOCIATE. TCP can use Vision on REALITY, including Direct splice for compatible inner TLS sessions, and kernel TLS when available. The backend sends its TCP response header with the destination's first bytes, so a destination dial failure closes the stream after the SOCKS5 CONNECT reply.
@@ -272,12 +335,18 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
   or `detail=failed … error=…` when it ended badly. No client addresses are logged.
 - **Log file:** `log_file` writes to a file (0600) instead of stderr and rotates by size
   (`log_file_max_mb`, `log_file_keep`). It is reopened on reload, and its directory is
-  created if missing.
+  created if missing. Keep the log and its numbered rotations separate from the
+  configuration, certificate and key files. The server checks for conflicts before
+  startup and reload. Only a directly named regular file is rotated. A pipe with
+  no reader fails to open immediately. A full pipe sends the line to stderr.
 - **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes,
   taken once the ClientHello has arrived (reading it is bounded by
   `client_hello_timeout_ms`). A connection waits up to `handshake_timeout_ms` for a
   slot before it is reset. Once admitted, the handshake has its own
   `handshake_timeout_ms` deadline. Waiting connections count toward `max_connections`.
+  Each user may start `reality.handshake_burst` REALITY handshakes at once (default 512),
+  refilled at `reality.handshake_rate` per second (default 128); past that a client is
+  relayed to the cover like any stranger.
   Relays to the cover (probes, unknown SNIs, failed authentication) may use at most half
   of `max_connections`; past that they are reset without dialling the cover.
 - **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
@@ -294,8 +363,11 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
 ### Monitoring and admission
 
 Set `metrics_listen = "127.0.0.1:9108"` at the top of the config and restart.
-The optional HTTP listener exposes `GET`/`HEAD` `/healthz` for liveness, `GET`/`HEAD` `/readyz` for
-connection slots, worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
+The optional HTTP listener accepts GET and HEAD on `/healthz` for liveness,
+`/readyz` for connection slots, worker availability and queue headroom, and
+`/metrics` for Prometheus. HEAD returns the same status and length as GET
+with no body. The listener handles up to 16 concurrent requests, with a
+4 KiB header limit and a two-second timeout.
 Scrape that loopback endpoint from a local agent with job name `reality-ktls`.
 Load `deploy/alerts.yml` in Prometheus and route its alerts through Alertmanager.
 The outbound TCP policy reserves the active monitor address even when private
@@ -333,9 +405,10 @@ four concurrent attempts per request.
 ## Tuning the host
 
 The shipped unit sets `MALLOC_ARENA_MAX=2`, which keeps glibc's memory use flat under
-connection churn. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide network
+connection churn. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide
 settings for a proxy server: BBR with the fq qdisc, socket buffers up to 16 MiB,
-`tcp_notsent_lowat`, no slow start after idle, MTU probing and longer accept queues.
+`tcp_notsent_lowat`, no slow start after idle, MTU probing, longer accept queues and room
+for more full-sized pipes.
 Installing the service offers to put it in `/etc/sysctl.d/90-reality-ktls.conf` and apply
 it; uninstalling removes the file (the values last until a reboot). In a container whose
 network settings are read-only, the install reports the keys it could not set.
@@ -345,6 +418,14 @@ later, so a running uplink keeps its old qdisc until a reboot (or
 
 ## Tests
 
+To time offline validation, pass one or more release binaries to
+`python3 tests/bench_config.py target/release/reality-ktls`. The benchmark
+uses temporary configurations with 10, 1,000 and 10,000 synthetic users,
+alternates binary order, and reports median wall time including process startup.
+Add `--menu` to measure the suggested name for a new user and the time to
+print everyone's links. This mode also checks that all binaries produce the
+same menu output and that the configuration stays unchanged.
+
 ```sh
 cargo test --locked
 cargo test --locked --no-default-features
@@ -353,10 +434,41 @@ NATIVE_ONLY=1 tests/e2e/run.sh
 XRAY=/usr/local/bin/xray tests/e2e/run.sh
 ```
 
-The native checks need nginx, curl, openssl and python3. The full Xray suite
+The desktop unit tests run without a display. To exercise the actual patched
+core, run the following commands from the repository root. The integration
+test uses ephemeral loopback ports. It checks the SOCKS5 listener, traffic
+counters, direct domain exceptions, both a valid and an incorrect TLS pin,
+and shutdown.
+
+```sh
+cargo test --locked --all-features
+desktop-core/build.sh target/debug/reality-sing-box
+RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
+  desktop_core_pinned_tls_round_trip -- --ignored
+```
+
+The window test uses a private X11 display, a temporary home directory and
+the desktop core built above. It checks rendering and the profile lock, then
+loads a loopback profile with auto-start enabled. It exchanges a SOCKS5
+greeting, closes the window and checks that the next launch can reuse the
+same port. No traffic leaves the host. On Ubuntu it needs `xvfb`, `xauth`,
+`python3-xlib`, `libxkbcommon-x11-0` and Mesa.
+
+```sh
+cargo build --locked --features desktop
+xvfb-run -a -s "-screen 0 1280x900x24" /usr/bin/python3 tests/desktop_gui.py target/debug/reality-ktls
+```
+
+The native checks need nginx, curl, openssl, python3 and flock. The full Xray suite
 also needs faketime and bc. To test a server-only binary, set `BIN` to that
-binary and `CLIENT_BIN` to a client-capable build. Use an empty `E2E_WORK`
-directory to regenerate fixtures or change the download size with `BIG_MB`.
+binary and `CLIENT_BIN` to a client-capable build. Use a dedicated
+`E2E_WORK` directory that you own and only you can write to. The suite checks
+its TCP and UDP ports before replacing any fixtures and refuses linked log
+or configuration files. Each run generates fresh test identities, verifies
+the download size against `BIG_MB` and updates the checksum. A second run
+cannot change those fixtures while the directory is in use.
+
+CI runs the userspace suite against a checksum-pinned Xray-core release.
 
 The e2e suite drives the built-in client and Xray-core against one port, with
 nginx as the cover. It covers:
@@ -373,11 +485,22 @@ nginx as the cover. It covers:
 
 ### Kernel TLS without root or KVM
 
-`tests/uml/` runs the same suite inside a User-Mode Linux guest (kernel 6.8, `CONFIG_TLS=y`) whose root is the host filesystem, so nothing else needs installing:
+A manual run of the Server workflow also runs the suite inside a User-Mode
+Linux guest with kernel TLS enabled. The guest uses the host filesystem
+and binaries. To reproduce this locally, install the test dependencies
+above plus gcc, make, bc, flex, bison and flock. The build checks the SHA-256 of the
+default kernel source archive (6.8.12) before extraction. With a custom
+`KVER`, set `KERNEL_SHA256` to verify that archive. A build takes an exclusive
+lock on `UML_DIR`. Guest runs can share a finished kernel and fail quickly
+if a build is using that cache.
 
 ```sh
 tests/uml/build.sh            # once: builds the guest kernel, ~10 minutes
 tests/uml/run.sh              # e2e with kernel TLS; KERNEL=0 for userspace
 ```
 
-With kernel TLS the run also checks that `/proc/net/tls_stat` counters grow, that sessions ran with kernel TX and RX, and that downloads were spliced. UML is slow (1 CPU), so it checks correctness, not speed.
+To check a server-only build, set `BIN` to the server, `CLIENT_BIN` to a build
+with the client enabled and `NATIVE_ONLY=1`. Both modes check the download
+checksum, measure the TX and RX counters in `/proc/net/tls_stat` during the
+transfer and require the same session to report kernel TX, RX and splice
+when kernel TLS is enabled. UML uses one CPU, so timings are for diagnostics only.

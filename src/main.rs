@@ -9,6 +9,8 @@ mod config;
 mod crypto;
 mod dns;
 mod fallback;
+mod host;
+mod http1;
 mod ktls;
 mod net;
 mod outbound;
@@ -30,10 +32,11 @@ USAGE:
   reality-ktls menu  [-c CONFIG]           manage users, the service and settings
   reality-ktls user  [-c CONFIG] list | add NAME [UUID] | remove NAME
   reality-ktls run   [-c CONFIG] [--no-kernel-tls]
+  reality-ktls reload [-c CONFIG]         reload the matching running service
   reality-ktls check [-c CONFIG] [--ignore-bind-overlap]
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
-  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
+  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--spare-tunnels N] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
   reality-ktls client gui                desktop client (requires the desktop feature)
   reality-ktls generate x25519 | uuid | short-id
   reality-ktls version
@@ -44,11 +47,18 @@ in a terminal, the menu opens (or setup, when there is no config yet).
 The client command requires the client feature, enabled by default.";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match real_main(&args) {
+    let args = std::env::args_os()
+        .enumerate()
+        .skip(1)
+        .map(|(index, arg)| {
+            arg.into_string()
+                .map_err(|_| format!("argument {index} must be valid UTF-8"))
+        })
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(|args| real_main(&args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            util::diagnostic(format_args!("error: {e}"));
             ExitCode::FAILURE
         }
     }
@@ -95,38 +105,29 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         format_explicit: false,
         positional: Vec::new(),
     };
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--" {
-            o.positional.extend(it.cloned());
+    let mut args = cli::Arguments::new(args);
+    while let Some((flag, inline_val)) = args.next() {
+        if flag == "--" && inline_val.is_none() {
+            o.positional.extend(args.remaining());
             break;
         }
-        let (flag, inline_val) = match a.split_once('=') {
-            Some((k, v)) if k.starts_with('-') => (k, Some(v)),
-            _ => (a.as_str(), None),
-        };
-        let mut take_val = |name: &str| -> Result<String, String> {
-            match inline_val {
-                Some(v) => Ok(v.to_owned()),
-                None => it.next().cloned().ok_or_else(|| format!("{name} needs a value")),
-            }
-        };
+        let mut value = || args.value(flag, inline_val);
         match flag {
             "-c" | "--config" => {
-                o.config = PathBuf::from(take_val(flag)?);
+                o.config = PathBuf::from(value()?);
                 o.config_explicit = true;
             }
             "--no-kernel-tls" if inline_val.is_none() => o.no_kernel = true,
             "--ignore-bind-overlap" if inline_val.is_none() => o.ignore_bind_overlap = true,
             "-h" | "--help" if inline_val.is_none() => o.help = true,
-            "--address" => o.address = Some(take_val(flag)?),
-            "--sni" => o.sni = Some(take_val(flag)?),
-            "--port" => o.port = Some(parse_port(&take_val(flag)?)?),
+            "--address" => o.address = Some(value()?.to_owned()),
+            "--sni" => o.sni = Some(value()?.to_owned()),
+            "--port" => o.port = Some(parse_port(value()?)?),
             "--format" => {
-                o.format = take_val(flag)?;
+                o.format = value()?.to_owned();
                 o.format_explicit = true;
             }
-            s if s.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}")),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
             s => o.positional.push(s.to_owned()),
         }
     }
@@ -179,13 +180,37 @@ fn reject_positional(cmd: &str, o: &Opts, hint: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
+fn check_server_options(command: &str, opts: &Opts) -> Result<(), String> {
+    check_allowed(
+        command,
+        opts,
+        AllowedFlags {
+            config: true,
+            no_kernel: command == "run",
+            ignore_bind_overlap: command == "check",
+            ..Default::default()
+        },
+    )?;
+    reject_positional(command, opts, Some("pass the config path with -c <path>"))
+}
+
+fn run_server(service: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let result = runtime.block_on(service);
+    // A blocking system lookup can outlive the task that requested it.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+    result
+}
+
 fn real_main(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first() else {
         if cli::stdin_is_tty() {
             return cli::menu(&PathBuf::from("/etc/reality-ktls/config.toml"));
         }
-        println!("{USAGE}");
-        return Ok(());
+        return cli::print_line(USAGE);
     };
     if command == "client" {
         #[cfg(feature = "client")]
@@ -195,22 +220,11 @@ fn real_main(args: &[String]) -> Result<(), String> {
     }
     let opts = parse_opts(&args[1..])?;
     if opts.help {
-        println!("{USAGE}");
-        return Ok(());
+        return cli::print_line(USAGE);
     }
     match command.as_str() {
         "run" | "check" => {
-            check_allowed(
-                command,
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    no_kernel: command == "run",
-                    ignore_bind_overlap: command == "check",
-                    ..Default::default()
-                },
-            )?;
-            reject_positional(command, &opts, Some("pass the config path with -c <path>"))?;
+            check_server_options(command, &opts)?;
             let activated = net::activated_listeners().map_err(|e| format!("socket activation: {e}"))?;
             let addresses = activated
                 .as_ref()
@@ -233,64 +247,40 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 {
                     std::net::TcpListener::bind(addr).map_err(|e| format!("metrics_listen {addr}: {e}"))?;
                 }
-                if let Some(lf) = &config.log_file {
-                    if lf.path.is_dir() {
-                        return Err(format!("log_file: `{}` is a directory", lf.path.display()));
-                    }
-                    if let Some(parent) = lf.path.parent()
-                        && !parent.as_os_str().is_empty()
-                        && !parent.is_dir()
-                    {
-                        return Err(format!(
-                            "log_file: parent directory `{}` does not exist",
-                            parent.display()
-                        ));
-                    }
-                }
-                server::Shared::build(config, true, None)?;
-                println!("configuration OK");
-                return Ok(());
+                server::preflight(&config)?;
+                return cli::print_line("configuration OK");
             }
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            runtime.block_on(server::serve(opts.config.clone(), config, opts.no_kernel, activated))
+            run_server(server::serve(
+                opts.config,
+                config,
+                opts.no_kernel,
+                activated,
+                net::sd_notify,
+            ))
         }
-        "setup" => {
+        "setup" | "menu" | "reload" | "user" | "users" => {
+            let cmd = match command.as_str() {
+                "users" => "user",
+                other => other,
+            };
             check_allowed(
-                "setup",
+                cmd,
                 &opts,
                 AllowedFlags {
                     config: true,
                     ..Default::default()
                 },
             )?;
-            reject_positional("setup", &opts, Some("pass the config path with -c <path>"))?;
-            cli::setup(&opts.config)
-        }
-        "menu" => {
-            check_allowed(
-                "menu",
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    ..Default::default()
-                },
-            )?;
-            reject_positional("menu", &opts, Some("pass the config path with -c <path>"))?;
-            cli::menu(&opts.config)
-        }
-        "user" | "users" => {
-            check_allowed(
-                "user",
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    ..Default::default()
-                },
-            )?;
-            cli::user(&opts.config, &opts.positional)
+            if cmd == "user" {
+                return cli::user(&opts.config, &opts.positional);
+            }
+            reject_positional(cmd, &opts, Some("pass the config path with -c <path>"))?;
+            match cmd {
+                "setup" => cli::setup(&opts.config),
+                "menu" => cli::menu(&opts.config),
+                "reload" => cli::reload(&opts.config),
+                _ => unreachable!(),
+            }
         }
         "check-cover" => {
             check_allowed(
@@ -308,17 +298,14 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 let listen = if opts.config_explicit {
                     config::load(&opts.config)?.listen
                 } else {
-                    match std::fs::read_to_string(&opts.config) {
-                        Ok(text) => {
-                            let base = opts.config.parent().unwrap_or(std::path::Path::new("."));
-                            config::parse(&text, base)?.listen
-                        }
+                    match std::fs::File::open(&opts.config).and_then(config::config_text) {
+                        Ok(text) => config::parse_at(&text, &opts.config, None)?.listen,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_listen,
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            eprintln!(
+                            util::diagnostic(format_args!(
                                 "warning: cannot read {} ({e}); assuming [::]:443 for self-loop check",
                                 opts.config.display()
-                            );
+                            ));
                             default_listen
                         }
                         Err(e) => return Err(format!("{}: {e}", opts.config.display())),
@@ -338,11 +325,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 addrs: &addrs,
                 listen: &listen,
             };
-            if check_cover::run(&targets, &own) {
-                Ok(())
-            } else {
-                Err("check-cover: some checks failed".into())
-            }
+            check_cover::run(&targets, &own)
         }
         "share" => {
             check_allowed(
@@ -373,10 +356,10 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 },
             )?;
             for n in &links.notes {
-                eprintln!("share: {n}");
+                util::diagnostic(format_args!("share: {n}"));
             }
             for (_, l) in &links.lines {
-                println!("{l}");
+                cli::print_line(l)?;
             }
             Ok(())
         }
@@ -390,13 +373,9 @@ fn real_main(args: &[String]) -> Result<(), String> {
         "version" | "--version" | "-V" => {
             check_allowed("version", &opts, AllowedFlags::default())?;
             reject_positional("version", &opts, None)?;
-            println!("reality-ktls {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            cli::print_line(concat!("reality-ktls ", env!("CARGO_PKG_VERSION")))
         }
-        "help" | "--help" | "-h" => {
-            println!("{USAGE}");
-            Ok(())
-        }
+        "help" | "--help" | "-h" => cli::print_line(USAGE),
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
 }
@@ -424,18 +403,98 @@ fn generate(what: Option<&str>) -> Result<(), String> {
     match what {
         Some("x25519") => {
             let (private, public) = crypto::generate_x25519();
-            println!(
+            cli::print_line(format_args!(
                 "private_key = \"{}\"   # server config",
                 util::base64url_encode(&private)
-            );
-            println!(
+            ))?;
+            cli::print_line(format_args!(
                 "public_key  = \"{}\"   # clients (pbk)",
                 util::base64url_encode(&public)
-            );
+            ))
         }
-        Some("uuid") => println!("{}", util::format_uuid(&util::random_uuid())),
-        Some("short-id") => println!("{}", util::hex(&util::random_bytes::<8>())),
-        _ => return Err("generate: x25519 | uuid | short-id".into()),
+        Some("uuid") => cli::print_line(util::format_uuid(&util::random_uuid())),
+        Some("short-id") => cli::print_line(util::hex(&util::random_bytes::<8>())),
+        _ => Err("generate: x25519 | uuid | short-id".into()),
     }
-    Ok(())
+}
+
+/// Isolate fixtures even when a developer runs the suite with a permissive umask.
+#[cfg(test)]
+fn test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_does_not_wait_for_an_uncancellable_lookup() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (release, blocked) = channel::<()>();
+        let (done, stopped) = channel();
+        let thread = std::thread::spawn(move || {
+            let result = run_server(async move {
+                let (running, started) = tokio::sync::oneshot::channel();
+                let lookup = tokio::task::spawn_blocking(move || {
+                    running.send(()).unwrap();
+                    let _ = blocked.recv_timeout(Duration::from_secs(5));
+                });
+                started.await.unwrap();
+                // Like getaddrinfo, this cannot be cancelled once running.
+                lookup.abort();
+                Ok(())
+            });
+            done.send(result).unwrap();
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(2));
+        drop(release);
+        thread.join().unwrap();
+        result.expect("runtime waited on a blocking lookup").unwrap();
+    }
+
+    #[test]
+    fn value_options_are_unambiguous_before_opening_inputs() {
+        for argv in [
+            &["-c", "--help"][..],
+            &["--config="],
+            &["-c", "one", "--config=two"],
+            &["--address=a", "--address", "b"],
+            &["--sni", "--port", "493"],
+            &["--format", "uri", "--format=xray"],
+            &["--port=1", "--port=2"],
+        ] {
+            let args = argv.iter().copied().map(String::from).collect::<Vec<_>>();
+            assert!(parse_opts(&args).is_err(), "{argv:?}");
+        }
+        let opts = parse_opts(&["--config=--help".into(), "--".into(), "--user=name".into(), "-c".into()]).unwrap();
+        assert_eq!(opts.config, PathBuf::from("--help"));
+        assert_eq!(opts.positional, ["--user=name", "-c"]);
+        assert!(
+            !parse_opts(&["--typo=private-value".into()])
+                .err()
+                .unwrap()
+                .contains("private-value")
+        );
+    }
+
+    #[test]
+    fn config_commands_reject_unrelated_flags_and_stray_paths() {
+        for cmd in ["menu", "setup", "reload"] {
+            let invalid = |arg: &str| real_main(&[cmd.into(), arg.into()]).unwrap_err();
+            assert!(invalid("--no-kernel-tls").contains("is not used by"), "{cmd}");
+            assert!(invalid("--ignore-bind-overlap").contains("is not used by"), "{cmd}");
+            assert!(invalid("config.toml").contains("pass the config path with -c"), "{cmd}");
+        }
+        for cmd in ["user", "users"] {
+            let err = real_main(&[cmd.into(), "--format".into(), "uri".into()]).unwrap_err();
+            assert!(err.starts_with("user: --format"), "{err}");
+        }
+    }
 }
