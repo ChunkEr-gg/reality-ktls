@@ -114,6 +114,28 @@ async fn a_late_completion_cannot_close_a_reused_id() {
 }
 
 #[tokio::test]
+async fn queued_data_and_end_cannot_reach_a_reused_id() {
+    let ctx = test_ctx();
+    let st = empty_state();
+    let (dl_tx, dl_rx) = mpsc::channel(4);
+    let old = super::super::Worker {
+        _permit: super::super::SubPermit::take().unwrap(),
+        id: 7,
+        gen_id: 6,
+        dl_tx,
+    };
+    let mut data = Vec::new();
+    codec::encode_tcp(&mut data, 7, b"old");
+    old.send(data).await.unwrap();
+    old.complete(Some(OPT_ERROR)).await;
+    let (_counters, _go) = stuck_sub(&st, 7, 0, 0, false);
+    let (out, mut frames) = unbounded_channel();
+    downlink(&ctx, &mut MockTx(out), &st, dl_rx).await.unwrap();
+    assert!(frames.try_recv().is_err(), "the new stream received a stale reply");
+    assert_eq!(st.subs.borrow().get(&7).unwrap().gen_id, 7);
+}
+
+#[tokio::test]
 async fn end_includes_the_last_tcp_payload_in_backpressure() {
     let ctx = test_ctx();
     let st = empty_state();
@@ -187,7 +209,7 @@ async fn the_session_budget_sheds_the_stalled_hog_not_the_newcomer() {
         (1..=8).filter(|id| !subs.contains_key(id)).collect()
     };
     assert_eq!(gone.len(), 1, "exactly one bulk stream is shed, got {gone:?}");
-    let Msg::Frame(f) = dl_rx.recv().await.unwrap() else {
+    let Msg::Frame { data: f, .. } = dl_rx.recv().await.unwrap() else {
         panic!("expected an End frame");
     };
     let (end, _) = parse_frame(&f).unwrap().unwrap();
@@ -260,7 +282,7 @@ async fn a_refused_first_frame_gives_its_charge_back() {
         data: handshake,
     };
     dispatch(&ctx, &st, &dl_tx, new).await;
-    let Msg::Frame(f) = tokio::time::timeout(Duration::from_secs(5), dl_rx.recv())
+    let Msg::Frame { data: f, .. } = tokio::time::timeout(Duration::from_secs(5), dl_rx.recv())
         .await
         .unwrap()
         .unwrap()
@@ -341,7 +363,7 @@ async fn a_stalled_sub_session_is_shed_and_its_accounting_unwinds() {
         .expect("shedding the stalled sub must free the uplink");
     settle().await;
     assert!(!st.subs.borrow().contains_key(&1), "a stalled sub must be shed");
-    let Msg::Frame(f) = dl_rx.recv().await.unwrap() else {
+    let Msg::Frame { data: f, .. } = dl_rx.recv().await.unwrap() else {
         panic!("expected an End frame");
     };
     let (end, _) = parse_frame(&f).unwrap().unwrap();

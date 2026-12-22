@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::codec::MAX_UDP_PAYLOAD;
-use super::{Ctx, Msg, PlainRead, PlainWrite, Sub, SubKind, Worker, codec};
+use super::{Ctx, PlainRead, PlainWrite, Sub, SubKind, Worker, codec};
 use crate::net::DualUdp;
 use crate::server::Shared;
 use crate::session::vless::Address;
@@ -432,7 +432,6 @@ pub(super) fn open(
 
 async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, mut data_rx: mpsc::Receiver<Datagram>) {
     let id = worker.id;
-    let dl_tx = &worker.dl_tx;
     let shared = &lease.shared;
     let sock = &lease.sock;
     let hub = lease.hub.clone();
@@ -495,7 +494,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
         match &hub {
             Some(_) => {
                 while let Some(frame) = reply_rx.recv().await {
-                    if dl_tx.send(Msg::Frame(frame)).await.is_err() {
+                    if worker.send(frame).await.is_err() {
                         return;
                     }
                 }
@@ -508,7 +507,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                     let Ok((n, src)) = sock.recv_from(&mut buf).await else {
                         return;
                     };
-                    if reply(dl_tx, id, src, &buf[..n]).await.is_err() {
+                    if reply(&worker, src, &buf[..n]).await.is_err() {
                         return;
                     }
                 }
@@ -572,16 +571,13 @@ impl BtFilter {
 }
 
 /// Queues one datagram from `src` for the client; `Err` once the session is gone.
-async fn reply(dl_tx: &mpsc::Sender<Msg>, id: u16, src: SocketAddr, data: &[u8]) -> Result<(), ()> {
+async fn reply(worker: &Worker, src: SocketAddr, data: &[u8]) -> Result<(), ()> {
     if data.len() > MAX_UDP_PAYLOAD {
         // A datagram is indivisible, and the client cannot take one this big.
         crate::log!(3, "mux_udp_reply_dropped", len = data.len(), max = MAX_UDP_PAYLOAD);
         return Ok(());
     }
-    dl_tx
-        .send(Msg::Frame(encode_udp_reply(id, src, data)))
-        .await
-        .map_err(|_| ())
+    worker.send(encode_udp_reply(worker.id, src, data)).await
 }
 
 fn encode_udp_reply(id: u16, src: SocketAddr, data: &[u8]) -> Vec<u8> {

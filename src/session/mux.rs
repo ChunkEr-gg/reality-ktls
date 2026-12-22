@@ -44,11 +44,38 @@ const MAX_SUBS: usize = 1024;
 const DOWN_QUEUE: usize = 64;
 
 enum Msg {
-    Frame(Vec<u8>),
+    /// A worker's reply is valid only for its own generation. Errors for
+    /// unknown or refused IDs have no generation and need the ID to stay free.
+    Frame {
+        id: u16,
+        gen_id: Option<u64>,
+        data: Vec<u8>,
+    },
     /// A sub-session task finished (id, generation).
     Done(u16, u64),
     /// Uplink hit EOF: re-check the termination condition.
     Wake,
+}
+
+impl Msg {
+    /// Check identity when dequeuing. Replacing a worker cancels its task,
+    /// but any messages it already put in the shared queue survive.
+    fn apply(self, st: &State) -> Option<Vec<u8>> {
+        match self {
+            Self::Frame { id, gen_id, data } => {
+                let current = st.subs.borrow().get(&id).map(|s| s.gen_id);
+                (current == gen_id).then_some(data)
+            }
+            Self::Done(id, gen_id) => {
+                let mut subs = st.subs.borrow_mut();
+                if subs.get(&id).is_some_and(|s| s.gen_id == gen_id) {
+                    subs.remove(&id);
+                }
+                None
+            }
+            Self::Wake => None,
+        }
+    }
 }
 
 /// Live sub-sessions across every Mux session in the process. Each holds at
@@ -119,9 +146,20 @@ struct Worker {
 }
 
 impl Worker {
+    async fn send(&self, data: Vec<u8>) -> Result<(), ()> {
+        self.dl_tx
+            .send(Msg::Frame {
+                id: self.id,
+                gen_id: Some(self.gen_id),
+                data,
+            })
+            .await
+            .map_err(|_| ())
+    }
+
     async fn complete(self, reply: Option<u8>) {
         if let Some(option) = reply {
-            send_end(&self.dl_tx, self.id, option).await;
+            let _ = self.send(end_frame(self.id, option)).await;
         }
         let _ = self.dl_tx.send(Msg::Done(self.id, self.gen_id)).await;
     }
@@ -228,56 +266,47 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
         let mut cap = st.tcp.update_cap(tx);
         let mut next = Some(first);
         while let Some(m) = next.take() {
-            match m {
-                Msg::Frame(f) => {
-                    // Mux.Cool is a byte stream that `parse_frame` re-buffers
-                    // across reads, so splitting a frame — or a batch — is
-                    // legal. What is not legal is handing the writer a chunk
-                    // larger than it can frame.
-                    let mut rest = &f[..];
-                    // Fast path: write full chunks straight from `f` without
-                    // copying into `batch` when `batch` is empty.
-                    if batch.is_empty() {
-                        while rest.len() >= cap {
-                            tx.write_chunk(&rest[..cap]).await?;
-                            ctx.count_down(cap);
-                            ctx.activity.touch();
-                            rest = &rest[cap..];
-                            cap = st.tcp.update_cap(tx);
-                        }
-                        if !rest.is_empty() {
-                            if let Ok(more) = dl_rx.try_recv() {
-                                batch.extend_from_slice(rest);
-                                next = Some(more);
-                                continue;
-                            }
-                            tx.write_chunk(rest).await?;
-                            ctx.count_down(rest.len());
-                            ctx.activity.touch();
+            if let Some(f) = m.apply(st) {
+                // Mux.Cool is a byte stream that `parse_frame` re-buffers
+                // across reads, so splitting a frame — or a batch — is
+                // legal. What is not legal is handing the writer a chunk
+                // larger than it can frame.
+                let mut rest = &f[..];
+                // Fast path: write full chunks straight from `f` without
+                // copying into `batch` when `batch` is empty.
+                if batch.is_empty() {
+                    while rest.len() >= cap {
+                        tx.write_chunk(&rest[..cap]).await?;
+                        ctx.count_down(cap);
+                        ctx.activity.touch();
+                        rest = &rest[cap..];
+                        cap = st.tcp.update_cap(tx);
+                    }
+                    if !rest.is_empty() {
+                        if let Ok(more) = dl_rx.try_recv() {
+                            batch.extend_from_slice(rest);
+                            next = Some(more);
                             continue;
                         }
-                    } else {
-                        while !rest.is_empty() {
-                            if batch.len() >= cap {
-                                tx.write_chunk(&batch).await?;
-                                ctx.count_down(batch.len());
-                                ctx.activity.touch();
-                                batch.clear();
-                                cap = st.tcp.update_cap(tx);
-                            }
-                            let take = (cap - batch.len()).min(rest.len());
-                            batch.extend_from_slice(&rest[..take]);
-                            rest = &rest[take..];
+                        tx.write_chunk(rest).await?;
+                        ctx.count_down(rest.len());
+                        ctx.activity.touch();
+                        continue;
+                    }
+                } else {
+                    while !rest.is_empty() {
+                        if batch.len() >= cap {
+                            tx.write_chunk(&batch).await?;
+                            ctx.count_down(batch.len());
+                            ctx.activity.touch();
+                            batch.clear();
+                            cap = st.tcp.update_cap(tx);
                         }
+                        let take = (cap - batch.len()).min(rest.len());
+                        batch.extend_from_slice(&rest[..take]);
+                        rest = &rest[take..];
                     }
                 }
-                Msg::Done(id, g) => {
-                    let mut subs = st.subs.borrow_mut();
-                    if subs.get(&id).is_some_and(|s| s.gen_id == g) {
-                        subs.remove(&id);
-                    }
-                }
-                Msg::Wake => {}
             }
             if batch.len() < cap {
                 next = dl_rx.try_recv().ok();
@@ -289,7 +318,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
             ctx.activity.touch();
             batch.clear();
         }
-        if st.eof.get() && st.subs.borrow().is_empty() {
+        if st.eof.get() && st.subs.borrow().is_empty() && dl_rx.is_empty() {
             return Ok(());
         }
     }
@@ -328,10 +357,20 @@ async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Se
     Ok(())
 }
 
-async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
-    let mut f = Vec::with_capacity(8);
+fn end_frame(id: u16, option: u8) -> Vec<u8> {
+    let mut f = Vec::with_capacity(6);
     codec::encode_end(&mut f, id, option);
-    let _ = dl_tx.send(Msg::Frame(f)).await;
+    f
+}
+
+async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
+    let _ = dl_tx
+        .send(Msg::Frame {
+            id,
+            gen_id: None,
+            data: end_frame(id, option),
+        })
+        .await;
 }
 
 async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {

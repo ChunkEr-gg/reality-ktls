@@ -1,6 +1,6 @@
 use super::super::codec::NET_UDP;
 use super::super::tests::{frame, run_mux, test_ctx, v4};
-use super::super::{OPT_DATA, STATUS_END, STATUS_NEW, parse_frame};
+use super::super::{Msg, OPT_DATA, STATUS_END, STATUS_NEW, SubPermit, parse_frame};
 use super::*;
 use tokio::net::UdpSocket;
 
@@ -82,11 +82,17 @@ fn udp_datagrams_are_charged_and_bounded() {
 #[tokio::test]
 async fn udp_replies_are_capped_at_what_the_client_accepts() {
     let (dl_tx, mut dl_rx) = mpsc::channel(8);
+    let worker = Worker {
+        _permit: SubPermit::take().unwrap(),
+        id: 1,
+        gen_id: 1,
+        dl_tx,
+    };
     let src: SocketAddr = "127.0.0.1:53".parse().unwrap();
-    reply(&dl_tx, 1, src, &[7u8; MAX_UDP_PAYLOAD + 1]).await.unwrap();
+    reply(&worker, src, &[7u8; MAX_UDP_PAYLOAD + 1]).await.unwrap();
     assert!(dl_rx.try_recv().is_err(), "an oversized datagram must be dropped");
-    reply(&dl_tx, 1, src, &[7u8; MAX_UDP_PAYLOAD]).await.unwrap();
-    let Ok(Msg::Frame(f)) = dl_rx.try_recv() else {
+    reply(&worker, src, &[7u8; MAX_UDP_PAYLOAD]).await.unwrap();
+    let Ok(Msg::Frame { data: f, .. }) = dl_rx.try_recv() else {
         panic!("a datagram at the limit must be sent");
     };
     let (sent, _) = parse_frame(&f).unwrap().unwrap();

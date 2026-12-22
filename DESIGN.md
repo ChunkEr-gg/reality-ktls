@@ -227,6 +227,8 @@ records. The VLESS response header shares the first frame's record.
 
 The session owns the sub-session map and the only client writer. Dropping an
 entry cancels its worker, including on ID replacement or session shutdown.
+Queued replies and completion messages carry the generation of the worker
+that sent them. The writer discards them if the client has reused the ID.
 The client and server share the wire codec in `mux/codec.rs`. TCP relay,
 backpressure and stall handling live in `mux/tcp.rs`. UDP relay, socket
 leases and reply routing live in `mux/udp.rs`.

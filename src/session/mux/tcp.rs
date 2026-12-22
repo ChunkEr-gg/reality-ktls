@@ -365,7 +365,6 @@ async fn tcp_task(
     counters: Arc<Counters>,
 ) {
     let id = worker.id;
-    let dl_tx = &worker.dl_tx;
     let result: io::Result<()> = async {
         let stream = shared.outbound.dial_tcp(&dest.0.host(), dest.1, &shared.local).await?;
         let (mut r, mut w) = stream.into_split();
@@ -408,7 +407,7 @@ async fn tcp_task(
                 }
                 let mut f = Vec::with_capacity(8 + n);
                 codec::encode_tcp(&mut f, id, &buf[..n]);
-                if dl_tx.send(Msg::Frame(f)).await.is_err() {
+                if worker.send(f).await.is_err() {
                     return Ok(());
                 }
             }

@@ -456,7 +456,14 @@ async fn downlink_splits_at_the_writer_chunk_cap() {
     let payload = vec![7u8; 8 * 1024];
     let mut f = Vec::new();
     codec::encode_tcp(&mut f, 1, &payload);
-    dl_tx.send(Msg::Frame(f)).await.unwrap();
+    dl_tx
+        .send(Msg::Frame {
+            id: 1,
+            gen_id: None,
+            data: f,
+        })
+        .await
+        .unwrap();
     drop(dl_tx);
 
     // CappedTx::write_chunk asserts every chunk fits the cap.
@@ -466,6 +473,27 @@ async fn downlink_splits_at_the_writer_chunk_cap() {
         total += c.len();
     }
     assert_eq!(total, 8 * 1024 + 8, "every frame byte must be relayed");
+}
+
+/// Filling a whole batch exactly can leave more controls in the channel
+/// even after the uplink closed and the last worker was removed.
+#[tokio::test]
+async fn downlink_drains_the_last_queued_controls_after_eof() {
+    let ctx = test_ctx();
+    let st = empty_state();
+    let cap = 6 * 171;
+    let (dl_tx, dl_rx) = mpsc::channel(172);
+    let mut expected = Vec::new();
+    for id in 0..172 {
+        send_end(&dl_tx, id, OPT_ERROR).await;
+        codec::encode_end(&mut expected, id, OPT_ERROR);
+    }
+    drop(dl_tx);
+    let (out, mut chunks) = unbounded_channel();
+    downlink(&ctx, &mut CappedTx(out, cap), &st, dl_rx).await.unwrap();
+    assert_eq!(chunks.try_recv().unwrap(), expected[..cap]);
+    assert_eq!(chunks.try_recv().unwrap(), expected[cap..]);
+    assert!(chunks.try_recv().is_err());
 }
 
 #[tokio::test]
