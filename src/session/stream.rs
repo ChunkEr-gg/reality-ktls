@@ -1888,6 +1888,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_forwarded_batch_counts_every_byte_accepted_by_the_socket() {
+        use tokio::io::AsyncReadExt;
+
+        let (out, mut sink) = tuned_pair(
+            |s| s.set_send_buffer_size(4096).unwrap(),
+            |s| s.set_recv_buffer_size(4096).unwrap(),
+        )
+        .await;
+        let data: Vec<_> = (0..MAX_RX_BATCH * MAX_PLAINTEXT).map(|i| (i % 251) as u8).collect();
+        let batch = RxBatch {
+            slices: std::array::from_fn(|i| IoSlice::new(&data[i * MAX_PLAINTEXT..(i + 1) * MAX_PLAINTEXT])),
+            len: MAX_RX_BATCH,
+        };
+        let sent = Cell::new(0);
+        // Cross the first descriptor, then cancel with more bytes in flight.
+        let mut got = vec![0; MAX_PLAINTEXT + 1];
+        tokio::select! {
+            r = batch.write_to(&out, |n| sent.set(sent.get() + n)) => panic!("ended early: {r:?}"),
+            r = timeout(Duration::from_secs(5), sink.read_exact(&mut got)) => r.unwrap().unwrap(),
+        };
+        shutdown_write(&out);
+        timeout(Duration::from_secs(5), sink.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.len() < data.len());
+        assert_eq!(got.len() as u64, sent.get());
+        assert_eq!(got, data[..got.len()]);
+    }
+
+    #[tokio::test]
     async fn a_cancelled_batch_counts_what_arrived() {
         // Too much for the buffers in between: the sender is still busy with a
         // batch when the peer has read some of its records.
