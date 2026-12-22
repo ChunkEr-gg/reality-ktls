@@ -502,22 +502,8 @@ async fn relay_tcp(
             }
         }
         drop(initial);
-        if !tx.bypasses_userspace() {
-            let init_cap = tx.max_read_chunk().min(16 * 1024);
-            let mut buf = vec![0_u8; init_cap];
-            while !tx.bypasses_userspace() {
-                let max_cap = tx.max_read_chunk();
-                let cap = buf.len().min(max_cap);
-                let n = read_some(local, &mut buf[..cap]).await?;
-                if n == 0 {
-                    return tx.close().await;
-                }
-                tx.write_chunk(&buf[..n]).await?;
-                if n == cap && buf.len() < max_cap {
-                    let next = (buf.len() * 2).min(max_cap);
-                    buf.resize(next, 0);
-                }
-            }
+        if tx.send_from(local, |_| {}).await? {
+            return Ok(());
         }
         tx.release_splice_buffers();
         crate::net::restore_default_notsent_lowat(sock);

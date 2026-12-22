@@ -9,11 +9,8 @@ use tokio::net::TcpStream;
 
 use super::ctx::Activity;
 use super::io::PlainWrite;
-use super::stream::{Rx, Tx, read_some, shutdown_write, write_vectored_all_counted};
+use super::stream::{Rx, Tx, shutdown_write, write_vectored_all_counted};
 use crate::ktls::sol;
-
-const DOWNLINK_READ_INIT: usize = 16 * 1024;
-const DOWNLINK_READ: usize = 64 * 1024;
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Totals {
@@ -85,23 +82,8 @@ pub async fn relay(
         Ok::<_, io::Error>(())
     };
     let downlink = async {
-        if !tx.bypasses_userspace() {
-            let initial_cap = tx.max_read_chunk().min(DOWNLINK_READ_INIT);
-            let mut buf = vec![0_u8; initial_cap];
-            while !tx.bypasses_userspace() {
-                let max_cap = tx.max_read_chunk().min(DOWNLINK_READ);
-                let cap = buf.len().min(max_cap);
-                let n = read_some(dest, &mut buf[..cap]).await?;
-                if n == 0 {
-                    return tx.close().await;
-                }
-                tx.write_chunk(&buf[..n]).await?;
-                add(&|t| t.down += n as u64);
-                if n == cap && buf.len() < max_cap {
-                    let next = (buf.len() * 2).min(max_cap);
-                    buf.resize(next, 0);
-                }
-            }
+        if tx.send_from(dest, |n| add(&|t| t.down += n as u64)).await? {
+            return Ok(());
         }
         tx.release_splice_buffers();
         // At this point the writer is either kTLS or Vision Direct. The
