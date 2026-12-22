@@ -2,7 +2,6 @@
 //! cover's ServerHello and record shape, and the background prober that learns
 //! its post-Finished NewSessionTicket profile.
 
-use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -14,6 +13,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::handshake::ServerHelloTemplate;
 use crate::config::split_host_port;
+use crate::host::HostAddrs;
 use crate::tls::hello::ClientHello;
 use crate::tls::record::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, HEADER_LEN, MAX_CIPHERTEXT};
 
@@ -27,7 +27,6 @@ pub const FLIGHT_BUDGET: Duration = Duration::from_secs(3);
 const INTER_RECORD_BUDGET: Duration = Duration::from_millis(100);
 const COALESCED_THRESHOLD: usize = 512;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const COVER_DNS_TTL: Duration = Duration::from_secs(60);
 const COVER_HE_DELAY: Duration = Duration::from_millis(250);
 const REC_BUF_INIT: usize = 4096;
 
@@ -288,12 +287,11 @@ pub struct Covers {
     inner: Arc<Inner>,
 }
 
-type CachedAddrs = RwLock<Option<(Vec<SocketAddr>, Instant)>>;
-
 struct Inner {
     list: Vec<String>,
     snis: Vec<String>,
-    addrs: Vec<CachedAddrs>,
+    /// `None` for a cover without a valid port, which is never dialed.
+    addrs: Vec<Option<HostAddrs>>,
     current: AtomicUsize,
     healthy: Vec<AtomicBool>,
     profiles: RwLock<Vec<Option<Arc<TicketProfile>>>>,
@@ -323,7 +321,10 @@ impl Covers {
             inner: Arc::new(Inner {
                 list: covers.to_vec(),
                 snis,
-                addrs: covers.iter().map(|_| RwLock::new(None)).collect(),
+                addrs: covers
+                    .iter()
+                    .map(|c| split_host_port(c).map(|(host, port)| HostAddrs::new(host, port)))
+                    .collect(),
                 current: AtomicUsize::new(0),
                 healthy: covers.iter().map(|_| AtomicBool::new(true)).collect(),
                 profiles: RwLock::new(vec![None; covers.len()]),
@@ -402,59 +403,14 @@ impl Covers {
     }
 
     async fn connect_index(&self, i: usize) -> Option<TcpStream> {
-        let addr = &self.inner.list[i];
-        let (host, port) = split_host_port(addr)?;
+        let host = self.inner.addrs[i].as_ref()?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            let s = timeout_at(deadline, TcpStream::connect(SocketAddr::new(ip, port)))
-                .await
-                .ok()?
-                .ok()?;
-            crate::net::tune_stream(&s);
-            return Some(s);
-        }
-        let now = Instant::now();
-        let cached = self
-            .inner
-            .addrs
-            .get(i)
-            .and_then(|cell| cell.read().ok())
-            .and_then(|g| g.as_ref().filter(|(_, exp)| *exp > now).map(|(a, _)| a.clone()));
-        let (addrs, from_cache) = match cached {
-            Some(a) if !a.is_empty() => (a, true),
-            _ => {
-                let resolved: Vec<SocketAddr> = timeout_at(deadline, tokio::net::lookup_host((host, port)))
-                    .await
-                    .ok()?
-                    .ok()?
-                    .collect();
-                if resolved.is_empty() {
-                    return None;
-                }
-                if let Some(cell) = self.inner.addrs.get(i)
-                    && let Ok(mut g) = cell.write()
-                {
-                    *g = Some((resolved.clone(), Instant::now() + COVER_DNS_TTL));
-                }
-                (resolved, false)
-            }
-        };
+        let (addrs, _) = host.get(deadline).await.ok()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        match crate::net::race_connect(addrs, COVER_HE_DELAY, remaining).await {
-            Ok(s) => Some(s),
-            Err(_) => {
-                if from_cache
-                    && let Some(cell) = self.inner.addrs.get(i)
-                    && let Ok(mut g) = cell.write()
-                {
-                    *g = None;
-                }
-                None
-            }
-        }
+        crate::net::race_connect(addrs.to_vec(), COVER_HE_DELAY, remaining)
+            .await
+            .inspect_err(|_| host.forget(&addrs))
+            .ok()
     }
 
     /// The server owns this task and cancels it whenever it retires
@@ -638,6 +594,21 @@ mod tests {
         let mut v = vec![22, 3, 3, (msg.len() >> 8) as u8, msg.len() as u8];
         v.extend_from_slice(msg);
         v
+    }
+
+    #[tokio::test]
+    async fn a_cover_that_cannot_be_reached_is_looked_up_again() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let covers = Covers::new(&[format!("localhost:{port}"), "no-port".into()], &["a.example".into()]);
+        let host = covers.inner.addrs[0].as_ref().unwrap();
+        let cached = async || host.get(Instant::now() + CONNECT_TIMEOUT).await.unwrap().1;
+        assert!(covers.connect_index(0).await.is_some());
+        assert!(cached().await);
+        drop(l);
+        assert!(covers.connect_index(0).await.is_none());
+        assert!(!cached().await);
+        assert!(covers.connect_index(1).await.is_none());
     }
 
     #[tokio::test]
