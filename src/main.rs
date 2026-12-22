@@ -233,21 +233,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 {
                     std::net::TcpListener::bind(addr).map_err(|e| format!("metrics_listen {addr}: {e}"))?;
                 }
-                if let Some(lf) = &config.log_file {
-                    if lf.path.is_dir() {
-                        return Err(format!("log_file: `{}` is a directory", lf.path.display()));
-                    }
-                    if let Some(parent) = lf.path.parent()
-                        && !parent.as_os_str().is_empty()
-                        && !parent.is_dir()
-                    {
-                        return Err(format!(
-                            "log_file: parent directory `{}` does not exist",
-                            parent.display()
-                        ));
-                    }
-                }
-                server::Shared::build(config, true, None)?;
+                server::preflight(&config)?;
                 println!("configuration OK");
                 return Ok(());
             }

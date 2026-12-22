@@ -97,7 +97,7 @@ pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc
     if matches!(check_edit_bindings(t, &config, doc.source())?, EditApply::Manual) {
         return Err("use the editor to stage this repair and check the live listeners before restarting".into());
     }
-    let runnable = match crate::server::Shared::build(config, true, None) {
+    let runnable = match crate::server::preflight(&config) {
         Ok(_) => true,
         Err(e) => {
             t.warn(&format!("the server would refuse this config: {e}"));

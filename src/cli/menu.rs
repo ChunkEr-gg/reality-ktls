@@ -333,7 +333,7 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
 fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let config = crate::config::load(path)?;
     let standalone = crate::config::check_monitor_bind(&config);
-    crate::server::Shared::build(config, true, None)?;
+    crate::server::preflight(&config)?;
     match standalone {
         Ok(()) => t.ok("the configuration is valid"),
         Err(conflict) => t.warn(&format!(
@@ -532,7 +532,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
     let base = path.parent().unwrap_or(Path::new("."));
     let result = crate::config::parse(&after, base).and_then(|config| {
         let apply = actions::check_edit_bindings(t, &config, &before)?;
-        crate::server::Shared::build(config, true, None)?;
+        crate::server::preflight(&config)?;
         Ok(apply)
     });
     let apply = match result {

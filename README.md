@@ -358,6 +358,11 @@ later, so a running uplink keeps its old qdisc until a reboot (or
 
 ## Tests
 
+To time offline validation, pass one or more release binaries to
+`python3 tests/bench_config.py target/release/reality-ktls`. The benchmark
+uses temporary configurations with 10, 1,000 and 10,000 synthetic users,
+alternates binary order, and reports median wall time including process startup.
+
 ```sh
 cargo test --locked
 cargo test --locked --no-default-features

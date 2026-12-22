@@ -25,13 +25,6 @@ pub struct RealityState {
 }
 
 impl RealityState {
-    pub fn new(cfg: &config::Reality, users: &[config::User]) -> Result<Self, String> {
-        let state = Self::build(cfg, users)?;
-        // Only when a runtime exists (the `check` command has none).
-        state.covers.start_prober();
-        Ok(state)
-    }
-
     /// Carries the replay window over from a previous generation, so a reload
     /// cannot make an already-seen ClientHello replayable again. Retiring the
     /// old prober is the caller's job: only once this generation is live.
@@ -40,14 +33,12 @@ impl RealityState {
         self.covers.inherit_profiles(&previous.covers);
     }
 
-    fn build(cfg: &config::Reality, users: &[config::User]) -> Result<Self, String> {
-        let reality = cfg;
-        let state = RealityState {
+    pub fn build(reality: &config::Reality, users: &[config::User]) -> Result<Self, String> {
+        Ok(Self {
             auth: auth::Authenticator::new(reality, users)?,
             cert: cert::CertTemplate::new()?,
             covers: cover::Covers::new(&reality.covers, &reality.server_names),
-        };
-        Ok(state)
+        })
     }
 }
 
