@@ -243,7 +243,9 @@ While the proxy is listening, open **Connection tests** to measure HTTPS latency
 download a 5 MB speed sample, check an HTTP(S) URL’s status, or look up the exit
 country code. These checks use the system `curl` executable and send hostnames
 through SOCKS5. Ping, speed and country checks contact Cloudflare. The URL test
-sends a HEAD request to the address you enter. Closing the dialog cancels a running test.
+sends a HEAD request to the address you enter. The app passes the URL to curl
+through standard input to keep it out of the process list. Closing the dialog
+cancels a running test.
 
 Profiles and the listener address are saved to
 `$XDG_CONFIG_HOME/reality-ktls/client.toml` (defaults to
