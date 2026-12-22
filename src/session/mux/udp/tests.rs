@@ -156,6 +156,73 @@ fn a_udp_burst_stops_at_the_first_frame_it_does_not_own() {
     assert_eq!(queued.load(Ordering::Relaxed), 0);
 }
 
+/// The input to the dispatcher can already contain several queues' worth
+/// of small packets. No socket here: any missing packets were lost in Mux.
+#[tokio::test]
+async fn a_long_run_of_keeps_gives_the_sender_a_turn_without_waiting_for_it() {
+    const N: usize = UPLINK_QUEUE * 3;
+    let ctx = test_ctx();
+    let mut frames = Vec::new();
+    let (addr, port) = v4(53);
+    for i in 0..N {
+        codec::encode_udp(&mut frames, 7, &addr, port, None, &i.to_be_bytes());
+    }
+    codec::encode_end(&mut frames, 7, 0);
+
+    for stalled in [false, true] {
+        let st = super::super::tests::empty_state();
+        let (dl_tx, _dl_rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel::<Datagram>(UPLINK_QUEUE);
+        let (end, _closed) = oneshot::channel();
+        let (release, start) = oneshot::channel();
+        let (done, count) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            if stalled {
+                start.await.unwrap();
+            }
+            let mut got = 0;
+            let mut buffer = Vec::new();
+            while rx.recv_many(&mut buffer, GSO_MAX).await != 0 {
+                for (_, _, packet, _charge) in buffer.drain(..) {
+                    assert_eq!(packet, usize::to_be_bytes(got));
+                    got += 1;
+                }
+            }
+            done.send(got).unwrap();
+        });
+        st.subs.borrow_mut().insert(
+            7,
+            Sub {
+                gen_id: 1,
+                kind: SubKind::Udp(Some(UdpSub {
+                    tx,
+                    dest: v4(53),
+                    _end: end,
+                })),
+                handle,
+            },
+        );
+        let feed = async {
+            let mut rest = frames.as_slice();
+            while let Some((frame, n)) = codec::parse_request(rest).unwrap() {
+                rest = &rest[n..];
+                super::super::dispatch(&ctx, &st, &dl_tx, frame, &mut rest).await;
+            }
+            assert!(rest.is_empty());
+        };
+        let timeout = Duration::from_secs(2);
+        tokio::time::timeout(timeout, feed)
+            .await
+            .expect("a stalled sender must not stall Mux");
+        if stalled {
+            release.send(()).unwrap();
+        }
+        let accepted = tokio::time::timeout(timeout, count).await.unwrap().unwrap();
+        assert_eq!(accepted, if stalled { UPLINK_QUEUE } else { N });
+        assert_eq!(st.udp_queued.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[test]
 fn udp_datagrams_are_charged_and_bounded() {
     let q = Arc::new(AtomicUsize::new(0));

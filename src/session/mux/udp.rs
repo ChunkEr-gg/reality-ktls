@@ -403,9 +403,11 @@ impl UdpSub {
     /// Following Keeps for the same live sub-session need only one lookup
     /// and one channel reservation. Leave other IDs, control frames and
     /// incomplete or malformed input for the main decoder.
-    pub(super) fn enqueue_keeps(&self, queued: &Arc<AtomicUsize>, id: u16, rest: &mut &[u8]) {
+    /// Return true when a burst left less than two batches of headroom.
+    /// A full queue may be stalled: never wait on it or yield per drop.
+    pub(super) fn enqueue_keeps(&self, queued: &Arc<AtomicUsize>, id: u16, rest: &mut &[u8]) -> bool {
         let Ok(mut slots) = self.tx.try_reserve_many(GSO_MAX) else {
-            return;
+            return false;
         };
         while let Ok(Some((frame, n))) = codec::parse_request(rest) {
             if frame.id != id || frame.status != codec::STATUS_KEEP {
@@ -417,6 +419,9 @@ impl UdpSub {
             }
             *rest = &rest[n..];
         }
+        let sent = slots.len() < GSO_MAX;
+        drop(slots);
+        sent && self.tx.capacity() < 2 * GSO_MAX
     }
 
     /// Reject a full backlog before copying. The final charge includes

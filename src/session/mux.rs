@@ -423,7 +423,11 @@ async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
 async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<impl AsRef<[u8]>>, rest: &mut &[u8]) {
     let data = f.data.as_ref();
     let payload = (f.option & OPT_DATA != 0 && !data.is_empty()).then_some(data);
-    let gen_id = match f.status {
+    enum Pressure {
+        Tcp(u64),
+        Udp,
+    }
+    let pressure = match f.status {
         STATUS_NEW => {
             st.subs.borrow_mut().remove(&f.id);
             if st.subs.borrow().len() >= MAX_SUBS {
@@ -459,7 +463,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
             if f.network != NET_TCP {
                 return;
             }
-            gen_id
+            Pressure::Tcp(gen_id)
         }
         STATUS_KEEP | STATUS_END => {
             // A final payload has the same queue limits as a Keep. Close
@@ -468,36 +472,39 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
                 let mut subs = st.subs.borrow_mut();
                 if let Some(sub) = subs.get_mut(&f.id) {
                     let wait = match (&sub.kind, payload) {
-                        (SubKind::Tcp(t), Some(data)) => t.enqueue(data),
+                        (SubKind::Tcp(t), Some(data)) => t.enqueue(data).then_some(Pressure::Tcp(sub.gen_id)),
                         (SubKind::Udp(Some(u)), Some(data)) => {
                             u.enqueue(&st.udp_queued, f.dest, data);
-                            if f.status == STATUS_KEEP && codec::starts_keep(rest, f.id) {
-                                u.enqueue_keeps(&st.udp_queued, f.id, rest);
-                            }
-                            false
+                            (f.status == STATUS_KEEP
+                                && codec::starts_keep(rest, f.id)
+                                && u.enqueue_keeps(&st.udp_queued, f.id, rest))
+                            .then_some(Pressure::Udp)
                         }
-                        _ => false,
+                        _ => None,
                     };
                     if f.status == STATUS_END {
                         sub.kind.finish();
                     }
-                    if !wait {
-                        return;
-                    }
-                    Some(sub.gen_id)
+                    let Some(wait) = wait else { return };
+                    Some(wait)
                 } else {
                     None
                 }
             };
-            let Some(gen_id) = found else {
+            let Some(wait) = found else {
                 if f.status == STATUS_KEEP {
                     send_end(dl_tx, f.id, 0).await;
                 }
                 return;
             };
-            gen_id
+            wait
         }
         _ => return, // KeepAlive
     };
-    tcp::backpressure(st, dl_tx, f.id, gen_id).await;
+    match pressure {
+        Pressure::Tcp(gen_id) => tcp::backpressure(st, dl_tx, f.id, gen_id).await,
+        // One userspace read can contain more small datagrams than the
+        // entire queue. Let its worker run, without ever waiting on it.
+        Pressure::Udp => tokio::task::yield_now().await,
+    }
 }
