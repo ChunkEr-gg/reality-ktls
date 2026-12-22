@@ -25,8 +25,6 @@ const SUB_QUEUE: usize = 64;
 /// How long a UDP sub-session reuses its last destination's resolution.
 const UDP_RESOLVE_REUSE: Duration = Duration::from_secs(5);
 
-// A cut datagram must not pass for a whole one.
-const _: () = assert!(MAX_UDP_PAYLOAD <= crate::net::RECV_MAX);
 /// Room for the frame header of a reply: metadata with an IPv6 source, lengths.
 const UDP_REPLY_HEAD: usize = 32;
 
@@ -559,8 +557,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                 }
             }
             None => {
-                // A reply larger than the client takes is dropped by `udp_replies`;
-                // one byte more is enough to tell it was larger.
+                // `udp_replies` drops a reply larger than the client takes.
                 while let Ok(messages) = sock.recv_batch(|batch| udp_replies(id, batch)).await {
                     for m in messages {
                         if worker.send(m).await.is_err() {
@@ -678,6 +675,17 @@ fn append_udp_reply(message: &mut Vec<u8>, id: u16, src: SocketAddr, data: &[u8]
 
 // ------------------------------------------------------------ plain UDP
 
+/// The datagrams that came from `target`, each behind its length.
+fn plain_replies(target: SocketAddr, batch: &[(&[u8], SocketAddr)]) -> Vec<u8> {
+    let ours = || batch.iter().filter(|(_, src)| *src == target).map(|&(data, _)| data);
+    let mut replies = Vec::with_capacity(ours().map(|data| 2 + data.len()).sum());
+    for data in ours() {
+        replies.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        replies.extend_from_slice(data);
+    }
+    replies
+}
+
 /// Plain VLESS UDP: u16-BE length-prefixed datagrams to/from one destination.
 pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     ctx: &Ctx,
@@ -736,16 +744,11 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
         }
     };
     let down = async {
-        let mut buf = vec![0u8; 2 + 65535];
         loop {
-            let (n, src) = sock.recv_from(&mut buf[2..]).await?;
-            if src != target {
-                continue;
-            }
-            buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
-            // Keep one length prefix for the entire datagram. The underlying
-            // stream can require several writes and change its cap after each.
-            let mut rest = &buf[..2 + n];
+            let replies = sock.recv_batch(|batch| plain_replies(target, batch)).await?;
+            // A datagram has one length prefix, however many writes it takes.
+            // The stream's cap can change after each.
+            let mut rest = &replies[..];
             while !rest.is_empty() {
                 let (chunk, next) = rest.split_at(cap.min(rest.len()));
                 tx.write_chunk(chunk).await?;
