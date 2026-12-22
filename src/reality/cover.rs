@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -286,10 +286,6 @@ pub async fn read_flight(sock: &mut TcpStream, hello: &ClientHello, budget: Dura
 #[derive(Clone)]
 pub struct Covers {
     inner: Arc<Inner>,
-    /// Handle of the background prober. Kept outside `Inner` so a reload can
-    /// abort it: leaving it there would make the spawned task own a handle to
-    /// itself and the loop would never stop dialling the retired cover list.
-    prober: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 type CachedAddrs = RwLock<Option<(Vec<SocketAddr>, Instant)>>;
@@ -301,7 +297,6 @@ struct Inner {
     current: AtomicUsize,
     healthy: Vec<AtomicBool>,
     profiles: RwLock<Vec<Option<Arc<TicketProfile>>>>,
-    started: AtomicBool,
 }
 
 impl Covers {
@@ -332,9 +327,7 @@ impl Covers {
                 current: AtomicUsize::new(0),
                 healthy: covers.iter().map(|_| AtomicBool::new(true)).collect(),
                 profiles: RwLock::new(vec![None; covers.len()]),
-                started: AtomicBool::new(false),
             }),
-            prober: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -464,48 +457,26 @@ impl Covers {
         }
     }
 
-    /// Starts the background prober once. A no-op outside a tokio runtime.
-    pub fn start_prober(&self) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if self.inner.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let this = self.clone();
-        let task = handle.spawn(async move {
-            loop {
-                let mut all_ok = true;
-                for i in 0..this.inner.list.len() {
-                    let result = probe_cover(&this, i).await;
-                    this.inner.healthy[i].store(result.is_some(), Ordering::Relaxed);
-                    match result {
-                        Some(p) => {
-                            if let Ok(mut profiles) = this.inner.profiles.write() {
-                                profiles[i] = Some(Arc::new(p));
-                            }
+    /// The server owns this task and cancels it whenever it retires
+    /// the generation, even if old sessions still need their covers.
+    pub async fn probe_loop(self) {
+        loop {
+            let mut all_ok = true;
+            for i in 0..self.inner.list.len() {
+                let result = probe_cover(&self, i).await;
+                self.inner.healthy[i].store(result.is_some(), Ordering::Relaxed);
+                match result {
+                    Some(p) => {
+                        if let Ok(mut profiles) = self.inner.profiles.write() {
+                            profiles[i] = Some(Arc::new(p));
                         }
-                        None => all_ok = false,
                     }
+                    None => all_ok = false,
                 }
-                this.pick_current();
-                tokio::time::sleep(Duration::from_secs(if all_ok { 600 } else { 30 })).await;
             }
-        });
-        if let Ok(mut slot) = self.prober.lock() {
-            *slot = Some(task);
+            self.pick_current();
+            tokio::time::sleep(Duration::from_secs(if all_ok { 600 } else { 30 })).await;
         }
-    }
-
-    /// Stops the background prober, if one is running. Called when a reload
-    /// retires this generation, so the old cover list stops being dialled.
-    pub fn stop_prober(&self) {
-        if let Ok(mut slot) = self.prober.lock()
-            && let Some(task) = slot.take()
-        {
-            task.abort();
-        }
-        self.inner.started.store(false, Ordering::SeqCst);
     }
 }
 
