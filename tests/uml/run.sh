@@ -8,6 +8,9 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 # shellcheck source=tests/uml/environment.sh
 source "$HERE/environment.sh"
 BIN=${BIN:-$ROOT/target/release/reality-ktls}; BIG_MB=${BIG_MB:-64}
+# shellcheck source=tests/e2e/size.sh
+source "$HERE/../e2e/size.sh"
+fixture_bytes "$BIG_MB" >/dev/null
 case "$BIN" in /*) ;; *) BIN="$PWD/$BIN" ;; esac
 CLIENT_BIN=${CLIENT_BIN:-$BIN}
 case "$CLIENT_BIN" in /*) ;; *) CLIENT_BIN="$PWD/$CLIENT_BIN" ;; esac
@@ -31,13 +34,25 @@ check_private_path "$KERNEL_BIN"
 # home directories, and never redirect the kernel through an old log link.
 run=$(mktemp -d -- "$UML_DIR/.guest-XXXXXXXX")
 trap 'rm -rf -- "${run:?}"' EXIT
+# UML joins its arguments with spaces and Linux parses them again. Keep
+# paths and quotes out of the command line using short, private aliases.
+boot=$(mktemp -d /tmp/reality-ktls-uml-XXXXXXXX)
+trap 'rm -rf -- "${run:?}" "${boot:?}"' EXIT
+ln -s -- "$ROOT" "$boot/root"
+ln -s -- "$run" "$boot/run"
+ln -s -- "$BIN" "$boot/server"
+ln -s -- "$CLIENT_BIN" "$boot/client"
+if [ -n "$XRAY" ]; then
+  ln -s -- "$XRAY" "$boot/xray"
+  XRAY=$boot/xray
+fi
 mkdir "$run/home"
 : >"$run/guest.log"
 status=0
 timeout "${TIMEOUT:-1800}" "$KERNEL_BIN" mem=1G root=/dev/root rootfstype=hostfs rootflags=/ rw \
-  init="$HERE/guest-init.sh" con=null ssl=null con0=null,fd:1 \
-  RK_ROOT="$ROOT" RK_WORK="$run/work" RK_LOG="$run/guest.log" RK_HOME="$run/home" \
-  RK_UID="$(id -u)" RK_GID="$(id -g)" RK_BIN="$BIN" RK_CLIENT_BIN="$CLIENT_BIN" RK_NATIVE_ONLY="$NATIVE_ONLY" \
+  init="$boot/root/tests/uml/guest-init.sh" con=null ssl=null con0=null,fd:1 \
+  RK_ROOT="$boot/root" RK_WORK="$boot/run/work" RK_LOG="$boot/run/guest.log" RK_HOME="$boot/run/home" \
+  RK_UID="$(id -u)" RK_GID="$(id -g)" RK_BIN="$boot/server" RK_CLIENT_BIN="$boot/client" RK_NATIVE_ONLY="$NATIVE_ONLY" \
   RK_BIG_MB="$BIG_MB" RK_ARGS="$ARGS" RK_EXPECT="$EXPECT" \
   RK_XRAY="$XRAY" \
   > "$run/console.log" 2>&1 || status=$?

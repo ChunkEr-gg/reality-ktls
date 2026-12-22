@@ -4,16 +4,12 @@
 set -euo pipefail
 umask 077
 bin=${1:?expected the path to reality-ktls}
-mb=${2:-256}
-# Require a positive decimal integer that fits in a signed byte count.
-if ! [[ $mb =~ ^[1-9][0-9]*$ ]] || (( ${#mb} > 13 || mb > 8796093022207 )); then
-  echo "BIG_MB must be a positive integer in MiB" >&2
-  exit 2
-fi
-bytes=$((mb * 1048576))
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=tests/e2e/size.sh
+source "$here/size.sh"
+bytes=$(fixture_bytes "${2:-256}")
 
 # run.sh supplies the native-only flag to check the ports for this mode.
-here=$(cd "$(dirname "$0")" && pwd)
 python3 -I "$here/preflight.py" "${@:3}" || exit 2
 mkdir -p www cover nginx-tmp
 work=$(mktemp -d .fixtures-XXXXXXXX)
