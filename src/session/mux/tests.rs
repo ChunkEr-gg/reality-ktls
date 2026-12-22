@@ -1005,3 +1005,46 @@ async fn a_reload_refreshes_addresses_for_both_generations() {
     assert!(Arc::ptr_eq(&first.local, &second.local));
     assert!(first.local.contains(std::net::Ipv4Addr::LOCALHOST.into()));
 }
+
+/// Queued datagrams go out together, so a burst that changes destination
+/// and holds blocked traffic must still arrive as if sent one by one.
+#[tokio::test]
+async fn a_burst_to_two_peers_arrives_in_order_without_the_blocked_part() {
+    let ctx = test_ctx_with(30, "[outbound]\nblock = [\"bittorrent\"]\n");
+    let (a, b) = (
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    );
+    let ports = [&a, &b].map(|s| s.local_addr().unwrap().port());
+    run_mux(&ctx, |up, _out| async move {
+        // (peer, first byte): runs of several sizes, in one chunk.
+        let mut wire = Vec::new();
+        for i in 0..60_u8 {
+            let to = usize::from(i / 7 % 2 == 1);
+            let mut data = vec![i; if i % 5 == 4 { 600 } else { 1100 }];
+            if i == 40 {
+                // DHT: this one and all that follow to the same peer.
+                data = b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaae1:q4:ping1:t2:aa1:y1:qe".to_vec();
+            }
+            let status = if i == 0 { STATUS_NEW } else { STATUS_KEEP };
+            let dest = Some((NET_UDP, v4(ports[to]).0, ports[to]));
+            wire.extend(frame(1, status, OPT_DATA, dest, &[], Some(&data)));
+        }
+        up.send(wire).unwrap();
+        let blocked = 40 / 7 % 2;
+        for (peer, sock) in [a, b].iter().enumerate() {
+            let sent = (0..60_u8).filter(|i| usize::from(i / 7 % 2) == peer && (peer != blocked || *i < 40));
+            for i in sent {
+                let mut buf = [0; 2048];
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("datagram {i} is missing"))
+                    .unwrap();
+                assert_eq!((buf[0], n), (i, if i % 5 == 4 { 600 } else { 1100 }));
+            }
+            assert!(sock.try_recv(&mut [0; 2048]).is_err(), "a blocked datagram got out");
+        }
+        up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
+    })
+    .await;
+}

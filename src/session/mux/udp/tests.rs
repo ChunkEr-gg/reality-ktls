@@ -1,8 +1,11 @@
 use super::super::codec::NET_UDP;
 use super::super::tests::{frame, run_mux, test_ctx, v4};
-use super::super::{Msg, OPT_DATA, STATUS_END, STATUS_NEW, SubPermit, parse_frame};
+use super::super::{OPT_DATA, STATUS_END, STATUS_NEW, parse_frame};
 use super::*;
 use tokio::net::UdpSocket;
+
+use super::super::tests::test_ctx_with;
+use super::super::{DOWN_QUEUE, Frame, SubPermit};
 
 fn ukey(user: u8, gid: u8) -> CacheKey {
     ([user; 16], [gid; 8])
@@ -112,21 +115,14 @@ fn udp_datagrams_are_charged_and_bounded() {
 /// goes out whatever the writer's chunk size: `downlink` splits frames.
 #[tokio::test]
 async fn udp_replies_are_capped_at_what_the_client_accepts() {
-    let (dl_tx, mut dl_rx) = mpsc::channel(8);
-    let worker = Worker {
-        _permit: SubPermit::take().unwrap(),
-        id: 1,
-        gen_id: 1,
-        dl_tx,
-    };
     let src: SocketAddr = "127.0.0.1:53".parse().unwrap();
-    reply(&worker, src, &[7u8; MAX_UDP_PAYLOAD + 1]).await.unwrap();
-    assert!(dl_rx.try_recv().is_err(), "an oversized datagram must be dropped");
-    reply(&worker, src, &[7u8; MAX_UDP_PAYLOAD]).await.unwrap();
-    let Ok(Msg::Frame { data: f, .. }) = dl_rx.try_recv() else {
-        panic!("a datagram at the limit must be sent");
-    };
-    let (sent, _) = parse_frame(&f).unwrap().unwrap();
+    let oversized = [7u8; MAX_UDP_PAYLOAD + 1];
+    assert!(
+        udp_replies(1, &[(&oversized, src)]).is_empty(),
+        "an oversized datagram must be dropped"
+    );
+    let sent = udp_replies(1, &[(&oversized[1..], src)]);
+    let (sent, _) = parse_frame(&sent[0]).unwrap().unwrap();
     assert_eq!(sent.data.len(), MAX_UDP_PAYLOAD);
 
     // Through a whole session: a 16 KiB writer used to pass 8193..16 KiB
@@ -250,6 +246,113 @@ async fn shared_udp_socket_drops_oversized_datagrams_without_truncating_them() {
     let (frame, _) = parse_frame(&wire).unwrap().unwrap();
     assert_eq!(frame.id, 1);
     assert_eq!(frame.data, valid);
+}
+
+fn frames(mut wire: &[u8]) -> Vec<Frame> {
+    let mut out = Vec::new();
+    while let Some((f, n)) = parse_frame(wire).unwrap() {
+        out.push(f);
+        wire = &wire[n..];
+    }
+    assert!(wire.is_empty());
+    out
+}
+
+/// One queue slot can hold several datagrams, but never more bytes than
+/// the largest single one: the queue's limit in bytes stays what it was.
+#[test]
+fn replies_share_a_message_up_to_the_largest_datagram() {
+    let (a, b) = (
+        SocketAddr::from(([127, 0, 0, 1], 1)),
+        SocketAddr::from(([127, 0, 0, 1], 2)),
+    );
+    let data: Vec<Vec<u8>> = (0..12).map(|i| vec![i; 1200]).collect();
+    let batch: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (&d[..], if i % 2 == 0 { a } else { b }))
+        .collect();
+    let messages = udp_replies(7, &batch);
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|m| m.len() <= MAX_UDP_PAYLOAD));
+    let got: Vec<Frame> = messages.iter().flat_map(|m| frames(m)).collect();
+    assert_eq!(got.len(), batch.len());
+    for (f, (d, src)) in got.iter().zip(&batch) {
+        assert_eq!((f.id, &f.data[..]), (7, *d));
+        assert_eq!(f.dest, Some(socket_address(*src)));
+    }
+}
+
+/// A burst that mixes the peers of two sub-sessions reaches the right one,
+/// in order, and a full queue costs only its own sub-session datagrams.
+#[tokio::test]
+async fn the_hub_batches_per_sub_session() {
+    let sock = Arc::new(DualUdp::bind().unwrap());
+    let to = SocketAddr::from(([127, 0, 0, 1], sock.sock.local_addr().unwrap().port()));
+    let hub = UdpHub::start(sock);
+    let (a, b) = (
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+    );
+    let (a_tx, mut a_rx) = mpsc::channel(1);
+    let (b_tx, mut b_rx) = mpsc::channel(SUB_QUEUE);
+    hub.route(a.local_addr().unwrap(), 1, a_tx.clone());
+    hub.route(b.local_addr().unwrap(), 2, b_tx);
+    a_tx.try_send(b"full".to_vec()).unwrap();
+    // No other task runs until all of it is waiting in the socket.
+    for i in 0..20_u8 {
+        let peer = if i % 10 == 9 { &a } else { &b };
+        peer.send_to(&[i; 100], to).unwrap();
+    }
+    let mut got = Vec::new();
+    let mut messages = 0;
+    while got.len() < 18 {
+        let m = tokio::time::timeout(Duration::from_secs(5), b_rx.recv()).await;
+        got.extend(frames(&m.expect("a datagram is missing").unwrap()));
+        messages += 1;
+    }
+    assert!(got.iter().all(|f| f.id == 2 && f.data.len() == 100));
+    let order: Vec<u8> = got.iter().map(|f| f.data[0]).collect();
+    assert_eq!(order, (0..20).filter(|i| i % 10 != 9).collect::<Vec<u8>>());
+    assert_eq!(messages, 2, "one for each run between the other peer's datagrams");
+    assert_eq!(a_rx.recv().await.unwrap(), b"full");
+    assert!(a_rx.try_recv().is_err());
+}
+
+/// Sent and blocked datagrams give their share of the session's budget
+/// back at once, not when the sub-session next sends something.
+#[tokio::test]
+async fn an_idle_udp_sub_session_holds_no_budget() {
+    let ctx = test_ctx_with(30, "[outbound]\nblock = [\"bittorrent\"]\n");
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (addr, port) = v4(peer.local_addr().unwrap().port());
+    let queued = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel(SUB_QUEUE);
+    let (dl_tx, _dl_rx) = mpsc::channel(DOWN_QUEUE);
+    let lease = open_udp(&ctx, None).unwrap();
+    let (_end, closed) = oneshot::channel();
+    let worker = Worker {
+        _permit: SubPermit::take().unwrap(),
+        id: 1,
+        gen_id: 1,
+        dl_tx,
+    };
+    let task = tokio::spawn(udp_task(worker, closed, lease, rx));
+    for burst in [vec![b"hello".to_vec(); 5], vec![b"d1:1:y1:qe".to_vec(); 5]] {
+        for data in burst {
+            let charge = UdpCharge::take(&queued, &addr, &data).unwrap();
+            tx.try_send((addr.clone(), port, data, charge)).ok().unwrap();
+        }
+        assert!(queued.load(Ordering::Relaxed) > 0);
+        for _ in 0..200 {
+            if queued.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+    }
+    task.abort();
 }
 
 /// #12: a peer may answer from an address the association never sent to.

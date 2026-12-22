@@ -25,6 +25,11 @@ const SUB_QUEUE: usize = 64;
 /// How long a UDP sub-session reuses its last destination's resolution.
 const UDP_RESOLVE_REUSE: Duration = Duration::from_secs(5);
 
+// A cut datagram must not pass for a whole one.
+const _: () = assert!(MAX_UDP_PAYLOAD <= crate::net::RECV_MAX);
+/// Room for the frame header of a reply: metadata with an IPv6 source, lengths.
+const UDP_REPLY_HEAD: usize = 32;
+
 /// Bytes every UDP sub-session of one Mux session may have queued for their
 /// destinations together, bookkeeping included. Past this, datagrams are
 /// dropped, as a full queue drops them. Kept apart from the TCP budget, so TCP
@@ -57,12 +62,57 @@ struct CacheEntry {
 /// there.
 type Sink = (u16, mpsc::Sender<Vec<u8>>);
 
+/// A message being filled: whom it is for, its place in their queue, its bytes.
+type Reply<'a> = (&'a Sink, mpsc::Permit<'a, Vec<u8>>, Vec<u8>);
+
 struct Routes {
     by_peer: HashMap<SocketAddr, Sink>,
     /// Where a datagram from a source the association has not sent to yet goes.
     /// Without it this would not be full-cone: a peer is allowed to answer from
     /// an address and port the client never addressed.
     default: Option<Sink>,
+}
+
+impl Routes {
+    /// Whom a datagram from `src` is for. A lease that already ended leaves a
+    /// closed sender behind: skip it and fall through to the live default, or a
+    /// peer keeps blackholing its datagrams.
+    fn sink(&self, src: &SocketAddr) -> Option<&Sink> {
+        let live = |s: &&Sink| !s.1.is_closed();
+        self.by_peer
+            .get(src)
+            .filter(live)
+            .or_else(|| self.default.as_ref().filter(live))
+    }
+
+    /// Queues datagrams for their sub-sessions without waiting: one stalled
+    /// lease must not stall the association, so what its queue has no slot for
+    /// is dropped, before it is copied.
+    fn deliver(&self, batch: &[(&[u8], SocketAddr)]) {
+        let mut open: Option<Reply<'_>> = None;
+        for &(data, src) in batch {
+            if !fits_client(data) {
+                continue;
+            }
+            let Some(sink) = self.sink(&src) else { continue };
+            if let Some((to, _, message)) = &mut open
+                && to.0 == sink.0
+                && to.1.same_channel(&sink.1)
+                && append_udp_reply(message, sink.0, src, data)
+            {
+                continue;
+            }
+            if let Some((_, slot, message)) = open.take() {
+                slot.send(message);
+            }
+            if let Ok(slot) = sink.1.try_reserve() {
+                open = Some((sink, slot, encode_udp_reply(sink.0, src, data)));
+            }
+        }
+        if let Some((_, slot, message)) = open {
+            slot.send(message);
+        }
+    }
 }
 
 struct UdpHub {
@@ -91,36 +141,15 @@ impl UdpHub {
         // The task holds `routes` and the socket, never the hub itself: a
         // self-reference would keep the hub alive and its abort unreachable.
         let task = handle.spawn(async move {
-            // Leave one byte beyond the wire limit so a truncated oversized
-            // datagram cannot be mistaken for a complete, maximum-size one.
-            let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
-            loop {
-                let (n, src) = match sock.recv_from(&mut buf).await {
-                    Ok(v) => v,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        crate::log!(2, "mux_udp_hub_stopped", error = e);
-                        return;
-                    }
-                };
-                if n > MAX_UDP_PAYLOAD {
-                    crate::log!(3, "mux_udp_reply_dropped", len_at_least = n, max = MAX_UDP_PAYLOAD);
-                    continue;
+            let deliver = |batch: &[(&[u8], SocketAddr)]| {
+                if let Ok(routes) = routes.lock() {
+                    routes.deliver(batch);
                 }
-                let sink = routes.lock().ok().and_then(|r| {
-                    // A lease that already ended leaves a closed sender behind:
-                    // skip it and fall through to the live default, or a peer
-                    // keeps blackholing its datagrams.
-                    let live = r.by_peer.get(&src).filter(|(_, tx)| !tx.is_closed());
-                    live.or_else(|| r.default.as_ref().filter(|(_, tx)| !tx.is_closed()))
-                        .cloned()
-                });
-                if let Some((id, tx)) = sink
-                    && let Ok(permit) = tx.try_reserve()
-                {
-                    // Bounded and non-blocking: one stalled lease must not stall
-                    // the association. Copy only if its queue has space.
-                    permit.send(encode_udp_reply(id, src, &buf[..n]));
+            };
+            loop {
+                if let Err(e) = sock.recv_batch(deliver).await {
+                    crate::log!(2, "mux_udp_hub_stopped", error = e);
+                    return;
                 }
             }
         });
@@ -456,7 +485,16 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
         // Reuse the last IPv4 literal briefly. Names honor the shared DNS TTL,
         // and IPv6 literals go through the full embedded-address policy.
         let mut last: Option<(Address, u16, SocketAddr, tokio::time::Instant)> = None;
-        while let Some((addr, port, data, _charge)) = data_rx.recv().await {
+        // What goes out together: datagrams already waiting for one destination.
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut charges: Vec<UdpCharge> = Vec::new();
+        let mut held: Option<Datagram> = None;
+        loop {
+            let next = match held.take() {
+                Some(datagram) => Some(datagram),
+                None => data_rx.recv().await,
+            };
+            let Some((addr, port, data, charge)) = next else { return };
             let now = tokio::time::Instant::now();
             let resolved = match &last {
                 // The own-address list may have been refreshed since: an
@@ -473,28 +511,42 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                         .await
                         .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
                     if matches!(&addr, Address::V4(_)) {
-                        last = r.as_ref().ok().map(|sa| (addr, port, *sa, now));
+                        last = r.as_ref().ok().map(|sa| (addr.clone(), port, *sa, now));
                     }
                     r
                 }
             };
-            if let Ok(sa) = resolved {
-                if bt.blocks(sa, &data) {
-                    continue;
-                }
-                if let Some(h) = &hub
-                    && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
-                {
-                    // Replies from this destination belong to this sub-session.
-                    let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
-                    if before != seen || evicted || routed.len() >= ROUTE_CAP {
-                        routed.clear();
+            let Ok(sa) = resolved else { continue };
+            batch.push(data);
+            charges.push(charge);
+            while batch.len() < SUB_QUEUE {
+                match data_rx.try_recv() {
+                    Ok((a, p, data, charge)) if a == addr && p == port => {
+                        batch.push(data);
+                        charges.push(charge);
                     }
-                    routed.insert(sa);
-                    seen = after;
+                    other => {
+                        held = other.ok();
+                        break;
+                    }
                 }
-                let _ = sock.send_to(&data, sa).await;
             }
+            batch.retain(|data| !bt.blocks(sa, data));
+            if !batch.is_empty()
+                && let Some(h) = &hub
+                && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
+            {
+                // Replies from this destination belong to this sub-session.
+                let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
+                if before != seen || evicted || routed.len() >= ROUTE_CAP {
+                    routed.clear();
+                }
+                routed.insert(sa);
+                seen = after;
+            }
+            sock.send_all(&batch, sa).await;
+            batch.clear();
+            charges.clear();
         }
     };
     let down = async {
@@ -507,15 +559,13 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                 }
             }
             None => {
-                // A reply larger than the client takes is dropped by `reply`;
+                // A reply larger than the client takes is dropped by `udp_replies`;
                 // one byte more is enough to tell it was larger.
-                let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
-                loop {
-                    let Ok((n, src)) = sock.recv_from(&mut buf).await else {
-                        return;
-                    };
-                    if reply(&worker, src, &buf[..n]).await.is_err() {
-                        return;
+                while let Ok(messages) = sock.recv_batch(|batch| udp_replies(id, batch)).await {
+                    for m in messages {
+                        if worker.send(m).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -577,21 +627,53 @@ impl BtFilter {
     }
 }
 
-/// Queues one datagram from `src` for the client; `Err` once the session is gone.
-async fn reply(worker: &Worker, src: SocketAddr, data: &[u8]) -> Result<(), ()> {
-    if data.len() > MAX_UDP_PAYLOAD {
-        // A datagram is indivisible, and the client cannot take one this big.
-        crate::log!(3, "mux_udp_reply_dropped", len = data.len(), max = MAX_UDP_PAYLOAD);
-        return Ok(());
+/// Whether the client can take a datagram this big. It is indivisible, so one
+/// that is too big is dropped.
+fn fits_client(data: &[u8]) -> bool {
+    let fits = data.len() <= MAX_UDP_PAYLOAD;
+    if !fits {
+        crate::log!(
+            3,
+            "mux_udp_reply_dropped",
+            len_at_least = data.len(),
+            max = MAX_UDP_PAYLOAD
+        );
     }
-    worker.send(encode_udp_reply(worker.id, src, data)).await
+    fits
+}
+
+/// Encodes datagrams for the client, several to a message where they fit.
+fn udp_replies(id: u16, batch: &[(&[u8], SocketAddr)]) -> Vec<Vec<u8>> {
+    let mut messages: Vec<Vec<u8>> = Vec::new();
+    for &(data, src) in batch {
+        if !fits_client(data) {
+            continue;
+        }
+        if !messages.last_mut().is_some_and(|m| append_udp_reply(m, id, src, data)) {
+            messages.push(encode_udp_reply(id, src, data));
+        }
+    }
+    messages
 }
 
 fn encode_udp_reply(id: u16, src: SocketAddr, data: &[u8]) -> Vec<u8> {
     let (a, p) = socket_address(src);
-    let mut f = Vec::with_capacity(data.len() + 32);
+    let mut f = Vec::with_capacity(data.len() + UDP_REPLY_HEAD);
     codec::encode_udp(&mut f, id, &a, p, None, data);
     f
+}
+
+/// Adds a datagram to a message, unless that would make it larger than the
+/// largest single datagram: queues are bounded by message count.
+fn append_udp_reply(message: &mut Vec<u8>, id: u16, src: SocketAddr, data: &[u8]) -> bool {
+    if message.len() + UDP_REPLY_HEAD + data.len() > MAX_UDP_PAYLOAD {
+        return false;
+    }
+    // One growth at most, however many follow.
+    message.reserve_exact(MAX_UDP_PAYLOAD - message.len());
+    let (a, p) = socket_address(src);
+    codec::encode_udp(message, id, &a, p, None, data);
+    true
 }
 
 // ------------------------------------------------------------ plain UDP
@@ -631,6 +713,7 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                 ctx.count_up(chunk.len());
                 buf.extend_from_slice(chunk);
             }
+            let mut datagrams: Vec<&[u8]> = Vec::new();
             while buf.len() - start >= 2 {
                 let len = u16::from_be_bytes([buf[start], buf[start + 1]]) as usize;
                 if buf.len() - start < 2 + len {
@@ -638,11 +721,11 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                 }
                 let datagram = &buf[start + 2..start + 2 + len];
                 if !bt.blocks(target, datagram) {
-                    // UDP send errors drop the datagram, as UDP would.
-                    let _ = sock.send_to(datagram, target).await;
+                    datagrams.push(datagram);
                 }
                 start += 2 + len;
             }
+            sock.send_all(&datagrams, target).await;
             if start == buf.len() {
                 buf.clear();
                 start = 0;

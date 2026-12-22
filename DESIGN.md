@@ -288,6 +288,13 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   it takes), or the client already ended it, since nothing else would ever reap a
   half-closed sub-session. A periodic reaper covers the last case while the uplink is
   not waiting.
+- UDP goes to and from the kernel in batches, without waiting for a batch to fill.
+  Datagrams already queued for one destination are sent by `DualUdp::send_all`, which
+  hands runs of equal size to the kernel in one call (`UDP_SEGMENT`) and falls back to
+  single sends for sizes the kernel refuses. `DualUdp::recv_batch` takes up to 32
+  waiting datagrams per `recvmmsg` into a buffer owned by the worker thread. Replies for
+  one sub-session share a queued message up to 8192 bytes, the size one datagram may
+  already have, so the queue's limit in bytes does not grow.
 - UDP replies larger than 8192 bytes (Xray's `buf.Size`) are dropped. Xray's client
   rejects a larger packet frame with an error that ends its whole Mux connection. The
   writer's chunk size is not the limit: frames are split across chunks.
