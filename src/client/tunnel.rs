@@ -773,6 +773,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_server_uses_the_cipher_that_costs_this_client_least() {
+        crate::client::tests::with_test_server(async |_, link, pin| {
+            let profile = Profile::parse(&link, Some(&pin)).unwrap();
+            let tunnel = open(&profile, false, Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            let cheapest = if crate::client::profile::has_aes() {
+                Aead::Aes128Gcm
+            } else {
+                Aead::Chacha20Poly1305
+            };
+            assert_eq!((tunnel.keys.rx.aead, tunnel.keys.tx.aead), (cheapest, cheapest));
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_failed_handshake_invalidates_cached_server_addresses() {
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = peer.local_addr().unwrap().port();
