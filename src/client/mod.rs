@@ -3,6 +3,7 @@
 #[cfg(feature = "desktop")]
 mod desktop;
 mod http;
+mod pool;
 mod profile;
 mod reality;
 mod socks;
@@ -15,16 +16,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pool::Dialer;
 use profile::{ClientOptions, Profile};
-use socks::Event;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use crate::ktls::sol::KernelCaps;
+use crate::share::MAX_LINK_SIZE;
 
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1080));
-const MAX_LINK_SIZE: u64 = 16 * 1024;
 const MAX_CONNECTIONS_CAP: usize = 65_536;
+const MAX_SPARE_TUNNELS: usize = 256;
 
 const USAGE: &str = "reality-ktls client --link-file FILE [OPTIONS]\n\
 FILE contains one vless:// link from reality-ktls share. Use - to read from stdin.\n\
@@ -35,6 +37,7 @@ OPTIONS:\n\
   --tls-pin SHA256             64-hex leaf certificate pin for TLS links\n\
   --no-kernel-tls              keep TLS in userspace even when SOL_TLS is available\n\
   --xudp                       multiplex SOCKS5 UDP over full-cone XUDP (<= 8192 B/pkt)\n\
+  --spare-tunnels N            most tunnels to open ahead of use, 0 = none (default 16)\n\
   --max-connections N          concurrent local connections (default 1024)\n\
   --connect-timeout SECS       server connect + handshake timeout (default 15)\n\
   --idle-timeout SECS          idle TCP tunnel timeout (default 300)\n\n\
@@ -53,16 +56,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut http_listen = None;
     let mut no_kernel = false;
     let mut opts = ClientOptions::default();
-    let mut args = args.iter().map(String::as_str);
-    while let Some(option) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{option} needs a value"));
+    let mut args = crate::cli::Arguments::new(args);
+    while let Some((option, inline)) = args.next() {
+        let mut value = || args.value(option, inline);
         match option {
             "--link-file" => link_file = Some(value()?),
             "--tls-pin" => pin = Some(value()?),
             "--listen" => listen = parse_listen("--listen", value()?)?,
             "--http-listen" => http_listen = Some(parse_listen("--http-listen", value()?)?),
-            "--no-kernel-tls" => no_kernel = true,
-            "--xudp" => opts.xudp = true,
+            "--no-kernel-tls" if inline.is_none() => no_kernel = true,
+            "--xudp" if inline.is_none() => opts.xudp = true,
             "--max-connections" => {
                 let n: usize = value()?
                     .parse()
@@ -70,6 +73,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .filter(|&n| (1..=MAX_CONNECTIONS_CAP).contains(&n))
                     .ok_or("--max-connections must be 1..=65536")?;
                 opts.max_connections = n;
+            }
+            "--spare-tunnels" => {
+                opts.spare_tunnels = value()?
+                    .parse()
+                    .ok()
+                    .filter(|n| (0..=MAX_SPARE_TUNNELS).contains(n))
+                    .ok_or("--spare-tunnels must be 0..=256")?;
             }
             "--connect-timeout" => {
                 let s: u64 = value()?
@@ -87,11 +97,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .ok_or("--idle-timeout must be 1..=86400 seconds")?;
                 opts.idle_timeout = Duration::from_secs(s);
             }
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
+            "--help" | "-h" if inline.is_none() => return crate::cli::print_line(USAGE),
+            other if other.starts_with('-') => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
+            // A misplaced positional argument could be a complete share link.
+            _ => return Err(format!("client expects --link-file FILE or --link-file -\n\n{USAGE}")),
         }
     }
     let file = link_file.ok_or(USAGE)?;
@@ -116,9 +125,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         listen,
         http_listen,
         |event| match event {
-            Event::Listening(addr) => eprintln!("SOCKS5 listening on {addr}"),
-            Event::HttpListening(addr) => eprintln!("HTTP proxy listening on {addr}"),
-            Event::SessionError(error) => eprintln!("{error}"),
+            Event::Listening(addr) => crate::util::diagnostic(format_args!("SOCKS5 listening on {addr}")),
+            Event::HttpListening(addr) => crate::util::diagnostic(format_args!("HTTP proxy listening on {addr}")),
+            Event::SessionError(error) => crate::util::diagnostic(error),
         },
         shutdown_signal(),
     )
@@ -150,6 +159,75 @@ fn parse_listen(flag: &str, listen: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+type Reporter = Rc<dyn Fn(Event)>;
+
+enum Event {
+    Listening(SocketAddr),
+    HttpListening(SocketAddr),
+    SessionError(String),
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Socks,
+    Http,
+}
+
+#[derive(Clone)]
+struct LocalProxy {
+    dialer: Rc<Dialer>,
+    opts: ClientOptions,
+    limit: Arc<Semaphore>,
+    report: Reporter,
+}
+
+impl LocalProxy {
+    async fn serve(&self, listener: TcpListener, protocol: Protocol) -> io::Result<()> {
+        let label = match protocol {
+            Protocol::Socks => "SOCKS5",
+            Protocol::Http => "HTTP proxy",
+        };
+        loop {
+            let (sock, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    (self.report)(Event::SessionError(format!("{label} accept: {e}")));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            // Acquire after accept so an idle listener never reserves a slot
+            // from the budget shared by both protocols and UDP associations.
+            let permit = Arc::clone(&self.limit)
+                .acquire_owned()
+                .await
+                .map_err(io::Error::other)?;
+            let proxy = self.clone();
+            tokio::task::spawn_local(async move {
+                let _permit = permit;
+                crate::net::tune_stream(&sock);
+                let result = match protocol {
+                    Protocol::Socks => {
+                        socks::session(sock, peer, proxy.dialer, proxy.opts, proxy.limit, &proxy.report).await
+                    }
+                    Protocol::Http => http::session(sock, proxy.dialer, proxy.opts).await,
+                };
+                if let Err(e) = result {
+                    (proxy.report)(Event::SessionError(format!("{label} session: {e}")));
+                }
+            });
+        }
+    }
+}
+
 fn run_proxy(
     profile: Profile,
     opts: ClientOptions,
@@ -160,7 +238,7 @@ fn run_proxy(
 ) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
-    let result = local.block_on(&runtime, async {
+    let serve = async {
         // Bind all listeners up front so a port conflict on --http-listen fails
         // cleanly before announcing SOCKS5 as listening.
         let socks_listener = TcpListener::bind(listen).await?;
@@ -168,33 +246,30 @@ fn run_proxy(
             Some(addr) => Some(TcpListener::bind(addr).await?),
             None => None,
         };
-        let profile = Rc::new(profile);
-        let report: socks::Reporter = Rc::new(report);
         report(Event::Listening(socks_listener.local_addr()?));
         if let Some(ref hl) = http_listener {
             report(Event::HttpListening(hl.local_addr()?));
         }
-        let limit = Arc::new(Semaphore::new(opts.max_connections));
-        let serve_all = async {
-            match http_listener {
-                Some(hl) => {
-                    let s = socks::serve(
-                        Rc::clone(&profile),
-                        opts,
-                        socks_listener,
-                        Arc::clone(&limit),
-                        Rc::clone(&report),
-                    );
-                    let h = http::serve(profile, opts, hl, limit, report);
-                    tokio::try_join!(s, h).map(|((), ())| ())
-                }
-                None => socks::serve(profile, opts, socks_listener, limit, report).await,
-            }
+        let proxy = LocalProxy {
+            dialer: Dialer::new(profile, &opts),
+            opts,
+            report: Rc::new(report),
+            limit: Arc::new(Semaphore::new(opts.max_connections)),
         };
+        let socks = proxy.serve(socks_listener, Protocol::Socks);
+        if let Some(listener) = http_listener {
+            tokio::try_join!(socks, proxy.serve(listener, Protocol::Http)).map(|((), ())| ())
+        } else {
+            socks.await
+        }
+    };
+    let result = local.block_on(&runtime, async {
+        // Signal registration happens on the first poll. Do that before
+        // opening or announcing either listener, even on an immediate bind.
         tokio::select! {
             biased;
             r = shutdown => r,
-            r = serve_all => r,
+            r = serve => r,
         }
     });
     drop(local);
@@ -211,20 +286,241 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-    /// Starts an in-process kTLS/TLS server using the test fixture cert/key and
-    /// returns `(server_addr, vless_tls_link, cert_pin_hex, temp_dir_guard)`.
-    async fn start_test_server() -> (SocketAddr, String, String, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "rk-client-test-{}-{}",
-            std::process::id(),
-            crate::util::hex(&crate::util::random_bytes::<6>())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cert_path = dir.join("cert.pem");
-        let key_path = dir.join("key.pem");
-        std::fs::write(&cert_path, crate::ktls::accept::fixture::CERT).unwrap();
-        std::fs::write(&key_path, crate::ktls::accept::fixture::KEY).unwrap();
+    #[test]
+    fn cli_rejects_ambiguous_values_without_opening_a_link_or_echoing_it() {
+        for (argv, hint) in [
+            (&["--link-file", "one", "--link-file=two"][..], "more than once"),
+            (&["--link-file", "--help"], "needs a value"),
+            (&["--tls-pin", ""], "needs a value"),
+            (&["--listen=127.0.0.1:0", "--listen", "127.0.0.1:1"], "more than once"),
+            (&["--idle-timeout=0"], "1..=86400"),
+            (&["--idle-timeout", "-1"], "1..=86400"),
+            (&["vless://private-value@localhost:1234"], "--link-file"),
+            (&["--link=private-value"], "unknown option"),
+        ] {
+            let args = argv.iter().copied().map(String::from).collect::<Vec<_>>();
+            let error = run(&args).unwrap_err();
+            assert!(
+                error.contains(hint) && !error.contains("private-value"),
+                "{argv:?}: {error}"
+            );
+        }
+    }
 
+    fn loopback_profile() -> Profile {
+        Profile::parse(
+            "vless://11111111-1111-4111-8111-111111111111@127.0.0.1:1?security=tls&sni=server.test",
+            Some(&"ab".repeat(32)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exported_server_addresses_round_trip_through_the_link_parser() {
+        let config = crate::config::parse(
+            r#"
+[ktls]
+domains = ["server.test"]
+cert = "cert.pem"
+key = "key.pem"
+alpn = ["test+one", "http/1.1", "test%2Cone", "a&b=c"]
+[[users]]
+name = "alice"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#,
+            std::path::Path::new("/"),
+        )
+        .unwrap();
+        for address in [
+            "localhost",
+            "example.org.",
+            "example.org",
+            "127.0.0.1",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "name.33",
+            "a..test",
+            "*.example.org",
+            "vpn%2F.example.org",
+            "bad-.org",
+        ] {
+            let opts = crate::share::Opts {
+                address: Some(address),
+                sni: None,
+                port: Some(8443),
+                format: "uri",
+            };
+            let export = crate::share::links(&config, "alice", &opts);
+            let host = address.trim_matches(['[', ']']);
+            if rustls::pki_types::ServerName::try_from(host).is_err() {
+                assert!(export.is_err(), "exported an unusable address {address}");
+                continue;
+            }
+            let exported = export.unwrap();
+            let parsed = profile::ShareLink::parse(&exported.lines[0].1, None).unwrap();
+            assert_eq!(parsed.host, host);
+            assert_eq!(parsed.port, 8443);
+            assert_eq!(parsed.name.to_str(), "server.test");
+            let profile::Security::Tls { alpn, .. } = parsed.security else {
+                panic!("expected TLS");
+            };
+            assert_eq!(alpn, ["test+one", "http/1.1", "test%2Cone", "a&b=c"]);
+        }
+    }
+
+    #[test]
+    fn shutdown_is_armed_before_reporting_listeners() {
+        for outcome in [Ok(()), Err(io::Error::other("cannot register shutdown"))] {
+            let expected = outcome.as_ref().err().map(io::Error::kind);
+            let result = run_proxy(
+                loopback_profile(),
+                ClientOptions::default(),
+                "127.0.0.1:0".parse().unwrap(),
+                Some("127.0.0.1:0".parse().unwrap()),
+                |_| panic!("announced listeners after shutdown was already requested or failed"),
+                std::future::ready(outcome),
+            );
+            assert_eq!(result.err().map(|error| error.kind()), expected);
+        }
+    }
+
+    #[test]
+    fn http_bind_failure_reports_no_listeners() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = run_proxy(
+            loopback_profile(),
+            ClientOptions::default(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(reserved.local_addr().unwrap()),
+            |_| panic!("announced a partially started proxy"),
+            std::future::pending(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn socks_and_http_share_the_same_connection_limit() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, cancel) = tokio::sync::oneshot::channel();
+        let worker = std::thread::spawn(move || {
+            run_proxy(
+                loopback_profile(),
+                ClientOptions {
+                    max_connections: 1,
+                    ..ClientOptions::default()
+                },
+                "127.0.0.1:0".parse().unwrap(),
+                Some("127.0.0.1:0".parse().unwrap()),
+                move |event| {
+                    let _ = tx.send(event);
+                },
+                async move {
+                    let _ = cancel.await;
+                    Ok(())
+                },
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let Some(Event::Listening(socks)) = rx.recv().await else {
+                panic!()
+            };
+            let Some(Event::HttpListening(http)) = rx.recv().await else {
+                panic!()
+            };
+            let mut first = TcpStream::connect(socks).await.unwrap();
+            first.write_all(&[5, 1, 0]).await.unwrap();
+            let mut reply = [0; 2];
+            first.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 0]);
+
+            let mut second = TcpStream::connect(http).await.unwrap();
+            second.write_all(b"bad\r\n\r\n").await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), second.readable())
+                    .await
+                    .is_err()
+            );
+            drop(first);
+            let mut reply = Vec::new();
+            second.read_to_end(&mut reply).await.unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 400"));
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_udp_association_reuses_the_first_slot_whichever_tunnel_ends() {
+        // The remote listener holds each handshake open until we close that
+        // tunnel. No application data or destination lookup is needed.
+        let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = remote.local_addr().unwrap();
+        let link = format!("vless://11111111-1111-4111-8111-111111111111@{addr}?security=tls&sni=server.test");
+        let opts = ClientOptions {
+            max_connections: 2,
+            // Every connection the server sees is a tunnel in use.
+            spare_tunnels: 0,
+            ..ClientOptions::default()
+        };
+        let profile = Profile::parse(&link, Some(&"ab".repeat(32))).unwrap();
+        let proxy = LocalProxy {
+            dialer: Dialer::new(profile, &opts),
+            opts,
+            limit: Arc::new(Semaphore::new(opts.max_connections)),
+            report: Rc::new(|_| {}),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks = listener.local_addr().unwrap();
+        let test = async {
+            let mut control = TcpStream::connect(socks).await.unwrap();
+            control
+                .write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut reply = [0; 12];
+            control.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[..6], [5, 0, 5, 0, 0, 1]);
+            let relay = (
+                std::net::Ipv4Addr::LOCALHOST,
+                u16::from_be_bytes([reply[10], reply[11]]),
+            );
+            let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let open = async |port| {
+                app.send_to(&[0, 0, 0, 1, 127, 0, 0, 1, 0, port, 42], relay)
+                    .await
+                    .unwrap();
+                remote.accept().await.unwrap().0
+            };
+            let first = open(41).await;
+            let second = open(42).await;
+            assert_eq!(proxy.limit.available_permits(), 0);
+            drop(first);
+            let free = tokio::time::timeout(Duration::from_secs(2), proxy.limit.acquire()).await;
+            drop(free.expect("the second tunnel still occupies both slots").unwrap());
+            let third = open(43).await;
+            assert_eq!(proxy.limit.available_permits(), 0);
+            drop(third);
+            let free = tokio::time::timeout(Duration::from_secs(2), proxy.limit.acquire()).await;
+            drop(free.expect("the surviving tunnel should use the shared slot").unwrap());
+            drop((control, second));
+            let _all = proxy.limit.acquire_many(2).await.unwrap();
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::select! {
+                    r = proxy.serve(listener, Protocol::Socks) => r.unwrap(),
+                    r = tokio::time::timeout(Duration::from_secs(6), test) => r.unwrap(),
+                }
+            })
+            .await;
+    }
+
+    /// Poll the bound server before the client, and drop both on any failure.
+    pub(super) async fn with_test_server(test: impl AsyncFnOnce(SocketAddr, String, String)) {
+        let dir = crate::ktls::accept::fixture::write_pair();
         let leaf = CertificateDer::pem_slice_iter(crate::ktls::accept::fixture::CERT.as_bytes())
             .next()
             .unwrap()
@@ -242,32 +538,143 @@ idle_timeout_secs = 30
 
 [ktls]
 domains = ["test.local"]
-cert = "{}"
-key = "{}"
+cert = "cert.pem"
+key = "key.pem"
 
 [[users]]
 name = "alice"
 uuid = "{uuid}"
-"#,
-            cert_path.display(),
-            key_path.display()
+"#
         );
-        let cfg = crate::config::parse(&toml_text, &dir).unwrap();
+        let cfg = crate::config::parse(&toml_text, dir.path()).unwrap();
         let link = format!("vless://{uuid}@{addr}?encryption=none&security=tls&sni=test.local&type=tcp#alice");
-        let cfg_path = dir.join("config.toml");
+        let cfg_path = dir.path().join("config.toml");
         std::fs::write(&cfg_path, &toml_text).unwrap();
-        tokio::spawn(async move {
-            let _ = crate::server::serve(cfg_path, cfg, true, Some(vec![std_listener])).await;
-        });
-        // Give accept loop a moment to attach.
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        (addr, link, pin, dir)
+        tokio::select! {
+            biased;
+            result = crate::server::serve(cfg_path, cfg, true, Some(vec![std_listener]), |_| {}) => {
+                panic!("test server stopped unexpectedly: {result:?}");
+            }
+            result = tokio::time::timeout(Duration::from_secs(30), test(addr, link, pin)) => {
+                result.expect("client test timed out");
+            }
+        }
+    }
+
+    #[test]
+    fn spare_tunnels_option_is_bounded() {
+        let run = |n: &str| run(&["--spare-tunnels".into(), n.into()]).unwrap_err();
+        for bad in ["-1", "257", "many"] {
+            assert_eq!(run(bad), "--spare-tunnels must be 0..=256");
+        }
+        // Accepted, so the next complaint is about the missing link file.
+        for good in ["0", "256"] {
+            assert_eq!(run(good), USAGE);
+        }
+    }
+
+    /// Asks a SOCKS5 proxy for a UDP relay. The relay lives as long as the
+    /// returned control connection.
+    async fn udp_associate(socks: SocketAddr) -> (TcpStream, SocketAddr) {
+        let mut control = TcpStream::connect(socks).await.unwrap();
+        control.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        control.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut reply = [0; 10];
+        control.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..4], [5, 0, 0, 1]);
+        let ip: [u8; 4] = reply[4..8].try_into().unwrap();
+        (control, (ip, u16::from_be_bytes([reply[8], reply[9]])).into())
+    }
+
+    /// A datagram as a SOCKS5 relay takes and gives it.
+    fn socks_datagram(remote: SocketAddr, data: &[u8]) -> Vec<u8> {
+        let SocketAddr::V4(remote) = remote else { unreachable!() };
+        let mut out = vec![0, 0, 0, 1];
+        out.extend_from_slice(&remote.ip().octets());
+        out.extend_from_slice(&remote.port().to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// The next datagram, or `None` when it does not come.
+    async fn next_datagram(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+        let mut buf = [0; 2048];
+        let recv = tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf));
+        let (n, from) = recv.await.ok()?.unwrap();
+        Some((buf[..n].to_vec(), from))
+    }
+
+    /// Everything runs on this one thread, so the burst waits in the relay's
+    /// socket before the client can look at it.
+    #[tokio::test]
+    async fn a_burst_from_the_app_and_its_answers_arrive_whole() {
+        const BURST: u8 = 100;
+        with_test_server(async |_, link, pin| {
+            for xudp in [false, true] {
+                let opts = ClientOptions {
+                    xudp,
+                    ..ClientOptions::default()
+                };
+                let proxy = LocalProxy {
+                    dialer: Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts),
+                    opts,
+                    limit: Arc::new(Semaphore::new(8)),
+                    report: Rc::new(|_| {}),
+                };
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let socks = listener.local_addr().unwrap();
+                let test = async {
+                    let (_control, relay) = udp_associate(socks).await;
+                    let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let remote_addr = remote.local_addr().unwrap();
+                    let numbered = |i: u8| vec![i; 1 + usize::from(i % 7)];
+
+                    // The first one opens the tunnel.
+                    app.send_to(&socks_datagram(remote_addr, b"open"), relay).await.unwrap();
+                    let (opening, server) = next_datagram(&remote).await.unwrap();
+                    assert_eq!(opening, b"open");
+
+                    for i in 0..BURST {
+                        app.try_send_to(&socks_datagram(remote_addr, &numbered(i)), relay)
+                            .unwrap();
+                    }
+                    for i in 0..BURST {
+                        let got = next_datagram(&remote).await;
+                        assert_eq!(got, Some((numbered(i), server)), "xudp {xudp}, datagram {i}");
+                    }
+
+                    for i in 0..BURST {
+                        remote.try_send_to(&numbered(i), server).unwrap();
+                    }
+                    for i in 0..BURST {
+                        let got = next_datagram(&app).await;
+                        let want = socks_datagram(remote_addr, &numbered(i));
+                        assert_eq!(got, Some((want, relay)), "xudp {xudp}, answer {i}");
+                    }
+                };
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        tokio::select! {
+                            r = proxy.serve(listener, Protocol::Socks) => r.unwrap(),
+                            () = test => {}
+                        }
+                    })
+                    .await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn client_http_proxy_connect_and_forward_and_xudp_full_cone() {
-        let (_srv_addr, link, pin, dir) = start_test_server().await;
+        with_test_server(exercise_proxies).await;
+    }
 
+    async fn exercise_proxies(_: SocketAddr, link: String, pin: String) {
         // 1. Local TCP echo server (for HTTP CONNECT + large batch round-trip).
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_listener.local_addr().unwrap();
@@ -333,7 +740,7 @@ uuid = "{uuid}"
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let client_thread = std::thread::spawn(move || {
-            let _ = run_proxy(
+            run_proxy(
                 profile,
                 opts,
                 "127.0.0.1:0".parse().unwrap(),
@@ -351,7 +758,7 @@ uuid = "{uuid}"
                     let _ = stop_rx.await;
                     Ok(())
                 },
-            );
+            )
         });
         let mut socks_addr = None;
         let mut http_addr = None;
@@ -414,6 +821,14 @@ uuid = "{uuid}"
         let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
         let relay_addr: SocketAddr = ([rep[4], rep[5], rep[6], rep[7]], relay_port).into();
 
+        // Port zero lets the first valid datagram choose the app's port.
+        // An oversized request from a different socket cannot claim it.
+        let stray = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut oversized = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        oversized.extend_from_slice(&udp1_addr.port().to_be_bytes());
+        oversized.resize(10 + tunnel::MAX_XUDP_PAYLOAD + 1, 42);
+        stray.send_to(&oversized, relay_addr).await.unwrap();
+
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut observed_ports = Vec::new();
         for (target, msg) in [(udp1_addr, b"one"), (udp2_addr, b"two")] {
@@ -442,8 +857,7 @@ uuid = "{uuid}"
             "XUDP must reuse one full-cone source port across distinct destinations"
         );
 
-        let _ = stop_tx.send(());
-        client_thread.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        stop_tx.send(()).unwrap();
+        client_thread.join().unwrap().unwrap();
     }
 }

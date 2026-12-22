@@ -15,8 +15,6 @@ use crate::util::random_bytes;
 const REPLAY_CAP: usize = 1_000_000;
 const REPLAY_SHARDS: usize = 16;
 const REPLAY_SHARD_CAP: usize = REPLAY_CAP / REPLAY_SHARDS;
-const BUCKET_BURST: f64 = 64.0;
-const BUCKET_RATE: f64 = 16.0;
 
 pub struct Authenticator {
     key: StaticX25519,
@@ -31,6 +29,8 @@ pub struct Authenticator {
     replay: Arc<[Mutex<Replay>; REPLAY_SHARDS]>,
     shard_salt: [u8; 8],
     buckets: Vec<Mutex<Bucket>>,
+    burst: f64,
+    rate: f64,
 }
 
 pub struct Authed {
@@ -48,9 +48,13 @@ struct Bucket {
     last: Instant,
 }
 
+pub fn load_key(cfg: &config::Reality) -> Result<StaticX25519, String> {
+    StaticX25519::new(&cfg.private_key).ok_or_else(|| "reality: invalid X25519 private key".into())
+}
+
 impl Authenticator {
     pub fn new(cfg: &config::Reality, users: &[config::User]) -> Result<Self, String> {
-        let key = StaticX25519::new(&cfg.private_key).ok_or("reality: invalid X25519 private key")?;
+        let key = load_key(cfg)?;
         let now = Instant::now();
         Ok(Authenticator {
             key,
@@ -69,11 +73,13 @@ impl Authenticator {
                 .iter()
                 .map(|_| {
                     Mutex::new(Bucket {
-                        tokens: BUCKET_BURST,
+                        tokens: f64::from(cfg.handshake_burst),
                         last: now,
                     })
                 })
                 .collect(),
+            burst: f64::from(cfg.handshake_burst),
+            rate: f64::from(cfg.handshake_rate),
         })
     }
 
@@ -146,7 +152,7 @@ impl Authenticator {
             }
             let mut bucket = self.buckets.get(user)?.lock().ok()?;
             let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
-            bucket.tokens = (bucket.tokens + elapsed * BUCKET_RATE).min(BUCKET_BURST);
+            bucket.tokens = (bucket.tokens + elapsed * self.rate).min(self.burst);
             bucket.last = now;
             if bucket.tokens < 1.0 {
                 return None;
@@ -208,6 +214,8 @@ pub(crate) mod tests {
             covers: vec!["cover.example:443".into()],
             server_names: vec!["www.example.com".into(), "*.wild.test".into()],
             max_time_diff: Duration::from_millis(max_diff_ms),
+            handshake_burst: 64,
+            handshake_rate: 16,
         };
         let users = vec![
             config::User {
@@ -443,6 +451,33 @@ pub(crate) mod tests {
             ..Spec::default()
         });
         assert!(a.check_at(&h, NOW, t0 + Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn rate_limit_follows_the_config() {
+        let (mut cfg, users) = config(90_000);
+        cfg.handshake_burst = 3;
+        cfg.handshake_rate = 2;
+        let a = Authenticator::new(&cfg, &users).unwrap();
+        let t0 = Instant::now();
+        let accepted = |from: u8, at: Instant| {
+            (from..from + 10)
+                .filter(|i| {
+                    let (h, _) = transcript(&Spec {
+                        random: [*i; 32],
+                        ..Spec::default()
+                    });
+                    a.check_at(&h, NOW, at).is_some()
+                })
+                .count()
+        };
+        assert_eq!(accepted(0, t0), 3, "the burst");
+        assert_eq!(accepted(10, t0 + Duration::from_secs(1)), 2, "one second of refill");
+        assert_eq!(
+            accepted(20, t0 + Duration::from_secs(60)),
+            3,
+            "refill stops at the burst"
+        );
     }
 
     #[test]

@@ -1,17 +1,21 @@
 use std::collections::HashMap;
-use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{io, mem};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::{JoinSet, spawn_local};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinSet;
 
-use super::profile::{ClientOptions, Profile};
+use super::pool::Dialer;
+use super::profile::ClientOptions;
 use super::tunnel::{self, Job, TcpReply};
+use super::{Event, Reporter};
+use crate::net::DualUdp;
 use crate::session::vless::Address;
 
 const MAX_UDP_DESTINATIONS: usize = 64;
@@ -19,68 +23,23 @@ const UDP_QUEUE: usize = 32;
 const XUDP_QUEUE: usize = 64;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-type Destination = (Address, u16);
-pub type Reporter = Rc<dyn Fn(Event)>;
+pub(super) type Destination = (Address, u16);
 
-pub enum Event {
-    Listening(SocketAddr),
-    HttpListening(SocketAddr),
-    SessionError(String),
-}
-
-pub async fn serve(
-    profile: Rc<Profile>,
-    opts: ClientOptions,
-    listener: TcpListener,
-    limit: Arc<Semaphore>,
-    report: Reporter,
-) -> io::Result<()> {
-    loop {
-        let (sock, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                report(Event::SessionError(format!("SOCKS5 accept: {e}")));
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        let permit = Arc::clone(&limit).acquire_owned().await.map_err(io::Error::other)?;
-        let profile = Rc::clone(&profile);
-        let limit = Arc::clone(&limit);
-        let report = Rc::clone(&report);
-        spawn_local(async move {
-            let _permit = permit;
-            if let Err(e) = session(sock, peer, profile, opts, limit, &report).await {
-                report(Event::SessionError(format!("SOCKS5 session: {e}")));
-            }
-        });
-    }
-}
-
-async fn session(
+pub(super) async fn session(
     mut local: TcpStream,
     peer: SocketAddr,
-    profile: Rc<Profile>,
+    dialer: Rc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: &Reporter,
 ) -> io::Result<()> {
-    crate::net::tune_stream(&local);
     let request = tokio::time::timeout(NEGOTIATION_TIMEOUT, negotiate(&mut local))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 negotiation timed out"))??;
     match request {
         Some((1, dest)) => {
             tunnel::run(
-                &profile,
+                &dialer,
                 opts,
                 Job::Tcp {
                     local,
@@ -91,7 +50,7 @@ async fn session(
             )
             .await
         }
-        Some((3, (_, port))) => associate(local, peer, port, profile, opts, limit, report).await,
+        Some((3, (_, port))) => associate(local, peer, port, dialer, opts, limit, report).await,
         _ => Ok(()),
     }
 }
@@ -256,35 +215,131 @@ fn encode_destination(bytes: &mut Vec<u8>, address: &Address, port: u16) {
     bytes.extend_from_slice(&port.to_be_bytes());
 }
 
-pub struct DatagramReply {
-    socket: Rc<UdpSocket>,
-    client: SocketAddr,
-    header_len: usize,
-    buf: Vec<u8>,
+/// Answers for the app, sent together. Each goes behind a SOCKS5 header that
+/// names where it came from.
+pub struct Answers {
+    socket: Rc<DualUdp>,
+    app: SocketAddr,
+    datagrams: Vec<u8>,
+    /// Where in `datagrams` each one ends.
+    ends: Vec<usize>,
 }
 
-impl DatagramReply {
-    pub async fn send(&mut self, packet: &[u8]) {
-        self.buf.truncate(self.header_len);
-        self.buf.extend_from_slice(packet);
-        let _ = self.socket.send_to(&self.buf, self.client).await;
+impl Answers {
+    fn new(socket: &Rc<DualUdp>, app: SocketAddr) -> Self {
+        Self {
+            socket: Rc::clone(socket),
+            app,
+            datagrams: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, from: &Destination, data: &[u8]) {
+        self.datagrams.extend_from_slice(&[0; 3]);
+        encode_destination(&mut self.datagrams, &from.0, from.1);
+        self.datagrams.extend_from_slice(data);
+        self.ends.push(self.datagrams.len());
+    }
+
+    pub(super) fn list(&self) -> Vec<&[u8]> {
+        let mut start = 0;
+        let one = |&end| &self.datagrams[mem::replace(&mut start, end)..end];
+        self.ends.iter().map(one).collect()
+    }
+
+    pub async fn send(&mut self) {
+        self.socket.send_all(&self.list(), self.app).await;
+        self.datagrams.clear();
+        self.ends.clear();
     }
 }
 
-/// Sends full-cone XUDP replies with the remote peer's actual source address.
-pub struct XudpReply {
-    socket: Rc<UdpSocket>,
-    client: SocketAddr,
-    buf: Vec<u8>,
+/// The app of one UDP association.
+struct App {
+    ip: IpAddr,
+    /// The port it announced, or 0.
+    port: u16,
+    /// Where its first valid request came from; all others have to as well.
+    source: Option<SocketAddr>,
+    max_payload: usize,
 }
 
-impl XudpReply {
-    pub async fn send(&mut self, addr: &Address, port: u16, packet: &[u8]) {
-        self.buf.clear();
-        self.buf.extend_from_slice(&[0, 0, 0]);
-        encode_destination(&mut self.buf, addr, port);
-        self.buf.extend_from_slice(packet);
-        let _ = self.socket.send_to(&self.buf, self.client).await;
+impl App {
+    /// What it asks to send, without the datagrams that are not valid
+    /// requests of this app.
+    fn requests(&mut self, batch: &[(&[u8], SocketAddr)]) -> Vec<(Destination, Vec<u8>)> {
+        let mut requests = Vec::with_capacity(batch.len());
+        for &(datagram, source) in batch {
+            if source.ip() != self.ip
+                || (self.port != 0 && self.port != source.port())
+                || self.source.is_some_and(|s| s != source)
+            {
+                continue;
+            }
+            // Reserved bytes and FRAG are zero for one complete SOCKS5 datagram.
+            let Some(payload) = datagram.strip_prefix(&[0; 3]) else {
+                continue;
+            };
+            let Some((dest, consumed)) = parse_destination(payload) else {
+                continue;
+            };
+            let data = &payload[consumed..];
+            if dest.1 == 0 || data.len() > self.max_payload {
+                continue;
+            }
+            self.source = Some(source);
+            requests.push((dest, data.to_vec()));
+        }
+        requests
+    }
+}
+
+/// Queues a datagram for a tunnel, or drops it if the tunnel is behind. Gives
+/// it back if the tunnel is gone.
+async fn offer<T>(tunnel: &mpsc::Sender<T>, datagram: T) -> Result<(), T> {
+    let datagram = match tunnel.try_send(datagram) {
+        // A burst can fill the queue before the tunnel has had a chance to run.
+        Err(TrySendError::Full(datagram)) => {
+            tokio::task::yield_now().await;
+            datagram
+        }
+        Err(TrySendError::Closed(datagram)) => return Err(datagram),
+        Ok(()) => return Ok(()),
+    };
+    match tunnel.try_send(datagram) {
+        Err(TrySendError::Closed(datagram)) => Err(datagram),
+        Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+    }
+}
+
+/// One live destination shares the SOCKS association's permit. Hold the
+/// others here so closing any tunnel returns a slot, even the first one.
+#[derive(Default)]
+struct UdpTargets {
+    senders: HashMap<Destination, mpsc::Sender<Vec<u8>>>,
+    extra: Vec<OwnedSemaphorePermit>,
+}
+
+impl UdpTargets {
+    fn prune(&mut self) {
+        self.senders.retain(|_, tx| !tx.is_closed());
+        self.extra.truncate(self.senders.len().saturating_sub(1));
+    }
+
+    fn open(&mut self, dest: &Destination, first: Vec<u8>, limit: &Arc<Semaphore>) -> Option<mpsc::Receiver<Vec<u8>>> {
+        // A packet can run before the join notification of a closed tunnel.
+        self.prune();
+        if self.senders.len() >= MAX_UDP_DESTINATIONS {
+            return None;
+        }
+        if !self.senders.is_empty() {
+            self.extra.push(Arc::clone(limit).try_acquire_owned().ok()?);
+        }
+        let (sender, receiver) = mpsc::channel(UDP_QUEUE);
+        sender.try_send(first).expect("empty UDP queue");
+        self.senders.insert(dest.clone(), sender);
+        Some(receiver)
     }
 }
 
@@ -292,138 +347,142 @@ async fn associate(
     mut control: TcpStream,
     peer: SocketAddr,
     port: u16,
-    profile: Rc<Profile>,
+    dialer: Rc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: &Reporter,
 ) -> io::Result<()> {
-    let bind = SocketAddr::new(control.local_addr()?.ip(), 0);
-    let socket = match UdpSocket::bind(bind).await {
+    let socket = match DualUdp::on(control.local_addr()?.ip()) {
         Ok(sock) => Rc::new(sock),
         Err(e) => {
             let _ = reply(&mut control, 1, None).await;
             return Err(e);
         }
     };
-    reply(&mut control, 0, Some(socket.local_addr()?)).await?;
-    let mut client = None;
-    // In XUDP mode, 8464 B > max SOCKS5 UDP header (262 B) + MAX_XUDP_PAYLOAD
-    // (8192 B), so oversized datagrams still read > MAX_XUDP_PAYLOAD and drop
-    // cleanly without allocating a 64 KiB buffer per association.
-    let mut buf = vec![0; if opts.xudp { 8464 } else { 65_535 }];
+    socket.expect_bursts();
+    reply(&mut control, 0, Some(socket.sock.local_addr()?)).await?;
+    let mut app = App {
+        ip: peer.ip(),
+        port,
+        source: None,
+        max_payload: if opts.xudp {
+            tunnel::MAX_XUDP_PAYLOAD
+        } else {
+            usize::MAX
+        },
+    };
     let mut control_byte = [0];
     let mut tasks = JoinSet::new();
-    let mut targets: HashMap<Destination, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let mut xudp_tx: Option<mpsc::Sender<(Address, u16, Vec<u8>)>> = None;
+    let mut targets = UdpTargets::default();
+    let mut xudp_tx: Option<mpsc::Sender<(Destination, Vec<u8>)>> = None;
     // One GlobalID per UDP ASSOCIATE preserves server full-cone NAT mapping
     // even if the underlying XUDP tunnel reconnects after an idle timeout.
     let global_id = crate::util::random_bytes::<8>();
 
     loop {
-        let (n, source) = tokio::select! {
+        let requests = tokio::select! {
             _ = control.read(&mut control_byte) => return Ok(()),
             _ = tasks.join_next(), if !tasks.is_empty() => {
-                targets.retain(|_, tx| !tx.is_closed());
+                targets.prune();
                 if xudp_tx.as_ref().is_some_and(mpsc::Sender::is_closed) {
                     xudp_tx = None;
                 }
                 continue;
             }
-            packet = socket.recv_from(&mut buf) => packet?,
+            requests = socket.recv_batch(|batch| app.requests(batch)) => requests?,
         };
-        if source.ip() != peer.ip() || (port != 0 && port != source.port()) || client.is_some_and(|c| c != source) {
-            continue;
-        }
-        // Reserved bytes and FRAG are zero for one complete SOCKS5 datagram.
-        let Some(payload) = buf[..n].strip_prefix(&[0; 3]) else {
+        let Some(source) = app.source else {
             continue;
         };
-        let Some((dest, consumed)) = parse_destination(payload) else {
-            continue;
-        };
-        if dest.1 == 0 {
-            continue;
-        }
-        client = Some(source);
-        let data = &payload[consumed..];
-
-        if opts.xudp {
-            if data.len() > tunnel::MAX_XUDP_PAYLOAD {
+        for (dest, data) in requests {
+            if opts.xudp {
+                let request = match &xudp_tx {
+                    Some(tx) => match offer(tx, (dest, data)).await {
+                        Ok(()) => continue,
+                        Err(request) => request,
+                    },
+                    None => (dest, data),
+                };
+                let (tx, rx) = mpsc::channel(XUDP_QUEUE);
+                let _ = tx.try_send(request);
+                xudp_tx = Some(tx);
+                let answers = Answers::new(&socket, source);
+                let dialer = Rc::clone(&dialer);
+                let report = Rc::clone(report);
+                tasks.spawn_local(async move {
+                    if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
+                        report(Event::SessionError(format!("SOCKS5 XUDP tunnel: {e}")));
+                    }
+                });
                 continue;
             }
-            if let Some(tx) = &xudp_tx {
-                match tx.try_reserve() {
-                    Ok(permit) => {
-                        permit.send((dest.0, dest.1, data.to_vec()));
-                        continue;
-                    }
-                    Err(mpsc::error::TrySendError::Full(())) => continue,
-                    Err(mpsc::error::TrySendError::Closed(())) => {}
-                }
-            }
-            let (tx, rx) = mpsc::channel(XUDP_QUEUE);
-            let _ = tx.try_send((dest.0, dest.1, data.to_vec()));
-            xudp_tx = Some(tx);
-            let receive = XudpReply {
-                socket: Rc::clone(&socket),
-                client: source,
-                buf: Vec::with_capacity(2048),
+
+            let data = match targets.senders.get(&dest) {
+                Some(tx) => match offer(tx, data).await {
+                    Ok(()) => continue,
+                    Err(data) => data,
+                },
+                None => data,
             };
-            let profile = Rc::clone(&profile);
+            let Some(send) = targets.open(&dest, data, &limit) else {
+                continue;
+            };
+            let answers = Answers::new(&socket, source);
+            let dialer = Rc::clone(&dialer);
             let report = Rc::clone(report);
             tasks.spawn_local(async move {
-                if let Err(e) = tunnel::run_xudp(&profile, opts, global_id, rx, receive).await {
-                    report(Event::SessionError(format!("SOCKS5 XUDP tunnel: {e}")));
+                if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, answers }, &dest).await {
+                    report(Event::SessionError(format!("SOCKS5 UDP tunnel: {e}")));
                 }
             });
-            continue;
         }
+    }
+}
 
-        if let Some(sender) = targets.get(&dest) {
-            match sender.try_reserve() {
-                Ok(permit) => {
-                    permit.send(data.to_vec());
-                    continue;
-                }
-                Err(mpsc::error::TrySendError::Full(())) => continue,
-                Err(mpsc::error::TrySendError::Closed(())) => {}
-            }
-            targets.remove(&dest);
-        }
-        if targets.len() >= MAX_UDP_DESTINATIONS {
-            continue;
-        }
-        // First outbound UDP tunnel shares the association's own connection
-        // permit; additional destinations consume from the shared semaphore so
-        // one UDP ASSOCIATE cannot bypass --max-connections.
-        let extra_permit = if targets.is_empty() {
-            None
-        } else {
-            match Arc::clone(&limit).try_acquire_owned() {
-                Ok(p) => Some(p),
-                Err(_) => continue,
-            }
+#[cfg(test)]
+impl Answers {
+    pub(super) fn for_test() -> Self {
+        let socket = DualUdp::on(Ipv4Addr::LOCALHOST.into()).unwrap();
+        Self::new(&Rc::new(socket), (Ipv4Addr::LOCALHOST, 9).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_serves_whole_requests_of_one_source() {
+        let request = |to_port: u8, data: &[u8]| [&[0, 0, 0, 1, 192, 0, 2, 1, 0, to_port][..], data].concat();
+        let source = |last: u8, port: u16| SocketAddr::from(([127, 0, 0, last], port));
+        let good = request(53, b"good");
+        let mut fragment = good.clone();
+        fragment[2] = 1;
+        let batch = [
+            (&good[..], source(2, 5000)),
+            (&fragment, source(1, 5001)),
+            (&good[..7], source(1, 5001)),
+            (&request(0, b"port 0"), source(1, 5001)),
+            (&good, source(1, 5000)),
+            (&good, source(1, 5001)),
+            (&request(54, b"too long"), source(1, 5000)),
+            (&request(55, b""), source(1, 5000)),
+        ];
+        let app = |port| App {
+            ip: Ipv4Addr::LOCALHOST.into(),
+            port,
+            source: None,
+            max_payload: 4,
         };
-        let (sender, send) = mpsc::channel(UDP_QUEUE);
-        let _ = sender.try_send(data.to_vec());
-        let mut buf = Vec::with_capacity(2048);
-        buf.extend_from_slice(&[0; 3]);
-        encode_destination(&mut buf, &dest.0, dest.1);
-        let header_len = buf.len();
-        let receive = DatagramReply {
-            socket: Rc::clone(&socket),
-            client: source,
-            header_len,
-            buf,
-        };
-        targets.insert(dest.clone(), sender);
-        let profile = Rc::clone(&profile);
-        let report = Rc::clone(report);
-        tasks.spawn_local(async move {
-            let _extra_permit = extra_permit;
-            if let Err(e) = tunnel::run(&profile, opts, Job::Udp { send, receive }, &dest).await {
-                report(Event::SessionError(format!("SOCKS5 UDP tunnel: {e}")));
-            }
-        });
+        let to = |port| (Address::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
+
+        let mut any = app(0);
+        assert_eq!(any.requests(&batch), [(to(53), b"good".to_vec()), (to(55), vec![])]);
+        assert_eq!(any.source, Some(source(1, 5000)), "the first valid one decides");
+        assert!(any.requests(&batch[5..6]).is_empty(), "and it stays decided");
+
+        let mut announced = app(5001);
+        assert_eq!(announced.requests(&batch), [(to(53), b"good".to_vec())]);
+        assert_eq!(announced.source, Some(source(1, 5001)));
     }
 }

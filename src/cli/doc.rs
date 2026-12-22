@@ -1,6 +1,178 @@
-//! Edits a TOML config as text, so comments and layout survive. Only the
-//! edits the menu needs: set or remove a key in a table, and add or remove a
-//! `[[users]]` entry. Reading goes through the real parser (`table`).
+//! Small, format-preserving changes to an already validated TOML document.
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
+
+use super::term::Res;
+
+pub struct Doc {
+    source: String,
+    document: DocumentMut,
+}
+
+impl Doc {
+    pub fn new(source: &str) -> Res<Self> {
+        // Never include raw TOML (possibly a private key) in a diagnostic.
+        let document = source
+            .parse()
+            .map_err(|_| "cannot edit this TOML document automatically")?;
+        Ok(Self {
+            source: source.into(),
+            document,
+        })
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn text(&self) -> String {
+        self.document.to_string()
+    }
+
+    fn section(&mut self, section: Option<&str>) -> Option<&mut dyn TableLike> {
+        match section {
+            None => Some(self.document.as_table_mut()),
+            Some(name) => self.document.get_mut(name)?.as_table_like_mut(),
+        }
+    }
+
+    pub fn set(&mut self, section: Option<&str>, key: &str, value: impl Into<Value>) -> Res<()> {
+        if let Some(name) = section
+            && !self.document.contains_key(name)
+        {
+            let mut table = Table::new();
+            // Keep settings before the first [[users]] header.
+            if let Some(position) = self
+                .document
+                .get("users")
+                .and_then(Item::as_array_of_tables)
+                .and_then(|users| users.get(0))
+                .and_then(Table::position)
+            {
+                table.set_position(position.checked_sub(1));
+            }
+            self.document.insert(name, Item::Table(table));
+        }
+        let table = self.section(section).ok_or("expected a TOML table")?;
+        let mut value = value.into();
+        if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        } else {
+            table.insert(key, Item::Value(value));
+        }
+        Ok(())
+    }
+
+    pub fn unset(&mut self, section: Option<&str>, key: &str) -> bool {
+        self.section(section).and_then(|table| table.remove(key)).is_some()
+    }
+
+    pub fn set_bittorrent_block(&mut self, block: bool) -> Res<()> {
+        let section = Some("outbound");
+        let Some(item) = self.section(section).and_then(|t| t.get_mut("block")) else {
+            return if block {
+                self.set(section, "block", Array::from_iter(["bittorrent"]))
+            } else {
+                Ok(())
+            };
+        };
+        let items = item.as_array_mut().ok_or("expected outbound.block to be an array")?;
+        let matches = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("bittorrent"))
+        };
+        if block {
+            if !items.iter().any(matches) {
+                items.push("bittorrent");
+            }
+        } else {
+            remove_array_entries(items, matches);
+        }
+        Ok(())
+    }
+
+    pub fn add_user(&mut self, name: &str, uuid: &str) -> Res<()> {
+        let mut user = Table::new();
+        user["name"] = toml_edit::value(name);
+        user["uuid"] = toml_edit::value(uuid);
+        match self
+            .document
+            .entry("users")
+            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+        {
+            Item::ArrayOfTables(users) => users.push(user),
+            Item::Value(Value::Array(users)) => users.push(user.into_inline_table()),
+            _ => return Err("expected users to be an array of tables".into()),
+        }
+        Ok(())
+    }
+
+    pub fn remove_user(&mut self, name: &str) -> bool {
+        let empty = match self.document.get_mut("users") {
+            Some(Item::ArrayOfTables(users)) => {
+                let index = users
+                    .iter()
+                    .position(|u| u.get("name").and_then(Item::as_str) == Some(name));
+                let Some(index) = index else { return false };
+                users.remove(index);
+                users.is_empty()
+            }
+            Some(Item::Value(Value::Array(users))) => {
+                if !remove_array_entries(users, |u| {
+                    u.as_inline_table().and_then(|u| u.get("name")).and_then(Value::as_str) == Some(name)
+                }) {
+                    return false;
+                }
+                users.is_empty()
+            }
+            _ => return false,
+        };
+        if empty {
+            self.document.remove("users");
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn table(&self) -> Result<toml::Table, toml::de::Error> {
+        toml::from_str(&self.text())
+    }
+}
+
+/// After a comma, comments belong to the next value's prefix. Before the
+/// closing bracket they can also be a suffix. Move them to the next retained
+/// value or the end of the array before compacting it in one pass.
+fn remove_array_entries(array: &mut Array, remove: impl Fn(&Value) -> bool) -> bool {
+    let mut comments = String::new();
+    let mut changed = false;
+    for value in array.iter_mut() {
+        if remove(value) {
+            changed = true;
+            let decor = value.decor();
+            for raw in [decor.prefix(), decor.suffix()].into_iter().flatten() {
+                if let Some(s) = raw.as_str().filter(|s| s.contains('#')) {
+                    comments.push_str(s);
+                }
+            }
+        } else if !comments.is_empty() {
+            comments.push_str(value.decor().prefix().and_then(|s| s.as_str()).unwrap_or_default());
+            value.decor_mut().set_prefix(std::mem::take(&mut comments));
+        }
+    }
+    if !changed {
+        return false;
+    }
+    if !comments.is_empty() {
+        comments.push_str(array.trailing().as_str().unwrap_or_default());
+        array.set_trailing(comments);
+    }
+    array.retain(|value| !remove(value));
+    if array.is_empty() {
+        array.set_trailing_comma(false);
+    }
+    true
+}
 
 /// A TOML string literal.
 pub fn string(s: &str) -> String {
@@ -24,224 +196,6 @@ pub fn string(s: &str) -> String {
 pub fn strings(items: &[String]) -> String {
     let inner: Vec<String> = items.iter().map(|s| string(s)).collect();
     format!("[{}]", inner.join(", "))
-}
-
-pub struct Doc {
-    lines: Vec<String>,
-    /// The text this was read from, to tell whether the file changed since.
-    source: String,
-}
-
-#[derive(PartialEq, Debug)]
-enum Header<'a> {
-    Table(&'a str),
-    Array(&'a str),
-}
-
-/// `[name]` or `[[name]]`, ignoring a trailing comment.
-fn header(line: &str) -> Option<Header<'_>> {
-    let t = line.trim();
-    let t = match t.find('#') {
-        Some(i) if !t[..i].contains('"') => t[..i].trim_end(),
-        _ => t,
-    };
-    if let Some(rest) = t.strip_prefix("[[") {
-        return rest.strip_suffix("]]").map(|n| Header::Array(n.trim()));
-    }
-    t.strip_prefix('[')?.strip_suffix(']').map(|n| Header::Table(n.trim()))
-}
-
-/// The bare or dotted key of an uncommented `key = value` line.
-fn key_of(line: &str) -> Option<&str> {
-    let t = line.trim_start();
-    if t.starts_with('#') || t.starts_with('[') {
-        return None;
-    }
-    let (k, _) = t.split_once('=')?;
-    let k = k.trim();
-    (!k.is_empty()
-        && k.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-    .then_some(k)
-}
-
-impl Doc {
-    pub fn new(text: &str) -> Self {
-        Self {
-            lines: text.lines().map(str::to_owned).collect(),
-            source: text.to_owned(),
-        }
-    }
-
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-
-    pub fn text(&self) -> String {
-        let mut s = self.lines.join("\n");
-        s.push('\n');
-        s
-    }
-
-    /// The whole document through the real parser.
-    pub fn table(&self) -> Result<toml::Table, String> {
-        toml::from_str(&self.text()).map_err(|e| e.message().to_owned())
-    }
-
-    /// `[start, end)` of the lines after `section`'s header (or of the
-    /// top-level keys for `None`), and the header's index.
-    fn section(&self, section: Option<&str>) -> Option<(Option<usize>, usize, usize)> {
-        let first_header = self.lines.iter().position(|l| header(l).is_some());
-        let Some(name) = section else {
-            return Some((None, 0, first_header.unwrap_or(self.lines.len())));
-        };
-        let h = self.lines.iter().position(|l| header(l) == Some(Header::Table(name)))?;
-        let end = self.lines[h + 1..]
-            .iter()
-            .position(|l| header(l).is_some())
-            .map_or(self.lines.len(), |i| h + 1 + i);
-        Some((Some(h), h + 1, end))
-    }
-
-    /// The line range a key's value occupies (multi-line arrays included).
-    fn extent(&self, start: usize, end: usize) -> usize {
-        for j in start + 1..=end {
-            if toml::from_str::<toml::Table>(&self.lines[start..j].join("\n")).is_ok() {
-                return j;
-            }
-        }
-        start + 1
-    }
-
-    fn find_key(&self, start: usize, end: usize, key: &str) -> Option<(usize, usize)> {
-        let i = (start..end).find(|&i| key_of(&self.lines[i]) == Some(key))?;
-        Some((i, self.extent(i, end)))
-    }
-
-    /// Sets `key = value` (value already TOML) in `section`, replacing an
-    /// existing entry in place or adding one after the section's last key. A
-    /// missing table is created before the first `[[users]]`.
-    pub fn set(&mut self, section: Option<&str>, key: &str, value: &str) {
-        if let Some(sec) = section {
-            let dotted = format!("{sec}.{key}");
-            if let Some((_, start, end)) = self.section(None)
-                && let Some((i, j)) = self.find_key(start, end, &dotted)
-            {
-                self.lines.splice(i..j, [format!("{dotted} = {value}")]);
-                return;
-            }
-        }
-        let line = format!("{key} = {value}");
-        match self.section(section) {
-            Some((header, start, end)) => {
-                if let Some((i, j)) = self.find_key(start, end, key) {
-                    self.lines.splice(i..j, [line]);
-                    return;
-                }
-                let mut at = header.map_or(start, |h| h + 1);
-                let mut i = start;
-                while i < end {
-                    if key_of(&self.lines[i]).is_some() {
-                        i = self.extent(i, end);
-                        at = i;
-                    } else {
-                        i += 1;
-                    }
-                }
-                self.lines.insert(at, line);
-            }
-            None => {
-                let name = section.unwrap_or_default();
-                let at = self
-                    .lines
-                    .iter()
-                    .position(|l| matches!(header(l), Some(Header::Array(_))))
-                    .unwrap_or(self.lines.len());
-                let mut block = vec![format!("[{name}]"), line, String::new()];
-                if at > 0 && !self.lines[at - 1].trim().is_empty() {
-                    block.insert(0, String::new());
-                }
-                self.lines.splice(at..at, block);
-            }
-        }
-    }
-
-    /// Removes `key` from `section`; false when it was not there.
-    pub fn unset(&mut self, section: Option<&str>, key: &str) -> bool {
-        if let Some(sec) = section {
-            let dotted = format!("{sec}.{key}");
-            if let Some((_, start, end)) = self.section(None)
-                && let Some((i, j)) = self.find_key(start, end, &dotted)
-            {
-                self.lines.drain(i..j);
-                return true;
-            }
-        }
-        let Some((_, start, end)) = self.section(section) else {
-            return false;
-        };
-        match self.find_key(start, end, key) {
-            Some((i, j)) => {
-                self.lines.drain(i..j);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Appends a `[[users]]` entry.
-    pub fn add_user(&mut self, name: &str, uuid: &str) {
-        while self.lines.last().is_some_and(|l| l.trim().is_empty()) {
-            self.lines.pop();
-        }
-        self.lines.extend([
-            String::new(),
-            "[[users]]".into(),
-            format!("name = {}", string(name)),
-            format!("uuid = {}", string(uuid)),
-        ]);
-    }
-
-    /// Removes the `[[users]]` entry named `name`; false when there is none.
-    pub fn remove_user(&mut self, name: &str) -> bool {
-        let mut i = 0;
-        while i < self.lines.len() {
-            if header(&self.lines[i]) != Some(Header::Array("users")) {
-                i += 1;
-                continue;
-            }
-            let next = self.lines[i + 1..]
-                .iter()
-                .position(|l| header(l).is_some())
-                .map_or(self.lines.len(), |k| i + 1 + k);
-            let hit = self.find_key(i + 1, next, "name").is_some_and(|(a, b)| {
-                toml::from_str::<toml::Table>(&self.lines[a..b].join("\n"))
-                    .ok()
-                    .and_then(|t| t.get("name").and_then(|v| v.as_str()).map(|v| v == name))
-                    .unwrap_or(false)
-            });
-            if !hit {
-                i = next;
-                continue;
-            }
-            // Comments right above the next header describe that entry.
-            let mut end = next;
-            if next < self.lines.len() {
-                while end > i + 1 && self.lines[end - 1].trim_start().starts_with('#') {
-                    end -= 1;
-                }
-            }
-            // Take the blank line before the entry with it.
-            let start = if i > 0 && self.lines[i - 1].trim().is_empty() {
-                i - 1
-            } else {
-                i
-            };
-            self.lines.drain(start..end);
-            return true;
-        }
-        false
-    }
 }
 
 #[cfg(test)]
@@ -281,12 +235,13 @@ uuid = "u2"
 
     #[test]
     fn set_replaces_in_place_and_keeps_comments() {
-        let mut d = Doc::new(SAMPLE);
-        d.set(None, "log_level", &string("debug"));
-        d.set(Some("reality"), "covers", &strings(&["c.example:443".into()]));
+        let mut d = Doc::new(SAMPLE).unwrap();
+        d.set(None, "log_level", "debug").unwrap();
+        d.set(Some("reality"), "covers", Array::from_iter(["c.example:443"]))
+            .unwrap();
         let text = d.text();
         assert!(text.starts_with("# top comment\n"), "{text}");
-        assert!(text.contains("log_level = \"debug\"\n"), "{text}");
+        assert!(text.contains("log_level = \"debug\"   # keep me\n"), "{text}");
         assert!(
             !text.contains("b.example"),
             "the multi-line array is replaced whole: {text}"
@@ -299,10 +254,11 @@ uuid = "u2"
 
     #[test]
     fn set_adds_keys_and_tables_where_they_belong() {
-        let mut d = Doc::new(SAMPLE);
-        d.set(None, "public_address", &string("203.0.113.7"));
-        d.set(Some("reality"), "max_time_diff_ms", "60000");
-        d.set(Some("outbound"), "block", &strings(&["bittorrent".into()]));
+        let mut d = Doc::new(SAMPLE).unwrap();
+        d.set(None, "public_address", "203.0.113.7").unwrap();
+        d.set(Some("reality"), "max_time_diff_ms", 60000i64).unwrap();
+        d.set(Some("outbound"), "block", Array::from_iter(["bittorrent"]))
+            .unwrap();
         let t = d.table().unwrap();
         assert_eq!(t["public_address"].as_str(), Some("203.0.113.7"));
         assert_eq!(t["reality"]["max_time_diff_ms"].as_integer(), Some(60000));
@@ -322,7 +278,7 @@ uuid = "u2"
 
     #[test]
     fn unset_removes_a_key() {
-        let mut d = Doc::new(SAMPLE);
+        let mut d = Doc::new(SAMPLE).unwrap();
         assert!(d.unset(Some("reality"), "covers"));
         assert!(!d.unset(Some("reality"), "covers"));
         assert!(!d.unset(Some("nope"), "covers"));
@@ -330,9 +286,121 @@ uuid = "u2"
     }
 
     #[test]
+    fn setting_a_block_rule_twice_preserves_the_original_spelling() {
+        for before in [
+            "outbound = { block = [' BitTorrent '] }\n",
+            "outbound.block = ['bittorrent'] # keep\n",
+            "[outbound]\nblock = ['site.test', 'BITTORRENT']\n",
+        ] {
+            let mut doc = Doc::new(before).unwrap();
+            doc.set_bittorrent_block(true).unwrap();
+            assert_eq!(doc.text(), before);
+        }
+        for before in ["", "[outbound]\n", "[outbound]\nblock = [] # keep\n"] {
+            let mut doc = Doc::new(before).unwrap();
+            doc.set_bittorrent_block(false).unwrap();
+            assert_eq!(doc.text(), before);
+        }
+    }
+
+    #[test]
+    fn removing_the_last_block_rule_keeps_comments_and_round_trips() {
+        let mut doc = Doc::new("[outbound]\n# bypasses\nblock = [\n # comment\n 'BitTorrent',\n] # rules\n").unwrap();
+        doc.set_bittorrent_block(false).unwrap();
+        assert_eq!(doc.table().unwrap()["outbound"]["block"].as_array().unwrap().len(), 0);
+        let text = doc.text();
+        for comment in ["# bypasses", "# comment", "# rules"] {
+            assert!(text.contains(comment), "{text}");
+        }
+        doc.set_bittorrent_block(true).unwrap();
+        assert_eq!(
+            doc.table().unwrap()["outbound"]["block"][0].as_str(),
+            Some("bittorrent")
+        );
+    }
+
+    #[test]
+    fn removing_a_rule_retains_a_comment_before_the_closing_bracket() {
+        let mut doc = Doc::new("outbound.block = ['bittorrent' # notes\n]\n").unwrap();
+        doc.set_bittorrent_block(false).unwrap();
+        assert!(doc.text().contains("# notes"));
+        doc.table().unwrap();
+    }
+
+    #[test]
+    fn editing_block_rules_refuses_to_replace_a_non_array() {
+        let source = "outbound.block = 'example.com'\n";
+        let mut doc = Doc::new(source).unwrap();
+        assert!(doc.set_bittorrent_block(true).is_err());
+        assert_eq!(doc.text(), source);
+    }
+
+    #[test]
+    fn modifying_one_block_rule_preserves_others_and_their_comments() {
+        let mut doc =
+            Doc::new("[outbound]\nblock = [\n    'domain:test.org', # keep\n    ' BitTorrent ',\n] # rules\n").unwrap();
+        doc.set_bittorrent_block(false).unwrap();
+        assert!(doc.text().contains("# rules"));
+        assert!(doc.text().contains("# keep"));
+        assert!(!doc.text().contains("BitTorrent"));
+        doc.set_bittorrent_block(true).unwrap();
+        assert_eq!(
+            doc.table().unwrap()["outbound"]["block"][1].as_str(),
+            Some("bittorrent")
+        );
+    }
+
+    #[test]
+    fn deleting_a_middle_rule_keeps_both_neighbors() {
+        let mut doc = Doc::new("[outbound]\nblock = ['a', # first\n 'bittorrent', 'bittorrent',\n 'b']\n").unwrap();
+        doc.set_bittorrent_block(false).unwrap();
+        assert!(doc.text().contains("# first"));
+        let table = doc.table().unwrap();
+        let block = table["outbound"]["block"].as_array().unwrap();
+        assert_eq!(block.len(), 2);
+        assert_eq!(block[1].as_str(), Some("b"));
+    }
+
+    #[test]
+    fn removing_an_inline_user_keeps_other_entries() {
+        let mut doc =
+            Doc::new("users = [{ name = 'alice', uuid = 'a' }, {name = 'bob', uuid = 'b'}] # accounts\n").unwrap();
+        assert!(doc.remove_user("alice"));
+        doc.add_user("carol", "c").unwrap();
+        assert!(doc.text().contains("# accounts"));
+        let parsed = doc.table().unwrap();
+        let users = parsed["users"].as_array().unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0]["name"].as_str(), Some("bob"));
+        assert_eq!(users[1]["name"].as_str(), Some("carol"));
+    }
+
+    #[test]
+    fn quoted_keys_inline_tables_and_dotted_keys_survive_edits() {
+        for outbound in [
+            "outbound = {block = ['old'], ip = 'auto'}",
+            "outbound.block = ['old']\noutbound.ip = 'auto'",
+            "[outbound]\n'block' = ['old']\nip = 'auto'",
+        ] {
+            let src = format!("'log_level' = 'info' # keep\n{outbound}\n");
+            let mut doc = Doc::new(&src).unwrap();
+            doc.set(None, "log_level", "debug").unwrap();
+            doc.set(Some("outbound"), "block", Array::from_iter(["new"])).unwrap();
+            let parsed = doc.table().unwrap();
+            assert_eq!(parsed["log_level"].as_str(), Some("debug"));
+            assert!(doc.text().contains("# keep"));
+            assert_eq!(parsed["outbound"]["block"][0].as_str(), Some("new"));
+            assert!(doc.unset(Some("outbound"), "block"));
+            let parsed = doc.table().unwrap();
+            assert!(parsed["outbound"].get("block").is_none());
+            assert_eq!(parsed["outbound"]["ip"].as_str(), Some("auto"));
+        }
+    }
+
+    #[test]
     fn users_are_added_and_removed() {
-        let mut d = Doc::new(SAMPLE);
-        d.add_user("carol", "u3");
+        let mut d = Doc::new(SAMPLE).unwrap();
+        d.add_user("carol", "u3").unwrap();
         assert!(d.remove_user("alice"));
         assert!(!d.remove_user("alice"));
         let t = d.table().unwrap();

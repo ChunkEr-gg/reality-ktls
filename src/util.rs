@@ -26,6 +26,45 @@ pub struct LogFile {
     pub max_bytes: u64,
     /// Rotated files kept: `path.1` (newest) to `path.<keep>`.
     pub keep: u16,
+    /// Recheck these paths when reopening after an external rotation.
+    pub inputs: Vec<(&'static str, PathBuf)>,
+}
+
+impl LogFile {
+    /// Validate the name during parsing and the actual file before writing
+    /// or chmod. Symlinks and hard links can hide a name collision.
+    pub fn check_inputs(&self, opened: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |m: &std::fs::Metadata| (m.dev(), m.ino());
+        for (label, input) in &self.inputs {
+            let source = input.metadata().ok().as_ref().map(identity);
+            let aliases = |meta: Option<&std::fs::Metadata>| source.is_some() && source == meta.map(identity);
+            // Only a numeric suffix can collide with a rotation. Avoid a
+            // filesystem walk proportional to log_file_keep.
+            let backup = |path: &std::path::Path| {
+                let n = path.extension()?.to_str()?.parse::<u16>().ok()?;
+                (1..=self.keep)
+                    .contains(&n)
+                    .then(|| self.path.with_added_extension(n.to_string()))
+            };
+            let conflicts = |path: PathBuf| path == *input || aliases(path.metadata().ok().as_ref());
+            if *input == self.path
+                || aliases(opened)
+                || backup(input).is_some_and(conflicts)
+                || input
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| backup(&p))
+                    .is_some_and(conflicts)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("log or a rotated log would overwrite {label}"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Sink {
@@ -36,7 +75,8 @@ struct Sink {
 
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
-fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn open_log(cfg: &LogFile) -> std::io::Result<std::fs::File> {
+    let path = &cfg.path;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     // systemd creates /var/log/reality-ktls (LogsDirectory=); run any other
     // way, the directory may not exist yet.
@@ -46,6 +86,8 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        // A log pipe without a reader must not stall reload or a worker.
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .mode(0o600)
         .open(path)?;
     // The mode only applies to a new file; an existing one (made by hand or
@@ -53,9 +95,9 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     // Best effort: a file someone else owns cannot be changed.
     use std::os::unix::fs::PermissionsExt;
     // Only a regular file: a device such as /dev/null is shared.
-    if f.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 != 0)
-    {
+    let meta = f.metadata()?;
+    cfg.check_inputs(Some(&meta))?;
+    if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(f)
@@ -64,18 +106,7 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// Sends log lines to `file`, or back to stderr with `None`. Re-opening the
 /// same path is how a reload picks up a file moved away by logrotate.
 pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
-    let sink = match file {
-        None => None,
-        Some(cfg) => {
-            let f = open_log(&cfg.path).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
-            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-            Some(Sink {
-                cfg: cfg.clone(),
-                file: f,
-                size,
-            })
-        }
-    };
+    let sink = file.map(Sink::open).transpose()?;
     let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
     HAS_LOG_FILE.store(sink.is_some(), Ordering::Release);
     *g = sink;
@@ -83,26 +114,53 @@ pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
 }
 
 impl Sink {
+    fn open(cfg: &LogFile) -> Result<Self, String> {
+        let file = open_log(cfg).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            cfg: cfg.clone(),
+            file,
+            size,
+        })
+    }
+
     fn rotate(&mut self) -> std::io::Result<()> {
-        if !self.cfg.path.exists() {
-            // Deleted under us (by hand, to free space): writing on would go
-            // to an unlinked inode no one can read. Start a fresh file, with
-            // nothing to shift.
-            self.file = open_log(&self.cfg.path)?;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+
+        let open = self.file.metadata()?;
+        if !open.is_file() {
+            // Devices and pipes have no bytes on disk to rotate.
             self.size = 0;
             return Ok(());
         }
-        let name = |n: u16| {
-            let mut p = self.cfg.path.clone().into_os_string();
-            p.push(format!(".{n}"));
-            PathBuf::from(p)
+        let still_ours = match self.cfg.path.symlink_metadata() {
+            Ok(named) => (open.dev(), open.ino()) == (named.dev(), named.ino()),
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
         };
-        let _ = std::fs::remove_file(name(self.cfg.keep));
+        if !still_ours {
+            // A link, deletion or external rotation: re-open the configured
+            // path without renaming someone else's file or shifting backups.
+            self.file = open_log(&self.cfg)?;
+            self.size = 0;
+            return Ok(());
+        }
+        self.cfg.check_inputs(Some(&open))?;
+        let name = |n: u16| self.cfg.path.with_added_extension(n.to_string());
+        // Rename replaces the oldest file. Do not unlink it in advance or
+        // move a directory that happens to have a rotation's name.
         for n in (1..self.cfg.keep).rev() {
-            let _ = std::fs::rename(name(n), name(n + 1));
+            let from = name(n);
+            match from.symlink_metadata() {
+                Ok(m) if m.is_file() => std::fs::rename(from, name(n + 1))?,
+                Ok(_) => return Err(std::io::Error::other("expected a regular log backup")),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         std::fs::rename(&self.cfg.path, name(1))?;
-        self.file = open_log(&self.cfg.path)?;
+        self.file = open_log(&self.cfg)?;
         self.size = 0;
         Ok(())
     }
@@ -143,7 +201,12 @@ pub fn emit(line: &str) {
             }
         }
     }
-    eprintln!("{line}");
+    diagnostic(line);
+}
+
+/// The log collector can close its pipe while the service is still running.
+pub fn diagnostic(line: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 fn write_rfc3339(out: &mut String, t: std::time::SystemTime) {
@@ -263,37 +326,54 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn push_hex(out: &mut String, byte: u8) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+    out.push(char::from(DIGITS[usize::from(byte & 15)]));
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
+    for &byte in bytes {
+        push_hex(&mut s, byte);
     }
     s
 }
 
-pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    // from_str_radix would take a sign ("+8"), so a typo would pass as a
-    // different value.
-    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+/// Decode exactly two hexadecimal digits per output byte. No sign or
+/// whitespace is accepted. Callers discard the output on error.
+pub fn decode_hex(mut input: impl Iterator<Item = u8>, out: &mut [u8]) -> Option<()> {
+    fn digit(b: u8) -> Option<u8> {
+        char::from(b).to_digit(16).map(|n| n as u8)
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
+    for byte in out {
+        *byte = (digit(input.next()?)? << 4) | digit(input.next()?)?;
+    }
+    input.next().is_none().then_some(())
+}
+
+#[cfg(any(feature = "client", test))]
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let mut out = vec![0; s.len() / 2];
+    decode_hex(s.bytes(), &mut out)?;
+    Some(out)
 }
 
 pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
-    let compact: String = s.chars().filter(|c| *c != '-').collect();
-    if compact.len() != 32 {
-        return None;
-    }
-    unhex(&compact)?.try_into().ok()
+    let mut uuid = [0; 16];
+    decode_hex(s.bytes().filter(|&b| b != b'-'), &mut uuid)?;
+    Some(uuid)
 }
 
 pub fn format_uuid(u: &[u8; 16]) -> String {
-    let h = hex(u);
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    let mut s = String::with_capacity(36);
+    for (i, &byte) in u.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        push_hex(&mut s, byte);
+    }
+    s
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -302,7 +382,6 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-/// Uniform in `0..upper` (upper > 0), rejection sampled.
 /// A random (version 4) UUID.
 pub fn random_uuid() -> [u8; 16] {
     let mut u = random_bytes::<16>();
@@ -311,6 +390,7 @@ pub fn random_uuid() -> [u8; 16] {
     u
 }
 
+/// Uniform in `0..upper` (upper > 0), rejection sampled.
 pub fn random_below(upper: u32) -> u32 {
     let zone = u32::MAX - (u32::MAX % upper);
     loop {
@@ -321,9 +401,248 @@ pub fn random_below(upper: u32) -> u32 {
     }
 }
 
+/// How long `trim_heap_soon` waits for more streams to go quiet.
+#[cfg(target_env = "gnu")]
+const TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Gives freed memory back to the system a moment from now, once for all the
+/// streams that go quiet together. glibc keeps what their buffers took: a
+/// server stayed at 65 MiB after 400 downloads, and drops to 22 this way.
+pub fn trim_heap_soon() {
+    #[cfg(target_env = "gnu")]
+    {
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        /// Also clears the flag when the runtime drops the task early.
+        struct Pending;
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                PENDING.store(false, Ordering::Release);
+            }
+        }
+        if PENDING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = Pending;
+        tokio::spawn(async move {
+            tokio::time::sleep(TRIM_DELAY).await;
+            // What is freed from here on needs another trim.
+            drop(pending);
+            // It walks the whole heap, so it stays off the threads that relay.
+            // SAFETY: `malloc_trim` may be called from any thread at any time.
+            tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) });
+        });
+    }
+}
+
+/// What a connection may do in one turn, in units of tokio's task budget: a
+/// task has 128 of them each time it runs. Waiting for a socket to be ready
+/// and then trying does not use any, so a connection whose sockets are always
+/// ready would keep the worker until its transfer ends.
+pub mod turn {
+    use std::future::poll_fn;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    use tokio::net::TcpStream;
+    use tokio::task::coop;
+
+    /// Relayed bytes that make one unit: 256 KiB to a turn.
+    pub const BYTES: usize = 2048;
+
+    /// Lets the other connections run first if this one's turn is over. To be
+    /// awaited before taking anything, so that nothing is lost if the caller
+    /// is dropped here.
+    pub async fn next() {
+        coop::consume_budget().await;
+    }
+
+    /// `next`, then waits until `sock` may have something to read.
+    pub async fn readable(sock: &TcpStream) -> io::Result<()> {
+        next().await;
+        sock.readable().await
+    }
+
+    /// What `op` returns if it does not have to wait: a chance to let go of
+    /// memory and the like before it does.
+    pub async fn at_once<T>(op: &mut (impl Future<Output = T> + Unpin)) -> Option<T> {
+        poll_fn(|cx| match Pin::new(&mut *op).poll(cx) {
+            Poll::Ready(v) => Poll::Ready(Some(v)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
+    }
+
+    /// Counts work that is done. Never waits.
+    pub fn spend(units: usize) {
+        for _ in 0..units {
+            match coop::poll_proceed(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(unit) => unit.made_progress(),
+                Poll::Pending => break,
+            }
+        }
+    }
+}
+
+/// Read buffers for the connections of a worker. One is taken when there is
+/// something to read and given back before waiting for more, so that idle
+/// connections hold none and busy ones share memory that is still in the cache.
+pub mod spare {
+    use std::cell::RefCell;
+
+    use crate::tls::record::{MAX_OVERHEAD, MAX_PLAINTEXT};
+
+    /// Full TLS records that fit.
+    pub const RECORDS: usize = 4;
+    const LEN: usize = RECORDS * (MAX_PLAINTEXT + MAX_OVERHEAD);
+    /// Streams whose reader is slow keep theirs while they write, so a worker
+    /// may need more than one; what exceeds this is freed.
+    const KEEP: usize = 4;
+
+    thread_local! {
+        static FREE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn take() -> Vec<u8> {
+        FREE.with_borrow_mut(Vec::pop).unwrap_or_else(|| vec![0; LEN])
+    }
+
+    pub fn give(buf: Vec<u8>) {
+        let kept = FREE.with_borrow_mut(|free| {
+            let room = free.len() < KEEP;
+            if room {
+                free.push(buf);
+            }
+            room
+        });
+        if !kept {
+            super::trim_heap_soon();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn count() -> usize {
+        FREE.with_borrow(Vec::len)
+    }
+}
+
+/// What a worker's connections see of each other.
+#[cfg(test)]
+pub mod fairness {
+    use std::cell::Cell;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::task::Poll;
+
+    use tokio::task::coop;
+
+    /// Whether `op`, which could go on at once, first lets others run when the
+    /// task has used up its turn.
+    pub async fn ends_with_the_budget(op: impl Future) -> bool {
+        while coop::has_budget_remaining() {
+            coop::consume_budget().await;
+        }
+        let mut op = pin!(op);
+        std::future::poll_fn(|cx| Poll::Ready(op.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// Runs `work` next to a task that always wants to run. Returns how far
+    /// `progress` got at most between two turns of that task.
+    pub async fn longest(progress: Rc<Cell<usize>>, work: impl Future) -> usize {
+        let seen = Rc::new(Cell::new((0, 0)));
+        let look = {
+            let seen = Rc::clone(&seen);
+            move || {
+                let (last, longest) = seen.get();
+                let now = progress.get();
+                seen.set((now, longest.max(now - last)));
+            }
+        };
+        let other = look.clone();
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(async move {
+            loop {
+                other();
+                tokio::task::yield_now().await;
+            }
+        });
+        local.run_until(work).await;
+        look();
+        seen.get().1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_env = "gnu")]
+    #[tokio::test]
+    async fn freed_buffers_leave_the_process_after_a_trim() {
+        // SAFETY: sysconf takes a constant and has no pointer arguments.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let resident = |buf: &[u8]| {
+            // Count only complete pages inside this allocation.
+            let base = buf.as_ptr() as usize;
+            let start = base.next_multiple_of(page);
+            let end = base + buf.len();
+            (start, end / page * page - start)
+        };
+        let in_core = |(start, len): (usize, usize)| {
+            let mut pages = vec![0_u8; len / page];
+            // SAFETY: only queries the range. The result has one byte per page.
+            let r = unsafe { libc::mincore(start as *mut _, len, pages.as_mut_ptr()) };
+            if r == 0 {
+                return pages.iter().filter(|p| **p & 1 == 1).count();
+            }
+            // A freed allocation may have been unmapped altogether.
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ENOMEM), "mincore: {error}");
+            0
+        };
+        // Leave every other block in place to keep the arena open. Allow for
+        // 16 or 64 KiB pages, even if the allocations are not page-aligned.
+        let size = (100 * 1024).max(3 * page);
+        let mut bufs: Vec<_> = (0..64).map(|_| vec![1_u8; size]).collect();
+        let ranges: Vec<_> = bufs.iter().step_by(2).map(|b| resident(b)).collect();
+        let count = || ranges.iter().map(|r| in_core(*r)).sum::<usize>();
+        let before = count();
+        assert!(before > 0, "no resident pages to measure");
+        for buf in bufs.iter_mut().step_by(2) {
+            *buf = Vec::new();
+        }
+        // A trim that another test asked for may end with that test's runtime.
+        let mut after = before;
+        for _ in 0..4 {
+            tokio::time::pause();
+            trim_heap_soon();
+            tokio::time::sleep(TRIM_DELAY).await;
+            tokio::time::resume();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            after = count();
+            if after < before / 2 {
+                return;
+            }
+        }
+        panic!("{after} of {before} pages still resident");
+    }
+
+    #[test]
+    fn hex_round_trips_all_bytes_and_rejects_every_non_hex_digit() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let encoded = hex(&bytes);
+        let expected = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(encoded, expected);
+        assert_eq!(unhex(&encoded.to_uppercase()).unwrap(), bytes);
+        for b in (0..=255).filter(|b: &u8| !b.is_ascii_hexdigit()) {
+            assert!(decode_hex([b, b'0'].into_iter(), &mut [0]).is_none());
+            assert!(decode_hex([b'0', b].into_iter(), &mut [0]).is_none());
+        }
+        assert_eq!(unhex(""), Some(vec![]));
+        for invalid in ["a", "000", "é", "abbc1"] {
+            assert_eq!(unhex(invalid), None);
+        }
+    }
 
     #[test]
     fn unhex_takes_hex_digits_only() {
@@ -334,51 +653,107 @@ mod tests {
         assert!(parse_uuid("+831381d-6324-4d53-ad4f-8cda48b30811").is_none());
     }
 
-    /// A rotation that fails (here: the log's directory is gone) does not
-    /// shift the kept files again on every following line.
+    fn test_sink(path: &std::path::Path, max_bytes: u64, keep: u16) -> Sink {
+        Sink::open(&LogFile {
+            path: path.to_owned(),
+            max_bytes,
+            keep,
+            inputs: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn replacing_the_log_with_a_link_to_an_input_cannot_change_that_input() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_dir();
+        let path = dir.path().join("log");
+        let input = dir.path().join("key");
+        std::fs::write(&input, "secret").unwrap();
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut sink = test_sink(&path, 4, 1);
+        sink.cfg.inputs.push(("key", input.clone()));
+        sink.write("old\n").unwrap();
+        let old = dir.path().join("moved");
+        std::fs::rename(&path, &old).unwrap();
+        std::os::unix::fs::symlink(&input, &path).unwrap();
+        assert!(Sink::open(&sink.cfg).is_err());
+        sink.write("next\n").unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"old\nnext\n");
+        assert_eq!(std::fs::read(&input).unwrap(), b"secret");
+        assert_eq!(input.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    /// A failed rotation should leave the active log and its neighbors alone.
     #[test]
     fn a_failed_rotation_is_not_retried_per_line() {
-        let dir = std::env::temp_dir().join(format!("rk-rotate-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let path = dir.join("log");
-        let mut sink = Sink {
-            cfg: LogFile {
-                path: path.clone(),
-                max_bytes: 10,
-                keep: 1,
-            },
-            file: open_log(&path).unwrap(),
-            size: 0,
-        };
+        let mut sink = test_sink(&path, 10, 2);
         sink.write("0123456789\n").unwrap();
-        // A non-empty directory where the rotation goes: the rename fails.
         std::fs::create_dir_all(dir.join("log.1/x")).unwrap();
+        std::fs::write(dir.join("log.2"), "older").unwrap();
         sink.write("again\n").unwrap();
         assert_eq!(sink.size, 6, "counted from the failed rotation, not retried");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(dir.join("log.1/x").is_dir());
+        assert_eq!(std::fs::read_to_string(dir.join("log.2")).unwrap(), "older");
+    }
+
+    #[test]
+    fn rotation_reopens_an_externally_replaced_log_without_shifting_backups() {
+        let dir = crate::test_dir();
+        let path = dir.path().join("log");
+        let backup = dir.path().join("log.1");
+        let old = dir.path().join("old");
+        let mut sink = test_sink(&path, 4, 1);
+        sink.write("old\n").unwrap();
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, "new\n").unwrap();
+        std::fs::write(&backup, "backup\n").unwrap();
+        sink.write("next\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\nnext\n");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "backup\n");
+    }
+
+    #[test]
+    fn a_log_pipe_stays_a_pipe_after_the_rotation_threshold() {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let dir = crate::test_dir();
+        let path = dir.path().join("log");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reader = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let mut sink = test_sink(&path, 4, 1);
+        sink.write("one\n").unwrap();
+        sink.write("two\n").unwrap();
+        drop(sink);
+        assert!(path.metadata().unwrap().file_type().is_fifo());
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "one\ntwo\n");
+        assert!(!dir.path().join("log.1").exists());
     }
 
     #[test]
     fn a_deleted_log_is_recreated_at_the_next_rotation() {
-        let dir = std::env::temp_dir().join(format!("rk-rotate-del-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let path = dir.join("log");
-        let mut sink = Sink {
-            cfg: LogFile {
-                path: path.clone(),
-                max_bytes: 10,
-                keep: 3,
-            },
-            file: open_log(&path).unwrap(),
-            size: 0,
-        };
+        let mut sink = test_sink(&path, 10, 3);
         sink.write("0123456789\n").unwrap();
         std::fs::remove_file(&path).unwrap();
         sink.write("after\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         assert!(!dir.join("log.1").exists(), "nothing to shift");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -411,21 +786,10 @@ mod tests {
 
     #[test]
     fn the_log_file_rotates_and_keeps_its_limit() {
-        let dir = std::env::temp_dir().join(format!("rk-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        // The directory is created on open (here two levels deep).
-        let dir = dir.join("nested");
+        let temp = crate::test_dir();
+        let dir = temp.path().join("nested/more");
         let path = dir.join("server.log");
-        let cfg = LogFile {
-            path: path.clone(),
-            max_bytes: 100,
-            keep: 2,
-        };
-        let mut sink = Sink {
-            cfg,
-            file: open_log(&path).unwrap(),
-            size: 0,
-        };
+        let mut sink = test_sink(&path, 100, 2);
         for i in 0..10 {
             sink.write(&format!("{i:0>39}\n")).unwrap(); // 40 bytes a line
         }
@@ -439,15 +803,20 @@ mod tests {
         assert!(!dir.join("server.log.3").exists());
         // An existing file others can read is made private when opened.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        drop(open_log(&path).unwrap());
+        drop(open_log(&sink.cfg).unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
     fn uuid_round_trip() {
         let s = "b831381d-6324-4d53-ad4f-8cda48b30811";
         assert_eq!(format_uuid(&parse_uuid(s).unwrap()), s);
+        let compact = s.replace('-', "").to_ascii_uppercase();
+        assert_eq!(parse_uuid(&compact), parse_uuid(s));
+        assert_eq!(format_uuid(&parse_uuid(&compact).unwrap()), s);
         assert!(parse_uuid("xyz").is_none());
+        assert!(parse_uuid(&compact[..31]).is_none());
+        assert!(parse_uuid(&format!("{compact}0")).is_none());
+        assert!(parse_uuid(&format!("é{}", &compact[2..])).is_none());
     }
 }

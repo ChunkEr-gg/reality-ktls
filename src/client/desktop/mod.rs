@@ -1,4 +1,4 @@
-//! Desktop front end for the same in-process SOCKS5 client as the CLI.
+//! Desktop front end for the bundled sing-box child process.
 
 mod dialogs;
 mod engine;
@@ -33,7 +33,33 @@ use worker::Worker;
 
 const FAILED_TEXT: Color32 = Color32::from_rgb(255, 174, 177);
 const MAX_LOG: usize = 80;
+const TRAFFIC_SAMPLES: usize = 60;
 const COPIED_DISPLAY: Duration = Duration::from_secs(2);
+
+/// Ask helpers to shut down even if a crash bypasses the GUI's exit hook.
+/// Linux ties this to the thread that spawns the helper. Each such thread
+/// stays alive until the child is reaped during an ordinary shutdown.
+#[cfg(target_os = "linux")]
+fn stop_with_parent(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent = std::process::id();
+    // SAFETY: the child executes only the two system calls and constructs
+    // OS errors from errno without allocating or taking locks before exec.
+    unsafe {
+        command.pre_exec(move || {
+            let zero: libc::c_ulong = 0;
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, zero, zero, zero) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may already have exited between fork and prctl.
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
 
 pub fn run() -> Result<(), String> {
     let (store, book) = Store::open()?;
@@ -353,7 +379,7 @@ impl Desktop {
         // Detail rows stay above the actions when the window is shortened.
         detail(&mut top, "Server", &profile.details.endpoint);
         top.add_space(13.0);
-        detail(&mut top, "Server name", &profile.details.sni);
+        detail(&mut top, "Server name", &profile.details.parsed.name.to_str());
 
         if top
             .add_enabled(listening, button("Connection tests", ButtonStyle::OnDark))
@@ -532,14 +558,8 @@ impl Desktop {
             } else {
                 ""
             };
-            let mut profile = SavedProfile::new(&form.label, &link, pin)?;
+            let profile = SavedProfile::new(&form.label, &link, pin)?;
             let mut book = self.book.clone();
-            if let Some(existing) = book.profiles.get(index)
-                && existing.link == profile.link
-                && existing.pin == profile.pin
-            {
-                profile.results = existing.results.clone();
-            }
             book.insert(profile, Some(index))?;
             self.save(book)?;
             if self.selected == index {
@@ -619,12 +639,13 @@ impl eframe::App for Desktop {
         }
         if finished {
             let worker = self.worker.take().expect("worker checked above");
-            let was_listening = self.listening.take().is_some();
             self.copied_at = None;
             let (events_rx, result) = worker.finish();
             while let Ok(ev) = events_rx.try_recv() {
                 self.apply_event(ev);
             }
+            // The final drain can include the one listening event. Clear it last.
+            let was_listening = self.listening.take().is_some();
             match result {
                 Ok(()) => self.log("Proxy stopped", false),
                 Err(e) => {
@@ -861,7 +882,7 @@ impl Traffic {
         let (elapsed, old_up, old_down) = self.previous.replace((at, up, down)).map_or((1.0, 0, 0), |(t, u, d)| {
             (at.saturating_duration_since(t).as_secs_f32().max(0.001), u, d)
         });
-        if self.samples.len() == 60 {
+        if self.samples.len() == TRAFFIC_SAMPLES {
             self.samples.pop_front();
         }
         self.samples.push_back((
@@ -888,7 +909,7 @@ impl Traffic {
                 .enumerate()
                 .map(|(i, (u, d))| {
                     pos2(
-                        plot.right() - i as f32 * plot.width() / 59.0,
+                        plot.right() - i as f32 * plot.width() / (TRAFFIC_SAMPLES - 1) as f32,
                         plot.bottom() - (if download { *d } else { *u }) / peak * plot.height(),
                     )
                 })
@@ -898,4 +919,22 @@ impl Traffic {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desktop_helper_exits_when_its_launching_thread_is_lost() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // Keep the handle in this test so it can always reap the child. The
+    // launching thread exits without any desktop shutdown code running.
+    let mut child = std::thread::spawn(|| {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("1");
+        stop_with_parent(&mut command);
+        command.spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
 }

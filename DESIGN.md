@@ -21,8 +21,21 @@ the uplink and downlink futures in that task and share local state through
 `Cell` and `RefCell`. On abort, the relay sets zero linger so the socket closes
 with a reset.
 
+A connection gives way to the others on its worker after about 256 KiB, or 128
+datagrams (`util::turn`). Relays wait with `readable()` and then try, which uses
+none of tokio's task budget, so while both ends keep up they would otherwise hold
+the worker until the transfer ends. They charge what they moved to that budget and
+wait for the next turn before a read, never after one, so a dropped future loses
+no data. New loops around `try_read` or `try_io` need the same.
+
 Logs use `crate::log!(level, "event", key = value, ...)`. Levels 0 through 3
 are error, warning, info, and debug. Session logs omit client IP addresses.
+
+Shutdown cancels listener and maintenance tasks and signals all connection
+workers to stop. Workers drop their local sessions and sockets before they
+report completion. The server waits up to two seconds for the workers and
+joins their threads. A system resolver call already running in the blocking
+pool can outlive the cancelled lookup and must not hold up process exit.
 
 ## Shared interfaces
 
@@ -39,8 +52,8 @@ are error, warning, info, and debug. Session logs omit client IP addresses.
   binding constraint: a chunk is reshaped into frames and any piece over the
   frame limit aborts the session). Batchers must split at that boundary.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, idle_expired}`.
-- `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, kernel: KernelCaps, local: LocalAddrs, dns: Arc<Resolver>, outbound: Outbound, xudp: XudpCache, stats: Arc<Stats> }`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch, loopback `/healthz`, `/readyz`, `/metrics`.
-- `client/`: native VLESS client (`mod.rs`, `profile.rs`, `reality.rs`, `tunnel.rs`, `socks.rs`, `http.rs`, and optional `desktop/` GUI) reusing `Rx`/`Tx`, kTLS `SOL_TLS`, Vision Direct splice, HTTP/1.1 proxy (`CONNECT` + forward), and full-cone XUDP.
+- `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, kernel: KernelCaps, local: LocalAddrs, dns: Arc<Resolver>, outbound: Outbound, xudp: XudpCache, stats: Arc<Stats> }`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics`.
+- `client/`: native VLESS client (`mod.rs`, `profile.rs`, `reality.rs`, `tunnel.rs`, `pool.rs`, `socks.rs`, `http.rs`, and optional `desktop/` GUI) reusing `Rx`/`Tx`, kTLS `SOL_TLS`, Vision Direct splice, HTTP/1.1 proxy (`CONNECT` + forward), and full-cone XUDP.
 - `util.rs`: base64, hex, uuid, `random_bytes::<N>()`, `random_below(n)`, lock-free stderr logging and rotating 0600 log file.
 
 ---
@@ -77,7 +90,8 @@ and SNI in `server_names` (exact match, or `*.suffix` wildcard). **Replay cache*
 `hello.random`, TTL = `cfg.replay_retention()`, 16 keyed shards (`[Mutex<Replay>; 16]` with a
 random per-instance salt inherited across reloads) with periodic purge, capped at 1,000,000
 entries total (when full, reject: fail closed to the cover). Also a per-user token bucket
-(burst 64, 16/s). Insert only after full auth succeeds.
+(`handshake_burst` 512, `handshake_rate` 128/s by default; one proxied TCP connection is
+one handshake). Insert only after full auth succeeds.
 
 **Cert** (`cert.rs`). At startup, generate one Ed25519 key pair
 (`aws_lc_rs::signature::Ed25519KeyPair`) and hand-build a DER X.509 v3 certificate
@@ -172,7 +186,9 @@ pad, and a padded record is still decrypted correctly, a second time (`TlsRxNoPa
 `/proc/net/tls_stat`; the UML e2e asserts it does not grow). Unit tests cover struct layouts
 and the `ENOENT` path. `splice`: thread-local pool of non-blocking pipes
 (`pipe2(O_NONBLOCK|O_CLOEXEC)`, `F_SETPIPE_SZ` to 256 KiB, at most 16 per worker and 64
-globally to stay well under `fs.pipe-user-pages-soft`). Loop: `from.readable()`, then
+globally to stay well under `fs.pipe-user-pages-soft`). An idle splice holds no pipe: past
+that limit, about 250 pipes, an unprivileged user gets 8 KiB ones, and splicing through
+those costs over four times the CPU. Loop: `from.readable()`, then
 `try_io(Interest::READABLE, || splice(from → pipe, 256 KiB, SPLICE_F_MOVE|SPLICE_F_NONBLOCK))`;
 0 = EOF; then drain the pipe into `to` with `to.writable()` + try_io splice. A pipe that
 still holds data on error is closed, not pooled. Loopback unit tests verify `splice` and EOF
@@ -191,7 +207,9 @@ the monitor listens on TCP.
 `outbound::Outbound` resolves names through the shared DNS resolver and races
 vetted addresses under the configured connect deadline. It interleaves
 address families, staggers launches by at most 250 ms, and allows up to four
-pending attempts. The first success wins.
+pending attempts. The first success wins. When racing targets via SOCKS5,
+all proxy address races share the same four slots for the request. Each slot
+covers TCP connect through completion of the SOCKS5 exchange.
 
 The server binds configured addresses or uses the sockets supplied by
 `LISTEN_FDS` and `LISTEN_PID` starting at descriptor 3. No `TCP_DEFER_ACCEPT` (it delays silent
@@ -221,7 +239,30 @@ when the downlink can switch to raw relay. The outer record payload grows
 with the record count, up to 16384 bytes. Frames can span consecutive
 records. The VLESS response header shares the first frame's record.
 
+`Tx::send_from` takes a read buffer from the worker's spares (`util::spare`)
+when there is something to read and gives it back before it waits, so an idle
+stream holds none and busy streams share memory that is still in the cache. So
+does the download of a Mux TCP sub-session. In userspace TLS
+without Vision framing it reads straight into the place the plaintext has on
+the wire and seals it there: one record at a time until a read fills one, then
+up to four at once.
+
+`Rx` starts with a small buffer and doubles it while reads fill it. It waits
+without a buffer when nothing is buffered. One that has grown is kept for a
+second of silence, so that a transfer does not start over at every pause;
+then `util::trim_heap_soon` returns the freed memory to the system: one
+`malloc_trim` on the blocking pool, five seconds later, for all streams that
+went quiet meanwhile. Streams whose buffer never grew arm no timer.
+
 ## Mux.Cool and XUDP — `src/session/mux.rs`
+
+The session owns the sub-session map and the only client writer. Dropping an
+entry cancels its worker, including on ID replacement or session shutdown.
+Queued replies and completion messages carry the generation of the worker
+that sent them. The writer discards them if the client has reused the ID.
+The client and server share the wire codec in `mux/codec.rs`. TCP relay,
+backpressure and stall handling live in `mux/tcp.rs`. UDP relay, socket
+leases and reply routing live in `mux/udp.rs`.
 
 Mux.Cool frame: `u16 BE metadata_len`, metadata = `session_id u16 BE, status u8
 (1 New, 2 Keep, 3 End, 4 KeepAlive), option u8 (bit0 Data, bit1 Error)`, then
@@ -248,13 +289,22 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   Multiple concurrent session ids (0..=65535) must work, up to `MAX_SUBS` (1024) per
   session and, process-wide, half the `RLIMIT_NOFILE` soft limit; a New
   past either is answered `End|Error` and logged `mux_subs_exhausted`. UDP never waits on
-  a destination: datagrams are dropped when the queue is full, larger than 8192 bytes, or
-  past the session's 1 MiB UDP backlog (each queued datagram is charged until sent). The
-  downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
+  a destination: datagrams are dropped when larger than 8192 bytes, past the session's
+  1 MiB UDP backlog, or past 1024 for one sub-session. The backlog counts the queue
+  entry, payload allocation and destination name until the datagram is sent or dropped.
+  One read from the client can bring hundreds of small datagrams before a sub-session
+  gets to run, so the count must not be the usual limit.
+  On End, stop forwarding replies and drain the accepted datagrams before releasing
+  the lease. For both TCP and UDP, data on End uses the same queue limits as Keep.
+  The downlink queue is 64 frames, and those of 2 KiB or more share 32 KiB of it: on a
+  slow client link the queue is always full, and a reply that joins it waits until all of
+  it is sent. Smaller frames pass the ones that wait for that room. A UDP sub-session reuses its last IPv4 literal
   destination for 5 s. Named destinations honor the shared DNS cache TTL.
-  TCP is charged per queued frame to its sub-session *and* to the session as a whole
-  (bytes and messages; a 9-byte frame costs ~57 bytes of allocator bookkeeping, so a
-  byte-only cap would let one session pin gigabytes). Over either budget the uplink
+  Each queued TCP frame counts against the byte and message limits of its
+  sub-session and the session as a whole. The frame owns this charge until
+  its write completes or the frame is dropped, including failed sends and
+  cancelled writes. Counting messages bounds the memory used by many tiny
+  frames. Over either budget the uplink
   **waits** for the destination: Mux.Cool has no per-stream flow control, so not
   reading the stream is the only way to slow the client, and it is what Xray's own
   server does. The cost is head-of-line blocking: while it waits, the other
@@ -266,6 +316,19 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   it takes), or the client already ended it, since nothing else would ever reap a
   half-closed sub-session. A periodic reaper covers the last case while the uplink is
   not waiting.
+- UDP goes to and from the kernel in batches, without waiting for a batch to fill.
+  Datagrams already queued for one destination are sent by `DualUdp::send_all`, which
+  hands runs of equal size to the kernel in one call (`UDP_SEGMENT`) and falls back to
+  single sends for sizes the kernel refuses. `DualUdp::recv_batch` takes up to 32
+  waiting datagrams per `recvmmsg` into a buffer owned by the worker thread. Replies for
+  one sub-session share a queued message up to 8192 bytes, the size one datagram may
+  already have, so the queue's limit in bytes does not grow. Plain VLESS UDP reads the
+  same way and writes the replies of one batch together. The native client's SOCKS5 relay
+  uses the same socket type towards the app: it queues a batch for the tunnels, letting
+  them run when a queue is full before it drops anything, and sends the app all answers
+  of one read together. XUDP sockets and the client's towards the app ask for a deeper
+  receive buffer, since their readers never wait for a client; the others keep the
+  kernel's default, which bounds the delay a slow client can build up.
 - UDP replies larger than 8192 bytes (Xray's `buf.Size`) are dropped. Xray's client
   rejects a larger packet frame with an error that ends its whole Mux connection. The
   writer's chunk size is not the limit: frames are split across chunks.
@@ -316,11 +379,29 @@ eviction of idle entries, and session id ≠ 0.
   Positive answers are cached for their TTL, clamped to `min_ttl..max_ttl`. Negative
   answers are cached 10 s and failures 2 s, counted from when the answer arrives. A CNAME
   chain's lowest TTL bounds the answer's. Pending slots count toward `cache_size`, and a
-  slot whose lookup was abandoned is evicted. With no servers, the system resolver is used
-  with `system_ttl`, on the absolute name (`host.`), and `localhost` is loopback. The stub resolver uses a random ID and a fresh socket per query,
-  checks the question, sends EDNS(0) at 1232, falls back to TCP on TC, and queries A and
-  AAAA in parallel; when one of them fails (not merely empty), the other's addresses are
-  cached only for the failure TTL, so the lost family is asked again soon.
+  slot whose lookup was abandoned is evicted. A hit in the last quarter of the TTL starts
+  one refresh in the background, so a name in steady use never makes a connection wait;
+  if the refresh fails or loses a family, the old answer serves out its TTL. With no
+  servers, the system resolver is used with `system_ttl`, on the absolute name (`host.`),
+  and `localhost` is loopback. It repeats a lost query only after 5 s, so a second lookup
+  starts beside one that has no answer after 1 s, unless half of the 64 lookups allowed
+  at once are taken. The stub resolver uses a random ID and a fresh socket per
+  query, checks the question, sends EDNS(0) at 1232 and falls back to TCP on TC. It sends
+  an unanswered query again after 400 ms (doubling), and asks the next server as well
+  after 1 s of silence, or at once on a failure; the server that answered is asked first
+  from then on. A and AAAA are queried in parallel. Once A has addresses, AAAA gets 50 ms
+  more (RFC 8305); the other way round it is 150 ms, as IPv4 is the fallback. When one of
+  them is late or fails (not merely empty), the other's addresses are cached only for the
+  failure TTL, so the lost family is asked again soon. With `outbound.ip` at `ipv4_only`
+  or `ipv6_only`, only that family of a destination is looked up, by the system resolver
+  too. The cache tells such answers from those for both families, which the SOCKS5 proxy's
+  own name gets.
+- `host.rs`: the addresses of the hosts the process itself dials, which are the covers
+  and a client's server. They come from the system resolver and are used for 60 s. Dials
+  that miss together share one lookup and its result, even a failure. The lookup runs on
+  if a dial gives up; after 5 s without an answer, new dials start another. A dial that
+  finds the addresses older than 30 s has them looked up again in the background, and a
+  failed dial discards only the list it used.
 - Cover-relay limit (`server.rs`): a second resizable `Limiter` of half of
   `max_connections` (at least 1), taken with `try_admit` before a cover is dialled and
   held for the whole splice. With none free the client is reset at once

@@ -18,7 +18,7 @@ use super::{mux, tcp};
 use crate::ktls::accept::KtlsEstablished;
 use crate::net;
 use crate::reality::Established;
-use crate::server::Shared;
+use crate::server::{self, Current, Shared};
 
 /// Constant-time over every configured user.
 pub fn find_user(shared: &Shared, uuid: &[u8; 16]) -> Option<usize> {
@@ -72,8 +72,8 @@ async fn read_request<R: PlainRead>(
 
 /// REALITY: the client already proved the shared secret, so a request that
 /// takes several records is fine; a bad UUID just closes.
-pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Established) {
-    let est_user = est.user;
+pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: TcpStream, est: Established) {
+    let short_id = shared.config.users[est.user].short_id;
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
     // Probed once per generation in Shared::build, independent of [ktls], so a
@@ -111,6 +111,12 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
             return abort(&client);
         }
     };
+    // Clients open tunnels ahead of use: a reload since the handshake counts.
+    shared = server::latest(current);
+    if shared.reality.is_none() {
+        crate::log!(2, "rejected", path = "reality", reason = "path_removed");
+        return abort(&client);
+    }
     let Some(user) = find_user(&shared, &request.uuid) else {
         crate::log!(2, "rejected", path = "reality", reason = "unknown_user");
         return abort(&client);
@@ -118,7 +124,7 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
     // Short ids are per user: a UUID only works behind its own short id, so
     // removing a user also revokes the short id they could share.
     let users = &shared.config.users;
-    if users[user].short_id != users[est_user].short_id {
+    if users[user].short_id != short_id {
         crate::log!(
             2,
             "rejected",
@@ -150,6 +156,7 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
 /// probe gets the same immediate answer: the fallback.
 pub async fn run_ktls(
     shared: Arc<Shared>,
+    current: &Current,
     client: TcpStream,
     est: KtlsEstablished,
     peer: SocketAddr,
@@ -185,8 +192,11 @@ pub async fn run_ktls(
             return;
         }
     };
+    // As above: a reload since the handshake counts.
+    let now = server::latest(current);
     let decision = match vless::decode_request(&first) {
-        Ok(r) => match (find_user(&shared, &r.uuid), r.flow) {
+        Ok(_) if now.ktls.is_none() => Err("path_removed"),
+        Ok(r) => match (find_user(&now, &r.uuid), r.flow) {
             (Some(user), Flow::None) => Ok((user, r)),
             (Some(_), Flow::Vision) => Err("vision_on_ktls"),
             (None, _) => Err("unknown_user"),
@@ -202,7 +212,8 @@ pub async fn run_ktls(
             }
             drop(first);
             net::enable_keepalive(&client);
-            dispatch(&shared, user, &client, rx, tx, request, &activity, "ktls").await;
+            drop(shared);
+            dispatch(&now, user, &client, rx, tx, request, &activity, "ktls").await;
         }
         Err(reason) => {
             crate::log!(3, "ktls_fallback", reason = reason);
@@ -370,6 +381,145 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Hash;
+    use crate::tls::record::{Aead, CT_APPLICATION_DATA, DirectionKeys, Sealer};
+    use std::sync::RwLock;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const ALICE: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const BOB: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// Settings that offer only `path`.
+    fn only(path: &str, uuid: &str, short_id: &str, allow_private: bool) -> Arc<Shared> {
+        use crate::ktls::accept::fixture;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cert.pem"), fixture::CERT).unwrap();
+        std::fs::write(dir.path().join("key.pem"), fixture::KEY).unwrap();
+        let section = if path == "reality" {
+            r#"
+                [reality]
+                private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
+                covers = ["127.0.0.1:1"]
+                server_names = ["test.example"]
+            "#
+        } else {
+            r#"
+                [ktls]
+                domains = ["test.local"]
+                cert = "cert.pem"
+                key = "key.pem"
+            "#
+        };
+        let text = format!(
+            r#"
+            allow_private_destinations = {allow_private}
+            {section}
+            [[users]]
+            name = "test"
+            uuid = "{uuid}"
+            short_id = "{short_id}"
+        "#
+        );
+        let config = crate::config::parse(&text, dir.path()).unwrap();
+        Arc::new(Shared::build(config, true, None).unwrap())
+    }
+
+    /// Accepts a tunnel under `before`, reloads to `after`, and only then sends
+    /// the request, for a loopback destination. Whether that was reached.
+    async fn reached(path: &str, before: Arc<Shared>, after: Arc<Shared>) -> bool {
+        let keys = |secret| DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[secret; 32]);
+        let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut client, (server, peer)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+
+        let mut request = vec![0];
+        request.extend_from_slice(&before.config.users[0].uuid);
+        request.extend_from_slice(&[0, 1]);
+        request.extend_from_slice(&dest.local_addr().unwrap().port().to_be_bytes());
+        request.extend_from_slice(&[1, 127, 0, 0, 1]);
+        request.extend_from_slice(b"ping");
+        let mut wire = Vec::new();
+        let mut sealer = Sealer::new(keys(1)).unwrap();
+        sealer.seal(CT_APPLICATION_DATA, &request, 0, &mut wire).unwrap();
+
+        let current: Current = Arc::new(RwLock::new(Arc::clone(&before)));
+        let (old, reloaded) = (Arc::downgrade(&before), !Arc::ptr_eq(&before, &after));
+        let session = async {
+            let (rx, tx, leftover) = (keys(1), keys(2), Vec::new());
+            if path == "reality" {
+                let est = Established {
+                    user: 0,
+                    rx,
+                    tx,
+                    leftover,
+                };
+                run_reality(before, &current, server, est).await;
+            } else {
+                let est = KtlsEstablished {
+                    rx,
+                    tx,
+                    alpn: None,
+                    leftover,
+                };
+                run_ktls(before, &current, server, est, peer, addr).await;
+            }
+        };
+        let arrival = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            *current.write().unwrap() = after;
+            client.write_all(&wire).await.unwrap();
+            let mut got = [0; 4];
+            dest.accept().await.unwrap().0.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+            if reloaded {
+                assert_eq!(old.strong_count(), 0, "the session keeps the old settings alive");
+            }
+        };
+        let race = async {
+            tokio::select! {
+                () = session => false,
+                () = arrival => true,
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), race).await.unwrap()
+    }
+
+    /// Clients open tunnels ahead of use, so a reload can fall between the
+    /// handshake and the request.
+    #[tokio::test]
+    async fn a_request_is_judged_by_the_settings_in_force_when_it_arrives() {
+        for (path, other) in [("reality", "ktls"), ("ktls", "reality")] {
+            let before = || only(path, ALICE, "0a", true);
+            assert!(reached(path, before(), before()).await, "{path}: nothing changed");
+            assert!(
+                reached(path, only(path, ALICE, "0a", false), before()).await,
+                "{path}: a destination allowed since then"
+            );
+            assert!(
+                !reached(path, before(), only(path, ALICE, "0a", false)).await,
+                "{path}: a destination blocked since then"
+            );
+            assert!(
+                !reached(path, before(), only(path, BOB, "0a", true)).await,
+                "{path}: a user removed since then"
+            );
+            assert!(
+                !reached(path, before(), only(other, ALICE, "0a", true)).await,
+                "{path}: this way in removed since then"
+            );
+        }
+        assert!(
+            !reached(
+                "reality",
+                only("reality", ALICE, "0a", true),
+                only("reality", ALICE, "0b", true)
+            )
+            .await,
+            "a short id replaced since then"
+        );
+    }
 
     /// Feeds one byte every `gap`, so a per-read timer would never fire.
     struct Dribble {

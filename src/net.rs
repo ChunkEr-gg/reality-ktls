@@ -1,16 +1,21 @@
 //! Outbound dialing with destination policy, PROXY
 //! protocol v2, socket options, and systemd integration.
 
+use std::cell::RefCell;
 use std::io;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
+use tokio::io::Interest;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
+
+use crate::util::turn;
 
 /// Addresses the server itself owns (all interfaces), refreshed periodically,
 /// so authenticated users cannot hairpin into local services.
@@ -283,7 +288,7 @@ pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Interleaves address families, starting with the family of the first address.
-fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+pub(crate) fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     if addrs.len() <= 1 {
         return addrs;
     }
@@ -430,10 +435,45 @@ where
 
 /// An unconnected dual-stack UDP socket bound to [::]:0 (falls back to
 /// 0.0.0.0:0 when IPv6 is unavailable). Sends to IPv4 destinations use
-/// v4-mapped addresses transparently; `recv_from` results are un-mapped.
+/// v4-mapped addresses transparently; `recv_batch` gives sources un-mapped.
 pub struct DualUdp {
     pub sock: UdpSocket,
     pub v6: bool,
+    /// Datagrams of this size and up are sent one by one.
+    gso_limit: AtomicUsize,
+}
+
+/// Most datagrams one `recv_batch` returns.
+const RECV_BATCH: usize = 32;
+/// Most datagrams one GSO send may carry (`UDP_MAX_SEGMENTS`).
+pub const GSO_MAX: usize = 64;
+/// Most payload one GSO send may carry: the IPv4 limit for the whole packet.
+const GSO_BYTES: usize = 65_507;
+
+/// How many datagrams from the front one GSO send can carry: equal sizes, of
+/// which the last may be shorter.
+fn gso_run<T: AsRef<[u8]>>(datagrams: &[T]) -> usize {
+    let len = |d: &T| d.as_ref().len();
+    let Some(segment) = datagrams.first().map(len) else {
+        return 0;
+    };
+    let mut run = 1;
+    let mut last = segment;
+    for next in datagrams[1..].iter().take(GSO_MAX - 1).map(len) {
+        if last != segment || next > segment || next == 0 || run * segment + next > GSO_BYTES {
+            break;
+        }
+        last = next;
+        run += 1;
+    }
+    run
+}
+
+/// Whether the kernel knows UDP GSO (Linux 4.18). An older one would ignore
+/// the request and send a run as a single datagram.
+fn gso_known(sock: &UdpSocket) -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    *KNOWN.get_or_init(|| getsockopt_i32(sock.as_raw_fd(), libc::SOL_UDP, libc::UDP_SEGMENT).is_ok())
 }
 
 impl DualUdp {
@@ -447,42 +487,191 @@ impl DualUdp {
             bind_fd(&fd, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
             Ok(std::net::UdpSocket::from(fd))
         };
-        if let Ok(std_sock) = dual() {
-            return Ok(Self {
-                sock: UdpSocket::from_std(std_sock)?,
-                v6: true,
-            });
-        }
-        let std_sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        std_sock.set_nonblocking(true)?;
-        Ok(Self {
-            sock: UdpSocket::from_std(std_sock)?,
-            v6: false,
-        })
+        let (std_sock, v6) = match dual() {
+            Ok(sock) => (sock, true),
+            Err(_) => {
+                let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+                sock.set_nonblocking(true)?;
+                (sock, false)
+            }
+        };
+        Self::from_std(std_sock, v6)
     }
 
-    pub async fn send_to(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
-        let to = match (self.v6, to) {
+    /// A socket on one address of this host, on any free port.
+    #[cfg(feature = "client")]
+    pub fn on(ip: IpAddr) -> io::Result<Self> {
+        let sock = std::net::UdpSocket::bind((ip, 0))?;
+        sock.set_nonblocking(true)?;
+        Self::from_std(sock, ip.is_ipv6())
+    }
+
+    /// Has the kernel hold more datagrams while the worker is busy: its
+    /// default is full after about 90, which is 1 ms at 1 Gbit/s. Only for a
+    /// socket whose reader waits for nothing else. Where it waits for a slow
+    /// client, a deep queue is a long delay. The system's `rmem_max` applies.
+    pub fn expect_bursts(&self) {
+        // The kernel doubles what is set, to cover its own bookkeeping.
+        const DEEP: i32 = 512 * 1024;
+        if self.receive_buffer() < 2 * DEEP {
+            let _ = setsockopt_int(self.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, DEEP);
+        }
+    }
+
+    pub fn receive_buffer(&self) -> i32 {
+        getsockopt_i32(self.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap_or(0)
+    }
+
+    fn from_std(sock: std::net::UdpSocket, v6: bool) -> io::Result<Self> {
+        let sock = UdpSocket::from_std(sock)?;
+        let gso_limit = AtomicUsize::new(if gso_known(&sock) { usize::MAX } else { 0 });
+        Ok(Self { sock, v6, gso_limit })
+    }
+
+    /// `to` in the socket's own address family.
+    fn native(&self, to: SocketAddr) -> io::Result<SocketAddr> {
+        Ok(match (self.v6, to) {
             (true, SocketAddr::V4(a)) => SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port()),
             (false, SocketAddr::V6(a)) => match a.ip().to_ipv4_mapped() {
                 Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
                 None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "ipv6 unavailable")),
             },
             (_, other) => other,
-        };
-        self.sock.send_to(data, to).await
+        })
     }
 
-    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (n, from) = self.sock.recv_from(buf).await?;
-        let from = match from {
-            SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
-                Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
-                None => from,
-            },
-            v4 => v4,
+    pub async fn send_to(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
+        self.sock.send_to(data, self.native(to)?).await
+    }
+
+    /// Sends datagrams to one peer, in order. A run of equal sizes goes out in
+    /// one system call that the kernel cuts up again (UDP GSO). As with any
+    /// UDP, a datagram that cannot be sent is dropped.
+    pub async fn send_all<T: AsRef<[u8]> + Sync>(&self, datagrams: &[T], to: SocketAddr) {
+        let mut rest = datagrams;
+        while let Some(first) = rest.first() {
+            let segment = first.as_ref().len();
+            let gso = segment < self.gso_limit.load(Ordering::Relaxed);
+            let (run, after) = rest.split_at(if gso { gso_run(rest) } else { 1 });
+            rest = after;
+            if run.len() > 1 {
+                match self.send_run(run, segment, to).await {
+                    // Too long for the path, or no GSO on the way out.
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EMSGSIZE | libc::EIO)) => {
+                        self.gso_limit.fetch_min(segment, Ordering::Relaxed);
+                    }
+                    _ => continue,
+                }
+            }
+            for datagram in run {
+                let _ = self.send_to(datagram.as_ref(), to).await;
+            }
+        }
+    }
+
+    async fn send_run<T: AsRef<[u8]> + Sync>(&self, run: &[T], segment: usize, to: SocketAddr) -> io::Result<()> {
+        let to = self.native(to)?;
+        let segment = u16::try_from(segment).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let fd = self.sock.as_raw_fd();
+        let send = || {
+            let mut iov = [NO_IOVEC; GSO_MAX];
+            for (v, d) in iov.iter_mut().zip(run) {
+                let d = d.as_ref();
+                *v = libc::iovec {
+                    iov_base: d.as_ptr().cast_mut().cast(),
+                    iov_len: d.len(),
+                };
+            }
+            let (mut name, name_len) = to_sockaddr(to);
+            // `u64` for the alignment of `cmsghdr`.
+            let mut control = [0_u64; 4];
+            // SAFETY: all-zero is a valid msghdr. Every pointer in it is to a
+            // local or to `run`, which outlive the call; `control` has room
+            // for the one u16 message; sendmsg does not write to any of them.
+            let sent = unsafe {
+                let mut msg: libc::msghdr = mem::zeroed();
+                msg.msg_name = (&raw mut name).cast();
+                msg.msg_namelen = name_len;
+                msg.msg_iov = iov.as_mut_ptr();
+                msg.msg_iovlen = run.len().min(GSO_MAX) as _;
+                msg.msg_control = control.as_mut_ptr().cast();
+                msg.msg_controllen = libc::CMSG_SPACE(mem::size_of::<u16>() as u32) as _;
+                let head = libc::CMSG_FIRSTHDR(&raw const msg);
+                (*head).cmsg_level = libc::SOL_UDP;
+                (*head).cmsg_type = libc::UDP_SEGMENT;
+                (*head).cmsg_len = libc::CMSG_LEN(mem::size_of::<u16>() as u32) as _;
+                libc::CMSG_DATA(head).cast::<u16>().write_unaligned(segment);
+                libc::sendmsg(fd, &raw const msg, 0)
+            };
+            if sent < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         };
-        Ok((n, from))
+        self.sock.async_io(Interest::WRITABLE, send).await
+    }
+
+    /// Waits for datagrams and gives `take` all that are there, up to
+    /// `RECV_BATCH`. The buffer belongs to the thread, so an idle socket costs
+    /// no memory, and its slots take any datagram: what small ones leave
+    /// untouched is never allocated. `take` must not call this again.
+    pub async fn recv_batch<T>(&self, mut take: impl FnMut(&[(&[u8], SocketAddr)]) -> T) -> io::Result<T> {
+        const SLOT: usize = 64 * 1024;
+        thread_local! {
+            static SLOTS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        let fd = self.sock.as_raw_fd();
+        loop {
+            turn::next().await;
+            self.sock.readable().await?;
+            let received = self.sock.try_io(Interest::READABLE, || {
+                SLOTS.with_borrow_mut(|slots| {
+                    if slots.is_empty() {
+                        *slots = vec![0; RECV_BATCH * SLOT];
+                    }
+                    let mut iov = [NO_IOVEC; RECV_BATCH];
+                    for (v, slot) in iov.iter_mut().zip(slots.as_chunks_mut::<SLOT>().0) {
+                        *v = libc::iovec {
+                            iov_base: slot.as_mut_ptr().cast(),
+                            iov_len: SLOT,
+                        };
+                    }
+                    // SAFETY: all-zero is valid for both of these C structs.
+                    let (mut names, mut msgs): ([libc::sockaddr_in6; RECV_BATCH], [libc::mmsghdr; RECV_BATCH]) =
+                        unsafe { mem::zeroed() };
+                    for ((msg, v), name) in msgs.iter_mut().zip(&mut iov).zip(&mut names) {
+                        msg.msg_hdr.msg_name = (&raw mut *name).cast();
+                        msg.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                        msg.msg_hdr.msg_iov = &raw mut *v;
+                        msg.msg_hdr.msg_iovlen = 1;
+                    }
+                    // SAFETY: each header points at its own name, iovec and
+                    // slot, all of which outlive the call.
+                    let n = unsafe {
+                        libc::recvmmsg(
+                            fd,
+                            msgs.as_mut_ptr(),
+                            RECV_BATCH as _,
+                            libc::MSG_DONTWAIT as _,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+                    let mut batch = [(&[][..], SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))); RECV_BATCH];
+                    for (i, out) in batch.iter_mut().enumerate().take(n) {
+                        let len = msgs[i].msg_len as usize;
+                        *out = (&slots[i * SLOT..][..len.min(SLOT)], from_sockaddr(&names[i]));
+                    }
+                    turn::spend(n);
+                    Ok(take(&batch[..n]))
+                })
+            });
+            match received {
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                done => return done,
+            }
+        }
     }
 }
 
@@ -570,41 +759,58 @@ fn setsockopt_int(fd: RawFd, level: i32, name: i32, val: i32) -> io::Result<()> 
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-fn bind_fd(fd: &OwnedFd, addr: SocketAddr) -> io::Result<()> {
-    let r = match addr {
+const NO_IOVEC: libc::iovec = libc::iovec {
+    iov_base: std::ptr::null_mut(),
+    iov_len: 0,
+};
+
+/// `addr` as the kernel takes it. An IPv4 one fills the front of the struct,
+/// which its length says.
+fn to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_in6, libc::socklen_t) {
+    // SAFETY: all-zero is a valid sockaddr_in6.
+    let mut out: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+    let len = match addr {
         SocketAddr::V4(a) => {
-            // SAFETY: all-zero is a valid sockaddr_in.
-            let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
+            // SAFETY: sockaddr_in is smaller than sockaddr_in6, needs no
+            // stricter alignment, and any bytes are valid for it.
+            let sa = unsafe { &mut *(&raw mut out).cast::<libc::sockaddr_in>() };
             sa.sin_family = libc::AF_INET as libc::sa_family_t;
             sa.sin_port = a.port().to_be();
             sa.sin_addr.s_addr = u32::from(*a.ip()).to_be();
-            // SAFETY: `sa` is a valid sockaddr_in of the given length.
-            unsafe {
-                libc::bind(
-                    fd.as_raw_fd(),
-                    (&raw const sa).cast(),
-                    mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            }
+            mem::size_of::<libc::sockaddr_in>()
         }
         SocketAddr::V6(a) => {
-            // SAFETY: all-zero is a valid sockaddr_in6.
-            let mut sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
-            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_port = a.port().to_be();
-            sa.sin6_addr.s6_addr = a.ip().octets();
-            sa.sin6_flowinfo = a.flowinfo();
-            sa.sin6_scope_id = a.scope_id();
-            // SAFETY: `sa` is a valid sockaddr_in6 of the given length.
-            unsafe {
-                libc::bind(
-                    fd.as_raw_fd(),
-                    (&raw const sa).cast(),
-                    mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                )
-            }
+            out.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            out.sin6_port = a.port().to_be();
+            out.sin6_addr.s6_addr = a.ip().octets();
+            out.sin6_flowinfo = a.flowinfo();
+            out.sin6_scope_id = a.scope_id();
+            mem::size_of::<libc::sockaddr_in6>()
         }
     };
+    (out, len as libc::socklen_t)
+}
+
+/// The address the kernel wrote for a datagram's source, IPv4 un-mapped.
+fn from_sockaddr(sa: &libc::sockaddr_in6) -> SocketAddr {
+    if i32::from(sa.sin6_family) == libc::AF_INET {
+        // SAFETY: as in `to_sockaddr`; the family says it is one.
+        let sa = unsafe { &*(&raw const *sa).cast::<libc::sockaddr_in>() };
+        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+        return SocketAddr::new(ip.into(), u16::from_be(sa.sin_port));
+    }
+    let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+    let port = u16::from_be(sa.sin6_port);
+    match ip.to_ipv4_mapped() {
+        Some(v4) => SocketAddr::new(v4.into(), port),
+        None => SocketAddrV6::new(ip, port, sa.sin6_flowinfo, sa.sin6_scope_id).into(),
+    }
+}
+
+fn bind_fd(fd: &OwnedFd, addr: SocketAddr) -> io::Result<()> {
+    let (sa, len) = to_sockaddr(addr);
+    // SAFETY: `sa` is a valid socket address of the given length.
+    let r = unsafe { libc::bind(fd.as_raw_fd(), (&raw const sa).cast(), len) };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -636,44 +842,62 @@ fn getsockopt_i32(fd: RawFd, level: i32, name: i32) -> io::Result<i32> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(v) }
 }
 
-/// Parses LISTEN_PID / LISTEN_FDS: the number of passed fds (from fd 3) when
-/// they are meant for `my_pid`, else `None`.
-fn parse_listen_fds(pid: Option<&str>, fds: Option<&str>, my_pid: u32) -> Option<usize> {
-    let pid: u32 = pid?.trim().parse().ok()?;
-    if pid != my_pid {
-        return None;
+/// Ignore activation intended for another process. Once the PID matches,
+/// an invalid count must not silently fall back to binding configured ports.
+fn parse_listen_fds(pid: Option<&str>, fds: Option<&str>, my_pid: u32) -> io::Result<Option<usize>> {
+    if pid.and_then(|s| s.trim().parse().ok()) != Some(my_pid) {
+        return Ok(None);
     }
-    let n: usize = fds?.trim().parse().ok()?;
-    (1..=1024).contains(&n).then_some(n)
+    let Some(fds) = fds else { return Ok(None) };
+    match fds.trim().parse::<usize>() {
+        Ok(0) => Ok(None),
+        Ok(n @ 1..=1024) => Ok(Some(n)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "LISTEN_FDS must be in 0..=1024",
+        )),
+    }
 }
 
+/// Called once at startup before creating the runtime or opening other sockets.
 fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let fd = 3 + i as RawFd;
-        // SAFETY: systemd handed us these descriptors; each is taken exactly once.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let sock_type = getsockopt_i32(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TYPE)?;
-        let accept_conn = getsockopt_i32(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ACCEPTCONN)?;
-        if sock_type != libc::SOCK_STREAM || accept_conn == 0 {
+        // LISTEN_FDS is a claim, not proof that the descriptor is open.
+        // Taking ownership of a closed fd violates OwnedFd's safety contract.
+        let option = |name| {
+            getsockopt_i32(fd, libc::SOL_SOCKET, name)
+                .map_err(|e| io::Error::new(e.kind(), format!("inherited fd {fd}: {e}")))
+        };
+        if !matches!(option(libc::SO_DOMAIN)?, libc::AF_INET | libc::AF_INET6)
+            || option(libc::SO_TYPE)? != libc::SOCK_STREAM
+            || option(libc::SO_ACCEPTCONN)? == 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("inherited fd {fd} is not a listening TCP socket"),
             ));
         }
+        // SAFETY: the service manager handed us this open listener. Startup
+        // takes each descriptor once, before another thread could close it.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         // SAFETY: fcntl on a descriptor we own.
-        unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        let l = std::net::TcpListener::from(owned);
-        l.set_nonblocking(true)?;
-        out.push(l);
+        if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // O_NONBLOCK is shared with the service manager. Only register_listener
+        // may set it, after a successful check and only when actually serving.
+        out.push(std::net::TcpListener::from(owned));
     }
     Ok(out)
 }
 
 pub fn activated_listeners() -> io::Result<Option<Vec<std::net::TcpListener>>> {
     let pid = std::env::var("LISTEN_PID").ok();
-    let fds = std::env::var("LISTEN_FDS").ok();
-    parse_listen_fds(pid.as_deref(), fds.as_deref(), std::process::id())
+    let fds = std::env::var_os("LISTEN_FDS");
+    let count = fds.as_deref().map(|v| v.to_str().unwrap_or_default());
+    parse_listen_fds(pid.as_deref(), count, std::process::id())?
         .map(inherit_listeners)
         .transpose()
 }
@@ -702,21 +926,56 @@ fn clear_defer_accept(l: &std::net::TcpListener) {
 // systemd
 // ---------------------------------------------------------------------------
 
-fn sd_notify_to(target: &str, state: &str) -> io::Result<()> {
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
-    if !target.starts_with('/') && !target.starts_with('@') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "NOTIFY_SOCKET must start with / or @",
-        ));
+/// Service status contains no paths, usernames or raw error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    Ready,
+    Applied,
+    Rejected,
+    LogFileFailed,
+}
+
+impl Reload {
+    pub fn message(self, sequence: u64) -> String {
+        let outcome = match self {
+            Self::Ready => "ready",
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+            Self::LogFileFailed => "log-file-failed",
+        };
+        format!("READY=1\nSTATUS=Config reload {sequence} {outcome}")
     }
+
+    pub fn parse(text: &str) -> Option<(u64, Self)> {
+        let (sequence, outcome) = text.strip_prefix("Config reload ")?.split_once(' ')?;
+        let sequence = sequence.parse().ok()?;
+        let result = match outcome {
+            "ready" if sequence == 0 => Self::Ready,
+            "applied" => Self::Applied,
+            "rejected" => Self::Rejected,
+            "log-file-failed" => Self::LogFileFailed,
+            _ => return None,
+        };
+        Some((sequence, result))
+    }
+}
+
+fn sd_notify_to(target: &std::ffi::OsStr, state: &str) -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
+    let addr = match target.as_bytes() {
+        [b'@', name @ ..] if !name.is_empty() => UnixAddr::from_abstract_name(name)?,
+        [b'/', ..] => UnixAddr::from_pathname(target)?,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NOTIFY_SOCKET must be an absolute path or a nonempty abstract name",
+            ));
+        }
+    };
     let sock = UnixDatagram::unbound()?;
     sock.set_nonblocking(true)?;
-    let addr = match target.strip_prefix('@') {
-        Some(name) => UnixAddr::from_abstract_name(name.as_bytes())?,
-        None => UnixAddr::from_pathname(target)?,
-    };
     sock.send_to_addr(state.as_bytes(), &addr)?;
     Ok(())
 }
@@ -724,7 +983,7 @@ fn sd_notify_to(target: &str, state: &str) -> io::Result<()> {
 /// sd_notify(3) over $NOTIFY_SOCKET (datagram, abstract namespace aware).
 /// No-op when unset.
 pub fn sd_notify(state: &str) {
-    if let Ok(target) = std::env::var("NOTIFY_SOCKET")
+    if let Some(target) = std::env::var_os("NOTIFY_SOCKET")
         && !target.is_empty()
     {
         let _ = sd_notify_to(&target, state);
@@ -1076,10 +1335,158 @@ mod tests {
         let (n, from) = peer.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ping");
         peer.send_to(b"pong", from).await.unwrap();
-        let (n, src) = a.recv_from(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"pong");
-        assert_eq!(src, peer_addr);
-        assert!(src.is_ipv4());
+        let take = |batch: &[(&[u8], SocketAddr)]| {
+            assert_eq!(batch, [(&b"pong"[..], peer_addr)]);
+            assert!(batch[0].1.is_ipv4());
+        };
+        a.recv_batch(take).await.unwrap();
+    }
+
+    #[test]
+    fn a_gso_run_is_equal_sizes_with_a_shorter_end() {
+        let run = |lens: &[usize]| gso_run(&lens.iter().map(|&n| vec![0_u8; n]).collect::<Vec<_>>());
+        assert_eq!(run(&[5]), 1);
+        assert_eq!(run(&[5, 5, 5]), 3);
+        assert_eq!(run(&[5, 5, 3, 3]), 3, "the shorter one ends the run");
+        assert_eq!(run(&[5, 7, 7]), 1);
+        assert_eq!(run(&[5, 0]), 1, "an empty datagram cannot be cut from a run");
+        assert_eq!(run(&[0, 0]), 1);
+        assert_eq!(run(&[5; 100]), 64);
+        assert_eq!(run(&[8192; 10]), 7, "all of it has to fit one IP packet");
+    }
+
+    /// Sizes that start, end, join and skip GSO runs.
+    fn mixed_datagrams() -> Vec<Vec<u8>> {
+        let mut sizes = vec![1200; 70];
+        sizes.extend([300, 0, 1200, 8192, 8192, 1, 1, 1200, 1200, 1199]);
+        let fill = |(i, n)| vec![i as u8; n];
+        sizes.into_iter().enumerate().map(fill).collect()
+    }
+
+    async fn assert_receives(peer: &UdpSocket, expected: &[Vec<u8>]) {
+        let mut buf = [0; 65_535];
+        for (i, want) in expected.iter().enumerate() {
+            let recv = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut buf));
+            let n = recv
+                .await
+                .unwrap_or_else(|_| panic!("datagram {i} is missing"))
+                .unwrap();
+            assert!(buf[..n] == want[..], "datagram {i}: {n} bytes, wanted {}", want.len());
+        }
+        assert!(peer.try_recv(&mut buf).is_err(), "more datagrams than were sent");
+    }
+
+    #[tokio::test]
+    async fn send_all_keeps_order_and_boundaries() {
+        let sent = mixed_datagrams();
+        for peer in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(peer) = UdpSocket::bind(peer).await else {
+                continue;
+            };
+            let sock = DualUdp::bind().unwrap();
+            let ((), ()) = tokio::join!(
+                sock.send_all(&sent, peer.local_addr().unwrap()),
+                assert_receives(&peer, &sent)
+            );
+            let limit = if gso_known(&sock.sock) { usize::MAX } else { 0 };
+            assert_eq!(sock.gso_limit.load(Ordering::Relaxed), limit, "GSO was refused");
+        }
+    }
+
+    /// The kernel turns GSO down for reasons only the send reveals (path MTU,
+    /// a device without checksum offload). Each datagram then goes by itself.
+    #[tokio::test]
+    async fn a_refused_gso_send_is_repeated_one_by_one() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = DualUdp::bind().unwrap();
+        // Without UDP checksums there is no GSO: the kernel answers EIO.
+        setsockopt_int(sock.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+        let sent = mixed_datagrams();
+        let ((), ()) = tokio::join!(
+            sock.send_all(&sent, peer.local_addr().unwrap()),
+            assert_receives(&peer, &sent)
+        );
+        let limit = usize::from(gso_known(&sock.sock));
+        assert_eq!(
+            sock.gso_limit.load(Ordering::Relaxed),
+            limit,
+            "the refused sizes are not tried again"
+        );
+    }
+
+    /// More than fits in the default buffer, less than the default limit
+    /// (`rmem_max`) allows.
+    #[tokio::test]
+    async fn a_burst_waits_for_a_busy_worker() {
+        const BURST: usize = 150;
+        let sock = DualUdp::bind().unwrap();
+        sock.expect_bursts();
+        let deep = sock.receive_buffer();
+        if deep < 2 * 212_992 {
+            eprintln!("skipped: this system allows {deep} bytes");
+            return;
+        }
+        let to = SocketAddr::from(([127, 0, 0, 1], sock.sock.local_addr().unwrap().port()));
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..BURST {
+            peer.send_to(&[7; 1200], to).unwrap();
+        }
+        let mut got = 0;
+        while got < BURST {
+            let more = tokio::time::timeout(Duration::from_secs(2), sock.recv_batch(|batch| batch.len()));
+            got += more.await.unwrap_or_else(|_| panic!("only {got} arrived")).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flooded_udp_socket_lets_others_run() {
+        let sock = DualUdp::bind().unwrap();
+        let to = SocketAddr::from(([127, 0, 0, 1], sock.sock.local_addr().unwrap().port()));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"data", to).await.unwrap();
+        sock.sock.readable().await.unwrap();
+        assert!(crate::util::fairness::ends_with_the_budget(sock.recv_batch(|_| {})).await);
+    }
+
+    #[tokio::test]
+    async fn recv_batch_takes_all_that_is_waiting() {
+        let sock = DualUdp::bind().unwrap();
+        let to = SocketAddr::from(([127, 0, 0, 1], sock.sock.local_addr().unwrap().port()));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let from = peer.local_addr().unwrap();
+        for i in 0..40_u8 {
+            let len = if i == 3 { 65_507 } else { usize::from(i) };
+            peer.send_to(&vec![i; len], to).await.unwrap();
+        }
+        let mut batches = Vec::new();
+        let mut next = 0_u8;
+        while next < 40 {
+            let batch = sock.recv_batch(|batch| {
+                for &(data, src) in batch {
+                    let len = if next == 3 { 65_507 } else { usize::from(next) };
+                    assert!(data == vec![next; len], "datagram {next}: {} bytes", data.len());
+                    assert_eq!(src, from);
+                    next += 1;
+                }
+                batch.len()
+            });
+            batches.push(
+                tokio::time::timeout(Duration::from_secs(5), batch)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(batches, [32, 8]);
+        // A short batch may also end at an error, which only the next call
+        // reports, so the socket stays marked readable until a call says no.
+        let marked = sock.sock.try_io(Interest::READABLE, || Ok(()));
+        assert!(marked.is_ok(), "a short batch cleared the readiness");
+        let (n, _) = tokio::join!(sock.recv_batch(|b| b.len()), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            peer.send_to(b"more", to).await
+        });
+        assert_eq!(n.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1097,24 +1504,23 @@ mod tests {
 
     #[test]
     fn listen_fds_parsing() {
-        assert_eq!(parse_listen_fds(Some("42"), Some("2"), 42), Some(2));
-        assert_eq!(parse_listen_fds(Some(" 42 "), Some("1\n"), 42), Some(1));
-        assert_eq!(parse_listen_fds(Some("41"), Some("2"), 42), None);
-        assert_eq!(parse_listen_fds(None, Some("2"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), None, 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("0"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("-1"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("abc"), 42), None);
-        assert_eq!(parse_listen_fds(Some("x"), Some("1"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("100000"), 42), None);
+        let parse = |pid, count| parse_listen_fds(pid, count, 42);
+        assert_eq!(parse(Some("42"), Some("2")).unwrap(), Some(2));
+        assert_eq!(parse(Some(" 42 "), Some("1\n")).unwrap(), Some(1));
+        assert_eq!(parse(Some("42"), Some("1024")).unwrap(), Some(1024));
+        for pid in [None, Some("41"), Some("x")] {
+            assert_eq!(parse(pid, Some("2")).unwrap(), None);
+            assert_eq!(parse(pid, Some("bogus")).unwrap(), None);
+        }
+        assert_eq!(parse(Some("42"), None).unwrap(), None);
+        assert_eq!(parse(Some("42"), Some("0")).unwrap(), None);
+        for count in ["", "-1", "abc", "1025", "18446744073709551616"] {
+            assert!(parse(Some("42"), Some(count)).is_err());
+        }
     }
 
     #[test]
     fn bind_listeners_binds() {
-        // Skip the activation path if the test environment happens to set it.
-        if std::env::var_os("LISTEN_FDS").is_some() {
-            return;
-        }
         let ls = bind_listeners(&["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()]);
         let ls = match ls {
             Ok(l) => l,
@@ -1141,28 +1547,31 @@ mod tests {
 
     #[test]
     fn sd_notify_path_and_abstract() {
-        let path = std::env::temp_dir().join(format!("rk-net-notify-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = crate::test_dir();
+        // Keep the socket address short even with a long or non-UTF-8 TMPDIR.
+        let handle = std::fs::File::open(dir.path()).unwrap();
+        let path = format!("/proc/self/fd/{}/notify", handle.as_raw_fd());
         let rx = UnixDatagram::bind(&path).unwrap();
-        sd_notify_to(path.to_str().unwrap(), "READY=1").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        sd_notify_to(path.as_ref(), "READY=1").unwrap();
         let mut buf = [0u8; 64];
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"READY=1");
-        let _ = std::fs::remove_file(&path);
 
         use std::os::linux::net::SocketAddrExt;
         let name = format!("rk-net-abstract-{}", std::process::id());
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
         let rx = UnixDatagram::bind_addr(&addr).unwrap();
-        sd_notify_to(&format!("@{name}"), "STATUS=hi").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        sd_notify_to(format!("@{name}").as_ref(), "STATUS=hi").unwrap();
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"STATUS=hi");
     }
 
     #[test]
-    fn sd_notify_noop_without_socket() {
-        // Must not panic whatever the environment holds.
-        sd_notify("READY=1");
-        assert!(sd_notify_to("/nonexistent/dir/sock", "X=1").is_err());
+    fn sd_notify_rejects_unusable_addresses() {
+        for bad in ["", "@", "relative/name", "/nonexistent/dir/sock"] {
+            assert!(sd_notify_to(bad.as_ref(), "X=1").is_err());
+        }
     }
 }

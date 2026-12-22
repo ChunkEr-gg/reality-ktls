@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 
 use crate::config::Config;
 use crate::dns::Resolver;
@@ -72,6 +73,28 @@ pub struct Shared {
     pub kernel: KernelCaps,
 }
 
+/// Offline validation for administrative commands. Listener checks depend on
+/// socket activation and stay with the caller. No workers, probes or caches.
+pub fn preflight(config: &Config) -> Result<(), String> {
+    if let Some(log) = &config.log_file {
+        match std::fs::metadata(&log.path) {
+            Ok(meta) if meta.is_dir() => return Err(format!("log_file: `{}` is a directory", log.path.display())),
+            // Startup creates any missing parent directories.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("log_file: `{}`: {e}", log.path.display()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(r) = &config.reality {
+        reality::auth::load_key(r)?;
+    }
+    if let Some(k) = &config.ktls {
+        crate::ktls::accept::load_server_pair(k)?;
+    }
+    Ok(())
+}
+
 impl Shared {
     pub fn build(config: Config, no_kernel: bool, previous: Option<&Shared>) -> Result<Self, String> {
         // `[ktls].kernel = false` is a global disable; `--no-kernel-tls` too.
@@ -83,7 +106,7 @@ impl Shared {
         };
         let reality = match &config.reality {
             Some(r) => {
-                let mut state = RealityState::new(r, &config.users)?;
+                let mut state = RealityState::build(r, &config.users)?;
                 if let Some(old) = previous.and_then(|p| p.reality.as_deref()) {
                     state.carry_over(old);
                 }
@@ -91,24 +114,7 @@ impl Shared {
             }
             None => None,
         };
-        let ktls = match &config.ktls {
-            Some(k) => {
-                let mut k = k.clone();
-                k.kernel &= !no_kernel;
-                match KtlsState::new(&k) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        // This generation never goes live; don't leave its
-                        // cover prober dialling in the background.
-                        if let Some(r) = &reality {
-                            r.covers.stop_prober();
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            None => None,
-        };
+        let ktls = config.ktls.as_ref().map(KtlsState::new).transpose()?;
         // Keep the DNS cache across a reload that leaves `[dns]` alone.
         let resolver = previous
             .map(|p| p.outbound.resolver())
@@ -201,6 +207,11 @@ fn route(shared: &Shared, hello: &ClientHello) -> Route {
 }
 
 pub type Current = Arc<RwLock<Arc<Shared>>>;
+
+/// The settings in force now.
+pub fn latest(current: &Current) -> Arc<Shared> {
+    Arc::clone(&current.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
 
 /// Admission control: one limit for the life of the process, resized in place
 /// on reload.
@@ -296,11 +307,31 @@ impl Drop for Admission {
     }
 }
 
+/// File access, parsing and building user tables may take much longer than
+/// a shutdown. The worker can only return a candidate. Dropping the receiver
+/// prevents publication even if a blocking read is still in progress.
+async fn prepare_reload<T: Send + 'static>(
+    builder: std::thread::Builder,
+    build: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A fallible spawn lets us reject this reload if the OS is out of threads.
+    builder
+        .spawn(move || {
+            if !tx.is_closed() {
+                let _ = tx.send(build());
+            }
+        })
+        .map_err(|e| format!("starting reload worker: {e}"))?;
+    rx.await.map_err(|_| "reload worker exited unexpectedly")?
+}
+
 pub async fn serve(
     config_path: std::path::PathBuf,
     config: Config,
     no_kernel: bool,
     activated: Option<Vec<std::net::TcpListener>>,
+    notify: impl Fn(&str),
 ) -> Result<(), String> {
     crate::util::set_log_level(config.log_level);
     crate::util::set_log_file(config.log_file.as_ref())?;
@@ -319,90 +350,117 @@ pub async fn serve(
     let covers = Limiter::new(cover_slots(config.max_connections));
     let metrics_listen = config.metrics_listen;
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
-    log_ready(&shared, no_kernel);
-    let stats = Arc::clone(&shared.stats);
-    let current: Current = Arc::new(RwLock::new(shared));
-    let (workers, _worker_handles) = spawn_workers(Arc::clone(&handshakes), Arc::clone(&covers))?;
-    let workers = Arc::new(workers);
-
-    let mut accept_tasks = Vec::with_capacity(listeners.len());
-    for std_listener in listeners {
-        std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let addr = std_listener.local_addr().map(|a| a.to_string()).unwrap_or_default();
-        // SAFETY: `std_listener` owns its socket fd and stays alive inside `AsyncFd`.
-        let listener =
-            unsafe { AsyncFd::register_with_interest(std_listener, Interest::READABLE) }.map_err(|e| e.to_string())?;
-        crate::log!(2, "listening", addr = addr);
-        accept_tasks.push(tokio::spawn(accept_loop(
-            listener,
-            Arc::clone(&current),
-            Arc::clone(&limiter),
-            Arc::clone(&workers),
-        )));
-    }
-
-    let sweep_task = {
-        let current = Arc::clone(&current);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tick.tick().await;
-                let shared = current.read().map(|s| Arc::clone(&s)).ok();
-                if let Some(s) = shared {
-                    s.local.refresh();
-                    s.xudp.sweep();
-                }
-            }
-        })
+    // Finish every fallible setup step before starting the accept loops.
+    // A failed bind must release even inherited sockets and never report ready.
+    let monitor = match metrics_listen {
+        Some(addr) => Some(monitor::bind(addr).await?),
+        None => None,
     };
-
-    let monitor_task = if let Some(addr) = metrics_listen {
-        Some(
-            monitor::start(
-                addr,
-                Arc::clone(&workers),
-                Arc::clone(&limiter),
-                Arc::clone(&handshakes),
-                Arc::clone(&covers),
-                stats,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    net::sd_notify("READY=1");
+    let registered = listeners
+        .into_iter()
+        .map(register_listener)
+        .collect::<Result<Vec<_>, _>>()?;
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    loop {
+    let current: Current = Arc::new(RwLock::new(Arc::clone(&shared)));
+    let (workers, threads) = spawn_workers(&current, &handshakes, &covers).await?;
+    let workers = Arc::new(workers);
+
+    // Dropping the server future also cancels all listener and maintenance
+    // tasks. Dropping the thread owner wakes all workers independently.
+    let mut tasks = JoinSet::new();
+    let mut prober = shared
+        .reality
+        .as_ref()
+        .map(|r| tasks.spawn(r.covers.clone().probe_loop()));
+    if let Some(listener) = monitor {
+        let monitor = monitor::Monitor {
+            workers: Arc::clone(&workers),
+            limiter: Arc::clone(&limiter),
+            handshakes: Arc::clone(&handshakes),
+            covers: Arc::clone(&covers),
+            stats: Arc::clone(&shared.stats),
+        };
+        tasks.spawn(monitor.run(listener));
+    }
+    // Both objects are carried across reloads.
+    let local = Arc::clone(&shared.local);
+    let xudp = Arc::clone(&shared.xudp);
+    tasks.spawn(async move {
+        let period = Duration::from_secs(60);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            local.refresh();
+            xudp.sweep();
+        }
+    });
+    log_ready(&shared, no_kernel);
+    drop(shared);
+    for (listener, addr) in registered.into_iter().zip(&active_addresses) {
+        crate::log!(2, "listening", addr = addr);
+        tasks.spawn(accept_loop(
+            listener,
+            Arc::clone(&current),
+            Arc::clone(&limiter),
+            Arc::clone(&workers),
+        ));
+    }
+    drop(workers);
+    // Poll HUP only while idle. A HUP during preparation stays pending
+    // until the current generation has been applied or rejected.
+    let mut reload = JoinSet::new();
+    let mut reload_sequence = 0_u64;
+    notify(&net::Reload::Ready.message(reload_sequence));
+    let outcome = loop {
         tokio::select! {
-            _ = hup.recv() => {
-                net::sd_notify("RELOADING=1");
-                let previous = current.read().ok().map(|s| Arc::clone(&s));
-                match crate::config::load_with_listeners(&config_path, Some(&active_addresses)).and_then(|mut c| {
-                    if c.metrics_listen != metrics_listen {
+            biased;
+            _ = term.recv() => break Ok(()),
+            _ = int.recv() => break Ok(()),
+            end = tasks.join_next() => match end {
+                // Reload cancels the previous generation's prober.
+                Some(Err(e)) if e.is_cancelled() => continue,
+                Some(Err(e)) => break Err(format!("background task failed: {e}")),
+                _ => break Err("background task ended unexpectedly".into()),
+            },
+            _ = hup.recv(), if reload.is_empty() => {
+                notify("RELOADING=1");
+                let path = config_path.clone();
+                let addresses = active_addresses.clone();
+                let previous = Arc::clone(&current.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let builder = std::thread::Builder::new().name("config-reload".into());
+                reload.spawn(prepare_reload(builder, move || {
+                    let (_, mut config) = crate::config::snapshot(&path, Some(&addresses))?;
+                    if config.metrics_listen != metrics_listen {
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
-                        c.metrics_listen = metrics_listen;
+                        config.metrics_listen = metrics_listen;
                     }
-                    Shared::build(c, no_kernel, previous.as_deref())
-                }) {
+                    Shared::build(config, no_kernel, Some(&previous))
+                }));
+            }
+            Some(completed) = reload.join_next() => {
+                let outcome = match completed.unwrap_or_else(|e| Err(format!("preparing reload: {e}"))) {
                     Ok(new) => {
                         crate::util::set_log_level(new.config.log_level);
                         // A file that cannot be opened keeps the old sink: the
                         // reload itself is still good.
-                        if let Err(e) = crate::util::set_log_file(new.config.log_file.as_ref()) {
-                            crate::log!(0, "log_file_failed", error = e);
-                        }
+                        let outcome = match crate::util::set_log_file(new.config.log_file.as_ref()) {
+                            Ok(()) => net::Reload::Applied,
+                            Err(e) => {
+                                crate::log!(0, "log_file_failed", error = e);
+                                net::Reload::LogFileFailed
+                            }
+                        };
                         // Retire the old generation's prober only now that the
                         // new one is built: a failed reload must leave the live
                         // generation still probing its covers.
-                        if let Some(old) = &previous
-                            && let Some(r) = &old.reality
-                        {
-                            r.covers.stop_prober();
+                        if let Some(task) = prober.take() {
+                            task.abort();
                         }
+                        prober = new.reality.as_ref().map(|r| tasks.spawn(r.covers.clone().probe_loop()));
                         if limiter.resize(new.config.max_connections) {
                             crate::log!(2, "reload_connections", max = new.config.max_connections);
                         }
@@ -410,34 +468,29 @@ pub async fn serve(
                         if handshakes.resize(new.config.max_handshakes) {
                             crate::log!(2, "reload_handshakes", max = new.config.max_handshakes);
                         }
-                        if let Ok(mut w) = current.write() {
-                            *w = Arc::new(new);
-                        }
+                        // Release the lock before freeing the old generation's user tables.
+                        let _retired = {
+                            let mut live = current.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            std::mem::replace(&mut *live, Arc::new(new))
+                        };
                         crate::log!(2, "reloaded");
+                        outcome
                     }
-                    Err(e) => crate::log!(0, "reload_failed", error = e),
-                }
-                net::sd_notify("READY=1");
+                    Err(e) => {
+                        crate::log!(0, "reload_failed", error = e);
+                        net::Reload::Rejected
+                    }
+                };
+                reload_sequence += 1;
+                notify(&outcome.message(reload_sequence));
             }
-            _ = term.recv() => break,
-            _ = int.recv() => break,
         }
-    }
-    net::sd_notify("STOPPING=1");
+    };
+    drop(reload);
+    notify("STOPPING=1");
     crate::log!(2, "stopping");
-    for task in accept_tasks {
-        task.abort();
-    }
-    sweep_task.abort();
-    if let Some(task) = monitor_task {
-        task.abort();
-    }
-    if let Ok(shared) = current.read()
-        && let Some(r) = &shared.reality
-    {
-        r.covers.stop_prober();
-    }
-    Ok(())
+    tasks.shutdown().await;
+    outcome.and(threads.shutdown().await)
 }
 
 fn log_ready(shared: &Shared, no_kernel: bool) {
@@ -542,60 +595,116 @@ impl Workers {
     }
 }
 
+/// The server owns the threads independently of references to the dispatcher.
+/// Dropping the sender on cancellation also wakes every worker.
+struct WorkerThreads {
+    stop: tokio::sync::watch::Sender<()>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl WorkerThreads {
+    async fn shutdown(self) -> Result<(), String> {
+        self.stop.send_replace(());
+        // Each receiver lives through the teardown of its worker runtime.
+        // Bound the wait even if a worker is stuck in a synchronous call.
+        tokio::time::timeout(Duration::from_secs(2), self.stop.closed())
+            .await
+            .map_err(|_| "timed out stopping connection workers")?;
+        for handle in self.handles {
+            handle.join().map_err(|_| "connection worker panicked")?;
+        }
+        Ok(())
+    }
+}
+
+/// Build the runtime on the worker itself. If spawning the thread fails,
+/// dropping a closure that already owns a runtime would panic in the
+/// caller's async context. Wait for initialization before reporting readiness.
+async fn spawn_worker(
+    builder: std::thread::Builder,
+    run: impl FnOnce(tokio::runtime::Runtime) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let worker = builder.spawn(
+        move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => {
+                if ready.send(Ok(())).is_ok() {
+                    run(runtime);
+                }
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+            }
+        },
+    )?;
+    started.await.map_err(std::io::Error::other)??;
+    Ok(worker)
+}
+
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
-fn spawn_workers(
-    handshakes: Arc<Limiter>,
-    covers: Arc<Limiter>,
-) -> Result<(Workers, Vec<std::thread::JoinHandle<()>>), String> {
+async fn spawn_workers(
+    current: &Current,
+    handshakes: &Arc<Limiter>,
+    covers: &Arc<Limiter>,
+) -> Result<(Workers, WorkerThreads), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let mut handles = Vec::with_capacity(n);
     let mut senders = Vec::with_capacity(n);
     let mut active = Vec::with_capacity(n);
-    let mut handles = Vec::with_capacity(n);
     for i in 0..n {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(WORKER_QUEUE_CAPACITY);
         let load = Arc::new(AtomicUsize::new(0));
         let worker_load = Arc::clone(&load);
-        let handshakes = Arc::clone(&handshakes);
-        let covers = Arc::clone(&covers);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        let handle = std::thread::Builder::new()
-            .name(format!("worker-{i}"))
-            .spawn(move || {
-                let local = tokio::task::LocalSet::new();
-                local.block_on(&runtime, async move {
-                    while let Some(job) = rx.recv().await {
-                        let Ok(sock) = TcpStream::from_std(job.sock) else {
-                            continue;
-                        };
-                        worker_load.fetch_add(1, Ordering::Relaxed);
-                        let guard = ActiveGuard(Arc::clone(&worker_load));
-                        let handshakes = Arc::clone(&handshakes);
-                        let covers = Arc::clone(&covers);
-                        tokio::task::spawn_local(async move {
-                            let _active = guard;
-                            handle(job.shared, sock, job.peer, &handshakes, &covers).await;
-                            drop(job.permit);
-                        });
-                    }
-                });
-            })
-            .map_err(|e| e.to_string())?;
+        let current = Arc::clone(current);
+        let handshakes = Arc::clone(handshakes);
+        let covers = Arc::clone(covers);
+        let mut stop_rx = stopped.clone();
+        let builder = std::thread::Builder::new().name(format!("worker-{i}"));
+        let handle = spawn_worker(builder, move |runtime| {
+            let local = tokio::task::LocalSet::new();
+            let dispatch = async move {
+                while let Some(job) = rx.recv().await {
+                    let Ok(sock) = TcpStream::from_std(job.sock) else {
+                        continue;
+                    };
+                    worker_load.fetch_add(1, Ordering::Relaxed);
+                    let guard = ActiveGuard(Arc::clone(&worker_load));
+                    let current = Arc::clone(&current);
+                    let handshakes = Arc::clone(&handshakes);
+                    let covers = Arc::clone(&covers);
+                    tokio::task::spawn_local(async move {
+                        let _active = guard;
+                        handle(job.shared, &current, sock, job.peer, &handshakes, &covers).await;
+                        drop(job.permit);
+                    });
+                }
+            };
+            local.block_on(&runtime, async {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {}
+                    () = dispatch => {}
+                }
+            });
+            drop(local);
+            // An already running system lookup cannot be cancelled.
+            runtime.shutdown_background();
+            drop(stop_rx);
+        })
+        .await
+        .map_err(|e| format!("starting connection worker {i}: {e}"))?;
+        handles.push(handle);
         senders.push(tx);
         active.push(load);
-        handles.push(handle);
     }
-    Ok((
-        Workers {
-            senders,
-            active,
-            rejected: AtomicU64::new(0),
-        },
-        handles,
-    ))
+    let workers = Workers {
+        senders,
+        active,
+        rejected: AtomicU64::new(0),
+    };
+    Ok((workers, WorkerThreads { stop, handles }))
 }
 
 /// Accepts one connection directly into a nonblocking `std::net::TcpStream`
@@ -641,6 +750,12 @@ fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net::Tcp
     Ok((stream, peer))
 }
 
+fn register_listener(listener: std::net::TcpListener) -> Result<AsyncFd<std::net::TcpListener>, String> {
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    // SAFETY: the listener owns its socket fd and stays alive inside AsyncFd.
+    unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }.map_err(|e| e.to_string())
+}
+
 async fn accept_loop(
     listener: AsyncFd<std::net::TcpListener>,
     current: Current,
@@ -652,40 +767,29 @@ async fn accept_loop(
         // Accept first. Taking a permit while parked in accept() means every
         // idle listener permanently holds one, starving the busy listener when
         // the cap is small.
-        let (sock, peer) = loop {
-            let mut guard = match listener.readable().await {
-                Ok(g) => g,
-                Err(e) => {
-                    crate::log!(1, "accept_failed", error = e);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            match guard.try_io(|inner| accept_raw(inner.as_raw_fd())) {
-                Ok(Ok(x)) => break x,
-                Ok(Err(e))
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Ok(Err(e)) => {
+        // async_io clears stale readiness and spends Tokio's cooperative
+        // budget even when a continuous backlog keeps accept4 ready.
+        let accepted = listener
+            .async_io(Interest::READABLE, |inner| accept_raw(inner.as_raw_fd()))
+            .await;
+        let (sock, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) {
                     // EMFILE and friends: back off instead of spinning.
                     crate::log!(1, "accept_failed", error = e);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Err(_would_block) => continue,
+                continue;
             }
         };
         let permit = limiter.admit().await;
-        let shared = match current.read() {
-            Ok(s) => Arc::clone(&s),
-            Err(_) => continue,
-        };
+        let shared = latest(&current);
         workers.dispatch(
             Job {
                 sock,
@@ -713,6 +817,7 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
 
 async fn handle(
     shared: Arc<Shared>,
+    current: &Current,
     mut sock: TcpStream,
     peer: SocketAddr,
     handshakes: &Arc<Limiter>,
@@ -738,7 +843,7 @@ async fn handle(
             // with; don't carry it through the session.
             drop(hello);
             match result {
-                Ok(est) => run::run_ktls(Arc::clone(&shared), sock, est, peer, local).await,
+                Ok(est) => run::run_ktls(shared, current, sock, est, peer, local).await,
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
             }
         }
@@ -757,8 +862,9 @@ async fn handle(
             .await;
             drop(slot);
             drop(hello);
+            drop(r);
             match outcome {
-                Outcome::Established(est) => run::run_reality(Arc::clone(&shared), sock, est).await,
+                Outcome::Established(est) => run::run_reality(shared, current, sock, est).await,
                 Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
                     Some(slot) => splice_cover(&shared, sock, cover, slot).await,
                     None => {
@@ -830,9 +936,8 @@ async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream, _slot:
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn queue_overflow_tries_other_workers_and_releases_rejected_permits() {
-        let config = crate::config::parse(
+    fn test_config() -> Config {
+        crate::config::parse(
             r#"
             [reality]
             private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
@@ -844,7 +949,213 @@ mod tests {
         "#,
             std::path::Path::new("."),
         )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_monitor_bind_releases_the_proxy_listener() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = test_config();
+        config.metrics_listen = Some(occupied.local_addr().unwrap());
+        let error = serve("unused".into(), config, true, Some(vec![listener]), |state| {
+            panic!("failed startup notified the service manager: {state}");
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("metrics_listen"), "{error}");
+        std::net::TcpListener::bind(addr).expect("accept task still owns the proxy listener");
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_server_releases_its_listener_and_pending_probe() {
+        use tokio::io::AsyncReadExt;
+        use tokio::time::timeout;
+
+        let cover = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = test_config();
+        config.reality.as_mut().unwrap().covers = vec![cover.local_addr().unwrap().to_string()];
+        let (notify, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(serve(
+            "unused".into(),
+            config,
+            true,
+            Some(vec![listener]),
+            move |state| {
+                notify.send(state.to_owned()).unwrap();
+            },
+        ));
+        let ready = timeout(Duration::from_secs(2), messages.recv()).await.unwrap().unwrap();
+        assert_eq!(ready, "READY=1\nSTATUS=Config reload 0 ready");
+        let (mut probe, _) = timeout(Duration::from_secs(5), cover.accept()).await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), probe.read_u8()).await.unwrap().unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(messages.recv().await, None);
+
+        // The probe has a 10s handshake timeout. Cancelling the owning
+        // server must close its socket without waiting for that deadline.
+        timeout(Duration::from_secs(2), probe.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the retired probe is still waiting for a response")
+            .unwrap();
+        std::net::TcpListener::bind(addr).expect("the cancelled server still accepts connections");
+    }
+
+    #[tokio::test]
+    async fn a_ready_listener_yields_when_the_task_budget_runs_out() {
+        use tokio::task::coop;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener = register_listener(listener).unwrap();
+        let _clients = [(); 4].map(|_| std::net::TcpStream::connect(addr).unwrap());
+        listener.readable().await.unwrap().retain_ready();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let workers = Arc::new(Workers {
+            senders: vec![tx],
+            active: vec![Arc::new(AtomicUsize::new(0))],
+            rejected: AtomicU64::new(0),
+        });
+        let shared = Shared::build(test_config(), true, None).unwrap();
+        let current = Arc::new(RwLock::new(Arc::new(shared)));
+        tokio::spawn(async move {
+            let mut accept = Box::pin(accept_loop(listener, current, Limiter::new(4), workers));
+            let mut poll_once = async || {
+                std::future::poll_fn(|cx| {
+                    assert!(accept.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            };
+            for _ in 0..1024 {
+                if !coop::has_budget_remaining() {
+                    break;
+                }
+                coop::consume_budget().await;
+            }
+            assert!(!coop::has_budget_remaining(), "test needs a budgeted task");
+            poll_once().await;
+            assert_eq!(rx.len(), 0, "drained the backlog after the budget ran out");
+            tokio::task::yield_now().await;
+            poll_once().await;
+            assert_eq!(rx.len(), 4, "lost readiness across a yield");
+        })
+        .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_reload_does_not_wait_for_or_publish_a_blocked_candidate() {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let candidate = Arc::new(());
+        let weak = Arc::downgrade(&candidate);
+        let mut reload = JoinSet::new();
+        reload.spawn(prepare_reload(std::thread::Builder::new(), move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(candidate)
+        }));
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), reload.shutdown())
+            .await
+            .unwrap();
+        assert!(weak.upgrade().is_some());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the closed receiver retained a discarded generation");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn a_reload_worker_that_cannot_start_rejects_only_that_reload() {
+        let builder = std::thread::Builder::new().stack_size(1_usize << 62);
+        let err = prepare_reload::<()>(builder, || unreachable!()).await.unwrap_err();
+        assert!(err.contains("starting reload worker"));
+        assert_eq!(
+            prepare_reload(std::thread::Builder::new(), || Ok(42)).await.unwrap(),
+            42
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn a_failed_worker_spawn_returns_an_error_in_async_context() {
+        // Outside the Linux user address space. pthread_create rejects
+        // this stack without consuming memory or changing process limits.
+        let builder = std::thread::Builder::new().stack_size(1_usize << 62);
+        assert!(spawn_worker(builder, |_| unreachable!()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn workers_release_their_state_when_dispatch_stops() {
+        let shared = Shared::build(test_config(), true, None).unwrap();
+        let current: Current = Arc::new(RwLock::new(Arc::new(shared)));
+        let (workers, threads) = spawn_workers(&current, &Limiter::new(1), &Limiter::new(1))
+            .await
+            .unwrap();
+        let active: Vec<_> = workers.active.iter().map(Arc::downgrade).collect();
+        assert!(!active.is_empty());
+        drop(workers);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.iter().any(|load| load.strong_count() != 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a worker retained its session state after the last dispatcher left");
+        threads.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_workers_releases_sessions_even_if_a_dispatcher_is_still_live() {
+        use tokio::io::AsyncReadExt;
+        let shared = Arc::new(Shared::build(test_config(), true, None).unwrap());
+        let current: Current = Arc::new(RwLock::new(Arc::clone(&shared)));
+        let (workers, threads) = spawn_workers(&current, &Limiter::new(1), &Limiter::new(1))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (sock, peer) = listener.accept().await.unwrap();
+        let limiter = Limiter::new(1);
+        let job = Job {
+            sock: sock.into_std().unwrap(),
+            peer,
+            shared,
+            permit: limiter.admit().await,
+        };
+        workers.dispatch(job, &mut 0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while workers.active[0].load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker never received the connection");
+
+        threads.shutdown().await.unwrap();
+        assert!(workers.senders.iter().all(|tx| tx.is_closed()));
+        assert_eq!(workers.active[0].load(Ordering::Relaxed), 0);
+        assert_eq!(limiter.available(), 1);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_overflow_tries_other_workers_and_releases_rejected_permits() {
+        let config = test_config();
         let shared = Arc::new(Shared::build(config, true, None).unwrap());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
@@ -877,19 +1188,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_prefers_least_loaded_worker() {
-        let config = crate::config::parse(
-            r#"
-            [reality]
-            private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
-            covers = ["127.0.0.1:1"]
-            server_names = ["test.example"]
-            [[users]]
-            name = "test"
-            uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
-        "#,
-            std::path::Path::new("."),
-        )
-        .unwrap();
+        let config = test_config();
         let shared = Arc::new(Shared::build(config, true, None).unwrap());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
