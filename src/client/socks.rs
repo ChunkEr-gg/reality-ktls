@@ -257,17 +257,25 @@ struct App {
     max_payload: usize,
 }
 
+type UdpRequest = (Destination, Vec<u8>);
+
 impl App {
-    /// What it asks to send, without the datagrams that are not valid
-    /// requests of this app.
-    fn requests(&mut self, batch: &[(&[u8], SocketAddr)]) -> Vec<(Destination, Vec<u8>)> {
-        let mut requests = Vec::with_capacity(batch.len());
+    /// An established XUDP tunnel with room takes an entire receive burst
+    /// with one reservation. Otherwise leave the burst in order for the
+    /// normal offer, retry and tunnel creation path.
+    fn receive(
+        &mut self,
+        batch: &[(&[u8], SocketAddr)],
+        xudp: Option<&mpsc::Sender<UdpRequest>>,
+        pending: &mut Vec<UdpRequest>,
+    ) {
+        debug_assert!(pending.is_empty());
+        let mut room = xudp.and_then(|tx| tx.try_reserve_many(batch.len()).ok());
         for &(datagram, source) in batch {
-            if source.ip() != self.ip
-                || (self.port != 0 && self.port != source.port())
-                || self.source.is_some_and(|s| s != source)
-            {
-                continue;
+            match self.source {
+                Some(owner) if owner != source => continue,
+                None if source.ip() != self.ip || (self.port != 0 && self.port != source.port()) => continue,
+                _ => {}
             }
             // Reserved bytes and FRAG are zero for one complete SOCKS5 datagram.
             let Some(payload) = datagram.strip_prefix(&[0; 3]) else {
@@ -280,10 +288,14 @@ impl App {
             if dest.1 == 0 || data.len() > self.max_payload {
                 continue;
             }
-            self.source = Some(source);
-            requests.push((dest, data.to_vec()));
+            self.source.get_or_insert(source);
+            let request = (dest, data.to_vec());
+            if let Some(slot) = room.as_mut().and_then(Iterator::next) {
+                slot.send(request);
+            } else {
+                pending.push(request);
+            }
         }
-        requests
     }
 }
 
@@ -366,13 +378,14 @@ async fn associate(
     let mut control_byte = [0];
     let mut tasks = JoinSet::new();
     let mut targets = UdpTargets::default();
-    let mut xudp_tx: Option<mpsc::Sender<(Destination, Vec<u8>)>> = None;
+    let mut xudp_tx: Option<mpsc::Sender<UdpRequest>> = None;
+    let mut pending = Vec::new();
     // One GlobalID per UDP ASSOCIATE preserves server full-cone NAT mapping
     // even if the underlying XUDP tunnel reconnects after an idle timeout.
     let global_id = crate::util::random_bytes::<8>();
 
     loop {
-        let requests = tokio::select! {
+        tokio::select! {
             _ = control.read(&mut control_byte) => return Ok(()),
             _ = tasks.join_next(), if !tasks.is_empty() => {
                 targets.prune();
@@ -381,12 +394,12 @@ async fn associate(
                 }
                 continue;
             }
-            requests = socket.recv_batch(|batch| app.requests(batch)) => requests?,
+            result = socket.recv_batch(|batch| app.receive(batch, xudp_tx.as_ref(), &mut pending)) => result?,
         };
         let Some(source) = app.source else {
             continue;
         };
-        for (dest, data) in requests {
+        for (dest, data) in pending.drain(..) {
             if opts.xudp {
                 let request = match &xudp_tx {
                     Some(tx) => match offer(tx, (dest, data)).await {
@@ -518,12 +531,46 @@ mod tests {
         let to = |port| (Address::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
 
         let mut any = app(0);
-        assert_eq!(any.requests(&batch), [(to(53), b"good".to_vec()), (to(55), vec![])]);
+        let mut pending = Vec::new();
+        any.receive(&batch, None, &mut pending);
+        assert_eq!(pending, [(to(53), b"good".to_vec()), (to(55), vec![])]);
         assert_eq!(any.source, Some(source(1, 5000)), "the first valid one decides");
-        assert!(any.requests(&batch[5..6]).is_empty(), "and it stays decided");
+        pending.clear();
+        any.receive(&batch[5..6], None, &mut pending);
+        assert!(pending.is_empty(), "and it stays decided");
 
         let mut announced = app(5001);
-        assert_eq!(announced.requests(&batch), [(to(53), b"good".to_vec())]);
+        announced.receive(&batch, None, &mut pending);
+        assert_eq!(pending, [(to(53), b"good".to_vec())]);
         assert_eq!(announced.source, Some(source(1, 5001)));
+    }
+
+    #[test]
+    fn xudp_reserves_whole_bursts_and_returns_unused_slots() {
+        let source = SocketAddr::from(([127, 0, 0, 1], 5000));
+        let mut app = App {
+            ip: source.ip(),
+            port: 0,
+            source: Some(source),
+            max_payload: 4,
+        };
+        let packet = |n| [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, n];
+        let batch = [(&packet(1)[..], source), (&[][..], source), (&packet(2)[..], source)];
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut pending = Vec::new();
+        app.receive(&batch, Some(&tx), &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(tx.capacity(), 1, "invalid packet released its slot");
+
+        app.receive(&batch, Some(&tx), &mut pending);
+        assert_eq!(tx.capacity(), 1, "no partial reservation");
+        assert_eq!(pending.len(), 2);
+        for (i, request) in pending.drain(..).enumerate() {
+            assert_eq!(request.1, [i as u8 + 1]);
+            assert_eq!(rx.try_recv().unwrap(), request);
+        }
+        drop(rx);
+        app.receive(&batch, Some(&tx), &mut pending);
+        assert_eq!(pending.len(), 2, "closed tunnel can be replaced");
     }
 }
