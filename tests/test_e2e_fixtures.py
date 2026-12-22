@@ -3,6 +3,9 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import runpy
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -10,6 +13,21 @@ import tempfile
 
 script = Path(__file__).resolve().parent / "e2e/fixtures.sh"
 binary = Path(sys.argv[1]).resolve()
+check_port = runpy.run_path(str(script.with_name("preflight.py")))["check_port"]
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+    with socket.socket(socket.AF_INET, kind) as busy:
+        busy.bind(("127.0.0.1", 0))
+        port = busy.getsockname()[1]
+        if kind == socket.SOCK_STREAM:
+            busy.listen()
+        try:
+            check_port(port, kind)
+        except ValueError as error:
+            assert str(port) in str(error)
+        else:
+            raise AssertionError(f"conflicting port {port} went undetected")
+        assert not select.select([busy], [], [], 0)[0], "preflight sent traffic to a busy port"
+
 with tempfile.TemporaryDirectory(prefix="e2e fixtures ") as directory:
     root = Path(directory)
     payload = root / "www/big.bin"
@@ -29,6 +47,37 @@ with tempfile.TemporaryDirectory(prefix="e2e fixtures ") as directory:
         result = subprocess.run([script, binary, invalid], cwd=root, capture_output=True)
         assert result.returncode == 2 and b"BIG_MB" in result.stderr, invalid
     assert not list(root.glob(".fixtures-*"))
+    marker = root / "keep"
+    marker.write_bytes(b"keep")
+    for path in [root / "cover/index.html", root / "www/small.txt"]:
+        path.unlink()
+        path.symlink_to(marker)
+    subprocess.run([script, binary, "1"], cwd=root, check=True)
+    assert marker.read_bytes() == b"keep"
+    assert not (root / "cover/index.html").is_symlink()
+    assert not (root / "www/small.txt").is_symlink()
+
+    def rejected():
+        key = (root / "key.pem").read_bytes()
+        result = subprocess.run([script, binary, "1"], cwd=root, capture_output=True, timeout=3)
+        assert result.returncode == 2 and b"preflight" in result.stderr, result
+        assert (root / "key.pem").read_bytes() == key
+        assert marker.read_bytes() == b"keep"
+
+    (root / "www").rename(root / "other")
+    (root / "www").symlink_to(root / "other")
+    rejected()
+    (root / "www").unlink()
+    (root / "other").rename(root / "www")
+    log = root / "server.log"
+    for link in (os.symlink, os.link):
+        link(marker, log)
+        rejected()
+        log.unlink()
+    os.mkfifo(log)
+    rejected()
+    log.unlink()
+
     # A concurrent attempt must fail before rotating keys or opening any ports.
     key = (root / "key.pem").read_bytes()
     for option in ["NATIVE_ONLY", "EXPECT_KTLS"]:
@@ -46,4 +95,4 @@ with tempfile.TemporaryDirectory(prefix="e2e fixtures ") as directory:
         assert (root / "key.pem").read_bytes() == key
     finally:
         os.close(lock)
-print("Download size, checksum, private key regeneration and invalid sizes passed.")
+print("Fixture reuse, identity regeneration, path safety and port checks passed.")

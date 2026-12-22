@@ -12,6 +12,9 @@ if ! [[ $mb =~ ^[1-9][0-9]*$ ]] || (( ${#mb} > 13 || mb > 8796093022207 )); then
 fi
 bytes=$((mb * 1048576))
 
+# run.sh supplies the native-only flag to check the ports for this mode.
+here=$(cd "$(dirname "$0")" && pwd)
+python3 -I "$here/preflight.py" "${@:3}" || exit 2
 mkdir -p www cover nginx-tmp
 work=$(mktemp -d .fixtures-XXXXXXXX)
 trap 'rm -rf -- "${work:?}"' EXIT
@@ -27,9 +30,11 @@ for file in key.pem cert.pem cover.key cover.pem x25519; do
   mv -fT -- "$work/$file" "$file"
 done
 
-echo "COVER-SITE-OK" > cover/index.html
-echo "hello from the reality-ktls e2e target" > www/small.txt
-if [[ -L www/big.bin || ! -f www/big.bin || $(stat -c %s www/big.bin) != "$bytes" ]]; then
+echo "COVER-SITE-OK" > "$work/index.html"
+echo "hello from the reality-ktls e2e target" > "$work/small.txt"
+mv -fT -- "$work/index.html" cover/index.html
+mv -fT -- "$work/small.txt" www/small.txt
+if [[ -L www/big.bin || ! -f www/big.bin || ! -O www/big.bin || $(stat -c %h:%s www/big.bin) != "1:$bytes" ]]; then
   head -c "$bytes" /dev/urandom > "$work/big.bin"
   mv -fT -- "$work/big.bin" www/big.bin
 fi
