@@ -11,6 +11,7 @@ use super::theme::{ButtonStyle, DANGER, INK, LINE, MUTED, PAPER, button, semibol
 
 const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const DOWNLOAD_BYTES: u32 = 5_000_000;
+const INVALID_URL: &str = "Enter an HTTP or HTTPS URL with a valid host and port.";
 #[cfg(windows)]
 const DEV_NULL: &str = "NUL";
 #[cfg(not(windows))]
@@ -87,9 +88,10 @@ fn valid_url(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let address = authority.rsplit('@').next().unwrap_or_default();
+    let address = authority.split_once('@').map_or(authority, |(_, host)| host);
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || address.contains(['@', '\\', '"'])
     {
         return false;
     }
@@ -99,7 +101,12 @@ fn valid_url(url: &str) -> bool {
     if address.contains(':') {
         return crate::config::split_host_port(address).is_some();
     }
-    !address.is_empty() && !address.contains(['[', ']', '\\'])
+    !address.is_empty() && !address.contains(['[', ']'])
+}
+
+enum Outcome {
+    LocalError(String),
+    Completed(Result<String, String>),
 }
 
 struct Run {
@@ -111,7 +118,7 @@ struct Run {
 impl Run {
     fn start(test: Test, proxy: SocketAddr, url: &str) -> Result<Self, String> {
         if test == Test::Url && !valid_url(url) {
-            return Err("Enter an HTTP or HTTPS URL with a valid host and port.".into());
+            return Err(INVALID_URL.into());
         }
         let output = tempfile::tempfile().map_err(|e| e.to_string())?;
         let error = tempfile::tempfile().map_err(|e| e.to_string())?;
@@ -186,11 +193,16 @@ impl Run {
         Ok(Self { child, output, error })
     }
 
-    fn poll(&mut self, test: Test) -> Option<Result<String, String>> {
+    fn poll(&mut self, test: Test) -> Option<Outcome> {
         let status = match self.child.try_wait() {
             Ok(status) => status?,
-            Err(e) => return Some(Err(e.to_string())),
+            Err(e) => return Some(Outcome::LocalError(e.to_string())),
         };
+        // Curl also validates escapes and the rest of the URL. Exit 3
+        // means it rejected the input before testing the connection.
+        if test == Test::Url && status.code() == Some(3) {
+            return Some(Outcome::LocalError(INVALID_URL.into()));
+        }
         let file = if status.success() {
             &mut self.output
         } else {
@@ -198,10 +210,10 @@ impl Run {
         };
         let mut raw = Vec::new();
         if let Err(e) = file.rewind().and_then(|_| file.take(4096).read_to_end(&mut raw)) {
-            return Some(Err(e.to_string()));
+            return Some(Outcome::LocalError(e.to_string()));
         }
         let message = String::from_utf8_lossy(&raw);
-        Some(if status.success() {
+        Some(Outcome::Completed(if status.success() {
             test.result(&message)
         } else {
             Err(if message.trim().is_empty() {
@@ -209,7 +221,7 @@ impl Run {
             } else {
                 message.trim().into()
             })
-        })
+        }))
     }
 }
 
@@ -243,7 +255,14 @@ impl Default for Panel {
 }
 
 impl Panel {
-    fn record(&mut self, result: Result<String, String>) {
+    fn record(&mut self, outcome: Outcome) {
+        let result = match outcome {
+            Outcome::LocalError(e) => {
+                self.result = Some(Err(e));
+                return;
+            }
+            Outcome::Completed(result) => result,
+        };
         let summary = match &result {
             Err(_) => format!("{} failed", self.test.label()),
             Ok(value) => value
@@ -354,6 +373,7 @@ mod tests {
             "https://[::1]/",
             "http://localhost:80",
             "http://user:password@host",
+            "https://user:p%40ss@host:443/",
             "https://bücher.example/",
         ] {
             assert!(valid_url(url), "{url}");
@@ -369,10 +389,36 @@ mod tests {
             "http://host:0",
             "https://host:70000",
             "http://bad host",
+            "http://user@@host:443/",
+            "http://bad\\host:8080",
+            "https://bad\"host",
             "http://user:password@",
             "http://host/\n",
         ] {
             assert!(!valid_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_curl_url_error_does_not_replace_the_profiles_saved_result() {
+        for (code, save) in [(3, false), (7, true)] {
+            let mut child = Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            let mut run = Run {
+                child,
+                output: tempfile::tempfile().unwrap(),
+                error: tempfile::tempfile().unwrap(),
+            };
+            let mut panel = Panel {
+                test: Test::Url,
+                ..Panel::default()
+            };
+            panel.record(run.poll(Test::Url).unwrap());
+            assert!(matches!(panel.result, Some(Err(_))));
+            assert_eq!(panel.completed.is_some(), save, "curl exit {code}");
         }
     }
 
@@ -450,7 +496,7 @@ mod tests {
                         }
                         sleep(Duration::from_millis(10)).await;
                     };
-                    assert_eq!(result.unwrap(), "HTTP 404");
+                    assert!(matches!(result, Outcome::Completed(Ok(msg)) if msg == "HTTP 404"));
                 }
             }
         };
