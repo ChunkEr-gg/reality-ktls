@@ -121,12 +121,19 @@ impl<T> Spares<T> {
     }
 
     /// How many tunnels to open to have `want` spares that are not stale.
-    fn shortfall(&self, want: usize, now: Now) -> usize {
+    fn shortfall(&mut self, want: usize, now: Now) -> usize {
         if self.retry_at.is_some_and(|t| now.mono < t) {
             return 0;
         }
-        let waiting = self.waiting.iter().filter(|w| !w.is_closed()).count();
-        let opening = self.opening.saturating_sub(waiting);
+        // Even if every waiter is still live, enough extra dials are
+        // underway. Once a burst fills the pool, avoid walking the queue
+        // for each subsequent connection.
+        if self.opening.saturating_sub(self.waiting.len()) >= want.min(self.max) {
+            return 0;
+        }
+        // Dials whose waiters cancelled count as spares on subsequent calls too.
+        self.waiting.retain(|w| !w.is_closed());
+        let opening = self.opening.saturating_sub(self.waiting.len());
         let room = self.max.saturating_sub(self.younger(LIFE, now) + opening);
         want.saturating_sub(self.younger(STALE, now) + opening).min(room)
     }
@@ -158,19 +165,23 @@ impl<T> Spares<T> {
 
     /// Takes the outcome of opening a tunnel. Returns the tunnel if nobody
     /// waits for it and there is no room to keep it.
-    fn settle(&mut self, now: Now, opened: io::Result<T>) -> Option<T> {
+    fn settle(&mut self, now: Now, mut opened: io::Result<T>) -> Option<T> {
         self.opening -= 1;
-        self.waiting.retain(|w| !w.is_closed());
         if opened.is_err() {
             self.retry_at = Some(now.mono + RETRY);
             // The others that are still opening may serve everyone who waits.
+            self.waiting.retain(|w| !w.is_closed());
             if self.waiting.len() <= self.opening {
                 return None;
             }
         }
-        if let Some(first) = self.waiting.pop_front() {
-            let _ = first.send(opened);
-            return None;
+        // Success needs only the first live waiter. A cancelled receiver
+        // gives the tunnel back for the next one, in arrival order.
+        while let Some(first) = self.waiting.pop_front() {
+            match first.send(opened) {
+                Ok(()) => return None,
+                Err(unclaimed) => opened = unclaimed,
+            }
         }
         let spare = opened.ok()?;
         if self.younger(LIFE, now) >= self.max {
@@ -241,8 +252,12 @@ impl Dialer {
 
     /// Opens tunnels in the background until there are `want` spares.
     fn fill(self: &Rc<Self>, want: usize) {
-        let missing = self.spares.borrow().shortfall(want, Now::get());
-        self.spares.borrow_mut().opening += missing;
+        let missing = {
+            let mut spares = self.spares.borrow_mut();
+            let missing = spares.shortfall(want, Now::get());
+            spares.opening += missing;
+            missing
+        };
         for _ in 0..missing {
             self.dial(Instant::now() + self.connect_timeout);
         }
@@ -430,6 +445,45 @@ mod tests {
         assert_eq!(s.shortfall(100, t), 4);
         s.opening += 3;
         assert_eq!(s.shortfall(3, t), 0);
+    }
+
+    #[test]
+    fn cancellations_in_a_burst_leave_only_surplus_tunnels_in_the_pool() {
+        let t = Now::get();
+        let mut s = Spares::<u32>::new(16);
+        let mut waiting = Vec::new();
+        for i in 0..1024 {
+            let receiver = s.wait();
+            if i % 4 != 1 {
+                waiting.push(receiver);
+            }
+            s.opening += s.shortfall(16, t);
+        }
+        assert_eq!(s.shortfall(16, t), 0);
+        let total = s.opening;
+        for (i, mut receiver) in waiting.into_iter().enumerate() {
+            assert!(s.settle(t, Ok(i as u32)).is_none());
+            assert_eq!(receiver.try_recv().unwrap().unwrap(), i as u32);
+        }
+        let mut surplus = 0;
+        while s.opening > 0 {
+            surplus += usize::from(s.settle(t, Ok(123)).is_some());
+        }
+        assert!(s.waiting.is_empty());
+        assert_eq!(s.ready.len(), 16);
+        assert_eq!(768 + 16 + surplus, total);
+    }
+
+    #[test]
+    fn a_failure_does_not_count_cancelled_waiters_behind_a_live_one() {
+        let t = Now::get();
+        let mut s = Spares::<u32>::new(1);
+        let mut live = s.wait();
+        drop(s.wait());
+        assert!(s.settle(t, Err(io::ErrorKind::ConnectionRefused.into())).is_none());
+        assert!(live.try_recv().is_err());
+        assert!(s.settle(t, Ok(7)).is_none());
+        assert_eq!(live.try_recv().unwrap().unwrap(), 7);
     }
 
     #[test]
