@@ -174,7 +174,11 @@ impl Resolver {
             Cow::Borrowed(host)
         };
         let slot = self.slot(&key);
-        let cached = slot.get_or_init(|| self.resolve(&key)).await;
+        let cached = slot
+            // Boxed: its state takes 10 KiB, which every session that looks up
+            // a name would keep for as long as it lasts.
+            .get_or_init(|| Box::pin(self.resolve(&key)))
+            .await;
         if cached.claim_refresh() {
             tokio::spawn(Arc::clone(self).refresh(key.into_owned(), Arc::clone(&slot)));
         }
@@ -969,6 +973,13 @@ pub mod tests {
             combine(TypeAnswer::NoData, TypeAnswer::Failed(Failure::Timeout)).0,
             Err(Failure::Timeout)
         );
+    }
+
+    #[test]
+    fn a_lookup_takes_little_room_in_its_caller() {
+        let resolver = Arc::new(Resolver::new(DnsConfig::default()));
+        let size = size_of_val(&resolver.lookup("a.example"));
+        assert!(size < 1024, "{size} bytes");
     }
 
     #[tokio::test(start_paused = true)]
