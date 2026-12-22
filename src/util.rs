@@ -46,6 +46,8 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        // A log pipe without a reader must not stall reload or a worker.
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .mode(0o600)
         .open(path)?;
     // The mode only applies to a new file; an existing one (made by hand or
@@ -64,18 +66,7 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// Sends log lines to `file`, or back to stderr with `None`. Re-opening the
 /// same path is how a reload picks up a file moved away by logrotate.
 pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
-    let sink = match file {
-        None => None,
-        Some(cfg) => {
-            let f = open_log(&cfg.path).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
-            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-            Some(Sink {
-                cfg: cfg.clone(),
-                file: f,
-                size,
-            })
-        }
-    };
+    let sink = file.map(Sink::open).transpose()?;
     let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
     HAS_LOG_FILE.store(sink.is_some(), Ordering::Release);
     *g = sink;
@@ -83,11 +74,34 @@ pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
 }
 
 impl Sink {
+    fn open(cfg: &LogFile) -> Result<Self, String> {
+        let file = open_log(&cfg.path).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            cfg: cfg.clone(),
+            file,
+            size,
+        })
+    }
+
     fn rotate(&mut self) -> std::io::Result<()> {
-        if !self.cfg.path.exists() {
-            // Deleted under us (by hand, to free space): writing on would go
-            // to an unlinked inode no one can read. Start a fresh file, with
-            // nothing to shift.
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+
+        let open = self.file.metadata()?;
+        if !open.is_file() {
+            // Devices and pipes have no bytes on disk to rotate.
+            self.size = 0;
+            return Ok(());
+        }
+        let still_ours = match self.cfg.path.symlink_metadata() {
+            Ok(named) => (open.dev(), open.ino()) == (named.dev(), named.ino()),
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if !still_ours {
+            // A link, deletion or external rotation: re-open the configured
+            // path without renaming someone else's file or shifting backups.
             self.file = open_log(&self.cfg.path)?;
             self.size = 0;
             return Ok(());
@@ -97,9 +111,16 @@ impl Sink {
             p.push(format!(".{n}"));
             PathBuf::from(p)
         };
-        let _ = std::fs::remove_file(name(self.cfg.keep));
+        // Rename replaces the oldest file. Do not unlink it in advance or
+        // move a directory that happens to have a rotation's name.
         for n in (1..self.cfg.keep).rev() {
-            let _ = std::fs::rename(name(n), name(n + 1));
+            let from = name(n);
+            match from.symlink_metadata() {
+                Ok(m) if m.is_file() => std::fs::rename(from, name(n + 1))?,
+                Ok(_) => return Err(std::io::Error::other("expected a regular log backup")),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         std::fs::rename(&self.cfg.path, name(1))?;
         self.file = open_log(&self.cfg.path)?;
@@ -334,51 +355,85 @@ mod tests {
         assert!(parse_uuid("+831381d-6324-4d53-ad4f-8cda48b30811").is_none());
     }
 
-    /// A rotation that fails (here: the log's directory is gone) does not
-    /// shift the kept files again on every following line.
+    fn test_sink(path: &std::path::Path, max_bytes: u64, keep: u16) -> Sink {
+        Sink::open(&LogFile {
+            path: path.to_owned(),
+            max_bytes,
+            keep,
+        })
+        .unwrap()
+    }
+
+    /// A failed rotation should leave the active log and its neighbors alone.
     #[test]
     fn a_failed_rotation_is_not_retried_per_line() {
-        let dir = std::env::temp_dir().join(format!("rk-rotate-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let path = dir.join("log");
-        let mut sink = Sink {
-            cfg: LogFile {
-                path: path.clone(),
-                max_bytes: 10,
-                keep: 1,
-            },
-            file: open_log(&path).unwrap(),
-            size: 0,
-        };
+        let mut sink = test_sink(&path, 10, 2);
         sink.write("0123456789\n").unwrap();
-        // A non-empty directory where the rotation goes: the rename fails.
         std::fs::create_dir_all(dir.join("log.1/x")).unwrap();
+        std::fs::write(dir.join("log.2"), "older").unwrap();
         sink.write("again\n").unwrap();
         assert_eq!(sink.size, 6, "counted from the failed rotation, not retried");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(dir.join("log.1/x").is_dir());
+        assert_eq!(std::fs::read_to_string(dir.join("log.2")).unwrap(), "older");
+    }
+
+    #[test]
+    fn rotation_reopens_an_externally_replaced_log_without_shifting_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let backup = dir.path().join("log.1");
+        let old = dir.path().join("old");
+        let mut sink = test_sink(&path, 4, 1);
+        sink.write("old\n").unwrap();
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, "new\n").unwrap();
+        std::fs::write(&backup, "backup\n").unwrap();
+        sink.write("next\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\nnext\n");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "backup\n");
+    }
+
+    #[test]
+    fn a_log_pipe_stays_a_pipe_after_the_rotation_threshold() {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reader = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let mut sink = test_sink(&path, 4, 1);
+        sink.write("one\n").unwrap();
+        sink.write("two\n").unwrap();
+        drop(sink);
+        assert!(path.metadata().unwrap().file_type().is_fifo());
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "one\ntwo\n");
+        assert!(!dir.path().join("log.1").exists());
     }
 
     #[test]
     fn a_deleted_log_is_recreated_at_the_next_rotation() {
-        let dir = std::env::temp_dir().join(format!("rk-rotate-del-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let path = dir.join("log");
-        let mut sink = Sink {
-            cfg: LogFile {
-                path: path.clone(),
-                max_bytes: 10,
-                keep: 3,
-            },
-            file: open_log(&path).unwrap(),
-            size: 0,
-        };
+        let mut sink = test_sink(&path, 10, 3);
         sink.write("0123456789\n").unwrap();
         std::fs::remove_file(&path).unwrap();
         sink.write("after\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         assert!(!dir.join("log.1").exists(), "nothing to shift");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -411,21 +466,10 @@ mod tests {
 
     #[test]
     fn the_log_file_rotates_and_keeps_its_limit() {
-        let dir = std::env::temp_dir().join(format!("rk-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        // The directory is created on open (here two levels deep).
-        let dir = dir.join("nested");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("nested/more");
         let path = dir.join("server.log");
-        let cfg = LogFile {
-            path: path.clone(),
-            max_bytes: 100,
-            keep: 2,
-        };
-        let mut sink = Sink {
-            cfg,
-            file: open_log(&path).unwrap(),
-            size: 0,
-        };
+        let mut sink = test_sink(&path, 100, 2);
         for i in 0..10 {
             sink.write(&format!("{i:0>39}\n")).unwrap(); // 40 bytes a line
         }
@@ -441,7 +485,6 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         drop(open_log(&path).unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
