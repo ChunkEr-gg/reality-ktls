@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use super::profile::{ClientOptions, Profile};
@@ -244,6 +244,36 @@ impl XudpReply {
     }
 }
 
+/// One live destination shares the SOCKS association's permit. Hold the
+/// others here so closing any tunnel returns a slot, even the first one.
+#[derive(Default)]
+struct UdpTargets {
+    senders: HashMap<Destination, mpsc::Sender<Vec<u8>>>,
+    extra: Vec<OwnedSemaphorePermit>,
+}
+
+impl UdpTargets {
+    fn prune(&mut self) {
+        self.senders.retain(|_, tx| !tx.is_closed());
+        self.extra.truncate(self.senders.len().saturating_sub(1));
+    }
+
+    fn open(&mut self, dest: &Destination, first: &[u8], limit: &Arc<Semaphore>) -> Option<mpsc::Receiver<Vec<u8>>> {
+        // A packet can run before the join notification of a closed tunnel.
+        self.prune();
+        if self.senders.len() >= MAX_UDP_DESTINATIONS {
+            return None;
+        }
+        if !self.senders.is_empty() {
+            self.extra.push(Arc::clone(limit).try_acquire_owned().ok()?);
+        }
+        let (sender, receiver) = mpsc::channel(UDP_QUEUE);
+        sender.try_send(first.to_vec()).expect("empty UDP queue");
+        self.senders.insert(dest.clone(), sender);
+        Some(receiver)
+    }
+}
+
 async fn associate(
     mut control: TcpStream,
     peer: SocketAddr,
@@ -269,7 +299,7 @@ async fn associate(
     let mut buf = vec![0; if opts.xudp { 8464 } else { 65_535 }];
     let mut control_byte = [0];
     let mut tasks = JoinSet::new();
-    let mut targets: HashMap<Destination, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut targets = UdpTargets::default();
     let mut xudp_tx: Option<mpsc::Sender<(Address, u16, Vec<u8>)>> = None;
     // One GlobalID per UDP ASSOCIATE preserves server full-cone NAT mapping
     // even if the underlying XUDP tunnel reconnects after an idle timeout.
@@ -279,7 +309,7 @@ async fn associate(
         let (n, source) = tokio::select! {
             _ = control.read(&mut control_byte) => return Ok(()),
             _ = tasks.join_next(), if !tasks.is_empty() => {
-                targets.retain(|_, tx| !tx.is_closed());
+                targets.prune();
                 if xudp_tx.as_ref().is_some_and(mpsc::Sender::is_closed) {
                     xudp_tx = None;
                 }
@@ -332,7 +362,7 @@ async fn associate(
             continue;
         }
 
-        if let Some(sender) = targets.get(&dest) {
+        if let Some(sender) = targets.senders.get(&dest) {
             match sender.try_reserve() {
                 Ok(permit) => {
                     permit.send(data.to_vec());
@@ -341,24 +371,10 @@ async fn associate(
                 Err(mpsc::error::TrySendError::Full(())) => continue,
                 Err(mpsc::error::TrySendError::Closed(())) => {}
             }
-            targets.remove(&dest);
         }
-        if targets.len() >= MAX_UDP_DESTINATIONS {
+        let Some(send) = targets.open(&dest, data, &limit) else {
             continue;
-        }
-        // First outbound UDP tunnel shares the association's own connection
-        // permit; additional destinations consume from the shared semaphore so
-        // one UDP ASSOCIATE cannot bypass --max-connections.
-        let extra_permit = if targets.is_empty() {
-            None
-        } else {
-            match Arc::clone(&limit).try_acquire_owned() {
-                Ok(p) => Some(p),
-                Err(_) => continue,
-            }
         };
-        let (sender, send) = mpsc::channel(UDP_QUEUE);
-        let _ = sender.try_send(data.to_vec());
         let mut buf = Vec::with_capacity(2048);
         buf.extend_from_slice(&[0; 3]);
         encode_destination(&mut buf, &dest.0, dest.1);
@@ -369,11 +385,9 @@ async fn associate(
             header_len,
             buf,
         };
-        targets.insert(dest.clone(), sender);
         let profile = Rc::clone(&profile);
         let report = Rc::clone(report);
         tasks.spawn_local(async move {
-            let _extra_permit = extra_permit;
             if let Err(e) = tunnel::run(&profile, opts, Job::Udp { send, receive }, &dest).await {
                 report(Event::SessionError(format!("SOCKS5 UDP tunnel: {e}")));
             }

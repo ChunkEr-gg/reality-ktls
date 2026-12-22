@@ -268,7 +268,7 @@ The client listens on `127.0.0.1:1080` by default. Options:
 - `--http-listen LOOPBACK:PORT`: optional local HTTP/1.1 proxy supporting `CONNECT` and plain `http://` request forwarding.
 - `--link-file FILE`: read one `vless://` link from `FILE`, or `-` for stdin.
 - `--tls-pin SHA256`: 64-hex leaf certificate SHA-256 fingerprint for TLS links.
-- `--xudp`: multiplex SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram); without `--xudp`, UDP uses plain VLESS datagrams with one tunnel per destination.
+- `--xudp` multiplexes SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram). Without it, each destination gets a separate plain VLESS UDP tunnel. One live tunnel shares the UDP association's connection slot. Each additional tunnel uses one slot from `--max-connections` until it closes.
 - `--no-kernel-tls`: keep TLS in userspace even when kernel `SOL_TLS` is available.
 - `--max-connections N`, `--connect-timeout SECS`, `--idle-timeout SECS`: bound local concurrency (1..=65536, default 1024), handshake deadline (default 15 s) and idle TCP tunnel lifetime (default 300 s).
 
