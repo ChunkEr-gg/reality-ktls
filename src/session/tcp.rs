@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 
 use super::ctx::Activity;
 use super::io::PlainWrite;
-use super::stream::{Rx, Tx, shutdown_write, write_vectored_all_counted};
+use super::stream::{Rx, Tx, shutdown_write};
 use crate::ktls::sol;
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -69,11 +69,12 @@ pub async fn relay(
                             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
                         }
                     }
-                    write_vectored_all_counted(dest, slices, |n| {
-                        add(&|t| t.up += n);
-                        activity.touch();
-                    })
-                    .await?;
+                    batch
+                        .write_to(dest, |n| {
+                            add(&|t| t.up += n);
+                            activity.touch();
+                        })
+                        .await?;
                 }
                 None => break,
             }

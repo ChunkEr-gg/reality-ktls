@@ -141,17 +141,9 @@ pub async fn write_all_counted(sock: &TcpStream, data: &[u8], sent: impl FnMut(u
     write_parts(sock, &mut [IoSlice::new(data)], false, sent).await
 }
 
-/// `write_all` over multiple slices using `writev(2)` to avoid copying
-/// non-contiguous records or prefixes before sending.
-pub async fn write_vectored_all_counted(sock: &TcpStream, slices: &[&[u8]], sent: impl Fn(u64)) -> io::Result<()> {
-    for slices in slices.chunks(MAX_RX_BATCH) {
-        let mut parts = [IoSlice::new(&[]); MAX_RX_BATCH];
-        for (part, slice) in parts.iter_mut().zip(slices) {
-            *part = IoSlice::new(slice);
-        }
-        write_parts(sock, &mut parts[..slices.len()], false, &sent).await?;
-    }
-    Ok(())
+/// Send a header and its payload together without copying either.
+pub async fn write_pair_counted(sock: &TcpStream, header: &[u8], data: &[u8], sent: impl FnMut(u64)) -> io::Result<()> {
+    write_parts(sock, &mut [IoSlice::new(header), IoSlice::new(data)], false, sent).await
 }
 
 /// Writes all of `parts`. With `more`, which promises another write right
@@ -185,13 +177,19 @@ async fn write_parts(
 
 /// Up to `MAX_RX_BATCH` decrypted plaintext slices borrowed directly from `Rx`.
 pub struct RxBatch<'a> {
-    slices: [&'a [u8]; MAX_RX_BATCH],
+    slices: [IoSlice<'a>; MAX_RX_BATCH],
     len: usize,
 }
 
 impl<'a> RxBatch<'a> {
-    pub fn as_slices(&self) -> &[&'a [u8]] {
+    pub fn as_slices(&self) -> &[IoSlice<'a>] {
         &self.slices[..self.len]
+    }
+
+    /// Pass the descriptors directly to writev. A partial write advances
+    /// these descriptors, so a batch can only be forwarded once.
+    pub async fn write_to(mut self, sock: &TcpStream, sent: impl FnMut(u64)) -> io::Result<()> {
+        write_parts(sock, &mut self.slices[..self.len], false, sent).await
     }
 }
 
@@ -659,8 +657,8 @@ impl<'a> Rx<'a> {
         }
         let mut ranges: [_; MAX_RX_BATCH] = std::array::from_fn(|_| 0..0);
         let Some(first) = self.chunk.clone() else {
-            let mut slices = [&[][..]; MAX_RX_BATCH];
-            slices[0] = &self.plain;
+            let mut slices = [IoSlice::new(&[]); MAX_RX_BATCH];
+            slices[0] = IoSlice::new(&self.plain);
             return Ok(Some(RxBatch { slices, len: 1 }));
         };
         ranges[0] = first;
@@ -710,9 +708,9 @@ impl<'a> Rx<'a> {
                 }
             }
         }
-        let mut slices = [&[][..]; MAX_RX_BATCH];
+        let mut slices = [IoSlice::new(&[]); MAX_RX_BATCH];
         for (dst, range) in slices.iter_mut().zip(ranges.iter()).take(count) {
-            *dst = &self.buf[range.clone()];
+            *dst = IoSlice::new(&self.buf[range.clone()]);
         }
         Ok(Some(RxBatch { slices, len: count }))
     }
@@ -1109,7 +1107,7 @@ impl<'a> Tx<'a> {
         if matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
             let activity = self.activity;
             if let Some(prefix) = self.prefix.take() {
-                write_vectored_all_counted(self.sock, &[&prefix, data], |_| {
+                write_pair_counted(self.sock, &prefix, data, |_| {
                     if let Some(a) = activity {
                         a.touch();
                     }
@@ -1150,7 +1148,7 @@ impl<'a> Tx<'a> {
         }
         if matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
             let activity = self.activity;
-            write_vectored_all_counted(self.sock, &[prefix, data], |_| {
+            write_pair_counted(self.sock, prefix, data, |_| {
                 if let Some(a) = activity {
                     a.touch();
                 }
@@ -1326,9 +1324,7 @@ mod tests {
                 let batch = rx.read_batch().await.unwrap().unwrap();
                 largest = largest.max(batch.as_slices().len());
                 done += batch.as_slices().iter().map(|s| s.len()).sum::<usize>();
-                write_vectored_all_counted(&out, batch.as_slices(), |_| {})
-                    .await
-                    .unwrap();
+                batch.write_to(&out, |_| {}).await.unwrap();
             }
             largest
         };
@@ -1389,7 +1385,7 @@ mod tests {
             while count.get() < total {
                 let batch = rx.read_batch().await.unwrap().unwrap();
                 let add = |n| count.set(count.get() + n as usize);
-                write_vectored_all_counted(&out, batch.as_slices(), add).await.unwrap();
+                batch.write_to(&out, add).await.unwrap();
             }
         };
         let longest = fairness::longest(Rc::clone(&sent), work).await;
@@ -1561,7 +1557,7 @@ mod tests {
         let mut left = expected.iter();
         while let Some(batch) = rx.read_batch().await.unwrap() {
             for data in batch.as_slices() {
-                assert_eq!(*data, left.next().unwrap().as_slice());
+                assert_eq!(&data[..], left.next().unwrap().as_slice());
             }
         }
         assert!(left.next().is_none());
