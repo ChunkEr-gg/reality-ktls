@@ -388,6 +388,8 @@ also needs faketime and bc. To test a server-only binary, set `BIN` to that
 binary and `CLIENT_BIN` to a client-capable build. Use an empty `E2E_WORK`
 directory to regenerate fixtures or change the download size with `BIG_MB`.
 
+CI runs the userspace suite against a checksum-pinned Xray-core release.
+
 The e2e suite drives the built-in client and Xray-core against one port, with
 nginx as the cover. It covers:
 - REALITY with and without Vision, and kTLS;
@@ -403,7 +405,12 @@ nginx as the cover. It covers:
 
 ### Kernel TLS without root or KVM
 
-`tests/uml/` runs the same suite inside a User-Mode Linux guest (kernel 6.8, `CONFIG_TLS=y`) whose root is the host filesystem, so nothing else needs installing:
+A manual run of the Server workflow also runs the suite inside a User-Mode
+Linux guest with kernel TLS enabled. The guest uses the host filesystem
+and binaries. To reproduce this locally, install the test dependencies
+above plus gcc, make, flex and bison. The build checks the SHA-256 of the
+default kernel source archive (6.8.12) before extraction. With a custom
+`KVER`, set `KERNEL_SHA256` to verify that archive.
 
 ```sh
 tests/uml/build.sh            # once: builds the guest kernel, ~10 minutes

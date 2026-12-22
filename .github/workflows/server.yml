@@ -12,6 +12,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --no-default-features
       - run: cargo test --locked --no-default-features
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit@0.23.0
@@ -48,6 +49,38 @@ jobs:
           name: reality-ktls-linux-x86_64
           path: target/reality-ktls-linux-x86_64.tar.gz
           if-no-files-found: error
+  interoperability:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install loopback test tools and verified Xray-core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nginx bc faketime
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          echo "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip" | sha256sum -c -
+          unzip -p xray.zip xray > xray
+          chmod +x xray
+      - run: cargo build --release --locked
+      - name: Test native and Xray clients with userspace TLS
+        env:
+          XRAY: ${{ runner.temp }}/xray
+          E2E_WORK: ${{ runner.temp }}/interop-e2e
+          ARGS: --no-kernel-tls
+          BIG_MB: '4'
+        run: tests/e2e/run.sh
+      - name: Verify real kernel TLS and splice under User-Mode Linux
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          XRAY: ${{ runner.temp }}/xray
+          UML_DIR: ${{ runner.temp }}/uml
+          TMPDIR: ${{ runner.temp }}
+          BIG_MB: '4'
+        run: |
+          sudo apt-get install -y bison flex libelf-dev libssl-dev iproute2
+          tests/uml/build.sh
+          tests/uml/run.sh
   desktop:
     runs-on: ubuntu-24.04
     steps:
