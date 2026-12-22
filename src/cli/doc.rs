@@ -69,32 +69,25 @@ impl Doc {
 
     pub fn set_bittorrent_block(&mut self, block: bool) -> Res<()> {
         let section = Some("outbound");
-        let Some(items) = self
-            .section(section)
-            .and_then(|t| t.get_mut("block"))
-            .and_then(Item::as_array_mut)
-        else {
+        let Some(item) = self.section(section).and_then(|t| t.get_mut("block")) else {
             return if block {
                 self.set(section, "block", Array::from_iter(["bittorrent"]))
             } else {
-                Err("expected outbound.block to be an array".into())
+                Ok(())
             };
         };
+        let items = item.as_array_mut().ok_or("expected outbound.block to be an array")?;
+        let matches = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("bittorrent"))
+        };
         if block {
-            items.push("bittorrent");
+            if !items.iter().any(matches) {
+                items.push("bittorrent");
+            }
         } else {
-            for index in (0..items.len()).rev() {
-                if items
-                    .get(index)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("bittorrent"))
-                {
-                    remove_array_entry(items, index);
-                }
-            }
-            if items.is_empty() {
-                self.unset(section, "block");
-            }
+            remove_array_entries(items, matches);
         }
         Ok(())
     }
@@ -126,11 +119,11 @@ impl Doc {
                 users.is_empty()
             }
             Some(Item::Value(Value::Array(users))) => {
-                let index = users.iter().position(|u| {
+                if !remove_array_entries(users, |u| {
                     u.as_inline_table().and_then(|u| u.get("name")).and_then(Value::as_str) == Some(name)
-                });
-                let Some(index) = index else { return false };
-                remove_array_entry(users, index);
+                }) {
+                    return false;
+                }
                 users.is_empty()
             }
             _ => return false,
@@ -147,26 +140,38 @@ impl Doc {
     }
 }
 
-/// A comment following a comma belongs to the *next* value's prefix in
-/// toml_edit. Carry it over when deleting that value.
-fn remove_array_entry(array: &mut Array, index: usize) {
-    let removed = array.remove(index);
-    let Some(prefix) = removed
-        .decor()
-        .prefix()
-        .and_then(|s| s.as_str())
-        .filter(|s| s.contains('#'))
-    else {
-        return;
-    };
-    if let Some(next) = array.get_mut(index) {
-        let before = next.decor().prefix().and_then(|s| s.as_str()).unwrap_or_default();
-        let combined = format!("{prefix}{before}");
-        next.decor_mut().set_prefix(combined);
-    } else {
-        let trailing = array.trailing().as_str().unwrap_or_default();
-        array.set_trailing(format!("{prefix}{trailing}"));
+/// After a comma, comments belong to the next value's prefix. Before the
+/// closing bracket they can also be a suffix. Move them to the next retained
+/// value or the end of the array before compacting it in one pass.
+fn remove_array_entries(array: &mut Array, remove: impl Fn(&Value) -> bool) -> bool {
+    let mut comments = String::new();
+    let mut changed = false;
+    for value in array.iter_mut() {
+        if remove(value) {
+            changed = true;
+            let decor = value.decor();
+            for raw in [decor.prefix(), decor.suffix()].into_iter().flatten() {
+                if let Some(s) = raw.as_str().filter(|s| s.contains('#')) {
+                    comments.push_str(s);
+                }
+            }
+        } else if !comments.is_empty() {
+            comments.push_str(value.decor().prefix().and_then(|s| s.as_str()).unwrap_or_default());
+            value.decor_mut().set_prefix(std::mem::take(&mut comments));
+        }
     }
+    if !changed {
+        return false;
+    }
+    if !comments.is_empty() {
+        comments.push_str(array.trailing().as_str().unwrap_or_default());
+        array.set_trailing(comments);
+    }
+    array.retain(|value| !remove(value));
+    if array.is_empty() {
+        array.set_trailing_comma(false);
+    }
+    true
 }
 
 /// A TOML string literal.
@@ -278,6 +283,56 @@ uuid = "u2"
         assert!(!d.unset(Some("reality"), "covers"));
         assert!(!d.unset(Some("nope"), "covers"));
         assert!(d.table().unwrap()["reality"].get("covers").is_none());
+    }
+
+    #[test]
+    fn setting_a_block_rule_twice_preserves_the_original_spelling() {
+        for before in [
+            "outbound = { block = [' BitTorrent '] }\n",
+            "outbound.block = ['bittorrent'] # keep\n",
+            "[outbound]\nblock = ['site.test', 'BITTORRENT']\n",
+        ] {
+            let mut doc = Doc::new(before).unwrap();
+            doc.set_bittorrent_block(true).unwrap();
+            assert_eq!(doc.text(), before);
+        }
+        for before in ["", "[outbound]\n", "[outbound]\nblock = [] # keep\n"] {
+            let mut doc = Doc::new(before).unwrap();
+            doc.set_bittorrent_block(false).unwrap();
+            assert_eq!(doc.text(), before);
+        }
+    }
+
+    #[test]
+    fn removing_the_last_block_rule_keeps_comments_and_round_trips() {
+        let mut doc = Doc::new("[outbound]\n# bypasses\nblock = [\n # comment\n 'BitTorrent',\n] # rules\n").unwrap();
+        doc.set_bittorrent_block(false).unwrap();
+        assert_eq!(doc.table().unwrap()["outbound"]["block"].as_array().unwrap().len(), 0);
+        let text = doc.text();
+        for comment in ["# bypasses", "# comment", "# rules"] {
+            assert!(text.contains(comment), "{text}");
+        }
+        doc.set_bittorrent_block(true).unwrap();
+        assert_eq!(
+            doc.table().unwrap()["outbound"]["block"][0].as_str(),
+            Some("bittorrent")
+        );
+    }
+
+    #[test]
+    fn removing_a_rule_retains_a_comment_before_the_closing_bracket() {
+        let mut doc = Doc::new("outbound.block = ['bittorrent' # notes\n]\n").unwrap();
+        doc.set_bittorrent_block(false).unwrap();
+        assert!(doc.text().contains("# notes"));
+        doc.table().unwrap();
+    }
+
+    #[test]
+    fn editing_block_rules_refuses_to_replace_a_non_array() {
+        let source = "outbound.block = 'example.com'\n";
+        let mut doc = Doc::new(source).unwrap();
+        assert!(doc.set_bittorrent_block(true).is_err());
+        assert_eq!(doc.text(), source);
     }
 
     #[test]
