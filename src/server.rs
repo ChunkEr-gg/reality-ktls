@@ -396,7 +396,7 @@ pub async fn serve(
             _ = hup.recv() => {
                 net::sd_notify("RELOADING=1");
                 let previous = current.read().ok().map(|s| Arc::clone(&s));
-                let outcome = match crate::config::load_with_listeners(&config_path, Some(&active_addresses)).and_then(|mut c| {
+                let outcome = match crate::config::snapshot(&config_path, Some(&active_addresses)).and_then(|(_, mut c)| {
                     if c.metrics_listen != metrics_listen {
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
                         c.metrics_listen = metrics_listen;

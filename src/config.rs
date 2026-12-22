@@ -209,6 +209,35 @@ pub fn load(path: &Path) -> Result<Config, String> {
     load_with_listeners(path, None)
 }
 
+/// Settings and credentials reopened by the running service must be files.
+/// Follow links (including certbot's), but check the opened descriptor so a
+/// replacement with a FIFO cannot stall reload, shutdown or a pending edit.
+pub fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+pub fn read_file(path: &Path) -> Result<String, String> {
+    open_file(path)
+        .and_then(std::io::read_to_string)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Keep the exact source with the settings it produced for stale-edit checks.
+pub fn snapshot(path: &Path, active: Option<&[SocketAddr]>) -> Result<(String, Config), String> {
+    let text = read_file(path)?;
+    let config = parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)?;
+    Ok((text, config))
+}
+
 /// Already-open sockets are authoritative on activation and reload. Their
 /// bind properties (including IPV6_V6ONLY) are enforced by the kernel.
 pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
@@ -390,8 +419,8 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             let key_file = r.private_key_file.clone().map(resolve);
             let encoded = match (r.private_key, &key_file) {
                 (Some(k), None) => k,
-                (None, Some(f)) => std::fs::read_to_string(f)
-                    .map_err(|e| format!("reality.private_key_file {}: {e}", f.display()))?
+                (None, Some(f)) => read_file(f)
+                    .map_err(|e| format!("reality.private_key_file {e}"))?
                     .trim()
                     .to_owned(),
                 _ => return Err("reality: set exactly one of private_key, private_key_file".into()),
@@ -766,6 +795,33 @@ mod tests {
     use super::*;
 
     const KEY: &str = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY";
+
+    #[test]
+    fn a_settings_link_must_still_point_to_a_file_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink("source", &link).unwrap();
+        std::fs::write(&source, KEY).unwrap();
+        assert_eq!(read_file(&link).unwrap(), KEY);
+        std::fs::remove_file(&source).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Keep both ends open so a regression fails without hanging the test.
+        let _pipe = std::fs::File::options().read(true).write(true).open(&source).unwrap();
+        assert!(open_file(&link).unwrap_err().to_string().contains("regular file"));
+        let text = "[reality]\nprivate_key_file='linked'\ncovers=['a.example:443']\nserver_names=['a.example']\n";
+        let error = parse(text, dir.path()).unwrap_err();
+        assert!(
+            error.contains("private_key_file") && error.contains("regular file"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn minimal_config_parses_with_derived_short_id() {
