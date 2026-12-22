@@ -7,11 +7,12 @@
 # Needs gcc, make, bc, curl. flex and bison are unpacked locally from .deb
 # files when missing, so no root is needed.
 set -euo pipefail
-# Private per-user directory, matching run.sh: the kernel built here is later
-# executed as this user, so it must not live somewhere another user can write.
-UML_DIR=${UML_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/reality-ktls/uml}; KVER=${KVER:-6.8.12}
-mkdir -p -m 700 "$UML_DIR"; cd "$UML_DIR"
-UML_DIR=$PWD
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=tests/uml/environment.sh
+source "$HERE/environment.sh"
+mkdir -p -- "$UML_DIR"
+check_private_path "$UML_DIR"
+cd "$UML_DIR"
 if ! command -v flex >/dev/null || ! command -v bison >/dev/null; then
   mkdir -p debs tools/root; (cd debs && apt-get download flex bison libfl2 libbison-dev m4)
   for d in debs/*.deb; do dpkg -x "$d" tools/root; done
@@ -19,8 +20,8 @@ if ! command -v flex >/dev/null || ! command -v bison >/dev/null; then
   export PATH=$T/usr/bin:$PATH LD_LIBRARY_PATH=$T/usr/lib/x86_64-linux-gnu BISON_PKGDATADIR=$T/usr/share/bison M4=$T/usr/bin/m4
 fi
 if [ ! -d "linux-$KVER" ]; then
-  rm -rf "linux-$KVER.tmp"
-  mkdir -p "linux-$KVER.tmp"
+  source_dir=$(mktemp -d -- "$UML_DIR/.linux-XXXXXXXX")
+  trap 'rm -rf -- "${source_dir:?}"' EXIT
   curl -fsSL --retry 3 -o linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz"
   if [ "$KVER" = 6.8.12 ]; then
     KERNEL_SHA256=19b31956d229b5b9ca5671fa1c74320179682a3d8d00fc86794114b21da86039
@@ -28,10 +29,12 @@ if [ ! -d "linux-$KVER" ]; then
   if [ -n "${KERNEL_SHA256:-}" ]; then
     echo "$KERNEL_SHA256  linux.tar.xz" | sha256sum -c -
   fi
-  tar xf linux.tar.xz -C "linux-$KVER.tmp" --strip-components=1
-  mv "linux-$KVER.tmp" "linux-$KVER"
+  tar xf linux.tar.xz -C "$source_dir" --strip-components=1
+  mv -T -- "$source_dir" "linux-$KVER"
+  trap - EXIT
 fi
-cd linux-$KVER
+check_private_path "linux-$KVER"
+cd "linux-$KVER"
 make ARCH=um defconfig
 scripts/config --enable TLS --enable CRYPTO_AES --enable CRYPTO_GCM --enable CRYPTO_CHACHA20POLY1305 \
   --enable HOSTFS --enable PROC_FS --enable SYSFS --enable TMPFS --enable DEVTMPFS \
