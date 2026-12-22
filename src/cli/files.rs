@@ -84,6 +84,30 @@ enum Previous<'a> {
     Edit(&'a str),
 }
 
+/// The descriptor can be inherited between fork and exec. Explicitly unlock
+/// the shared file description even if a child still holds a duplicate.
+struct ConfigLock(File);
+
+impl ConfigLock {
+    fn acquire(path: &Path, writable: bool) -> Res<Self> {
+        let file = File::options()
+            .read(true)
+            .write(writable)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("not saved: {}: {e}", path.display()))?;
+        file.try_lock()
+            .map_err(|e| format!("not saved: cannot lock {}: {e}", path.display()))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
     let conflict = || {
         format!(
@@ -92,17 +116,10 @@ fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
         )
     };
     let show = |e: std::io::Error| format!("not saved: {}: {e}", path.display());
-    let file = File::options()
-        .read(true)
-        .write(matches!(previous, Previous::Edit(_)))
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(show)?;
     // Hold the old inode through rename and directory sync. A delayed writer
     // may have opened that inode before a rename, so check the path as well.
-    file.try_lock()
-        .map_err(|e| format!("not saved: cannot lock {}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(show)?;
+    let lock = ConfigLock::acquire(path, matches!(previous, Previous::Edit(_)))?;
+    let meta = lock.0.metadata().map_err(show)?;
     if !meta.is_file() {
         return Err(format!("{}: expected a regular config file", path.display()));
     }
@@ -253,14 +270,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "old").unwrap();
-        let lock = File::open(&path).unwrap();
-        lock.lock().unwrap();
+        let lock = ConfigLock::acquire(&path, false).unwrap();
         assert!(edit(&path, "old", "updated").is_err());
         assert!(install(&path, Some(b"old"), "new").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert!(!backup_path(&path).exists());
+        // As with a concurrent fork, a duplicate can outlive the lock holder.
+        let inherited = lock.0.try_clone().unwrap();
         drop(lock);
-        assert!(edit(&path, "old", "updated").is_ok());
+        edit(&path, "old", "updated").unwrap();
+        drop(inherited);
     }
 
     #[test]
