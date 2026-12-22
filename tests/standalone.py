@@ -236,9 +236,11 @@ uuid = "{uuid}"
         reload("rejected")
         # A rejected reload must leave the old generation serving.
         assert subprocess.check_output(request) == b"standalone round trip"
-        write_config(user, 'allow_private_destinations = true\nlog_file = "."')
-        reload("log-file-failed")
-        assert subprocess.check_output(request) == b"standalone round trip"
+        os.mkfifo(work / "log-pipe")
+        for target in (".", "log-pipe"):
+            write_config(user, f'allow_private_destinations = true\nlog_file = "{target}"')
+            reload("log-file-failed")
+            assert subprocess.check_output(request) == b"standalone round trip"
         # A deferred monitoring change must still install the credential revocation.
         write_config("22222222-2222-4222-8222-222222222222",
                      f'allow_private_destinations = true\nmetrics_listen = "127.0.0.1:{monitor}"')
