@@ -57,8 +57,7 @@ const ITEMS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 fn load(path: &Path) -> Res<(Doc, Config)> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config = crate::config::parse(&text, path.parent().unwrap_or(Path::new(".")))?;
+    let (text, config) = super::snapshot(path)?;
     Ok((Doc::new(&text)?, config))
 }
 
@@ -239,14 +238,19 @@ fn list_users<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> 
 }
 
 /// The address for links: the config's, or asked for (and optionally saved).
-fn link_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, c: &Config) -> Res<Option<String>> {
+fn link_address<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    path: &Path,
+    source: &str,
+    c: &Config,
+) -> Res<Option<String>> {
     if c.public_address.is_some() || c.reality.is_none() {
         return Ok(None);
     }
     t.note("REALITY links need the server's public address.");
     let a = t.ask_valid("Public address", None, |s| valid_address(s).map(|()| s.to_owned()))?;
     if t.confirm("Save it as public_address?", true)? {
-        let (mut doc, _) = load(path)?;
+        let mut doc = Doc::new(source)?;
         doc.set(None, "public_address", a.as_str())?;
         actions::save(t, path, &doc)?;
     }
@@ -254,7 +258,7 @@ fn link_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, c: &Confi
 }
 
 fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let c = crate::config::load(path)?;
+    let (source, c) = super::snapshot(path)?;
     let mut names = user_names(&c);
     let name = if names.len() > 1 {
         names.push("Everyone");
@@ -263,18 +267,15 @@ fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     } else {
         None
     };
-    let address = link_address(t, path, &c)?;
+    let address = link_address(t, path, &source, &c)?;
     actions::print_links(t, &c, name, address.as_deref());
     Ok(())
 }
 
 fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let (mut doc, c) = load(path)?;
+    let (source, c) = super::snapshot(path)?;
     let taken: HashSet<_> = c.users.iter().map(|u| u.name.as_str()).collect();
-    let default = (1usize..)
-        .map(|n| format!("user{n}"))
-        .find(|cand| !taken.contains(cand.as_str()))
-        .unwrap_or_else(|| "user".into());
+    let default = super::suggest_user(1, |name| taken.contains(name));
     let name = t.ask_valid("Name", Some(&default), |s| {
         valid_user_name(s)?;
         if taken.contains(s) {
@@ -288,13 +289,14 @@ fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             .map(|u| util::format_uuid(&u))
             .ok_or_else(|| "not a UUID".to_owned())
     })?;
+    let mut doc = Doc::new(&source)?;
     doc.add_user(&name, &uuid)?;
     let Some(action) = actions::save(t, path, &doc)? else {
         return Ok(());
     };
     actions::apply(t, path, action)?;
-    let c = crate::config::load(path)?;
-    let address = link_address(t, path, &c)?;
+    let (source, c) = super::snapshot(path)?;
+    let address = link_address(t, path, &source, &c)?;
     actions::print_links(t, &c, Some(&name), address.as_deref());
     Ok(())
 }
@@ -635,6 +637,23 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, text).unwrap();
         TempConfig { path }
+    }
+
+    #[test]
+    fn saving_an_address_cannot_overwrite_a_change_during_the_prompt() {
+        let path = temp_config("link-conflict");
+        let (mut doc, _) = load(&path).unwrap();
+        doc.unset(None, "public_address");
+        let original = doc.text();
+        std::fs::write(&path, &original).unwrap();
+        let config = crate::config::load(&path).unwrap();
+        doc.set(None, "public_address", "other.example.org").unwrap();
+        std::fs::write(&path, doc.text()).unwrap();
+        let mut t = scripted("new.example.org\ny\n");
+        let error = link_address(&mut t, &path, &original, &config).unwrap_err();
+        assert!(error.contains("changed since it was read"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
+        assert!(!files::backup_path(&path).exists());
     }
 
     #[test]

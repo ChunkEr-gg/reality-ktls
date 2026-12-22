@@ -18,6 +18,21 @@ pub use menu::command as menu;
 pub use setup::command as setup;
 pub use term::stdin_is_tty;
 
+/// Keep the exact source of the settings shown to the operator. An edit must
+/// fail if a different version is on disk by the time a prompt is answered.
+fn snapshot(path: &Path) -> Res<(String, crate::config::Config)> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config = crate::config::parse(&text, path.parent().unwrap_or(Path::new(".")))?;
+    Ok((text, config))
+}
+
+fn suggest_user(start: usize, taken: impl Fn(&str) -> bool) -> String {
+    (start..)
+        .map(|n| format!("user{n}"))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| "user".into())
+}
+
 /// Names end up in share-link fragments and in `key=value` log lines.
 fn valid_user_name(s: &str) -> Result<(), String> {
     if s.is_empty()
@@ -61,9 +76,7 @@ fn show_cover_report<R: BufRead, W: Write>(t: &mut Term<R, W>, lines: &[Line]) -
 /// A running service is reloaded after a change when this runs as root.
 pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     let mut t = Term::new(std::io::empty(), std::io::stdout(), term::want_color());
-    let text = std::fs::read_to_string(config_path).map_err(|e| format!("{}: {e}", config_path.display()))?;
-    let base = config_path.parent().unwrap_or(Path::new("."));
-    let config = crate::config::parse(&text, base)?;
+    let (text, config) = snapshot(config_path)?;
     let exists = |n: &str| config.users.iter().any(|u| u.name == n);
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if matches!(args.as_slice(), [] | ["list"]) {
@@ -95,7 +108,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
         _ => return Err("user: list | add NAME [UUID] | remove NAME".into()),
     };
     let proposed = d.text();
-    let new = crate::config::parse(&proposed, base)?;
+    let new = crate::config::parse(&proposed, config_path.parent().unwrap_or(Path::new(".")))?;
     crate::server::preflight(&new)?;
     files::edit(config_path, d.source(), &proposed)?;
     if action.0 == "add" {
