@@ -144,40 +144,51 @@ fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
         Previous::Setup(_) => (path, backup_path(path), None, 0o640),
         Previous::Edit(before) => (
             target.as_path(),
-            editor_backup(path, before)?,
+            editor_backup(path, before, &meta)?,
             Some(&meta),
             meta.mode() & 0o777,
         ),
     };
-    if fs::canonicalize(parent(&backup))
-        .map_err(show)?
-        .join(backup.file_name().ok_or("invalid backup path")?)
-        == target
-    {
-        return Err("not saved: the backup is the linked configuration itself".into());
-    }
     let tmp = stage(dest, text.as_bytes(), owner, mode).map_err(|e| format!("{e}; nothing was changed"))?;
     verify()?;
+    if aliases_config(&backup, &meta)? {
+        return Err(format!(
+            "not saved: {} points to the live configuration",
+            backup.display()
+        ));
+    }
     write_snapshot(&meta, expected, &backup)?;
     verify()?;
     publish(tmp, dest)?;
     Ok(backup)
 }
 
+/// A config link can reach the active file through the backup name itself.
+/// Comparing the resolved file identities catches intermediate links too.
+fn aliases_config(backup: &Path, config: &Metadata) -> Res<bool> {
+    match fs::metadata(backup) {
+        Ok(other) if other.is_file() => Ok((config.dev(), config.ino()) == (other.dev(), other.ino())),
+        Ok(_) => Err(format!("{}: expected a regular backup file", backup.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", backup.display())),
+    }
+}
+
 /// Prefer the usual recovery files, but never evict a stronger configuration
 /// from either one. Overflow snapshots are separate for each weaker tier.
-fn editor_backup(path: &Path, previous: &str) -> Res<PathBuf> {
+fn editor_backup(path: &Path, previous: &str, meta: &Metadata) -> Res<PathBuf> {
     let tier = config_tier(path, previous);
+    let available = |candidate: &Path| -> Res<bool> {
+        Ok(!aliases_config(candidate, meta)? && snapshot_tier(path, candidate)?.is_none_or(|saved| saved <= tier))
+    };
     for backup in [backup_path(path), path.with_added_extension("previous")] {
-        match snapshot_tier(path, &backup)? {
-            Some(saved) if saved > tier => continue,
-            _ => return Ok(backup),
+        if available(&backup)? {
+            return Ok(backup);
         }
     }
     let suffix = match tier {
         0 => "draft",
         1 => "incomplete",
-        // Only a standalone configuration can outrank this one in both files.
         _ => "activated",
     };
     let overflow = path.with_added_extension(suffix);
@@ -185,7 +196,7 @@ fn editor_backup(path: &Path, previous: &str) -> Res<PathBuf> {
     for index in 1_u64.. {
         // Installing a certificate can make an old snapshot usable without
         // changing its bytes. Recheck every destination, including numbered ones.
-        if snapshot_tier(path, &candidate)?.is_none_or(|saved| saved <= tier) {
+        if available(&candidate)? {
             return Ok(candidate);
         }
         candidate = overflow.with_added_extension(index.to_string());
@@ -263,6 +274,33 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(backup_path(&path)).unwrap(), [0xff, 0]);
         assert_eq!(fs::read(original).unwrap(), [0xff, 0]);
+    }
+
+    #[test]
+    fn recovery_files_cannot_replace_a_link_in_the_config_path() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let live = dir.path().join("active.toml");
+        let backup = backup_path(&path);
+        fs::write(&live, "old").unwrap();
+        symlink("active.toml", &backup).unwrap();
+        symlink("config.toml.bak", &path).unwrap();
+
+        // Setup promises a specific backup name. A conflict must fail
+        // before publishing anything, preserving both links.
+        assert!(install(&path, Some(b"old"), "new").is_err());
+        assert_eq!(fs::read_link(&backup).unwrap(), Path::new("active.toml"));
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("config.toml.bak"));
+        assert_eq!(fs::read(&live).unwrap(), b"old");
+
+        // An edit can use a different recovery name and follow both links.
+        let saved = edit(&path, "old", "updated").unwrap();
+        assert_eq!(saved, path.with_added_extension("previous"));
+        assert_eq!(fs::read(&saved).unwrap(), b"old");
+        assert_eq!(fs::read(&live).unwrap(), b"updated");
+        assert_eq!(fs::canonicalize(&path).unwrap(), live);
+        assert!(backup.is_symlink());
     }
 
     #[test]
