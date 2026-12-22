@@ -69,7 +69,7 @@ async fn direct_domains(binary: &Path, link: &str, pin: &str) {
         direct_domains: "Direct.Test.".into(),
         ..Settings::default()
     };
-    let mut cfg = config(&profile, &["127.0.0.1".parse().unwrap()], listen, &settings).unwrap();
+    let mut cfg = config(&profile, ["127.0.0.1".parse().unwrap()], listen, &settings).unwrap();
     // Keep the test offline, and make a missed rule fail locally.
     let resolver = cfg["dns"]["servers"]
         .as_array_mut()
@@ -109,16 +109,23 @@ async fn direct_domains(binary: &Path, link: &str, pin: &str) {
     result.unwrap();
 }
 
-async fn exercise(binary: &Path, link: &str, pin: &str, valid: bool) {
+async fn exercise(binary: &Path, link: &str, pin: &str, valid: bool, fixed: Option<[IpAddr; 2]>) {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = origin.local_addr().unwrap().port();
     let profile = SavedProfile::new("", link, pin).unwrap();
     let listen = "127.0.0.1:0".parse().unwrap();
     let (stop, cancel) = oneshot::channel();
     let (tx, mut events) = mpsc::unbounded_channel();
-    let core = run_core(binary, profile, listen, Settings::default(), cancel, move |event| {
-        tx.send(event).unwrap();
-    });
+    let core = async move {
+        let emit = move |event| tx.send(event).unwrap();
+        if let Some(hosts) = fixed {
+            let cfg = config(&profile, hosts, listen, &Settings::default())?;
+            let payload = serde_json::to_vec(&cfg).unwrap();
+            supervise(spawn_core(binary)?, &payload, listen, cancel, emit).await
+        } else {
+            run_core(binary, profile, listen, Settings::default(), cancel, emit).await
+        }
+    };
     tokio::pin!(core);
     let exercise = async {
         let addr = await_listener(&mut events).await;
@@ -154,9 +161,14 @@ async fn exercise(binary: &Path, link: &str, pin: &str, valid: bool) {
 async fn desktop_core_pinned_tls_round_trip() {
     let binary = std::env::var_os("RK_DESKTOP_CORE").expect("set RK_DESKTOP_CORE");
     crate::client::tests::with_test_server(async |server, link, pin| {
-        exercise(Path::new(&binary), &link, &pin, true).await;
-        exercise(Path::new(&binary), &link, &"00".repeat(32), false).await;
+        exercise(Path::new(&binary), &link, &pin, true, None).await;
+        exercise(Path::new(&binary), &link, &"00".repeat(32), false, None).await;
         direct_domains(Path::new(&binary), &link, &pin).await;
+        // Exercise a fixed multi-address answer even on IPv4-only hosts. The
+        // fixture listens on 127.0.0.1 only. No system DNS query is needed.
+        let named = link.replace("@127.0.0.1:", "@Edge.Test.:");
+        let hosts = ["127.0.0.2".parse().unwrap(), server.ip()];
+        exercise(Path::new(&binary), &named, &pin, true, Some(hosts)).await;
         let local: Vec<_> = tokio::net::lookup_host(("localhost", server.port()))
             .await
             .unwrap()
@@ -165,7 +177,7 @@ async fn desktop_core_pinned_tls_round_trip() {
             // On dual-stack hosts localhost often lists ::1 first. The
             // fixture only listens on IPv4, and must still be reachable.
             let localhost = link.replace("@127.0.0.1:", "@localhost:");
-            exercise(Path::new(&binary), &localhost, &pin, true).await;
+            exercise(Path::new(&binary), &localhost, &pin, true, None).await;
         }
     })
     .await;
