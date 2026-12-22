@@ -366,11 +366,17 @@ eviction of idle entries, and session id ≠ 0.
   Positive answers are cached for their TTL, clamped to `min_ttl..max_ttl`. Negative
   answers are cached 10 s and failures 2 s, counted from when the answer arrives. A CNAME
   chain's lowest TTL bounds the answer's. Pending slots count toward `cache_size`, and a
-  slot whose lookup was abandoned is evicted. With no servers, the system resolver is used
-  with `system_ttl`, on the absolute name (`host.`), and `localhost` is loopback. The stub resolver uses a random ID and a fresh socket per query,
-  checks the question, sends EDNS(0) at 1232, falls back to TCP on TC, and queries A and
-  AAAA in parallel; when one of them fails (not merely empty), the other's addresses are
-  cached only for the failure TTL, so the lost family is asked again soon.
+  slot whose lookup was abandoned is evicted. A hit in the last quarter of the TTL starts
+  one refresh in the background, so a name in steady use never makes a connection wait;
+  if the refresh fails or loses a family, the old answer serves out its TTL. With no
+  servers, the system resolver is used with `system_ttl`, on the absolute name (`host.`),
+  and `localhost` is loopback. The stub resolver uses a random ID and a fresh socket per
+  query, checks the question, sends EDNS(0) at 1232 and falls back to TCP on TC. It sends
+  an unanswered query again after 400 ms (doubling), and asks the next server as well
+  after 1 s of silence, or at once on a failure; the server that answered is asked first
+  from then on. A and AAAA are queried in parallel; when one of them fails (not merely
+  empty), the other's addresses are cached only for the failure TTL, so the lost family
+  is asked again soon.
 - Cover-relay limit (`server.rs`): a second resizable `Limiter` of half of
   `max_connections` (at least 1), taken with `try_admit` before a cover is dialled and
   held for the whole splice. With none free the client is reset at once
