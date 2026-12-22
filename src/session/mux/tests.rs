@@ -876,17 +876,11 @@ fn small_buffer_listener() -> TcpListener {
 /// keeps its stream open: the stuck backlog fits the budgets, so the
 /// reaper leaves it alone, and the idle timeout must still end the
 /// session once nothing has moved for STALL_GRACE.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_stuck_upload_within_budget_does_not_hold_the_session_forever() {
     const TOTAL: usize = 1024 * 1024; // under MAX_TCP_BACKLOG
     let listener = small_buffer_listener();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let (s, _) = listener.accept().await.unwrap();
-        // Holds the connection open and never reads.
-        std::future::pending::<()>().await;
-        drop(s);
-    });
     let ctx = test_ctx_idle(1);
     let (up, up_rx) = unbounded_channel::<Vec<u8>>();
     let (down_tx, _down_rx) = unbounded_channel();
@@ -902,8 +896,22 @@ async fn a_stuck_upload_within_budget_does_not_hold_the_session_forever() {
         sent += n;
     }
     up.send(chunk).unwrap(); // no End: the stream stays open
+    // A paused clock can reach the dial timeout before the OS reports
+    // readiness. Confirm the upload actually started before timing the stall.
+    let mux = serve_mux(&ctx, &mut rx, &mut tx);
+    tokio::pin!(mux);
+    let wait_for_data = async {
+        let (peer, _) = listener.accept().await.unwrap();
+        assert_eq!(peer.peek(&mut [0]).await.unwrap(), 1);
+        peer
+    };
+    let _peer = tokio::select! {
+        r = &mut mux => panic!("session ended before the upload began: {r:?}"),
+        peer = tokio::time::timeout(Duration::from_secs(5), wait_for_data) => peer.unwrap(),
+    };
+    tokio::time::pause();
     let started = tokio::time::Instant::now();
-    let r = tokio::time::timeout(STALL_GRACE * 3, serve_mux(&ctx, &mut rx, &mut tx)).await;
+    let r = tokio::time::timeout(STALL_GRACE * 3, mux).await;
     assert!(r.expect("a stuck upload must not hold the session forever").is_ok());
     let took = started.elapsed();
     assert!(
