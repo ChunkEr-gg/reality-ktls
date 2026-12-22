@@ -492,65 +492,62 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
         // What goes out together: datagrams already waiting for one destination.
         let mut batch: Vec<Vec<u8>> = Vec::new();
         let mut charges: Vec<UdpCharge> = Vec::new();
-        let mut held: Option<Datagram> = None;
-        loop {
-            let next = match held.take() {
-                Some(datagram) => Some(datagram),
-                None => data_rx.recv().await,
-            };
-            let Some((addr, port, data, charge)) = next else { return };
-            let now = tokio::time::Instant::now();
-            let resolved = match &last {
-                // The own-address list may have been refreshed since: an
-                // address that became ours is resolved (and refused) again.
-                Some((a, p, sa, at))
-                    if *a == addr && *p == port && now < *at + UDP_RESOLVE_REUSE && !shared.local.contains(sa.ip()) =>
+        // Take only what's ready. Return channel slots in one operation
+        // per burst, but keep each datagram charged through its send.
+        let mut ready = Vec::new();
+        while data_rx.recv_many(&mut ready, GSO_MAX).await != 0 {
+            let mut requests = ready.drain(..).peekable();
+            while let Some((addr, port, data, charge)) = requests.next() {
+                let now = tokio::time::Instant::now();
+                let resolved = match &last {
+                    // The own-address list may have been refreshed since: an
+                    // address that became ours is resolved (and refused) again.
+                    Some((a, p, sa, at))
+                        if *a == addr
+                            && *p == port
+                            && now < *at + UDP_RESOLVE_REUSE
+                            && !shared.local.contains(sa.ip()) =>
+                    {
+                        Ok(*sa)
+                    }
+                    _ => {
+                        let r = shared
+                            .outbound
+                            .resolve_udp(&addr, port, &shared.local, prefer)
+                            .await
+                            .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
+                        if matches!(&addr, Address::V4(_)) {
+                            last = r.as_ref().ok().map(|sa| (addr.clone(), port, *sa, now));
+                        }
+                        r
+                    }
+                };
+                let Ok(sa) = resolved else { continue };
+                batch.push(data);
+                charges.push(charge);
+                while let Some((_, _, data, charge)) = requests.next_if(|(a, p, ..)| *a == addr && *p == port) {
+                    batch.push(data);
+                    charges.push(charge);
+                }
+                if bt.on {
+                    batch.retain(|data| !bt.blocks(sa, data));
+                }
+                if !batch.is_empty()
+                    && let Some(h) = &hub
+                    && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
                 {
-                    Ok(*sa)
-                }
-                _ => {
-                    let r = shared
-                        .outbound
-                        .resolve_udp(&addr, port, &shared.local, prefer)
-                        .await
-                        .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
-                    if matches!(&addr, Address::V4(_)) {
-                        last = r.as_ref().ok().map(|sa| (addr.clone(), port, *sa, now));
+                    // Replies from this destination belong to this sub-session.
+                    let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
+                    if before != seen || evicted || routed.len() >= ROUTE_CAP {
+                        routed.clear();
                     }
-                    r
+                    routed.insert(sa);
+                    seen = after;
                 }
-            };
-            let Ok(sa) = resolved else { continue };
-            batch.push(data);
-            charges.push(charge);
-            while batch.len() < GSO_MAX {
-                match data_rx.try_recv() {
-                    Ok((a, p, data, charge)) if a == addr && p == port => {
-                        batch.push(data);
-                        charges.push(charge);
-                    }
-                    other => {
-                        held = other.ok();
-                        break;
-                    }
-                }
+                sock.send_all(&batch, sa).await;
+                batch.clear();
+                charges.clear();
             }
-            batch.retain(|data| !bt.blocks(sa, data));
-            if !batch.is_empty()
-                && let Some(h) = &hub
-                && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
-            {
-                // Replies from this destination belong to this sub-session.
-                let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
-                if before != seen || evicted || routed.len() >= ROUTE_CAP {
-                    routed.clear();
-                }
-                routed.insert(sa);
-                seen = after;
-            }
-            sock.send_all(&batch, sa).await;
-            batch.clear();
-            charges.clear();
         }
     };
     let down = async {

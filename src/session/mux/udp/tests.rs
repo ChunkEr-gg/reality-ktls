@@ -322,6 +322,38 @@ async fn the_hub_batches_per_sub_session() {
     assert!(a_rx.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn a_queued_burst_preserves_destinations_order_and_the_last_datagram_on_end() {
+    let ctx = test_ctx();
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peers = [&a, &b];
+    let mut expected = [Vec::new(), Vec::new()];
+    let mut wire = Vec::new();
+    for i in 0..GSO_MAX + 7 {
+        let index = (i / 3) % 2;
+        let (addr, port) = v4(peers[index].local_addr().unwrap().port());
+        let data = (i as u16).to_be_bytes();
+        let gid = (i == 0).then_some([1; 8]);
+        codec::encode_udp(&mut wire, 7, &addr, port, gid.as_ref(), &data);
+        expected[index].push(data);
+    }
+    codec::encode_end(&mut wire, 7, 0);
+    run_mux(&ctx, |up, _| async move { up.send(wire).unwrap() }).await;
+
+    for (peer, packets) in peers.into_iter().zip(expected) {
+        for packet in packets {
+            let mut buf = [0; 3];
+            let n = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf))
+                .await
+                .expect("missing datagram")
+                .unwrap();
+            assert_eq!(buf[..n], packet);
+        }
+        assert_eq!(peer.try_recv(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+}
+
 /// Sent and blocked datagrams give their share of the session's budget
 /// back at once, not when the sub-session next sends something.
 #[tokio::test]
