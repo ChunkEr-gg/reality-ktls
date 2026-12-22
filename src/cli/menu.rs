@@ -300,12 +300,10 @@ fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             .ok_or_else(|| "not a UUID".to_owned())
     })?;
     doc.add_user(&name, &uuid)?;
-    let Some(runnable) = actions::save_for_apply(t, path, &doc)? else {
+    let Some(action) = actions::save(t, path, &doc)? else {
         return Ok(());
     };
-    if runnable {
-        actions::apply(t, path, false)?;
-    }
+    actions::apply(t, path, action)?;
     let c = crate::config::load(path)?;
     let address = link_address(t, path, &c)?;
     actions::print_links(t, &c, &name, address.as_deref());
@@ -324,8 +322,8 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     if !doc.remove_user(&name) {
         return Err(format!("could not find `{name}` in the file"));
     }
-    if actions::save_for_apply(t, path, &doc)? == Some(true) {
-        actions::apply(t, path, false)?;
+    if let Some(action) = actions::save(t, path, &doc)? {
+        actions::apply(t, path, action)?;
     }
     Ok(())
 }
@@ -395,9 +393,9 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     }
     let listen: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
     doc.set(None, "listen", toml_edit::Array::from_iter(listen))?;
-    if actions::save_for_apply(t, path, &doc)? == Some(true) {
+    if let Some(action) = actions::save(t, path, &doc)? {
         t.note("Remember to open the new port in the firewall.");
-        actions::apply(t, path, true)?;
+        actions::apply(t, path, action)?;
     }
     Ok(())
 }
@@ -439,8 +437,8 @@ fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Re
         return Ok(());
     }
     doc.set(None, "log_level", levels[i])?;
-    if actions::save_for_apply(t, path, &doc)? == Some(true) {
-        actions::apply(t, path, false)?;
+    if let Some(action) = actions::save(t, path, &doc)? {
+        actions::apply(t, path, action)?;
     }
     Ok(())
 }
@@ -457,8 +455,8 @@ fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> R
         return Ok(());
     }
     doc.set_bittorrent_block(!on)?;
-    if actions::save_for_apply(t, path, &doc)? == Some(true) {
-        actions::apply(t, path, false)?;
+    if let Some(action) = actions::save(t, path, &doc)? {
+        actions::apply(t, path, action)?;
     }
     Ok(())
 }
@@ -541,7 +539,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
         }
         Some(action) => {
             t.ok("the edited config passed validation");
-            actions::apply(t, path, matches!(action, actions::EditApply::Restart))
+            actions::apply(t, path, action)
         }
     }
 }
@@ -701,7 +699,14 @@ echo '# another writer' >> "$1"
             });
             workers.map(|worker| worker.join().unwrap())
         });
-        assert_eq!(writes.iter().filter(|r| matches!(r, Ok(true))).count(), 1, "{writes:?}");
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|r| matches!(r, Ok(Some(actions::EditApply::Reload))))
+                .count(),
+            1,
+            "{writes:?}"
+        );
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), original);
         assert!(crate::config::load(&path).unwrap().log_level < 2);
     }
@@ -718,7 +723,10 @@ echo '# another writer' >> "$1"
         let before = old.metadata().unwrap();
         let (mut doc, _) = load(&link).unwrap();
         doc.set(None, "log_level", "warn").unwrap();
-        assert!(actions::save(&mut scripted(""), &link, &doc).unwrap());
+        assert_eq!(
+            actions::save(&mut scripted(""), &link, &doc).unwrap(),
+            Some(actions::EditApply::Reload)
+        );
         let mut snapshot = String::new();
         old.read_to_string(&mut snapshot).unwrap();
         assert_eq!(
@@ -765,6 +773,37 @@ echo '# another writer' >> "$1"
     }
 
     #[test]
+    fn a_listener_change_requires_restart() {
+        let path = temp_config("restart-for-listen");
+        let (mut doc, _) = load(&path).unwrap();
+        doc.set(None, "listen", toml_edit::Array::from_iter(["[::]:8443"]))
+            .unwrap();
+        assert_eq!(
+            actions::save(&mut scripted(""), &path, &doc).unwrap(),
+            Some(actions::EditApply::Restart)
+        );
+    }
+
+    #[test]
+    fn a_failed_preflight_can_be_cancelled_or_saved_without_applying() {
+        let path = temp_config("preflight");
+        let (mut doc, _) = load(&path).unwrap();
+        doc.set(None, "log_file", ".").unwrap();
+        assert_eq!(actions::save(&mut scripted("n\n"), &path, &doc).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.source());
+        assert!(!files::backup_path(&path).exists());
+        assert_eq!(
+            actions::save(&mut scripted("y\n"), &path, &doc).unwrap(),
+            Some(actions::EditApply::Manual)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
+        assert_eq!(
+            std::fs::read_to_string(files::backup_path(&path)).unwrap(),
+            doc.source()
+        );
+    }
+
+    #[test]
     fn menu_rejects_monitor_port_before_saving_or_restarting() {
         let path = temp_config("monitor-port");
         let source = format!(
@@ -797,7 +836,10 @@ echo '# another writer' >> "$1"
         let mut doc = Doc::new(&source).unwrap();
         doc.set(None, "log_level", "debug").unwrap();
         let mut t = scripted("");
-        assert!(actions::save(&mut t, &path, &doc).unwrap());
+        assert_eq!(
+            actions::save(&mut t, &path, &doc).unwrap(),
+            Some(actions::EditApply::Reload)
+        );
         assert!(output(&t).contains("Standalone startup would fail"));
 
         let previous = std::fs::read_to_string(&path).unwrap();
@@ -854,7 +896,10 @@ echo '# another writer' >> "$1"
 
         let mut doc = Doc::new(&revised).unwrap();
         doc.set(None, "log_level", "info").unwrap();
-        assert!(actions::save(&mut scripted(""), &path, &doc).unwrap());
+        assert_eq!(
+            actions::save(&mut scripted(""), &path, &doc).unwrap(),
+            Some(actions::EditApply::Reload)
+        );
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -937,7 +982,10 @@ echo '# another writer' >> "$1"
         std::fs::write(&backup, [0xff, 0xfe, 0x23, 0]).unwrap();
         let mut doc = Doc::new(&original).unwrap();
         doc.set(None, "log_level", "debug").unwrap();
-        assert!(actions::save(&mut scripted(""), &path, &doc).unwrap());
+        assert_eq!(
+            actions::save(&mut scripted(""), &path, &doc).unwrap(),
+            Some(actions::EditApply::Reload)
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
         // A real I/O error must still block the write.

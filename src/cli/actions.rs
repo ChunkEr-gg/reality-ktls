@@ -38,6 +38,7 @@ pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, na
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditApply {
     Reload,
     Restart,
@@ -88,23 +89,24 @@ pub fn check_edit_bindings<R: BufRead, W: Write>(
     })
 }
 
-/// Outcome of `save_for_apply`: `None` if cancelled, `Some(true)` if saved and
-/// passes full server validation, `Some(false)` if saved after "Save anyway?".
-pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<bool>> {
+/// Returns the action appropriate for the validated bindings. A cancelled
+/// edit returns None. A draft saved despite a failed check stays manual.
+pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<EditApply>> {
     let text = doc.text();
     let base = path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
-    if matches!(check_edit_bindings(t, &config, doc.source())?, EditApply::Manual) {
+    let action = check_edit_bindings(t, &config, doc.source())?;
+    if action == EditApply::Manual {
         return Err("use the editor to stage this repair and check the live listeners before restarting".into());
     }
-    let runnable = match crate::server::preflight(&config) {
-        Ok(_) => true,
+    let action = match crate::server::preflight(&config) {
+        Ok(()) => action,
         Err(e) => {
             t.warn(&format!("the server would refuse this config: {e}"));
             if !t.confirm("Save anyway?", false)? {
                 return Ok(None);
             }
-            false
+            EditApply::Manual
         }
     };
     let backup = files::edit(path, doc.source(), &text)?;
@@ -113,13 +115,7 @@ pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc
         path.display(),
         backup.display()
     ));
-    Ok(Some(runnable))
-}
-
-/// Validates `doc` like `check` does and writes it. False when the user
-/// chose not to save a config that fails the full check.
-pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
-    Ok(save_for_apply(t, path, doc)?.is_some())
+    Ok(Some(action))
 }
 
 /// Check the running process, including when the installed unit has been
@@ -154,11 +150,11 @@ pub fn reload<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> 
     Ok(())
 }
 
-pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, restart: bool) -> Res<()> {
-    if running_config(t, path).is_none() {
+pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, action: EditApply) -> Res<()> {
+    if action == EditApply::Manual || running_config(t, path).is_none() {
         return Ok(());
     }
-    if restart {
+    if action == EditApply::Restart {
         if t.confirm("Restart the service now (open connections are closed)?", true)?
             && running_config(t, path).is_some()
         {
