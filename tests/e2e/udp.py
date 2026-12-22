@@ -51,7 +51,7 @@ def recv_exact(s, n):
 
 
 def client(socks_port, target_port):
-    ctl = socket.create_connection(("127.0.0.1", socks_port))
+    ctl = socket.create_connection(("127.0.0.1", socks_port), timeout=15)
     ctl.sendall(b"\x05\x01\x00")
     assert recv_exact(ctl, 2) == b"\x05\x00", "socks auth"
     ctl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")  # UDP ASSOCIATE

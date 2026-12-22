@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds a User-Mode Linux kernel with CONFIG_TLS=y, for testing kernel TLS on
 # a machine whose own kernel has none and that has no KVM or root.
-#   UML_DIR  work directory (default /tmp/rk-uml)
+#   UML_DIR  work directory (default ${XDG_CACHE_HOME:-$HOME/.cache}/reality-ktls/uml)
 #   KVER     kernel version (default 6.8.12)
 # Needs gcc, make, bc, curl. flex and bison are unpacked locally from .deb
 # files when missing, so no root is needed.
@@ -16,7 +16,13 @@ if ! command -v flex >/dev/null || ! command -v bison >/dev/null; then
   T=$UML_DIR/tools/root
   export PATH=$T/usr/bin:$PATH LD_LIBRARY_PATH=$T/usr/lib/x86_64-linux-gnu BISON_PKGDATADIR=$T/usr/share/bison M4=$T/usr/bin/m4
 fi
-[ -d linux-$KVER ] || { curl -fsS -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz && tar xf linux.tar.xz; }
+if [ ! -d "linux-$KVER" ]; then
+  rm -rf "linux-$KVER.tmp"
+  mkdir -p "linux-$KVER.tmp"
+  curl -fsS -o linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz"
+  tar xf linux.tar.xz -C "linux-$KVER.tmp" --strip-components=1
+  mv "linux-$KVER.tmp" "linux-$KVER"
+fi
 cd linux-$KVER
 make ARCH=um defconfig
 scripts/config --enable TLS --enable CRYPTO_AES --enable CRYPTO_GCM --enable CRYPTO_CHACHA20POLY1305 \
