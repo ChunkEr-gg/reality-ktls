@@ -33,6 +33,7 @@ use worker::Worker;
 
 const FAILED_TEXT: Color32 = Color32::from_rgb(255, 174, 177);
 const MAX_LOG: usize = 80;
+const TRAFFIC_SAMPLES: usize = 60;
 const COPIED_DISPLAY: Duration = Duration::from_secs(2);
 
 /// Ask helpers to shut down even if a crash bypasses the GUI's exit hook.
@@ -881,7 +882,7 @@ impl Traffic {
         let (elapsed, old_up, old_down) = self.previous.replace((at, up, down)).map_or((1.0, 0, 0), |(t, u, d)| {
             (at.saturating_duration_since(t).as_secs_f32().max(0.001), u, d)
         });
-        if self.samples.len() == 60 {
+        if self.samples.len() == TRAFFIC_SAMPLES {
             self.samples.pop_front();
         }
         self.samples.push_back((
@@ -908,7 +909,7 @@ impl Traffic {
                 .enumerate()
                 .map(|(i, (u, d))| {
                     pos2(
-                        plot.right() - i as f32 * plot.width() / 59.0,
+                        plot.right() - i as f32 * plot.width() / (TRAFFIC_SAMPLES - 1) as f32,
                         plot.bottom() - (if download { *d } else { *u }) / peak * plot.height(),
                     )
                 })
