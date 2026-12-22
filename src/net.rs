@@ -471,7 +471,47 @@ pub struct DualUdp {
     gso_limit: AtomicUsize,
 }
 
-/// Most datagrams one `recv_batch` returns.
+/// Everything one recvmmsg slot points at besides the packet bytes.
+struct UdpSlot {
+    iov: libc::iovec,
+    name: libc::sockaddr_in6,
+    gro: GroControl,
+}
+
+/// A Linux UDP_GRO control message carries the segment length as an int.
+/// C layout leaves room for the trailing alignment padding on 64-bit hosts.
+#[repr(C)]
+struct GroControl {
+    header: libc::cmsghdr,
+    segment: libc::c_int,
+}
+
+impl GroControl {
+    /// Linux supplies just the one int on these sockets. Never forward
+    /// truncated data or an aggregate with missing segment boundaries.
+    fn segment_size(&self, msg: &libc::msghdr, bytes: usize) -> Option<usize> {
+        if msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
+            return None;
+        }
+        if msg.msg_controllen == 0 {
+            return Some(bytes);
+        }
+        let len = mem::size_of::<libc::cmsghdr>() + mem::size_of::<libc::c_int>();
+        if self.header.cmsg_level != libc::SOL_UDP
+            || self.header.cmsg_type != libc::UDP_GRO
+            || self.header.cmsg_len != len as _
+            || msg.msg_controllen < len as _
+        {
+            return None;
+        }
+        let size = usize::try_from(self.segment).ok()?;
+        // Bound the expansion even for tiny segments. Linux 6.8 accepts
+        // up to 128 on transmit, twice the size of our own send batches.
+        (size != 0 && size <= bytes && bytes.div_ceil(size) <= 128).then_some(size)
+    }
+}
+
+/// Most receive slots in one recvmmsg. A slot may contain a GRO aggregate.
 const RECV_BATCH: usize = 32;
 /// Most datagrams one GSO send may carry (`UDP_MAX_SEGMENTS`).
 pub const GSO_MAX: usize = 64;
@@ -523,6 +563,9 @@ impl DualUdp {
                 (sock, false)
             }
         };
+        // Only the server receives coalesced replies. On older kernels the
+        // socket simply continues to deliver one datagram per message.
+        let _ = setsockopt_int(std_sock.as_raw_fd(), libc::SOL_UDP, libc::UDP_GRO, 1);
         Self::from_std(std_sock, v6)
     }
 
@@ -640,8 +683,8 @@ impl DualUdp {
         self.sock.async_io(Interest::WRITABLE, send).await
     }
 
-    /// Waits for datagrams and gives `take` all that are there, up to
-    /// `RECV_BATCH`. The buffer belongs to the thread, so an idle socket costs
+    /// Waits for datagrams and gives `take` one batch in socket order.
+    /// The buffer belongs to the thread, so an idle socket costs
     /// no memory, and its slots take any datagram: what small ones leave
     /// untouched is never allocated. `take` must not call this again.
     pub async fn recv_batch<T>(&self, mut take: impl FnMut(&[(&[u8], SocketAddr)]) -> T) -> io::Result<T> {
@@ -658,24 +701,24 @@ impl DualUdp {
                     if slots.is_empty() {
                         *slots = vec![0; RECV_BATCH * SLOT];
                     }
-                    let mut iov = [NO_IOVEC; RECV_BATCH];
-                    for (v, slot) in iov.iter_mut().zip(slots.as_chunks_mut::<SLOT>().0) {
-                        *v = libc::iovec {
+                    // SAFETY: the C headers, address, iovec and segment size
+                    // contain only integers and raw pointers. All may be zero.
+                    let (mut parts, mut msgs): ([UdpSlot; RECV_BATCH], [libc::mmsghdr; RECV_BATCH]) =
+                        unsafe { mem::zeroed() };
+                    for ((msg, part), slot) in msgs.iter_mut().zip(&mut parts).zip(slots.as_chunks_mut::<SLOT>().0) {
+                        part.iov = libc::iovec {
                             iov_base: slot.as_mut_ptr().cast(),
                             iov_len: SLOT,
                         };
-                    }
-                    // SAFETY: all-zero is valid for both of these C structs.
-                    let (mut names, mut msgs): ([libc::sockaddr_in6; RECV_BATCH], [libc::mmsghdr; RECV_BATCH]) =
-                        unsafe { mem::zeroed() };
-                    for ((msg, v), name) in msgs.iter_mut().zip(&mut iov).zip(&mut names) {
-                        msg.msg_hdr.msg_name = (&raw mut *name).cast();
+                        msg.msg_hdr.msg_control = (&raw mut part.gro).cast();
+                        msg.msg_hdr.msg_controllen = mem::size_of::<GroControl>() as _;
+                        msg.msg_hdr.msg_name = (&raw mut part.name).cast();
                         msg.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-                        msg.msg_hdr.msg_iov = &raw mut *v;
+                        msg.msg_hdr.msg_iov = &raw mut part.iov;
                         msg.msg_hdr.msg_iovlen = 1;
                     }
-                    // SAFETY: each header points at its own name, iovec and
-                    // slot, all of which outlive the call.
+                    // SAFETY: each header points at its own name, iovec,
+                    // control message and slot. All outlive this call.
                     let n = unsafe {
                         libc::recvmmsg(
                             fd,
@@ -687,12 +730,34 @@ impl DualUdp {
                     };
                     let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
                     let mut batch = [(&[][..], SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))); RECV_BATCH];
-                    for (i, out) in batch.iter_mut().enumerate().take(n) {
-                        let len = msgs[i].msg_len as usize;
-                        *out = (&slots[i * SLOT..][..len.min(SLOT)], from_sockaddr(&names[i]));
+                    let mut len = 0;
+                    let mut expanded = Vec::new();
+                    for (i, msg) in msgs[..n].iter().enumerate() {
+                        let data = &slots[i * SLOT..][..(msg.msg_len as usize).min(SLOT)];
+                        let Some(size) = parts[i].gro.segment_size(&msg.msg_hdr, data.len()) else {
+                            continue;
+                        };
+                        let src = from_sockaddr(&parts[i].name);
+                        // Only an actual aggregate needs more than the inline
+                        // batch. Keep ordinary datagrams, including empty ones,
+                        // in order on either side of it.
+                        if size == data.len() {
+                            if expanded.is_empty() {
+                                batch[len] = (data, src);
+                                len += 1;
+                            } else {
+                                expanded.push((data, src));
+                            }
+                        } else {
+                            if expanded.is_empty() {
+                                expanded.extend_from_slice(&batch[..len]);
+                            }
+                            expanded.extend(data.chunks(size).map(|part| (part, src)));
+                        }
                     }
-                    turn::spend(n);
-                    Ok(take(&batch[..n]))
+                    let packets = if expanded.is_empty() { &batch[..len] } else { &expanded };
+                    turn::spend(packets.len().max(n));
+                    Ok(take(packets))
                 })
             });
             match received {
@@ -1440,6 +1505,83 @@ mod tests {
             limit,
             "the refused sizes are not tried again"
         );
+    }
+
+    #[test]
+    fn gro_requires_complete_control_and_an_int_segment_length() {
+        // SAFETY: zero is a valid initial value for the msghdr and the
+        // cmsghdr and integer inside GroControl. No pointers are used.
+        let (mut msg, mut c): (libc::msghdr, GroControl) = unsafe { mem::zeroed() };
+        assert_eq!(c.segment_size(&msg, 0), Some(0), "empty UDP packet");
+        assert_eq!(c.segment_size(&msg, 6), Some(6), "ordinary UDP packet");
+        msg.msg_flags = libc::MSG_CTRUNC;
+        assert_eq!(c.segment_size(&msg, 12), None);
+        msg.msg_flags = libc::MSG_TRUNC;
+        assert_eq!(c.segment_size(&msg, 12), None);
+        msg.msg_flags = 0;
+        msg.msg_controllen = mem::size_of::<GroControl>() as _;
+        c.header.cmsg_level = libc::SOL_UDP;
+        c.header.cmsg_len = (mem::size_of::<libc::cmsghdr>() + 4) as _;
+        c.segment = 5;
+        assert_eq!(c.segment_size(&msg, 12), None, "unknown message");
+        c.header.cmsg_type = libc::UDP_GRO;
+        assert_eq!(c.segment_size(&msg, 12), Some(5), "short final datagram");
+        assert_eq!(c.segment_size(&msg, 4), None, "segment exceeds payload");
+        msg.msg_controllen = 1;
+        assert_eq!(c.segment_size(&msg, 12), None, "short control buffer");
+        msg.msg_controllen = mem::size_of::<GroControl>() as _;
+        c.segment = -1;
+        assert_eq!(c.segment_size(&msg, 12), None);
+        c.segment = 0;
+        assert_eq!(c.segment_size(&msg, 12), None);
+        c.segment = 1;
+        assert_eq!(c.segment_size(&msg, 128), Some(1));
+        assert_eq!(c.segment_size(&msg, 129), None);
+        c.header.cmsg_len -= 1;
+        assert_eq!(c.segment_size(&msg, 12), None, "short control");
+    }
+
+    #[tokio::test]
+    async fn batched_replies_keep_peer_order_and_boundaries_with_or_without_gro() {
+        for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            for gro in [false, true] {
+                let sock = DualUdp::bind().unwrap();
+                let sender = DualUdp::bind().unwrap();
+                if ip.is_ipv6() && !(sock.v6 && sender.v6) {
+                    continue;
+                }
+                if !gro {
+                    let _ = setsockopt_int(sock.sock.as_raw_fd(), libc::SOL_UDP, libc::UDP_GRO, 0);
+                }
+                sock.expect_bursts();
+                let target = SocketAddr::new(ip, sock.sock.local_addr().unwrap().port());
+                let Ok(other) = UdpSocket::bind(SocketAddr::new(ip, 0)).await else {
+                    assert!(ip.is_ipv6());
+                    continue;
+                };
+                let from = SocketAddr::new(ip, sender.sock.local_addr().unwrap().port());
+                let peer = other.local_addr().unwrap();
+                let mut sent: Vec<_> = (0..64_u8).map(|i| vec![i; 64]).collect();
+                sent.last_mut().unwrap().truncate(5);
+                other.send_to(b"first", target).await.unwrap();
+                sender.send_all(&sent, target).await;
+                other.send_to(b"", target).await.unwrap();
+                other.send_to(b"last", target).await.unwrap();
+                let mut expected = vec![(b"first".to_vec(), peer)];
+                expected.extend(sent.into_iter().map(|d| (d, from)));
+                expected.extend([(Vec::new(), peer), (b"last".to_vec(), peer)]);
+                let mut got = Vec::new();
+                while got.len() < expected.len() {
+                    let read = sock.recv_batch(|batch| got.extend(batch.iter().map(|&(d, src)| (d.to_vec(), src))));
+                    tokio::time::timeout(Duration::from_secs(2), read)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                assert_eq!(got, expected);
+                assert!(sock.sock.try_recv(&mut [0; 1]).is_err());
+            }
+        }
     }
 
     /// More than fits in the default buffer, less than the default limit
