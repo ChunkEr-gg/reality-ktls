@@ -24,7 +24,6 @@ serde_json = { version = "1", optional = true }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
 tempfile = "3.27"
 tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26.6", default-features = false }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 toml_edit = "0.25"
 
