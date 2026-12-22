@@ -154,6 +154,20 @@ pub(super) async fn run(
     profile: SavedProfile,
     listen: SocketAddr,
     settings: Settings,
+    cancel: oneshot::Receiver<()>,
+    emit: impl Fn(Event),
+) -> Result<(), String> {
+    let binary = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name(format!("reality-sing-box{}", std::env::consts::EXE_SUFFIX));
+    run_core(&binary, profile, listen, settings, cancel, emit).await
+}
+
+async fn run_core(
+    binary: &std::path::Path,
+    profile: SavedProfile,
+    listen: SocketAddr,
+    settings: Settings,
     mut cancel: oneshot::Receiver<()>,
     emit: impl Fn(Event),
 ) -> Result<(), String> {
@@ -165,9 +179,6 @@ pub(super) async fn run(
     };
     let payload =
         serde_json::to_vec(&config(&profile, &host.to_string(), listen, &settings)).map_err(|e| e.to_string())?;
-    let binary = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name(format!("reality-sing-box{}", std::env::consts::EXE_SUFFIX));
     let child = Command::new(binary)
         .args(["run", "--disable-color", "-c", "stdin"])
         .env("RK_DESKTOP_EVENTS", "1")
@@ -262,6 +273,9 @@ fn log_line(line: String) -> Event {
     let error = line.contains("ERROR") || line.contains("FATAL");
     Event::Log(line, error)
 }
+
+#[cfg(test)]
+mod core_test;
 
 #[cfg(test)]
 mod tests {

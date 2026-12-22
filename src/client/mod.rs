@@ -213,7 +213,7 @@ mod tests {
 
     /// Starts an in-process kTLS/TLS server using the test fixture cert/key and
     /// returns `(server_addr, vless_tls_link, cert_pin_hex, temp_dir_guard)`.
-    async fn start_test_server() -> (SocketAddr, String, String, std::path::PathBuf) {
+    pub(super) async fn start_test_server() -> (SocketAddr, String, String, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "rk-client-test-{}-{}",
             std::process::id(),

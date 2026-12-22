@@ -48,6 +48,26 @@ jobs:
           name: reality-ktls-linux-x86_64
           path: target/reality-ktls-linux-x86_64.tar.gz
           if-no-files-found: error
+  desktop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-features --locked
+      - name: Build the desktop client and its pinned core
+        run: |
+          cargo build --locked --features desktop
+          cd "$RUNNER_TEMP"
+          archive=go1.27.5.linux-amd64.tar.gz
+          curl -fsSL --retry 3 "https://go.dev/dl/$archive" -o "$archive"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $archive" | sha256sum -c -
+          tar -xzf "$archive"
+          cd "$GITHUB_WORKSPACE"
+          PATH="$RUNNER_TEMP/go/bin:$PATH" desktop-core/build.sh target/debug/reality-sing-box
+      - name: Test desktop traffic, pin verification and core shutdown on loopback
+        run: |
+          RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
+            desktop_core_pinned_tls_round_trip -- --ignored
   provenance:
     needs: server
     if: (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
