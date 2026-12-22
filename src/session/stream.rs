@@ -57,71 +57,38 @@ pub async fn write_all(sock: &TcpStream, data: &[u8]) -> io::Result<()> {
 
 /// `write_all`, reporting each write's bytes as they go, so a write that
 /// fails part-way still accounts for what was sent.
-pub async fn write_all_counted(sock: &TcpStream, mut data: &[u8], mut sent: impl FnMut(u64)) -> io::Result<()> {
-    while !data.is_empty() {
-        sock.writable().await?;
-        match sock.try_write(data) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                sent(n as u64);
-                data = &data[n..];
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+pub async fn write_all_counted(sock: &TcpStream, data: &[u8], sent: impl FnMut(u64)) -> io::Result<()> {
+    write_parts(sock, &mut [IoSlice::new(data)], sent).await
 }
 
 /// `write_all` over multiple slices using `writev(2)` to avoid copying
 /// non-contiguous records or prefixes before sending.
 pub async fn write_vectored_all_counted(sock: &TcpStream, slices: &[&[u8]], sent: impl Fn(u64)) -> io::Result<()> {
-    let mut i = 0;
-    let mut off = 0;
-    while i < slices.len() {
-        while i < slices.len() && off >= slices[i].len() {
-            i += 1;
-            off = 0;
+    for slices in slices.chunks(MAX_RX_BATCH) {
+        let mut parts = [IoSlice::new(&[]); MAX_RX_BATCH];
+        for (part, slice) in parts.iter_mut().zip(slices) {
+            *part = IoSlice::new(slice);
         }
-        if i >= slices.len() {
-            break;
-        }
-        if i + 1 == slices.len() {
-            return write_all_counted(sock, &slices[i][off..], sent).await;
-        }
-        let mut iovs = [IoSlice::new(&[]); MAX_RX_BATCH];
-        let mut count = 0;
-        for (idx, slice) in slices[i..].iter().enumerate() {
-            if count >= iovs.len() {
-                break;
-            }
-            let s = if idx == 0 { &slice[off..] } else { *slice };
-            if !s.is_empty() {
-                iovs[count] = IoSlice::new(s);
-                count += 1;
-            }
-        }
-        if count == 0 {
-            break;
-        }
-        sock.writable().await?;
-        match sock.try_write_vectored(&iovs[..count]) {
+        write_parts(sock, &mut parts[..slices.len()], &sent).await?;
+    }
+    Ok(())
+}
+
+/// Writes all of `parts`.
+async fn write_parts(sock: &TcpStream, mut parts: &mut [IoSlice<'_>], mut sent: impl FnMut(u64)) -> io::Result<()> {
+    IoSlice::advance_slices(&mut parts, 0);
+    while !parts.is_empty() {
+        let written = match &*parts {
+            [one] => sock.try_write(one),
+            parts => sock.try_write_vectored(parts),
+        };
+        match written {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(mut n) => {
+            Ok(n) => {
                 sent(n as u64);
-                while n > 0 && i < slices.len() {
-                    let rem = slices[i].len() - off;
-                    if n < rem {
-                        off += n;
-                        n = 0;
-                    } else {
-                        n -= rem;
-                        i += 1;
-                        off = 0;
-                    }
-                }
+                IoSlice::advance_slices(&mut parts, n);
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => turn::writable(sock).await?,
             Err(e) => return Err(e),
         }
     }
@@ -934,7 +901,7 @@ impl<'a> Tx<'a> {
     }
 
     async fn write_wire(&self, data: &[u8], mut sent: impl FnMut(usize)) -> io::Result<()> {
-        write_all_counted(self.sock, data, |n| {
+        write_parts(self.sock, &mut [IoSlice::new(data)], |n| {
             sent(n as usize);
             if let Some(a) = self.activity {
                 a.touch();

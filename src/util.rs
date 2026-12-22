@@ -457,10 +457,17 @@ pub mod turn {
         coop::consume_budget().await;
     }
 
-    /// `next`, then waits until `sock` may have something to read.
+    /// `next`, then waits until `sock` may have something to read. For one
+    /// task per socket: only the last one to wait is woken. That is what makes
+    /// it cheaper than `TcpStream::readable`, which keeps a list.
     pub async fn readable(sock: &TcpStream) -> io::Result<()> {
-        next().await;
-        sock.readable().await
+        poll_fn(|cx| sock.poll_read_ready(cx)).await
+    }
+
+    /// Waits until `sock` may take more, once it took no more. For one task
+    /// per socket, like `readable`.
+    pub async fn writable(sock: &TcpStream) -> io::Result<()> {
+        poll_fn(|cx| sock.poll_write_ready(cx)).await
     }
 
     /// What `op` returns if it does not have to wait: a chance to let go of
