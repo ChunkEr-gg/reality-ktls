@@ -320,8 +320,11 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
 ### Monitoring and admission
 
 Set `metrics_listen = "127.0.0.1:9108"` at the top of the config and restart.
-The optional HTTP listener exposes `GET`/`HEAD` `/healthz` for liveness, `GET`/`HEAD` `/readyz` for
-connection slots, worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
+The optional HTTP listener accepts GET and HEAD on `/healthz` for liveness,
+`/readyz` for connection slots, worker availability and queue headroom, and
+`/metrics` for Prometheus. HEAD returns the same status and length as GET
+with no body. The listener handles up to 16 concurrent requests, with a
+4 KiB header limit and a two-second timeout.
 Scrape that loopback endpoint from a local agent with job name `reality-ktls`.
 Load `deploy/alerts.yml` in Prometheus and route its alerts through Alertmanager.
 The outbound TCP policy reserves the active monitor address even when private
