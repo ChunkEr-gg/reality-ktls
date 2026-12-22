@@ -71,6 +71,12 @@ if [ "$1" = -f ]; then echo '1 4096'; else exec /usr/bin/stat "$@"; fi
         assert not list(root.glob(".fixtures-*"))
         stat.unlink(missing_ok=True)
 
+    # A successful short read must not silently lower the transfer size.
+    head.write_text("#!/bin/sh\nprintf 'short'\n")
+    result = subprocess.run([script, binary, "2"], cwd=root, env=env, capture_output=True, timeout=5)
+    assert result.returncode == 2 and b"2097152" in result.stderr, result
+    assert all(p.read_bytes() == original for p, original in fixtures.items())
+
     marker = root / "keep"
     marker.write_bytes(b"keep")
     for path in [root / "cover/index.html", root / "www/small.txt"]:

@@ -14,6 +14,13 @@ python3 -I "$here/preflight.py" "${@:3}" || exit 2
 mkdir -p www cover nginx-tmp
 work=$(mktemp -d .fixtures-XXXXXXXX)
 trap 'rm -rf -- "${work:?}"' EXIT
+random_fixture() {
+  if ! head -c "$1" /dev/urandom > "$work/$2" || [[ $(stat -c %s "$work/$2") != "$1" ]]; then
+    echo "could not prepare $1 bytes for $2" >&2
+    exit 2
+  fi
+}
+
 # Stage replacements before rotating the identity. A failed download
 # fixture must not leave the previous config paired with different keys.
 payload=www/big.bin
@@ -24,7 +31,10 @@ if [[ -L $payload || ! -f $payload || ! -O $payload || $(stat -c %h:%s "$payload
     exit 2
   fi
   payload="$work/big.bin"
-  head -c "$bytes" /dev/urandom > "$payload"
+  random_fixture "$bytes" big.bin
+fi
+if [[ ${3:-1} == 0 ]]; then
+  random_fixture $((8 * 1048576)) vision-echo.bin
 fi
 sha256sum "$payload" | cut -d' ' -f1 > "$work/big.sha256"
 echo "COVER-SITE-OK" > "$work/index.html"
@@ -45,6 +55,9 @@ if [[ $payload != www/big.bin ]]; then
   mv -fT -- "$payload" www/big.bin
 fi
 mv -fT -- "$work/big.sha256" www/big.sha256
+if [[ -f "$work/vision-echo.bin" ]]; then
+  mv -fT -- "$work/vision-echo.bin" vision-echo.bin
+fi
 for file in key.pem cert.pem cover.key cover.pem x25519; do
   mv -fT -- "$work/$file" "$file"
 done
