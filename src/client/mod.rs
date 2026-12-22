@@ -573,6 +573,102 @@ uuid = "{uuid}"
         }
     }
 
+    /// Asks a SOCKS5 proxy for a UDP relay. The relay lives as long as the
+    /// returned control connection.
+    async fn udp_associate(socks: SocketAddr) -> (TcpStream, SocketAddr) {
+        let mut control = TcpStream::connect(socks).await.unwrap();
+        control.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        control.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut reply = [0; 10];
+        control.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..4], [5, 0, 0, 1]);
+        let ip: [u8; 4] = reply[4..8].try_into().unwrap();
+        (control, (ip, u16::from_be_bytes([reply[8], reply[9]])).into())
+    }
+
+    /// A datagram as a SOCKS5 relay takes and gives it.
+    fn socks_datagram(remote: SocketAddr, data: &[u8]) -> Vec<u8> {
+        let SocketAddr::V4(remote) = remote else { unreachable!() };
+        let mut out = vec![0, 0, 0, 1];
+        out.extend_from_slice(&remote.ip().octets());
+        out.extend_from_slice(&remote.port().to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// The next datagram, or `None` when it does not come.
+    async fn next_datagram(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+        let mut buf = [0; 2048];
+        let recv = tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf));
+        let (n, from) = recv.await.ok()?.unwrap();
+        Some((buf[..n].to_vec(), from))
+    }
+
+    /// Everything runs on this one thread, so the burst waits in the relay's
+    /// socket before the client can look at it.
+    #[tokio::test]
+    async fn a_burst_from_the_app_and_its_answers_arrive_whole() {
+        const BURST: u8 = 100;
+        with_test_server(async |_, link, pin| {
+            for xudp in [false, true] {
+                let opts = ClientOptions {
+                    xudp,
+                    ..ClientOptions::default()
+                };
+                let proxy = LocalProxy {
+                    dialer: Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts),
+                    opts,
+                    limit: Arc::new(Semaphore::new(8)),
+                    report: Rc::new(|_| {}),
+                };
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let socks = listener.local_addr().unwrap();
+                let test = async {
+                    let (_control, relay) = udp_associate(socks).await;
+                    let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let remote_addr = remote.local_addr().unwrap();
+                    let numbered = |i: u8| vec![i; 1 + usize::from(i % 7)];
+
+                    // The first one opens the tunnel.
+                    app.send_to(&socks_datagram(remote_addr, b"open"), relay).await.unwrap();
+                    let (opening, server) = next_datagram(&remote).await.unwrap();
+                    assert_eq!(opening, b"open");
+
+                    for i in 0..BURST {
+                        app.try_send_to(&socks_datagram(remote_addr, &numbered(i)), relay)
+                            .unwrap();
+                    }
+                    for i in 0..BURST {
+                        let got = next_datagram(&remote).await;
+                        assert_eq!(got, Some((numbered(i), server)), "xudp {xudp}, datagram {i}");
+                    }
+
+                    for i in 0..BURST {
+                        remote.try_send_to(&numbered(i), server).unwrap();
+                    }
+                    for i in 0..BURST {
+                        let got = next_datagram(&app).await;
+                        let want = socks_datagram(remote_addr, &numbered(i));
+                        assert_eq!(got, Some((want, relay)), "xudp {xudp}, answer {i}");
+                    }
+                };
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        tokio::select! {
+                            r = proxy.serve(listener, Protocol::Socks) => r.unwrap(),
+                            () = test => {}
+                        }
+                    })
+                    .await;
+            }
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn client_http_proxy_connect_and_forward_and_xudp_full_cone() {
         with_test_server(exercise_proxies).await;
