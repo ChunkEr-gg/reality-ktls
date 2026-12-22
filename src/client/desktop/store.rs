@@ -37,19 +37,18 @@ impl<D> Default for Book<D> {
 }
 
 impl Book {
-    pub fn insert(&mut self, profile: SavedProfile, replace: Option<usize>) -> Result<(), String> {
-        if self
-            .profiles
-            .iter()
-            .enumerate()
-            .any(|(index, existing)| Some(index) != replace && existing.same_link(&profile))
-        {
+    pub fn insert(&mut self, mut profile: SavedProfile, replace: Option<usize>) -> Result<(), String> {
+        let previous = replace
+            .map(|i| self.profiles.get(i).ok_or("Profile no longer exists."))
+            .transpose()?;
+        if let Some(existing) = previous.filter(|p| p.same_link(&profile)) {
+            // Renaming a profile keeps its results even if another row
+            // in an older book names the same endpoint and credentials.
+            profile.results.clone_from(&existing.results);
+        } else if self.profiles.iter().any(|p| p.same_link(&profile)) {
             return Err("This link is already saved.".into());
         }
         if let Some(i) = replace {
-            if i >= self.profiles.len() {
-                return Err("Profile no longer exists.".into());
-            }
             self.profiles[i] = profile;
         } else {
             if self.profiles.len() >= MAX_PROFILES {
@@ -82,14 +81,17 @@ pub struct Details {
 impl SavedProfile {
     /// Labels and query order are presentation details. Compare the decoded
     /// map itself so separators inside values never become extra fields.
-    pub fn same_link(&self, other: &Self) -> bool {
+    fn same_link(&self, other: &Self) -> bool {
         let a = &self.details.parsed;
         let b = &other.details.parsed;
-        a.uuid_text.eq_ignore_ascii_case(&b.uuid_text)
-            && a.host.eq_ignore_ascii_case(&b.host)
-            && a.port == b.port
+        a.uuid == b.uuid
+            && self.details.endpoint.eq_ignore_ascii_case(&other.details.endpoint)
             && self.effective_pin() == other.effective_pin()
-            && a.query == b.query
+            && a.query.len() == b.query.len()
+            && a.query
+                .iter()
+                .zip(&b.query)
+                .all(|((key, x), (k, y))| key == k && (x == y || key == "sni" && x.eq_ignore_ascii_case(y)))
     }
 
     pub fn effective_pin(&self) -> Option<[u8; 32]> {
@@ -108,8 +110,8 @@ impl SavedProfile {
         let pin = (!pin.is_empty()).then(|| pin.to_owned());
         let profile = ShareLink::parse(link, pin.as_deref())?;
         let host = &profile.host;
-        let endpoint = if host.parse::<Ipv6Addr>().is_ok() {
-            format!("[{host}]:{}", profile.port)
+        let endpoint = if let Ok(ip) = host.parse::<Ipv6Addr>() {
+            format!("[{ip}]:{}", profile.port)
         } else {
             format!("{host}:{}", profile.port)
         };
@@ -275,7 +277,9 @@ impl Store {
             )
             .map_err(|e| format!("profile {}: {e}", i + 1))?;
             validated.results = profile.results.map(|s| sanitize_result(&s));
-            checked.insert(validated, None)?;
+            // Preserve all existing rows, including equivalent spellings
+            // accepted as distinct by previous versions.
+            checked.profiles.push(validated);
         }
         Ok(checked)
     }
@@ -490,6 +494,53 @@ mod tests {
             book.insert(SavedProfile::new("", &other, &"cd".repeat(32)).unwrap(), None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn duplicate_checks_use_decoded_ids_and_hosts_but_preserve_extensions() {
+        let first = format!("{LINK}?security=tls&mode=Case");
+        let compact = first.replace('-', "").replace("server.test", "SERVER.TEST");
+        let mut book = Book::default();
+        let pin = "ab".repeat(32);
+        for (original, alternative) in [
+            (first.clone(), compact),
+            (
+                first.replace("server.test", "[::1]") + "&sni=server.test",
+                first.replace("server.test", "[0:0:0:0:0:0:0:1]") + "&sni=Server.Test",
+            ),
+        ] {
+            let profile = SavedProfile::new("one", &original, &pin).unwrap();
+            let duplicate = SavedProfile::new("two", &alternative, &pin).unwrap();
+            book.insert(profile, None).unwrap();
+            assert!(book.insert(duplicate, None).is_err());
+        }
+        let different = SavedProfile::new("other", &first.replace("Case", "case"), &pin).unwrap();
+        book.insert(different, None).unwrap();
+        assert_eq!(book.profiles.len(), 3);
+    }
+
+    #[test]
+    fn existing_equivalent_profiles_can_be_loaded_renamed_and_saved() {
+        let uri = format!("{LINK}?security=tls");
+        let mut book = Book::default();
+        for (link, result) in [(&uri, "12 ms"), (&uri.replace('-', ""), "20 ms")] {
+            let mut row = SavedProfile::new("", link, "").unwrap();
+            row.results[0] = result.into();
+            book.profiles.push(row);
+        }
+        let mut restored = Store::decode(&toml::to_string(&book).unwrap()).unwrap();
+        let renamed = SavedProfile::new("renamed", &uri, "").unwrap();
+        restored.insert(renamed.clone(), Some(1)).unwrap();
+        let mut restored = Store::decode(&toml::to_string(&restored).unwrap()).unwrap();
+        assert_eq!(restored.profiles.len(), 2);
+        assert_eq!(restored.profiles[0].results[0], "12 ms");
+        assert_eq!(restored.profiles[1].label, "renamed");
+        assert_eq!(restored.profiles[1].results[0], "20 ms");
+        assert!(restored.insert(renamed, None).is_err());
+        let changed = SavedProfile::new("", &uri.replace(":443", ":8443"), "").unwrap();
+        restored.insert(changed.clone(), Some(1)).unwrap();
+        assert!(restored.profiles[1].results[0].is_empty());
+        assert!(restored.insert(changed, Some(0)).is_err());
     }
 
     #[test]

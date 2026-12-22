@@ -532,13 +532,8 @@ impl Desktop {
             } else {
                 ""
             };
-            let mut profile = SavedProfile::new(&form.label, &link, pin)?;
+            let profile = SavedProfile::new(&form.label, &link, pin)?;
             let mut book = self.book.clone();
-            if let Some(existing) = book.profiles.get(index)
-                && existing.same_link(&profile)
-            {
-                profile.results = existing.results.clone();
-            }
             book.insert(profile, Some(index))?;
             self.save(book)?;
             if self.selected == index {
