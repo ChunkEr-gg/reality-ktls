@@ -15,7 +15,7 @@ use tokio::time::{Instant, timeout_at};
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
-use super::socks::{self, Answers, Destination};
+use super::socks::{self, Answers, Datagrams, Destination};
 use crate::ktls::sol;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
@@ -42,7 +42,7 @@ pub enum Job {
         reply: TcpReply,
     },
     Udp {
-        send: mpsc::Receiver<Vec<u8>>,
+        send: mpsc::Receiver<Datagrams>,
         answers: Answers,
     },
 }
@@ -56,20 +56,26 @@ pub async fn run(dialer: &Rc<Dialer>, opts: ClientOptions, mut job: Job, dest: &
     }
 }
 
+fn encode_xudp(out: &mut Vec<u8>, id: u16, dest: &Destination, mut global: Option<&[u8; 8]>, batch: &Datagrams) {
+    for packet in batch.packets() {
+        codec::encode_udp(out, id, &dest.0, dest.1, global.take(), packet);
+    }
+}
+
 /// Multiplexes all UDP destinations of one SOCKS5 UDP ASSOCIATE over a single
 /// VLESS Mux.Cool/XUDP session with a shared 8-byte GlobalID (full-cone NAT).
 pub async fn run_xudp(
     dialer: &Rc<Dialer>,
     opts: ClientOptions,
     global_id: [u8; 8],
-    mut send: mpsc::Receiver<(Destination, Vec<u8>)>,
+    mut send: mpsc::Receiver<(Destination, Datagrams)>,
     mut answers: Answers,
 ) -> io::Result<()> {
     let first = loop {
         let Some(pkt) = send.recv().await else {
             return Ok(());
         };
-        if pkt.1.len() <= MAX_XUDP_PAYLOAD {
+        if pkt.1.payload_len() <= MAX_XUDP_PAYLOAD {
             break pkt;
         }
     };
@@ -103,11 +109,9 @@ pub async fn run_xudp(
 
     // Coalesce VLESS Mux header + first XUDP NEW frame into one TLS record.
     let req = mux_request(dialer.uuid());
-    let mut first_frame = Vec::with_capacity(64 + data.len());
-    {
-        let (addr, port) = &*last_dest.borrow();
-        codec::encode_udp(&mut first_frame, sub_id, addr, *port, Some(&global_id), &data);
-    }
+    let mut first_frame = Vec::with_capacity(64 + data.wire.len());
+    encode_xudp(&mut first_frame, sub_id, &last_dest.borrow(), Some(&global_id), &data);
+    drop(data);
     timeout_at(deadline, tx.write_prefixed(&req, &first_frame))
         .await
         .map_err(timed_out)
@@ -118,7 +122,7 @@ pub async fn run_xudp(
 
     let upload = async {
         let mut frame = Vec::with_capacity(2048);
-        let mut pending: Option<(Destination, Vec<u8>)> = None;
+        let mut pending: Option<(Destination, Datagrams)> = None;
         let max_batch = tx.max_chunk();
         loop {
             let (dest, data) = match pending.take() {
@@ -133,26 +137,26 @@ pub async fn run_xudp(
                     }
                 },
             };
-            if data.len() > MAX_XUDP_PAYLOAD {
+            if data.payload_len() > MAX_XUDP_PAYLOAD {
                 continue;
             }
             frame.clear();
-            codec::encode_udp(&mut frame, sub_id, &dest.0, dest.1, None, &data);
+            encode_xudp(&mut frame, sub_id, &dest, None, &data);
             last_dest.replace(dest);
             // Coalesce additional already-queued packets into one TLS record.
             while frame.len() < max_batch {
                 match send.try_recv() {
                     Ok(next) => {
-                        if next.1.len() > MAX_XUDP_PAYLOAD {
+                        if next.1.payload_len() > MAX_XUDP_PAYLOAD {
                             continue;
                         }
-                        let approx = 32 + next.1.len();
+                        let approx = 32 * next.1.packets().len() + next.1.wire.len();
                         if frame.len() + approx > max_batch {
                             pending = Some(next);
                             break;
                         }
                         let (dest, data) = next;
-                        codec::encode_udp(&mut frame, sub_id, &dest.0, dest.1, None, &data);
+                        encode_xudp(&mut frame, sub_id, &dest, None, &data);
                         last_dest.replace(dest);
                     }
                     Err(_) => break,
@@ -567,38 +571,30 @@ async fn relay_tcp(
 async fn relay_udp(
     rx: &mut Rx<'_>,
     tx: &mut Tx<'_>,
-    mut send: mpsc::Receiver<Vec<u8>>,
+    mut send: mpsc::Receiver<Datagrams>,
     dest: &Destination,
     mut answers: Answers,
 ) -> io::Result<()> {
     let idle = Activity::new();
     let upload = async {
-        let mut frame = Vec::with_capacity(2048);
-        let mut pending: Option<Vec<u8>> = None;
+        let mut pending = None;
         let max_batch = tx.max_chunk();
         loop {
-            let packet = match pending.take() {
+            let packets = match pending.take() {
                 Some(p) => p,
                 None => match send.recv().await {
                     Some(p) => p,
                     None => return Ok(()),
                 },
             };
-            frame.clear();
-            frame.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-            frame.extend_from_slice(&packet);
+            let mut frame = packets.wire;
             while frame.len() < max_batch {
-                match send.try_recv() {
-                    Ok(next) => {
-                        if frame.len() + 2 + next.len() > max_batch {
-                            pending = Some(next);
-                            break;
-                        }
-                        frame.extend_from_slice(&(next.len() as u16).to_be_bytes());
-                        frame.extend_from_slice(&next);
-                    }
-                    Err(_) => break,
+                let Ok(next) = send.try_recv() else { break };
+                if frame.len() + next.wire.len() > max_batch {
+                    pending = Some(next);
+                    break;
                 }
+                frame.extend_from_slice(&next.wire);
             }
             tx.write_chunk(&frame).await?;
             idle.touch();
@@ -753,6 +749,22 @@ mod tests {
         };
         let vision = false;
         (Opened { sock, keys, vision }, peer)
+    }
+
+    #[test]
+    fn only_the_first_packet_in_an_xudp_batch_opens_the_session() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        let dest = (Address::V4([192, 0, 2, 1].into()), 53);
+        let (batch, n) = Datagrams::take(&[(b"ab", peer), (b"cd", peer)], 0);
+        assert_eq!(n, 2);
+        let mut encoded = Vec::new();
+        let mut expected = Vec::new();
+        for id in [Some(&[7; 8]), None] {
+            encode_xudp(&mut encoded, 1, &dest, id, &batch);
+            codec::encode_udp(&mut expected, 1, &dest.0, 53, id, b"ab");
+            codec::encode_udp(&mut expected, 1, &dest.0, 53, None, b"cd");
+        }
+        assert_eq!(encoded, expected);
     }
 
     #[tokio::test]
