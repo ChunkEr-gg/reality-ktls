@@ -43,6 +43,11 @@ struct Lookup {
     answer: SetOnce<Answer>,
 }
 
+enum Join {
+    Cached(Addrs),
+    Pending(Arc<Lookup>, bool),
+}
+
 struct Answer {
     addrs: Result<Addrs, (io::ErrorKind, String)>,
     at: Instant,
@@ -66,14 +71,6 @@ impl Lookup {
             started: Instant::now(),
             answer: SetOnce::new_with(answer),
         })
-    }
-
-    /// Whether a dial that comes now can use it.
-    fn usable(&self) -> bool {
-        match self.answer.get() {
-            Some(answer) => answer.addrs.is_ok() && answer.at.elapsed() < TTL,
-            None => self.started.elapsed() < PATIENCE,
-        }
     }
 }
 
@@ -105,7 +102,10 @@ impl HostAddrs {
         if let Some(literal) = &inner.literal {
             return Ok((Arc::clone(literal), false));
         }
-        let (lookup, shared) = inner.join(look_up);
+        let (lookup, shared) = match inner.join(look_up) {
+            Join::Cached(addrs) => return Ok((addrs, true)),
+            Join::Pending(lookup, shared) => (lookup, shared),
+        };
         let answer = match lookup.answer.get() {
             Some(answer) => answer,
             None => timeout_at(deadline, lookup.answer.wait())
@@ -116,9 +116,6 @@ impl HostAddrs {
             .addrs
             .clone()
             .map_err(|(kind, text)| io::Error::new(kind, text))?;
-        if answer.at.elapsed() >= REFRESH_AGE && !answer.refreshed.swap(true, Ordering::Relaxed) {
-            tokio::spawn(Arc::clone(inner).refresh(Arc::clone(&lookup)));
-        }
         Ok((addrs, shared))
     }
 
@@ -139,20 +136,37 @@ impl Inner {
         self.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The latest lookup and `true`, or a new one if there is none to use.
-    fn join<F>(&self, look_up: impl FnOnce() -> F) -> (Arc<Lookup>, bool)
+    /// A cache hit needs just the address list and one sample of its age.
+    /// Only waiters and the background refresher need the lookup itself.
+    fn join<F>(self: &Arc<Self>, look_up: impl FnOnce() -> F) -> Join
     where
         F: Future<Output = io::Result<Addrs>> + Send + 'static,
     {
         let mut latest = self.latest();
-        if let Some(lookup) = latest.as_ref().filter(|lookup| lookup.usable()) {
-            return (Arc::clone(lookup), true);
+        if let Some(lookup) = latest.as_ref() {
+            if let Some(answer) = lookup.answer.get() {
+                let age = answer.at.elapsed();
+                if age < TTL
+                    && let Ok(addrs) = &answer.addrs
+                {
+                    let addrs = Arc::clone(addrs);
+                    if age >= REFRESH_AGE && !answer.refreshed.swap(true, Ordering::Relaxed) {
+                        let old = Arc::clone(lookup);
+                        drop(latest);
+                        tokio::spawn(Arc::clone(self).refresh(old));
+                    }
+                    return Join::Cached(addrs);
+                }
+            } else if lookup.started.elapsed() < PATIENCE {
+                return Join::Pending(Arc::clone(lookup), true);
+            }
         }
         let lookup = Lookup::new(None);
         *latest = Some(Arc::clone(&lookup));
+        drop(latest);
         let (running, answer) = (Arc::clone(&lookup), look_up());
         tokio::spawn(async move { running.answer.set(Answer::new(answer.await)) });
-        (lookup, false)
+        Join::Pending(lookup, false)
     }
 
     /// Replaces `old`, unless a dial has done so already. If the lookup fails,
