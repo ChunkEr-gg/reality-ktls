@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::doc::{string, strings};
 use super::term::{Color, Res, Term};
-use super::{actions, show_cover_report, system, valid_address, valid_user_name};
+use super::{actions, files, show_cover_report, system, valid_address, valid_user_name};
 use crate::check_cover::{Line, Target};
 use crate::config::split_host_port;
 use crate::{crypto, util};
@@ -389,7 +389,11 @@ pub fn command(config_path: &Path) -> Res<()> {
             return Ok(());
         }
     }
-    if config_path.exists() {
+    let previous = if config_path
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", config_path.display()))?
+    {
+        let before = std::fs::read(config_path).map_err(|e| format!("{}: {e}", config_path.display()))?;
         t.warn(&format!("{} already exists.", config_path.display()));
         match t.choose(
             "What now?",
@@ -400,11 +404,13 @@ pub fn command(config_path: &Path) -> Res<()> {
             ],
             1,
         )? {
-            0 => {}
+            0 => Some(before),
             1 => return super::menu::run(&mut t, config_path),
             _ => return Ok(()),
         }
-    }
+    } else {
+        None
+    };
 
     let local = crate::net::LocalAddrs::new();
     let nobody = crate::net::LocalAddrs::with_addrs(vec![]);
@@ -440,25 +446,7 @@ pub fn command(config_path: &Path) -> Res<()> {
     let new_dir = config_path
         .parent()
         .is_some_and(|d| !d.as_os_str().is_empty() && !d.exists());
-    if config_path.exists() {
-        // Replace means a fresh file with fresh permissions, after a backup.
-        let bak = system::backup_path(config_path);
-        std::fs::rename(config_path, &bak).map_err(|e| format!("{}: {e}", bak.display()))?;
-        if let Err(e) = system::write_config(config_path, &text) {
-            // Without a config the service cannot start, and the menu would
-            // offer setup again: a new key, and every client broken.
-            let _ = std::fs::remove_file(config_path);
-            return Err(match std::fs::rename(&bak, config_path) {
-                Ok(()) => format!("{e}; the previous config was put back"),
-                Err(r) => format!(
-                    "{e}; the previous config is {} (could not move it back: {r})",
-                    bak.display()
-                ),
-            });
-        }
-    } else {
-        system::write_config(config_path, &text)?;
-    }
+    files::install(config_path, previous.as_deref(), &text)?;
     t.ok(&format!("wrote {}", config_path.display()));
 
     // The service account first: the certificate hook hands files to its group.

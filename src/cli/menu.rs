@@ -6,7 +6,7 @@ use std::path::Path;
 use super::doc::{Doc, string, strings};
 use super::system::{self, SERVICE};
 use super::term::{Color, Res, Term};
-use super::{actions, show_cover_report, valid_address, valid_user_name};
+use super::{actions, files, show_cover_report, valid_address, valid_user_name};
 use crate::config::Config;
 use crate::util;
 
@@ -499,14 +499,32 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 
 fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str) -> Res<()> {
     let before = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Isolate swap files and editor-created backups along with the draft.
+    // The config parser still resolves paths relative to the live config.
+    let dir = tempfile::Builder::new()
+        .prefix("reality-ktls-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| format!("creating editor directory: {e}"))?;
+    let draft = dir.path().join("config.toml");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&draft)
+            .map_err(|e| e.to_string())?;
+        file.write_all(before.as_bytes()).map_err(|e| e.to_string())?;
+    }
     // EDITOR may carry arguments ("code --wait").
     let mut parts = editor.split_whitespace();
     let cmd = parts.next().unwrap_or("vi");
     let mut args: Vec<String> = parts.map(str::to_owned).collect();
-    args.push(path.display().to_string());
+    args.push(draft.display().to_string());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    system::run_foreground(cmd, &refs)?;
-    let after = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    system::run_foreground_checked(cmd, &refs)?;
+    let after = std::fs::read_to_string(&draft).map_err(|e| format!("{}: {e}", path.display()))?;
     if after == before {
         t.note("No changes.");
         return Ok(());
@@ -517,31 +535,31 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
         crate::server::Shared::build(config, true, None)?;
         Ok(apply)
     });
-    match result {
-        Ok(apply) => {
-            keep_previous(t, path, &before);
-            match apply {
-                actions::EditApply::Manual => {
-                    t.note("The repaired config is on disk. Check the occupied address before applying it.");
-                    Ok(())
-                }
-                _ => {
-                    t.ok("the edited config passed validation");
-                    actions::apply(t, matches!(apply, actions::EditApply::Restart))
-                }
-            }
-        }
+    let apply = match result {
+        Ok(action) => Some(action),
         Err(e) => {
             t.err(&format!("the edited config is invalid: {e}"));
-            if t.confirm("Restore the previous version?", true)? {
-                std::fs::write(path, before).map_err(|e| format!("{}: {e}", path.display()))?;
-                t.ok("restored");
-            } else {
-                // Kept for a later fix, but the last good version must not be
-                // lost with it.
-                keep_previous(t, path, &before);
+            if t.confirm("Keep the previous version and discard this draft?", true)? {
+                t.ok("The original file is unchanged.");
+                return Ok(());
             }
+            None
+        }
+    };
+    let backup = files::edit(path, &before, &after)?;
+    t.note(&format!("The previous version is kept at {}.", backup.display()));
+    match apply {
+        None => {
+            t.warn("Saved the invalid draft without applying it.");
             Ok(())
+        }
+        Some(actions::EditApply::Manual) => {
+            t.note("The repaired config is on disk. Check the occupied address before applying it.");
+            Ok(())
+        }
+        Some(action) => {
+            t.ok("the edited config passed validation");
+            actions::apply(t, matches!(action, actions::EditApply::Restart))
         }
     }
 }
@@ -587,18 +605,6 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     }
     t.note(&format!("the account can go with `userdel {}`.", system::ACCOUNT));
     Ok(())
-}
-
-/// An external editor already wrote the new file, so report recovery-write errors.
-fn keep_previous<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, before: &str) {
-    let result = actions::editor_backup(path, before).and_then(|backup| {
-        system::write_snapshot(path, before, &backup)?;
-        Ok(backup)
-    });
-    match result {
-        Ok(backup) => t.note(&format!("The previous version is kept at {}.", backup.display())),
-        Err(e) => t.warn(&format!("the previous version could not be kept: {e}")),
-    }
 }
 
 /// Installs or renews the kTLS certificate, alone: the rest of the config
@@ -662,6 +668,105 @@ mod tests {
     }
 
     #[test]
+    fn external_edits_are_private_and_never_overwrite_a_concurrent_change() {
+        let path = temp_config("external-conflict");
+        let editor = path.with_extension("sh");
+        std::fs::write(
+            &editor,
+            r#"set -eu
+test "$1" != "$2"
+test "$(stat -c %a "$2")" = 600
+echo '# editor' >> "$2"
+echo '# another writer' >> "$1"
+"#,
+        )
+        .unwrap();
+        let mut t = scripted("n\n");
+        let result = edit_with(&mut t, &path, &format!("sh {} {}", editor.display(), path.display()));
+        assert!(result.unwrap_err().contains("changed since it was read"));
+        let live = std::fs::read_to_string(&path).unwrap();
+        assert!(live.contains("another writer") && !live.contains("# editor"));
+        assert!(!files::backup_path(&path).exists());
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_failed_editor_cannot_modify_the_live_config() {
+        let path = temp_config("editor-failed");
+        let before = std::fs::read(&path).unwrap();
+        let editor = path.with_extension("sh");
+        std::fs::write(&editor, "echo '# unsaved' >> \"$1\"\nexit 1\n").unwrap();
+        let mut t = scripted("n\n");
+        assert!(edit_with(&mut t, &path, &format!("sh {}", editor.display())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!files::backup_path(&path).exists());
+    }
+
+    #[test]
+    fn two_writers_cannot_both_commit_the_same_original() {
+        let path = temp_config("two-writers");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let writes = std::thread::scope(|scope| {
+            let workers = ["warn", "error"].map(|level| {
+                let mut doc = Doc::new(&original);
+                doc.set(None, "log_level", &string(level));
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    actions::save(&mut scripted(""), path, &doc)
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
+        assert_eq!(writes.iter().filter(|r| matches!(r, Ok(true))).count(), 1, "{writes:?}");
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), original);
+        assert!(crate::config::load(&path).unwrap().log_level < 2);
+    }
+
+    #[test]
+    fn saves_replace_the_target_atomically_and_keep_a_symlink() {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let path = temp_config("linked");
+        let link = path.with_extension("link");
+        std::os::unix::fs::symlink(path.file_name().unwrap(), &link).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut old = std::fs::File::open(&link).unwrap();
+        let before = old.metadata().unwrap();
+        let (mut doc, _) = load(&link).unwrap();
+        doc.set(None, "log_level", &string("warn"));
+        assert!(actions::save(&mut scripted(""), &link, &doc).unwrap());
+        let mut snapshot = String::new();
+        old.read_to_string(&mut snapshot).unwrap();
+        assert_eq!(
+            snapshot,
+            doc.source(),
+            "an open reader must retain its entire old snapshot"
+        );
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
+        let after = path.metadata().unwrap();
+        assert_eq!(
+            (before.uid(), before.gid(), before.mode()),
+            (after.uid(), after.gid(), after.mode())
+        );
+        assert_eq!(
+            std::fs::read_to_string(files::backup_path(&link)).unwrap(),
+            doc.source()
+        );
+    }
+
+    #[test]
+    fn a_deleted_config_is_a_conflict() {
+        let path = temp_config("removed");
+        let (doc, _) = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(actions::save(&mut scripted(""), &path, &doc).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn users_are_added_listed_and_removed_through_the_menu() {
         let path = temp_config("users");
         // Add bob with the generated uuid, list, remove alice (confirm), exit.
@@ -673,7 +778,7 @@ mod tests {
         let c = crate::config::load(&path).unwrap();
         let names: Vec<&str> = c.users.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["bob"]);
-        assert!(system::backup_path(&path).exists());
+        assert!(files::backup_path(&path).exists());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -688,7 +793,7 @@ mod tests {
         let mut t = scripted("9108\nn\n");
         assert!(change_port(&mut t, &path).unwrap_err().contains("overlaps"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
-        assert!(!system::backup_path(&path).exists());
+        assert!(!files::backup_path(&path).exists());
         assert!(!output(&t).contains("Restart"));
         let (mut doc, _) = load(&path).unwrap();
         doc.set(None, "listen", r#"["[::]:9108"]"#);
@@ -718,15 +823,15 @@ mod tests {
             .filter(|line| !line.starts_with("metrics_listen"))
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(system::backup_path(&path), &standalone).unwrap();
+        std::fs::write(files::backup_path(&path), &standalone).unwrap();
         let editor = path.with_extension("sh");
         std::fs::write(&editor, "#!/bin/sh\nsed -i 's/debug/info/' \"$1\"\n").unwrap();
         std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut t = scripted("n\n");
         edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
         assert!(output(&t).contains("Standalone startup would fail"));
-        assert!(!output(&t).contains("Restore the previous version"));
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), standalone);
+        assert!(!output(&t).contains("Keep the previous version"));
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), standalone);
         assert_eq!(
             std::fs::read_to_string(path.with_extension("toml.previous")).unwrap(),
             previous
@@ -753,12 +858,12 @@ mod tests {
         let good = std::fs::read_to_string(&path).unwrap();
         let draft = format!("metrics_listen = \"127.0.0.1:443\"\n{good}");
         let out = replace_in_editor(&path, &draft, "n\nn\n");
-        assert!(out.contains("Restore the previous version"));
+        assert!(out.contains("Keep the previous version"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), draft);
         let revised = format!("log_level = \"debug\"\n{draft}");
         replace_in_editor(&path, &revised, "n\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), revised);
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         assert_eq!(
             std::fs::read_to_string(path.with_extension("toml.previous")).unwrap(),
             draft
@@ -767,7 +872,7 @@ mod tests {
         let mut doc = Doc::new(&revised);
         doc.set(None, "log_level", r#""info""#);
         assert!(actions::save(&mut scripted(""), &path, &doc).unwrap());
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -776,7 +881,7 @@ mod tests {
         let path = temp_config("editor-preserves-recovery-pair");
         let standalone = std::fs::read_to_string(&path).unwrap();
         let active = format!("metrics_listen = \"127.0.0.1:443\"\n{standalone}");
-        std::fs::write(system::backup_path(&path), &standalone).unwrap();
+        std::fs::write(files::backup_path(&path), &standalone).unwrap();
         std::fs::write(&path, &active).unwrap();
         let invalid = format!("log_level = \"verbose\"\n{active}");
         replace_in_editor(&path, &invalid, "n\n");
@@ -784,7 +889,7 @@ mod tests {
         replace_in_editor(&path, &another, "n\n");
         replace_in_editor(&path, &active, "n\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), active);
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), standalone);
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), standalone);
         assert_eq!(
             std::fs::read_to_string(path.with_added_extension("previous")).unwrap(),
             active
@@ -802,7 +907,7 @@ mod tests {
         let path = temp_config("overflow-certificate");
         let dir = path.parent().unwrap();
         let standalone = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(system::backup_path(&path), &standalone).unwrap();
+        std::fs::write(files::backup_path(&path), &standalone).unwrap();
         std::fs::write(path.with_added_extension("previous"), &standalone).unwrap();
         let with_cert = |name: &str| {
             standalone.replace(
@@ -810,21 +915,22 @@ mod tests {
                 &format!("[ktls]\ndomains = [\"test.local\"]\ncert = \"{name}.pem\"\nkey = \"key.pem\"\n\n[[users]]"),
             )
         };
-        let mut t = scripted("");
         std::fs::write(dir.join("key.pem"), KEY).unwrap();
         for (name, suffix) in [("first", "incomplete"), ("second", "incomplete.1")] {
             let text = with_cert(name);
-            assert_eq!(actions::config_tier(&path, &text), 1);
-            keep_previous(&mut t, &path, &text);
+            assert_eq!(files::config_tier(&path, &text), 1);
+            std::fs::write(&path, &text).unwrap();
+            files::edit(&path, &text, "next").unwrap();
             assert_eq!(
                 std::fs::read_to_string(path.with_added_extension(suffix)).unwrap(),
                 text
             );
             std::fs::write(dir.join(format!("{name}.pem")), CERT).unwrap();
-            assert_eq!(actions::config_tier(&path, &text), 3);
+            assert_eq!(files::config_tier(&path, &text), 3);
         }
         let pending = with_cert("pending");
-        keep_previous(&mut t, &path, &pending);
+        std::fs::write(&path, &pending).unwrap();
+        files::edit(&path, &pending, "next").unwrap();
         assert_eq!(
             std::fs::read_to_string(path.with_added_extension("incomplete.2")).unwrap(),
             pending
@@ -844,7 +950,7 @@ mod tests {
     fn replacement_config_can_be_saved_after_a_non_utf8_backup() {
         let path = temp_config("menu-binary-backup");
         let original = std::fs::read_to_string(&path).unwrap();
-        let backup = system::backup_path(&path);
+        let backup = files::backup_path(&path);
         std::fs::write(&backup, [0xff, 0xfe, 0x23, 0]).unwrap();
         let mut doc = Doc::new(&original);
         doc.set(None, "log_level", r#""debug""#);
@@ -885,7 +991,7 @@ mod tests {
         assert!(out.contains("Check the occupied address"), "{out}");
         assert!(!out.contains("Restart"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -950,7 +1056,7 @@ mod tests {
             edit_with(&mut t, &path, editor.to_str().unwrap()).unwrap();
             assert!(output(&t).contains("the edited config is invalid"), "{}", output(&t));
         }
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         // A valid repair next: the invalid draft it replaces is not backed up
         // over the good copy either.
         let fixed = dir.join("good.toml");
@@ -966,7 +1072,7 @@ mod tests {
             "{}",
             output(&t)
         );
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), good);
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -980,16 +1086,17 @@ mod tests {
             "[[users]]",
             "[ktls]\ndomains = [\"vpn.example.org\"]\ncert = \"/moved/c.pem\"\nkey = \"/moved/k.pem\"\n\n[[users]]",
         );
-        assert_eq!(actions::config_tier(&path, &moved), 1);
-        assert_eq!(actions::config_tier(&path, "listen = ["), 0);
-        assert_eq!(actions::config_tier(&path, &good), 3);
-        std::fs::write(system::backup_path(&path), &moved).unwrap();
-        let mut t = scripted("");
-        keep_previous(&mut t, &path, "listen = [");
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), moved);
+        assert_eq!(files::config_tier(&path, &moved), 1);
+        assert_eq!(files::config_tier(&path, "listen = ["), 0);
+        assert_eq!(files::config_tier(&path, &good), 3);
+        std::fs::write(files::backup_path(&path), &moved).unwrap();
+        std::fs::write(&path, "listen = [").unwrap();
+        files::edit(&path, "listen = [", "next").unwrap();
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), moved);
         let again = format!("{moved}# again\n");
-        keep_previous(&mut t, &path, &again);
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), again);
+        std::fs::write(&path, &again).unwrap();
+        files::edit(&path, &again, "next").unwrap();
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), again);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1000,9 +1107,9 @@ mod tests {
     fn the_first_backup_is_kept_even_when_it_no_longer_checks() {
         let path = temp_config("firstbak");
         let stale = "listen = [\"[::]:443\"]\n[ktls]\ncert = \"/moved/away.pem\"\n";
-        let mut t = scripted("");
-        keep_previous(&mut t, &path, stale);
-        assert_eq!(std::fs::read_to_string(system::backup_path(&path)).unwrap(), stale);
+        std::fs::write(&path, stale).unwrap();
+        files::edit(&path, stale, "next").unwrap();
+        assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), stale);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

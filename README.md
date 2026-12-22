@@ -112,9 +112,9 @@ reloaded by a socket-activated service. To save a change to the sockets that
 introduces or retains an overlap, confirm that compatible inherited listeners
 are configured. A changed monitor address must also be available to bind while
 the existing service is running. To transfer a port from the proxy to the monitor,
-first move the proxy and restart, then configure the monitor. If validation fails after an editor session,
-you can restore the previous file or leave the draft on disk for repair. Keeping
-the draft leaves the running service alone. Standalone `check` and `run` reject the overlap.
+first move the proxy and restart, then configure the monitor. The editor opens
+a private draft. If validation fails, you can discard it or save it for repair
+without reloading the running service. Standalone `check` and `run` reject the overlap.
 
 Menu changes normally save the previous file to `config.toml.bak`. If that backup
 passes stricter startup checks than the file being replaced, the menu keeps the backup
@@ -124,8 +124,12 @@ The suffix is `.draft` for an unparseable configuration, `.incomplete` for one
 that parses but fails server setup, or `.activated` for one that requires
 compatible inherited sockets. The menu rechecks these files before each save.
 If a snapshot has become usable, for example after certificate installation,
-the menu preserves it and checks numbered copies such as `.incomplete.1` in order. Menu changes require a successful backup. An external editor writes the
-file itself, so the menu reports any subsequent backup error.
+the menu preserves it and checks numbered copies such as `.incomplete.1` in order. The menu and scripted user changes lock the original file during the save,
+check for intervening edits and require a durable backup. They replace the
+file atomically, following symlinks and preserving owner, group and mode.
+Readers with an open file descriptor keep the previous contents. Other hard
+links continue to refer to the old file. Setup also uses atomic writes and
+creates a fresh file when replacing an existing configuration.
 
 Edits to `listen` or `metrics_listen` take effect on restart. Other changes can be
 reloaded. A repair can recover the previous socket settings even when unrelated

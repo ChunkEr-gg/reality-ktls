@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use super::doc::Doc;
+use super::files;
 use super::system::{self, SERVICE};
 use super::term::{Color, Res, Term};
 use crate::config::Config;
@@ -87,69 +88,6 @@ pub fn check_edit_bindings<R: BufRead, W: Write>(
     })
 }
 
-/// Prefer the usual recovery files, but never evict a stronger configuration
-/// from either one. Overflow snapshots are separate for each weaker tier.
-pub fn editor_backup(path: &Path, previous: &str) -> Res<std::path::PathBuf> {
-    let tier = config_tier(path, previous);
-    for backup in [system::backup_path(path), path.with_added_extension("previous")] {
-        match snapshot_tier(path, &backup)? {
-            Some(saved) if saved > tier => continue,
-            _ => return Ok(backup),
-        }
-    }
-    let suffix = match tier {
-        0 => "draft",
-        1 => "incomplete",
-        // Only a standalone configuration can outrank this one in both files.
-        _ => "activated",
-    };
-    let overflow = path.with_added_extension(suffix);
-    let mut candidate = overflow.clone();
-    for index in 1_u64.. {
-        // Installing a certificate can make an old snapshot usable without
-        // changing its bytes. Recheck every destination, including numbered ones.
-        if snapshot_tier(path, &candidate)?.is_none_or(|saved| saved <= tier) {
-            return Ok(candidate);
-        }
-        candidate = overflow.with_added_extension(index.to_string());
-    }
-    Err(format!("no available recovery path for {}", path.display()))
-}
-
-fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let error = |e: std::io::Error| format!("{}: {e}", backup.display());
-    let mut file = match std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(backup)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(error(e)),
-    };
-    if !file.metadata().map_err(error)?.is_file() {
-        return Err(format!("{}: expected a regular backup file", backup.display()));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(error)?;
-    Ok(Some(
-        std::str::from_utf8(&bytes).map_or(0, |text| config_tier(config_path, text)),
-    ))
-}
-
-pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
-    let Ok(c) = crate::config::parse(text, path.parent().unwrap_or(Path::new("."))) else {
-        return 0;
-    };
-    let standalone = crate::config::check_monitor_bind(&c).is_ok();
-    if crate::server::Shared::build(c, true, None).is_err() {
-        return 1;
-    }
-    if standalone { 3 } else { 2 }
-}
-
 /// Outcome of `save_for_apply`: `None` if cancelled, `Some(true)` if saved and
 /// passes full server validation, `Some(false)` if saved after "Save anyway?".
 pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<bool>> {
@@ -159,7 +97,6 @@ pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc
     if matches!(check_edit_bindings(t, &config, doc.source())?, EditApply::Manual) {
         return Err("use the editor to stage this repair and check the live listeners before restarting".into());
     }
-    unchanged_since(path, doc)?;
     let runnable = match crate::server::Shared::build(config, true, None) {
         Ok(_) => true,
         Err(e) => {
@@ -170,8 +107,7 @@ pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc
             false
         }
     };
-    let backup = editor_backup(path, doc.source())?;
-    system::write_config_with_backup(path, &text, &backup)?;
+    let backup = files::edit(path, doc.source(), &text)?;
     t.ok(&format!(
         "saved {} (the previous version is in {})",
         path.display(),
@@ -184,21 +120,6 @@ pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc
 /// chose not to save a config that fails the full check.
 pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
     Ok(save_for_apply(t, path, doc)?.is_some())
-}
-
-/// Refuses to save over a file that changed after `doc` was read from it: a
-/// menu left at a prompt must not silently undo a `user add` or `user remove`
-/// (a revocation) made in the meantime.
-pub fn unchanged_since(path: &Path, doc: &Doc) -> Res<()> {
-    match std::fs::read_to_string(path) {
-        Ok(now) if now != doc.source() => Err(format!(
-            "not saved: {} changed since it was read; nothing was written, so read it again and redo the change",
-            path.display()
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("not saved: could not re-read {}: {e}", path.display())),
-    }
 }
 
 /// Offers to apply a saved change to the running service. Listen addresses
@@ -774,7 +695,6 @@ fn unreadable_by_service(k: &crate::config::Ktls) -> String {
 mod tests {
     use super::*;
 
-    /// A save over a file that changed since it was read is refused.
     /// One lineage for every domain; wildcards make it a DNS-01 request and
     /// name it after their parent when there is no exact name.
     #[test]
@@ -865,21 +785,6 @@ mod tests {
         assert!(!manual_without_hook(
             "[renewalparams]\nauthenticator = dns-cloudflare\n"
         ));
-    }
-
-    #[test]
-    fn a_save_over_a_changed_file_is_refused() {
-        let path = std::env::temp_dir().join(format!("rk-stale-{}.toml", std::process::id()));
-        std::fs::write(&path, "a = 1\n").unwrap();
-        let doc = Doc::new("a = 1\n");
-        assert!(unchanged_since(&path, &doc).is_ok());
-        std::fs::write(&path, "a = 1\nb = 2\n").unwrap();
-        assert!(
-            unchanged_since(&path, &doc)
-                .unwrap_err()
-                .contains("changed since it was read")
-        );
-        let _ = std::fs::remove_file(&path);
     }
 
     fn run_hook(script: &str, dest: &Path, lineage: &Path) -> std::process::Output {

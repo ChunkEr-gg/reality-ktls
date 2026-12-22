@@ -376,83 +376,11 @@ pub fn give_group(path: &Path, group: &str) -> Res<()> {
     Ok(())
 }
 
-/// Writes the config: a new file is created 0640 (directory 0750); an
-/// existing one is backed up to `.bak` first and rewritten in place, so its
-/// owner and mode stay as they were. Nothing is changed unless the backup
-/// was made: it is a new file renamed into place, so the directory must let
-/// us add one.
-pub fn write_config(path: &Path, text: &str) -> Res<()> {
-    write_config_with_backup(path, text, &backup_path(path))
-}
-
-pub fn write_config_with_backup(path: &Path, text: &str, backup: &Path) -> Res<()> {
-    let show = |e: std::io::Error| format!("{}: {e}", path.display());
-    if path.exists() {
-        if !dir_writable(path) {
-            return Err(format!(
-                "{}: its directory does not let this user add the backup; nothing was changed",
-                path.display()
-            ));
-        }
-        // Rewritten in place, which keeps the file's owner, group and mode,
-        // after a backup that is on disk first. A write that fails part-way
-        // (ENOSPC) puts the old contents back rather than leave a cut-off
-        // config, and so the private key, behind.
-        let old = std::fs::read_to_string(path).map_err(show)?;
-        write_snapshot(path, &old, backup)?;
-        let mut f = std::fs::OpenOptions::new().write(true).open(path).map_err(show)?;
-        return match rewrite(&mut f, text) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let back = rewrite(&mut f, &old).is_ok();
-                Err(format!(
-                    "{}: {e}; {}",
-                    path.display(),
-                    if back {
-                        "the previous contents were put back".to_owned()
-                    } else {
-                        format!("the previous version is in {}", backup.display())
-                    }
-                ))
-            }
-        };
-    }
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
-        give_group(dir, ACCOUNT)?;
-    }
-    // Create 0600 first so group-read is never exposed to root's default group
-    // before `give_group` assigns the service group.
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(show)?;
-    f.write_all(text.as_bytes()).map_err(show)?;
-    f.sync_all().map_err(show)?;
-    give_group(path, ACCOUNT)?;
-    // The umask may have taken the group bit; the service group must read it.
-    f.set_permissions(std::fs::Permissions::from_mode(0o640))
-        .map_err(show)?;
-    sync_dir(path).map_err(show)
-}
-
-/// Replaces `f`'s contents with `text` and waits for the disk.
-fn rewrite(f: &mut std::fs::File, text: &str) -> std::io::Result<()> {
-    use std::io::Seek;
-    f.set_len(0)?;
-    f.rewind()?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()
-}
-
 /// fsyncs `path`'s directory, so a rename into it survives a crash. Best
 /// effort where it cannot be done: a directory this user may write but not
 /// read (no fd to sync), or a filesystem that cannot sync one (EINVAL). A
 /// sync that is attempted and fails (EIO) is an error.
-fn sync_dir(path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_dir(path: &Path) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -464,62 +392,6 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
         r => r,
     }
-}
-
-/// Whether we may add files next to `path`.
-fn dir_writable(path: &Path) -> bool {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // SAFETY: a valid C string; access does not keep the pointer.
-    cstr(dir).is_ok_and(|d| unsafe { libc::access(d.as_ptr(), libc::W_OK | libc::X_OK) } == 0)
-}
-
-/// Writes `text` to `path`'s backup with `path`'s permissions (a config may
-/// hold a private key). The backup is a new file renamed into place, so
-/// whatever `.bak` was (a symlink setup's Replace moved there, a hard link)
-/// is replaced, never written through.
-pub fn write_snapshot(path: &Path, text: &str, bak: &Path) -> Res<()> {
-    let mut tmp = bak.as_os_str().to_owned();
-    tmp.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        crate::util::hex(&crate::util::random_bytes::<4>())
-    ));
-    let tmp = PathBuf::from(tmp);
-    let show = |e: std::io::Error| format!("{}: {e}", bak.display());
-    // Never make a config backup world-readable or executable even if the
-    // original config had looser permissions.
-    let mode = std::fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .permissions()
-        .mode()
-        & 0o640;
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode & 0o600)
-        .open(&tmp);
-    let mut f = created.map_err(show)?;
-    let written = (|| {
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, bak)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.map_err(show)?;
-    // The live file is rewritten next; the backup must be durable first.
-    sync_dir(bak).map_err(show)
-}
-
-pub fn backup_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".bak");
-    PathBuf::from(s)
 }
 
 /// Creates the service account when it is missing; true when created.
@@ -1048,63 +920,5 @@ mod tests {
             "{u}"
         );
         assert_eq!(unit_word(Path::new("/a\\b")), r#""/a\\b""#);
-    }
-
-    #[test]
-    fn a_backup_keeps_the_configs_mode() {
-        let dir = std::env::temp_dir().join(format!("rk-bak-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("c.toml");
-        std::fs::write(&path, "new").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        std::fs::write(backup_path(&path), "stale").unwrap();
-        std::fs::set_permissions(backup_path(&path), std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_snapshot(&path, "old", &backup_path(&path)).unwrap();
-        let bak = backup_path(&path);
-        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "old");
-        assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o640);
-
-        // A `.bak` that is a symlink (setup's Replace of a linked config) is
-        // replaced, not written through.
-        let original = dir.join("original.toml");
-        std::fs::write(&original, "keep me").unwrap();
-        std::fs::remove_file(&bak).unwrap();
-        std::os::unix::fs::symlink(&original, &bak).unwrap();
-        write_snapshot(&path, "older", &backup_path(&path)).unwrap();
-        assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
-        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
-        assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file left");
-
-        // A directory we cannot add to: nothing is saved without a backup,
-        // and the old `.bak` is left alone. (Root ignores the mode.)
-        if !is_root() {
-            let before = std::fs::read_to_string(&path).unwrap();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let r = write_config(&path, "saved");
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(r.unwrap_err().contains("nothing was changed"));
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-            assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
-            assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_new_config_is_private_and_an_old_one_is_backed_up() {
-        let dir = std::env::temp_dir().join(format!("rk-cli-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("sub/config.toml");
-        write_config(&path, "a = 1\n").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        write_config(&path, "a = 2\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 2\n");
-        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "a = 1\n");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "rewritten in place, mode kept");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

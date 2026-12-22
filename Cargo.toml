@@ -10,7 +10,7 @@ publish = false
 [features]
 default = ["client"]
 client = ["dep:form_urlencoded"]
-desktop = ["client", "dep:serde_json", "tokio/process", "dep:eframe", "dep:percent-encoding", "dep:tempfile", "toml/display"]
+desktop = ["client", "dep:serde_json", "tokio/process", "dep:eframe", "dep:percent-encoding", "toml/display"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
@@ -22,7 +22,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 rustls-native-certs = "0.8"
 serde_json = { version = "1", optional = true }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
-tempfile = { version = "3.27", optional = true }
+tempfile = "3.27"
 tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
