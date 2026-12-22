@@ -1,11 +1,11 @@
 //! UDP relays and the shared XUDP association cache. UDP queue limits
 //! drop a datagram at admission instead of blocking the Mux uplink.
 use std::collections::HashMap;
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use std::{io, mem};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -26,9 +26,9 @@ const SUB_QUEUE: usize = 64;
 const UDP_RESOLVE_REUSE: Duration = Duration::from_secs(5);
 
 /// Bytes every UDP sub-session of one Mux session may have queued for their
-/// destinations together. Past this, datagrams are dropped, as a full queue
-/// drops them. Kept apart from the TCP budget, so TCP backpressure never
-/// waits on UDP.
+/// destinations together, bookkeeping included. Past this, datagrams are
+/// dropped, as a full queue drops them. Kept apart from the TCP budget, so TCP
+/// backpressure never waits on UDP.
 const MAX_UDP_BACKLOG: usize = 1024 * 1024;
 
 const XUDP_IDLE_TTL: Duration = Duration::from_secs(300);
@@ -350,7 +350,8 @@ pub(super) struct UdpSub {
 
 impl UdpSub {
     pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: Vec<u8>) {
-        if let Some(c) = UdpCharge::take(queued, data.len()) {
+        let address = &dest.as_ref().unwrap_or(&self.dest).0;
+        if let Some(c) = UdpCharge::take(queued, address, &data) {
             let (a, p) = dest.unwrap_or_else(|| self.dest.clone());
             let _ = self.tx.try_send((a, p, data, c));
         }
@@ -360,7 +361,7 @@ impl UdpSub {
 /// One queued uplink datagram and its charge against `MAX_UDP_BACKLOG`.
 type Datagram = (Address, u16, Vec<u8>, UdpCharge);
 
-/// A queued datagram's bytes, given back when it is sent or dropped.
+/// What a queued datagram takes, given back when it is sent or dropped.
 struct UdpCharge {
     queued: Arc<AtomicUsize>,
     n: usize,
@@ -369,10 +370,16 @@ struct UdpCharge {
 impl UdpCharge {
     /// `None` (drop the datagram) when it is too large for the client side's
     /// own limit or the session's UDP backlog is full.
-    fn take(queued: &Arc<AtomicUsize>, n: usize) -> Option<Self> {
-        if n > MAX_UDP_PAYLOAD {
+    fn take(queued: &Arc<AtomicUsize>, addr: &Address, data: &Vec<u8>) -> Option<Self> {
+        if data.len() > MAX_UDP_PAYLOAD {
             return None;
         }
+        // The channel owns both allocations until the datagram is sent or dropped.
+        let domain = match addr {
+            Address::Domain(name) => name.capacity(),
+            _ => 0,
+        };
+        let n = mem::size_of::<Datagram>() + data.capacity() + domain;
         if queued.fetch_add(n, Ordering::Relaxed) + n > MAX_UDP_BACKLOG {
             queued.fetch_sub(n, Ordering::Relaxed);
             return None;
