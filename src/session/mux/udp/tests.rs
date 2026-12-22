@@ -75,21 +75,24 @@ fn a_queued_datagram_pays_for_its_domain() {
     let each = mem::size_of::<Datagram>() + name.len() + 1;
     for dest in [None, Some((Address::Domain(name), 80))] {
         q.store(MAX_UDP_BACKLOG - each + 1, Ordering::Relaxed);
-        sub.enqueue(&q, dest.clone(), vec![0]);
+        sub.enqueue(&q, dest.clone(), &[0]);
         assert!(rx.try_recv().is_err(), "admitted a datagram one byte over the limit");
         q.store(MAX_UDP_BACKLOG - each, Ordering::Relaxed);
-        sub.enqueue(&q, dest, vec![0]);
+        sub.enqueue(&q, dest, &[0]);
         assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG);
         drop(rx.try_recv().unwrap());
         assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG - each);
     }
     q.store(0, Ordering::Relaxed);
+    sub.enqueue(&q, None, &[0; MAX_UDP_PAYLOAD + 1]);
+    assert_eq!(q.load(Ordering::Relaxed), 0);
+    assert_eq!(sub.tx.capacity(), 2);
     for _ in 0..3 {
-        sub.enqueue(&q, None, vec![0]);
+        sub.enqueue(&q, None, &[0]);
     }
-    assert_eq!(q.load(Ordering::Relaxed), 2 * each, "full channel refunded the third");
+    assert_eq!(q.load(Ordering::Relaxed), 2 * each, "full channel dropped the third");
     drop(rx);
-    sub.enqueue(&q, None, vec![0]);
+    sub.enqueue(&q, None, &[0]);
     assert_eq!(q.load(Ordering::Relaxed), 0, "closed channel holds no charge");
 }
 

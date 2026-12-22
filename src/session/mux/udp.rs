@@ -392,11 +392,17 @@ pub(super) struct UdpSub {
 }
 
 impl UdpSub {
-    pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: Vec<u8>) {
+    pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: &[u8]) {
+        // An oversize datagram or full channel needs no owned payload.
+        if data.len() > MAX_UDP_PAYLOAD {
+            return;
+        }
+        let Ok(slot) = self.tx.try_reserve() else { return };
         let address = &dest.as_ref().unwrap_or(&self.dest).0;
+        let data = data.to_vec();
         if let Some(c) = UdpCharge::take(queued, address, &data) {
             let (a, p) = dest.unwrap_or_else(|| self.dest.clone());
-            let _ = self.tx.try_send((a, p, data, c));
+            slot.send((a, p, data, c));
         }
     }
 }
@@ -464,7 +470,7 @@ pub(super) fn open(
     worker: Worker,
     dest: (Address, u16),
     global_id: Option<[u8; 8]>,
-    payload: Option<Vec<u8>>,
+    payload: Option<&[u8]>,
 ) -> io::Result<Sub> {
     let lease = open_udp(ctx, global_id)?;
     let (tx, rx) = mpsc::channel(UPLINK_QUEUE);

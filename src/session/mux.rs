@@ -30,7 +30,9 @@ mod tcp;
 mod tests;
 mod udp;
 
-use codec::{Frame, NET_TCP, OPT_DATA, OPT_ERROR, STATUS_END, STATUS_KEEP, STATUS_NEW, parse_frame};
+#[cfg(test)]
+use codec::parse_frame;
+use codec::{Frame, NET_TCP, OPT_DATA, OPT_ERROR, STATUS_END, STATUS_KEEP, STATUS_NEW};
 use tcp::{REAP_TICK, TcpSub};
 use udp::UdpSub;
 pub use udp::{XudpCache, serve_udp};
@@ -293,7 +295,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
         let mut next = Some(first);
         while let Some(m) = next.take() {
             if let Some(f) = m.apply(st) {
-                // Mux.Cool is a byte stream that `parse_frame` re-buffers
+                // Mux.Cool is a byte stream that the uplink re-buffers
                 // across reads, so splitting a frame — or a batch — is
                 // legal. What is not legal is handing the writer a chunk
                 // larger than it can frame.
@@ -383,7 +385,7 @@ async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Se
         ctx.count_up(chunk.len());
         let input = pending.join(chunk);
         let mut start = 0;
-        while let Some((frame, n)) = parse_frame(&input[start..])? {
+        while let Some((frame, n)) = codec::parse_request(&input[start..])? {
             start += n;
             dispatch(ctx, st, &dl_tx, frame).await;
         }
@@ -417,8 +419,9 @@ async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
         .await;
 }
 
-async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
-    let payload = (f.option & OPT_DATA != 0 && !f.data.is_empty()).then_some(f.data);
+async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<impl AsRef<[u8]>>) {
+    let data = f.data.as_ref();
+    let payload = (f.option & OPT_DATA != 0 && !data.is_empty()).then_some(data);
     let gen_id = match f.status {
         STATUS_NEW => {
             st.subs.borrow_mut().remove(&f.id);

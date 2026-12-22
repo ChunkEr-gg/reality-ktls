@@ -44,7 +44,13 @@ enum Direction {
 /// A complete frame and the number of input bytes it consumed.
 type Decoded<D> = io::Result<Option<(Frame<D>, usize)>>;
 
-/// Server requests go to independent tasks and must own their data.
+/// The dispatcher copies only payloads it actually queues.
+pub(super) fn parse_request(buf: &[u8]) -> Decoded<&[u8]> {
+    decode(buf, Direction::Request)
+}
+
+/// Test readers keep frames after consuming their input.
+#[cfg(test)]
 pub(super) fn parse_frame(buf: &[u8]) -> Decoded<Vec<u8>> {
     decode(buf, Direction::Request)
 }
