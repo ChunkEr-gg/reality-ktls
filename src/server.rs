@@ -583,11 +583,12 @@ impl Workers {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Two contiguous ranges walk the ring without a division per worker.
+        let round = |from| (from..n).chain(0..from);
         let start = *next % n;
-        let mut best = None;
+        let mut first = start;
         let mut best_load = usize::MAX;
-        for offset in 0..n {
-            let idx = (start + offset) % n;
+        for idx in round(start) {
             let cap = self.senders[idx].capacity();
             if cap == 0 {
                 continue;
@@ -596,16 +597,14 @@ impl Workers {
             let load = self.active[idx].load(Ordering::Relaxed) + queued;
             if load < best_load {
                 best_load = load;
-                best = Some(idx);
+                first = idx;
                 if load == 0 {
                     break;
                 }
             }
         }
-        let first = best.unwrap_or(start);
-        *next = (first + 1) % n;
-        for offset in 0..n {
-            let idx = (first + offset) % n;
+        *next = if first + 1 == n { 0 } else { first + 1 };
+        for idx in round(first) {
             match self.senders[idx].try_send(job) {
                 Ok(()) => return,
                 Err(e) => job = e.into_inner(),
@@ -1248,6 +1247,37 @@ mod tests {
         drop(first_rx.try_recv().unwrap());
         drop(second_rx.try_recv().unwrap());
         assert_eq!(limiter.available(), 3);
+    }
+
+    #[tokio::test]
+    async fn dispatch_rotates_equal_loads_and_wraps_past_a_closed_queue() {
+        let shared = Arc::new(Shared::build(test_config(), true, None).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let sock = std::net::TcpStream::connect(peer).unwrap();
+        let limiter = Limiter::new(1);
+        let mut job = Job {
+            sock,
+            peer,
+            shared,
+            permit: limiter.try_admit().unwrap(),
+        };
+        let (senders, mut queues): (Vec<_>, Vec<_>) = (0..3).map(|_| tokio::sync::mpsc::channel(1)).unzip();
+        let workers = Workers {
+            senders,
+            active: (0..3).map(|_| Arc::new(AtomicUsize::new(2))).collect(),
+            rejected: AtomicU64::new(0),
+        };
+        let mut next = 2;
+        for i in [2, 0, 1] {
+            workers.dispatch(job, &mut next);
+            job = queues[i].try_recv().unwrap();
+        }
+        queues[2].close();
+        workers.dispatch(job, &mut next);
+        assert!(queues[0].try_recv().is_ok());
+        assert_eq!(workers.rejected.load(Ordering::Relaxed), 0);
+        assert_eq!(limiter.available(), 1);
     }
 
     #[tokio::test]
