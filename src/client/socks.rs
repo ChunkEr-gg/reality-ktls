@@ -545,6 +545,50 @@ mod tests {
         assert_eq!(announced.source, Some(source(1, 5001)));
     }
 
+    #[tokio::test]
+    async fn segmented_upload_checks_every_header_and_keeps_the_first_source() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let relay = DualUdp::on(ip).unwrap();
+        relay.expect_bursts();
+        let sender = DualUdp::on(ip).unwrap();
+        let other = DualUdp::on(ip).unwrap();
+        let target = relay.sock.local_addr().unwrap();
+        let mut app = App {
+            ip,
+            port: 0,
+            source: None,
+            max_payload: 1,
+        };
+        let mut sent: Vec<_> = (1..=64_u8).map(|i| vec![0, 0, 0, 1, 192, 0, 2, 1, 0, i, i]).collect();
+        sent[2][2] = 1; // A fragmented request in an otherwise good batch.
+        sent[63].pop(); // A shorter final segment with an empty payload.
+        sender.send_all(&sent, target).await;
+        other.send_to(&sent[0], target).await.unwrap();
+        sender.send_to(&sent[1], target).await.unwrap();
+
+        let mut got = Vec::new();
+        let mut received = 0;
+        while received < sent.len() + 2 {
+            let mut pending = Vec::new();
+            let read = relay.recv_batch(|batch| {
+                app.receive(batch, None, &mut pending);
+                batch.len()
+            });
+            received += tokio::time::timeout(Duration::from_secs(2), read)
+                .await
+                .unwrap()
+                .unwrap();
+            got.extend(pending);
+        }
+        let mut expected = Vec::new();
+        for port in (1..=64_u8).filter(|&n| n != 3).chain([2]) {
+            let data = if port == 64 { Vec::new() } else { vec![port] };
+            expected.push(((Address::V4(Ipv4Addr::new(192, 0, 2, 1)), port.into()), data));
+        }
+        assert_eq!(app.source, Some(sender.sock.local_addr().unwrap()));
+        assert_eq!(got, expected);
+    }
+
     #[test]
     fn xudp_reserves_whole_bursts_and_returns_unused_slots() {
         let source = SocketAddr::from(([127, 0, 0, 1], 5000));
