@@ -59,13 +59,12 @@ async fn exercise(binary: &Path, link: &str, pin: &str, valid: bool) {
         };
         if valid {
             let echo = async {
-                let (mut socket, _) = origin.accept().await.unwrap();
+                let (mut socket, _) = origin.accept().await?;
                 let mut buf = [0; MESSAGE.len()];
-                socket.read_exact(&mut buf).await.unwrap();
-                socket.write_all(&buf).await.unwrap();
+                socket.read_exact(&mut buf).await?;
+                socket.write_all(&buf).await
             };
-            let (result, ()) = tokio::join!(socks_echo(addr, port), echo);
-            result.unwrap();
+            tokio::try_join!(socks_echo(addr, port), echo).unwrap();
         } else {
             tokio::select! {
                 _ = origin.accept() => panic!("a mismatched pin reached the origin"),
@@ -95,9 +94,19 @@ async fn exercise(binary: &Path, link: &str, pin: &str, valid: bool) {
 #[ignore = "set RK_DESKTOP_CORE to the binary built by desktop-core/build.sh"]
 async fn desktop_core_pinned_tls_round_trip() {
     let binary = std::env::var_os("RK_DESKTOP_CORE").expect("set RK_DESKTOP_CORE");
-    crate::client::tests::with_test_server(async |_, link, pin| {
+    crate::client::tests::with_test_server(async |server, link, pin| {
         exercise(Path::new(&binary), &link, &pin, true).await;
         exercise(Path::new(&binary), &link, &"00".repeat(32), false).await;
+        let local: Vec<_> = tokio::net::lookup_host(("localhost", server.port()))
+            .await
+            .unwrap()
+            .collect();
+        if local.contains(&server) && local.iter().all(|a| a.ip().is_loopback()) {
+            // On dual-stack hosts localhost often lists ::1 first. The
+            // fixture only listens on IPv4, and must still be reachable.
+            let localhost = link.replace("@127.0.0.1:", "@localhost:");
+            exercise(Path::new(&binary), &localhost, &pin, true).await;
+        }
     })
     .await;
 }
