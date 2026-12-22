@@ -26,6 +26,45 @@ pub struct LogFile {
     pub max_bytes: u64,
     /// Rotated files kept: `path.1` (newest) to `path.<keep>`.
     pub keep: u16,
+    /// Recheck these paths when reopening after an external rotation.
+    pub inputs: Vec<(&'static str, PathBuf)>,
+}
+
+impl LogFile {
+    /// Validate the name during parsing and the actual file before writing
+    /// or chmod. Symlinks and hard links can hide a name collision.
+    pub fn check_inputs(&self, opened: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |m: &std::fs::Metadata| (m.dev(), m.ino());
+        for (label, input) in &self.inputs {
+            let source = input.metadata().ok().as_ref().map(identity);
+            let aliases = |meta: Option<&std::fs::Metadata>| source.is_some() && source == meta.map(identity);
+            // Only a numeric suffix can collide with a rotation. Avoid a
+            // filesystem walk proportional to log_file_keep.
+            let backup = |path: &std::path::Path| {
+                let n = path.extension()?.to_str()?.parse::<u16>().ok()?;
+                (1..=self.keep)
+                    .contains(&n)
+                    .then(|| self.path.with_added_extension(n.to_string()))
+            };
+            let conflicts = |path: PathBuf| path == *input || aliases(path.metadata().ok().as_ref());
+            if *input == self.path
+                || aliases(opened)
+                || backup(input).is_some_and(conflicts)
+                || input
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| backup(&p))
+                    .is_some_and(conflicts)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("log or a rotated log would overwrite {label}"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Sink {
@@ -36,7 +75,8 @@ struct Sink {
 
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
-fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn open_log(cfg: &LogFile) -> std::io::Result<std::fs::File> {
+    let path = &cfg.path;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     // systemd creates /var/log/reality-ktls (LogsDirectory=); run any other
     // way, the directory may not exist yet.
@@ -55,9 +95,9 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     // Best effort: a file someone else owns cannot be changed.
     use std::os::unix::fs::PermissionsExt;
     // Only a regular file: a device such as /dev/null is shared.
-    if f.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 != 0)
-    {
+    let meta = f.metadata()?;
+    cfg.check_inputs(Some(&meta))?;
+    if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(f)
@@ -75,7 +115,7 @@ pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
 
 impl Sink {
     fn open(cfg: &LogFile) -> Result<Self, String> {
-        let file = open_log(&cfg.path).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
+        let file = open_log(cfg).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             cfg: cfg.clone(),
@@ -102,15 +142,12 @@ impl Sink {
         if !still_ours {
             // A link, deletion or external rotation: re-open the configured
             // path without renaming someone else's file or shifting backups.
-            self.file = open_log(&self.cfg.path)?;
+            self.file = open_log(&self.cfg)?;
             self.size = 0;
             return Ok(());
         }
-        let name = |n: u16| {
-            let mut p = self.cfg.path.clone().into_os_string();
-            p.push(format!(".{n}"));
-            PathBuf::from(p)
-        };
+        self.cfg.check_inputs(Some(&open))?;
+        let name = |n: u16| self.cfg.path.with_added_extension(n.to_string());
         // Rename replaces the oldest file. Do not unlink it in advance or
         // move a directory that happens to have a rotation's name.
         for n in (1..self.cfg.keep).rev() {
@@ -123,7 +160,7 @@ impl Sink {
             }
         }
         std::fs::rename(&self.cfg.path, name(1))?;
-        self.file = open_log(&self.cfg.path)?;
+        self.file = open_log(&self.cfg)?;
         self.size = 0;
         Ok(())
     }
@@ -399,8 +436,30 @@ mod tests {
             path: path.to_owned(),
             max_bytes,
             keep,
+            inputs: Vec::new(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn replacing_the_log_with_a_link_to_an_input_cannot_change_that_input() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_dir();
+        let path = dir.path().join("log");
+        let input = dir.path().join("key");
+        std::fs::write(&input, "secret").unwrap();
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut sink = test_sink(&path, 4, 1);
+        sink.cfg.inputs.push(("key", input.clone()));
+        sink.write("old\n").unwrap();
+        let old = dir.path().join("moved");
+        std::fs::rename(&path, &old).unwrap();
+        std::os::unix::fs::symlink(&input, &path).unwrap();
+        assert!(Sink::open(&sink.cfg).is_err());
+        sink.write("next\n").unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"old\nnext\n");
+        assert_eq!(std::fs::read(&input).unwrap(), b"secret");
+        assert_eq!(input.metadata().unwrap().permissions().mode() & 0o777, 0o640);
     }
 
     /// A failed rotation should leave the active log and its neighbors alone.
@@ -522,7 +581,7 @@ mod tests {
         assert!(!dir.join("server.log.3").exists());
         // An existing file others can read is made private when opened.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        drop(open_log(&path).unwrap());
+        drop(open_log(&sink.cfg).unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 

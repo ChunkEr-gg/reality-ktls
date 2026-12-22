@@ -314,7 +314,7 @@ fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
 }
 
 pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
-    let Ok(c) = crate::config::parse(text, path.parent().unwrap_or(Path::new("."))) else {
+    let Ok(c) = crate::config::parse_at(text, path, None) else {
         return 0;
     };
     let standalone = crate::config::check_monitor_bind(&c).is_ok();

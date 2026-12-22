@@ -239,7 +239,7 @@ uuid = "{uuid}"
     write_config(user, 'log_file = "future/logs/service.log"')
     cli("check", "-c", config)
     assert not (work / "future").exists(), "check should never create runtime directories"
-    for invalid in (".", "cert.pem/service.log"):
+    for invalid in (".", "cert.pem/service.log", config.name, "cert.pem", "key.pem"):
         write_config(user, f'log_file = "{invalid}"')
         assert subprocess.run([binary, "check", "-c", config], capture_output=True, timeout=5).returncode != 0
     write_config(user)
@@ -309,6 +309,13 @@ uuid = "{uuid}"
                 reload("rejected")
             finally:
                 saved.replace(source)
+            assert subprocess.check_output(request) == b"standalone round trip"
+        # A misplaced log must not append to a live config or its credentials.
+        for source in (config, work / "cert.pem", work / "key.pem"):
+            write_config(user, f'log_file = "{source.name}"')
+            before = source.read_bytes()
+            reload("rejected")
+            assert source.read_bytes() == before
             assert subprocess.check_output(request) == b"standalone round trip"
         config.write_text("invalid = [")
         reload("rejected")
