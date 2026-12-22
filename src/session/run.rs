@@ -113,6 +113,10 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: Tcp
     };
     // Clients open tunnels ahead of use: a reload since the handshake counts.
     shared = server::latest(current);
+    if shared.reality.is_none() {
+        crate::log!(2, "rejected", path = "reality", reason = "path_removed");
+        return abort(&client);
+    }
     let Some(user) = find_user(&shared, &request.uuid) else {
         crate::log!(2, "rejected", path = "reality", reason = "unknown_user");
         return abort(&client);
@@ -191,6 +195,7 @@ pub async fn run_ktls(
     // As above: a reload since the handshake counts.
     let now = server::latest(current);
     let decision = match vless::decode_request(&first) {
+        Ok(_) if now.ktls.is_none() => Err("path_removed"),
         Ok(r) => match (find_user(&now, &r.uuid), r.flow) {
             (Some(user), Flow::None) => Ok((user, r)),
             (Some(_), Flow::Vision) => Err("vision_on_ktls"),
@@ -385,21 +390,38 @@ mod tests {
     const ALICE: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
     const BOB: &str = "22222222-2222-4222-8222-222222222222";
 
-    fn settings(uuid: &str, short_id: &str, allow_private: bool) -> Arc<Shared> {
+    /// Settings that offer only `path`.
+    fn only(path: &str, uuid: &str, short_id: &str, allow_private: bool) -> Arc<Shared> {
+        use crate::ktls::accept::fixture;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cert.pem"), fixture::CERT).unwrap();
+        std::fs::write(dir.path().join("key.pem"), fixture::KEY).unwrap();
+        let section = if path == "reality" {
+            r#"
+                [reality]
+                private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
+                covers = ["127.0.0.1:1"]
+                server_names = ["test.example"]
+            "#
+        } else {
+            r#"
+                [ktls]
+                domains = ["test.local"]
+                cert = "cert.pem"
+                key = "key.pem"
+            "#
+        };
         let text = format!(
             r#"
             allow_private_destinations = {allow_private}
-            [reality]
-            private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
-            covers = ["127.0.0.1:1"]
-            server_names = ["test.example"]
+            {section}
             [[users]]
             name = "test"
             uuid = "{uuid}"
             short_id = "{short_id}"
         "#
         );
-        let config = crate::config::parse(&text, std::path::Path::new(".")).unwrap();
+        let config = crate::config::parse(&text, dir.path()).unwrap();
         Arc::new(Shared::build(config, true, None).unwrap())
     }
 
@@ -468,24 +490,33 @@ mod tests {
     /// handshake and the request.
     #[tokio::test]
     async fn a_request_is_judged_by_the_settings_in_force_when_it_arrives() {
-        for path in ["reality", "ktls"] {
-            let before = || settings(ALICE, "0a", true);
+        for (path, other) in [("reality", "ktls"), ("ktls", "reality")] {
+            let before = || only(path, ALICE, "0a", true);
             assert!(reached(path, before(), before()).await, "{path}: nothing changed");
             assert!(
-                reached(path, settings(ALICE, "0a", false), before()).await,
+                reached(path, only(path, ALICE, "0a", false), before()).await,
                 "{path}: a destination allowed since then"
             );
             assert!(
-                !reached(path, before(), settings(ALICE, "0a", false)).await,
+                !reached(path, before(), only(path, ALICE, "0a", false)).await,
                 "{path}: a destination blocked since then"
             );
             assert!(
-                !reached(path, before(), settings(BOB, "0a", true)).await,
+                !reached(path, before(), only(path, BOB, "0a", true)).await,
                 "{path}: a user removed since then"
+            );
+            assert!(
+                !reached(path, before(), only(other, ALICE, "0a", true)).await,
+                "{path}: this way in removed since then"
             );
         }
         assert!(
-            !reached("reality", settings(ALICE, "0a", true), settings(ALICE, "0b", true)).await,
+            !reached(
+                "reality",
+                only("reality", ALICE, "0a", true),
+                only("reality", ALICE, "0b", true)
+            )
+            .await,
             "a short id replaced since then"
         );
     }
