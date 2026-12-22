@@ -59,22 +59,45 @@ def check_socket_activation(binary, work, port, monitor):
     config = work / "config.toml"
     config.write_text(config.read_text().replace(f'listen = ["127.0.0.1:{port}"]',
                                                  f'listen = ["[::]:{monitor}"]'))
-    # Hand fd 3 to check/run exactly as systemd does, with its PID guard.
+    # Hand consecutive fds starting at 3 to check/run, with systemd's PID guard.
     launcher = """
-import os, sys
-fd = int(sys.argv[1])
-os.dup2(fd, 3, inheritable=True)
-os.set_inheritable(3, True)
-if fd != 3: os.close(fd)
-os.environ.update(LISTEN_FDS="1", LISTEN_PID=str(os.getpid()))
+import fcntl, os, sys
+fds = [int(s) for s in sys.argv[1].split(",") if s]
+copies = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3 + len(fds)) for fd in fds]
+for fd in fds: os.close(fd)
+for target, fd in enumerate(copies, 3): os.dup2(fd, target, inheritable=True)
+os.environ["LISTEN_PID"] = str(os.getpid())
 os.execv(sys.argv[2], sys.argv[2:])
 """
-    def launch(sock, command):
-        fd = sock.fileno()
-        return subprocess.Popen([sys.executable, "-c", launcher, str(fd), binary, command, "-c", config],
-                                cwd=work, pass_fds=(fd,), env={"PATH": "", "HOME": str(work)})
+    def launch(sock, command, *others, count=None, **kwargs):
+        fds = tuple(s.fileno() for s in (sock, *others) if s is not None)
+        env = {"PATH": "", "HOME": str(work), "LISTEN_FDS": str(len(fds)) if count is None else count}
+        return subprocess.Popen([sys.executable, "-c", launcher, ",".join(map(str, fds)),
+                                 binary, command, "-c", config], cwd=work, pass_fds=fds, env=env, **kwargs)
+
+    def rejected(sock, count, reason):
+        with launch(sock, "check", count=count, stderr=subprocess.PIPE) as proc:
+            _, error = proc.communicate(timeout=10)
+            assert proc.returncode == 1 and b"socket activation:" in error and reason in error, error
+
+    rejected(None, "1", b"inherited fd 3")
+    for count in ("-1", "bogus", "1025", b"\xff"):
+        rejected(None, count, b"LISTEN_FDS")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        rejected(udp, "1", b"listening TCP socket")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unbound:
+        rejected(unbound, "1", b"listening TCP socket")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as local:
+        local.bind("")  # Linux allocates a free abstract name.
+        local.listen()
+        rejected(local, "1", b"listening TCP socket")
     with socket.create_server(("127.0.0.1", 0)) as inherited:
+        rejected(inherited, "2", b"inherited fd 4")
+        with socket.create_server(("127.0.0.1", 0)) as second:
+            assert launch(inherited, "check", second).wait(timeout=10) == 0
+            assert os.get_blocking(second.fileno())
         assert launch(inherited, "check").wait(timeout=10) == 0
+        assert os.get_blocking(inherited.fileno()), "check changed the manager's socket flags"
         config_text = config.read_text()
         config.write_text(config_text.replace(f'metrics_listen = "127.0.0.1:{monitor}"',
                                               f'metrics_listen = "127.0.0.1:{inherited.getsockname()[1]}"'))

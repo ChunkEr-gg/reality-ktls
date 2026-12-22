@@ -636,44 +636,62 @@ fn getsockopt_i32(fd: RawFd, level: i32, name: i32) -> io::Result<i32> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(v) }
 }
 
-/// Parses LISTEN_PID / LISTEN_FDS: the number of passed fds (from fd 3) when
-/// they are meant for `my_pid`, else `None`.
-fn parse_listen_fds(pid: Option<&str>, fds: Option<&str>, my_pid: u32) -> Option<usize> {
-    let pid: u32 = pid?.trim().parse().ok()?;
-    if pid != my_pid {
-        return None;
+/// Ignore activation intended for another process. Once the PID matches,
+/// an invalid count must not silently fall back to binding configured ports.
+fn parse_listen_fds(pid: Option<&str>, fds: Option<&str>, my_pid: u32) -> io::Result<Option<usize>> {
+    if pid.and_then(|s| s.trim().parse().ok()) != Some(my_pid) {
+        return Ok(None);
     }
-    let n: usize = fds?.trim().parse().ok()?;
-    (1..=1024).contains(&n).then_some(n)
+    let Some(fds) = fds else { return Ok(None) };
+    match fds.trim().parse::<usize>() {
+        Ok(0) => Ok(None),
+        Ok(n @ 1..=1024) => Ok(Some(n)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "LISTEN_FDS must be in 0..=1024",
+        )),
+    }
 }
 
+/// Called once at startup before creating the runtime or opening other sockets.
 fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let fd = 3 + i as RawFd;
-        // SAFETY: systemd handed us these descriptors; each is taken exactly once.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let sock_type = getsockopt_i32(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TYPE)?;
-        let accept_conn = getsockopt_i32(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ACCEPTCONN)?;
-        if sock_type != libc::SOCK_STREAM || accept_conn == 0 {
+        // LISTEN_FDS is a claim, not proof that the descriptor is open.
+        // Taking ownership of a closed fd violates OwnedFd's safety contract.
+        let option = |name| {
+            getsockopt_i32(fd, libc::SOL_SOCKET, name)
+                .map_err(|e| io::Error::new(e.kind(), format!("inherited fd {fd}: {e}")))
+        };
+        if !matches!(option(libc::SO_DOMAIN)?, libc::AF_INET | libc::AF_INET6)
+            || option(libc::SO_TYPE)? != libc::SOCK_STREAM
+            || option(libc::SO_ACCEPTCONN)? == 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("inherited fd {fd} is not a listening TCP socket"),
             ));
         }
+        // SAFETY: the service manager handed us this open listener. Startup
+        // takes each descriptor once, before another thread could close it.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         // SAFETY: fcntl on a descriptor we own.
-        unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        let l = std::net::TcpListener::from(owned);
-        l.set_nonblocking(true)?;
-        out.push(l);
+        if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // O_NONBLOCK is shared with the service manager. Only register_listener
+        // may set it, after a successful check and only when actually serving.
+        out.push(std::net::TcpListener::from(owned));
     }
     Ok(out)
 }
 
 pub fn activated_listeners() -> io::Result<Option<Vec<std::net::TcpListener>>> {
     let pid = std::env::var("LISTEN_PID").ok();
-    let fds = std::env::var("LISTEN_FDS").ok();
-    parse_listen_fds(pid.as_deref(), fds.as_deref(), std::process::id())
+    let fds = std::env::var_os("LISTEN_FDS");
+    let count = fds.as_deref().map(|v| v.to_str().unwrap_or_default());
+    parse_listen_fds(pid.as_deref(), count, std::process::id())?
         .map(inherit_listeners)
         .transpose()
 }
@@ -1131,24 +1149,23 @@ mod tests {
 
     #[test]
     fn listen_fds_parsing() {
-        assert_eq!(parse_listen_fds(Some("42"), Some("2"), 42), Some(2));
-        assert_eq!(parse_listen_fds(Some(" 42 "), Some("1\n"), 42), Some(1));
-        assert_eq!(parse_listen_fds(Some("41"), Some("2"), 42), None);
-        assert_eq!(parse_listen_fds(None, Some("2"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), None, 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("0"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("-1"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("abc"), 42), None);
-        assert_eq!(parse_listen_fds(Some("x"), Some("1"), 42), None);
-        assert_eq!(parse_listen_fds(Some("42"), Some("100000"), 42), None);
+        let parse = |pid, count| parse_listen_fds(pid, count, 42);
+        assert_eq!(parse(Some("42"), Some("2")).unwrap(), Some(2));
+        assert_eq!(parse(Some(" 42 "), Some("1\n")).unwrap(), Some(1));
+        assert_eq!(parse(Some("42"), Some("1024")).unwrap(), Some(1024));
+        for pid in [None, Some("41"), Some("x")] {
+            assert_eq!(parse(pid, Some("2")).unwrap(), None);
+            assert_eq!(parse(pid, Some("bogus")).unwrap(), None);
+        }
+        assert_eq!(parse(Some("42"), None).unwrap(), None);
+        assert_eq!(parse(Some("42"), Some("0")).unwrap(), None);
+        for count in ["", "-1", "abc", "1025", "18446744073709551616"] {
+            assert!(parse(Some("42"), Some(count)).is_err());
+        }
     }
 
     #[test]
     fn bind_listeners_binds() {
-        // Skip the activation path if the test environment happens to set it.
-        if std::env::var_os("LISTEN_FDS").is_some() {
-            return;
-        }
         let ls = bind_listeners(&["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()]);
         let ls = match ls {
             Ok(l) => l,
