@@ -117,16 +117,22 @@ a private draft. It can save by renaming a regular file over the draft. The menu
 rejects symlinks and pipes in its place. If validation fails, you can discard it or save it for repair
 without reloading the running service. Standalone `check` and `run` reject the overlap.
 
-Menu changes normally save the previous file to `config.toml.bak`. If that backup
-passes stricter startup checks than the file being replaced, the menu keeps the backup
-and tries `config.toml.previous` under the same rule. If both recovery files
-pass stricter checks, the menu writes the displaced version to a separate file.
-The suffix is `.draft` for an unparseable configuration, `.incomplete` for one
-that parses but fails server setup, or `.activated` for one that requires
-compatible inherited sockets. The menu rechecks these files before each save.
-If a snapshot has become usable, for example after certificate installation,
-the menu preserves it and checks numbered copies such as `.incomplete.1` in order. The menu and scripted user changes lock the original file during the save,
-check for intervening edits and require a durable backup. They replace the
+Menu changes and scripted user edits back up the old configuration before
+replacing it. They normally use `config.toml.bak`, then `config.toml.previous`.
+They skip paths used by the old or proposed configuration for a log, key or
+certificate. They also preserve snapshots that pass stricter startup checks
+than the file being replaced. Setup promises a specific `.bak` file and
+stops before saving if it would overwrite a referenced file.
+
+If neither name is available, the menu and scripted edits use `.draft` for
+an unparseable configuration, `.incomplete` if server setup fails, `.activated`
+if compatible inherited sockets are required, or `.bak.1` for a standalone
+configuration. They check numbered alternatives such as `.incomplete.1` in
+order. Every save rechecks existing snapshots because installing a certificate
+can make a previously incomplete configuration usable.
+
+These edits lock the original file, check for intervening changes and
+require a durable backup. They replace the
 file atomically, following symlinks and preserving owner, group and mode.
 Readers with an open file descriptor keep the previous contents. Other hard
 links continue to refer to the old file. Setup also uses atomic writes and
