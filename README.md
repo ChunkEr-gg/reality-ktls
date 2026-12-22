@@ -408,10 +408,12 @@ cargo build --locked --features desktop
 xvfb-run -a -s "-screen 0 1280x900x24" /usr/bin/python3 tests/desktop_gui.py target/debug/reality-ktls
 ```
 
-The native checks need nginx, curl, openssl and python3. The full Xray suite
+The native checks need nginx, curl, openssl, python3 and flock. The full Xray suite
 also needs faketime and bc. To test a server-only binary, set `BIN` to that
-binary and `CLIENT_BIN` to a client-capable build. Use an empty `E2E_WORK`
-directory to regenerate fixtures or change the download size with `BIG_MB`.
+binary and `CLIENT_BIN` to a client-capable build. Set `E2E_WORK` to a dedicated
+fixture directory. Each run generates fresh test identities, verifies the
+download size against `BIG_MB` and updates the checksum. A second run cannot
+change those fixtures while the directory is in use.
 
 CI runs the userspace suite against a checksum-pinned Xray-core release.
 

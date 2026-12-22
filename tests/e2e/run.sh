@@ -10,14 +10,26 @@
 #   BIG_MB  size of the large download (default 256)
 #   NATIVE_ONLY  run only the built-in client checks (no Xray needed)
 set -uo pipefail
-HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
+umask 077
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
+ROOT=$(cd "$HERE/../.." && pwd) || exit 2
 # Resolve relative paths before entering the fixture directory.
 if [ -n "${BIN:-}" ] && [ "${BIN#/}" = "$BIN" ]; then BIN="$(pwd)/$BIN"; fi
 if [ -n "${CLIENT_BIN:-}" ] && [ "${CLIENT_BIN#/}" = "$CLIENT_BIN" ]; then CLIENT_BIN="$(pwd)/$CLIENT_BIN"; fi
 if [ -n "${XRAY:-}" ] && [ "${XRAY#/}" = "$XRAY" ]; then XRAY="$(pwd)/$XRAY"; fi
 if [ -n "${E2E_WORK:-}" ] && [ "${E2E_WORK#/}" = "$E2E_WORK" ]; then E2E_WORK="$(pwd)/$E2E_WORK"; fi
-W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover" "$W/nginx-tmp"; W=$(cd "$W" && pwd); cd "$W"
-BIN=${BIN:-$ROOT/target/release/reality-ktls}; CLIENT_BIN=${CLIENT_BIN:-$BIN}; ARGS=${ARGS:-}
+W=${E2E_WORK:-$HERE/work}
+mkdir -p -- "$W" && cd -- "$W" || exit 2
+W=$PWD
+# Do not rewrite another run's fixtures before detecting its busy ports.
+exec 9<.
+flock -n 9 || { echo "fixture directory is already in use: $W" >&2; exit 2; }
+BIN=${BIN:-$ROOT/target/release/reality-ktls}
+CLIENT_BIN=${CLIENT_BIN:-$BIN}
+read -r -a server_args <<< "${ARGS:-}"
+for binary in "$BIN" "$CLIENT_BIN"; do
+  [ -x "$binary" ] || { echo "binary unavailable: $binary" >&2; exit 2; }
+done
 if [ "${NATIVE_ONLY:-0}" != 1 ]; then
   XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
 fi
@@ -28,34 +40,42 @@ CUUID=33333333-3333-4333-8333-333333333333
 PORT=18443 COVER_PORT=18444
 
 # --- fixtures -----------------------------------------------------------------
-[ -f cert.pem ] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout key.pem -out cert.pem -days 30 -subj "/CN=test.vless.local" -addext "subjectAltName=DNS:test.vless.local" 2>/dev/null
-[ -f cover.pem ] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout cover.key -out cover.pem -days 30 -subj "/CN=cover.test" -addext "subjectAltName=DNS:cover.test" 2>/dev/null
-echo "COVER-SITE-OK" > cover/index.html
-echo "hello from the reality-ktls e2e target" > www/small.txt
-if [ ! -f www/big.bin ]; then head -c $((${BIG_MB:-256}*1048576)) /dev/urandom > www/big.bin; sha256sum www/big.bin | cut -d' ' -f1 > www/big.sha256; fi
+bash "$HERE/fixtures.sh" "$BIN" "${BIG_MB:-256}" || exit 2
 NGINX_USER=""; [ "$(id -u)" = 0 ] && NGINX_USER="user root;"
-cat > nginx.conf <<EOF
-$NGINX_USER worker_processes 1; pid $W/nginx.pid; error_log $W/nginx-error.log;
+cat > nginx.conf <<EOF || exit 2
+$NGINX_USER worker_processes 1; pid nginx.pid; error_log nginx-error.log;
 events {}
-http { access_log $W/nginx-access.log;
-  client_body_temp_path $W/nginx-tmp/body; proxy_temp_path $W/nginx-tmp/proxy; fastcgi_temp_path $W/nginx-tmp/fcgi; uwsgi_temp_path $W/nginx-tmp/uwsgi; scgi_temp_path $W/nginx-tmp/scgi;
+http { access_log nginx-access.log;
+  client_body_temp_path nginx-tmp/body; proxy_temp_path nginx-tmp/proxy; fastcgi_temp_path nginx-tmp/fcgi; uwsgi_temp_path nginx-tmp/uwsgi; scgi_temp_path nginx-tmp/scgi;
   server { listen 127.0.0.1:$COVER_PORT ssl http2; server_name cover.test;
-    ssl_certificate $W/cover.pem; ssl_certificate_key $W/cover.key;
-    ssl_protocols TLSv1.2 TLSv1.3; root $W/cover; }
+    ssl_certificate cover.pem; ssl_certificate_key cover.key;
+    ssl_protocols TLSv1.2 TLSv1.3; root cover; }
   server { listen 127.0.0.1:18446 ssl; server_name origin.test;
-    ssl_certificate $W/cert.pem; ssl_certificate_key $W/key.pem;
-    ssl_protocols TLSv1.3; root $W/www; } }
+    ssl_certificate cert.pem; ssl_certificate_key key.pem;
+    ssl_protocols TLSv1.3; root www; } }
 EOF
-[ -f x25519 ] || "$BIN" generate x25519 > x25519
 PK=$(sed -n 's/^private_key *= *"\([^"]*\)".*/\1/p' x25519); PUB=$(sed -n 's/^public_key *= *"\([^"]*\)".*/\1/p' x25519)
 OTHER_PUB=$("$BIN" generate x25519 | sed -n 's/^public_key *= *"\([^"]*\)".*/\1/p')
 PIN=$(openssl x509 -in cert.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr A-F a-f)
 
-PIDS=(); FAILS=0
-cleanup() { for p in "${PIDS[@]}"; do pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; done; nginx -s stop -c "$W/nginx.conf" 2>/dev/null; wait 2>/dev/null; }
+if [[ -z $PK || -z $PUB || -z $OTHER_PUB || ${#PIN} != 64 ]]; then
+  echo "could not prepare test identities" >&2
+  exit 2
+fi
+
+FAILS=0
+cleanup() {
+  local pid
+  # Only signal live jobs of this shell. faketime has one child of its own.
+  for pid in $(jobs -pr); do
+    if [[ $pid == "${SKEW_PID:-}" ]]; then pkill -TERM -P "$pid" 2>/dev/null; fi
+    kill "$pid" 2>/dev/null
+  done
+  wait 2>/dev/null
+  flock -u 9
+}
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 pass() { echo "PASS $*"; }; fail() { echo "FAIL $*"; FAILS=$((FAILS+1)); }
 wait_port() { for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 0.1; done; echo "port $1 never opened"; return 1; }
 
@@ -84,8 +104,8 @@ max_time_diff_ms = $2
 
 [ktls]
 domains = ["test.vless.local"]
-cert = "$W/cert.pem"
-key = "$W/key.pem"
+cert = "cert.pem"
+key = "key.pem"
 EOF
 [ "$3" = 1 ] && printf '\n[ktls.fallback]\nhttp1 = "127.0.0.1:18080"\n'
 cat <<EOF
@@ -107,8 +127,8 @@ ktls_out() { # tag port uuid flow
 xray_client() { # name socks-port outbound-json [env...]
   local name=$1 port=$2 out=$3; shift 3
   echo "{\"log\":{\"loglevel\":\"info\"},\"inbounds\":[{\"listen\":\"127.0.0.1\",\"port\":$port,\"protocol\":\"socks\",\"settings\":{\"udp\":true,\"ip\":\"127.0.0.1\"}}],\"outbounds\":[$out]}" > "xray-$name.json"
-  env "$@" "$XRAY" run -c "xray-$name.json" > "xray-$name.log" 2>&1 & PIDS+=($!)
-  wait_port "$port"
+  env "$@" "$XRAY" run -c "xray-$name.json" > "xray-$name.log" 2>&1 &
+  wait_port "$port" || exit 2
 }
 C() { curl -sS --max-time 600 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
 count() { grep -c "$1" server.log; }
@@ -120,25 +140,32 @@ for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(
 done
 
 # --- processes ------------------------------------------------------------------
-nginx -c "$W/nginx.conf" || { echo "nginx failed to start"; exit 2; }
-(cd www && exec python3 -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) & PIDS+=($!)
-(cd www && exec python3 -m http.server 18082 --bind 127.0.0.1 > "$W/http-proxied.log" 2>&1) & PIDS+=($!)
-python3 -I "$HERE/socks5.py" 11095 rk e2e-secret > socks5.log 2>&1 & PIDS+=($!)
-python3 -I "$HERE/udp.py" server 15353 > udp-server.log 2>&1 & PIDS+=($!)
-python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 & PIDS+=($!)
-python3 -I "$HERE/https_echo.py" serve 18447 cert.pem key.pem > https-echo.log 2>&1 & PIDS+=($!)
+# Keep the nginx master as a child. A stale pid file must never stop an
+# unrelated nginx instance on a failed start or a port conflict.
+nginx -p "$W/" -c nginx.conf -g 'daemon off;' > nginx.log 2>&1 &
+NGINX_PID=$!
+wait_port "$COVER_PORT" && wait_port 18446 && kill -0 "$NGINX_PID" 2>/dev/null || {
+  echo "nginx failed to start" >&2
+  cat nginx.log >&2
+  exit 2
+}
+(cd www && exec python3 -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) &
+(cd www && exec python3 -m http.server 18082 --bind 127.0.0.1 > "$W/http-proxied.log" 2>&1) &
+python3 -I "$HERE/socks5.py" 11095 rk e2e-secret > socks5.log 2>&1 &
+python3 -I "$HERE/udp.py" server 15353 > udp-server.log 2>&1 &
+python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 &
+python3 -I "$HERE/https_echo.py" serve 18447 cert.pem key.pem > https-echo.log 2>&1 &
 server_toml $PORT 90000 1 > server.toml
 "$BIN" check -c server.toml && pass "config check" || fail "config check"
-"$BIN" run -c server.toml $ARGS > server.log 2>&1 & SERVER_PID=$!
-PIDS+=("$SERVER_PID")
-wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 18447 && wait_port 11095 && wait_port $COVER_PORT && wait_port $PORT || exit 2
+"$BIN" run -c server.toml "${server_args[@]}" > server.log 2>&1 & SERVER_PID=$!
+wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 18447 && wait_port 11095 && wait_port "$PORT" || exit 2
 
 # Feed the emitted links directly to the client and keep the stock Xray tests
 # below as an independent implementation of the same wire protocols.
 native_client() { # name socks-port link-file [client flags]
   local name=$1 port=$2 link=$3; shift 3
-  "$CLIENT_BIN" client --listen "127.0.0.1:$port" --link-file "$link" "$@" > "native-$name.log" 2>&1 & PIDS+=($!)
-  wait_port "$port"
+  "$CLIENT_BIN" client --listen "127.0.0.1:$port" --link-file "$link" "$@" > "native-$name.log" 2>&1 &
+  wait_port "$port" || exit 2
 }
 (
   umask 077
@@ -160,7 +187,7 @@ for m in reality:11100 tls:11101 no-vision:11102; do n=${m%%:*} p=${m##*:}
     && pass "native $n domain TCP" || fail "native $n domain TCP"
   python3 -I "$HERE/tcp_echo.py" check "$p" 18081 70000 \
     && pass "native $n large TCP first write" || fail "native $n large TCP first write"
-  UDP_SIZES=0,1400,16384 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
+  UDP_SIZES=0,1400,16384,33001 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
     && pass "native $n plain UDP" || fail "native $n plain UDP: $(tail -2 "native-udp-$n.log")"
 done
 [ "$(curl -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt)" = "$want" ] \
@@ -201,21 +228,21 @@ echo "server: $("$BIN" version)  xray: $("$XRAY" version | head -1)"
 grep -E "ready|kernel_tls" server.log | sed 's/^/  log: /'
 echo "tls_stat before: $(tls_stat)"
 
-xray_client reality 11080 "$(reality_out r $PORT $RUUID $PUB $SID xtls-rprx-vision)" || exit 2
+xray_client reality 11080 "$(reality_out r $PORT $RUUID "$PUB" $SID xtls-rprx-vision)" || exit 2
 xray_client ktls    11081 "$(ktls_out k $PORT $KUUID '')" || exit 2
-xray_client reality-novision 11091 "$(reality_out r $PORT $RUUID $PUB $SID '')" || exit 2
+xray_client reality-novision 11091 "$(reality_out r $PORT $RUUID "$PUB" $SID '')" || exit 2
 
 # --- 1. small file over IP and domain destinations --------------------------------
 want=$(cat www/small.txt)
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
-  [ "$(C $p http://127.0.0.1:18080/small.txt)" = "$want" ] && pass "$n small file (IPv4 dest)" || fail "$n small file (IPv4)"
-  [ "$(C $p http://localhost:18080/small.txt)" = "$want" ] && pass "$n small file (domain dest)" || fail "$n small file (domain)"
+  [ "$(C "$p" http://127.0.0.1:18080/small.txt)" = "$want" ] && pass "$n small file (IPv4 dest)" || fail "$n small file (IPv4)"
+  [ "$(C "$p" http://localhost:18080/small.txt)" = "$want" ] && pass "$n small file (domain dest)" || fail "$n small file (domain)"
 done
 
 # --- 2. first writes larger than one record --------------------------------------
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   for size in 3000 12000 70000; do
-    r=$(python3 -I "$HERE/tcp_echo.py" check $p 18081 $size 2>&1)
+    r=$(python3 -I "$HERE/tcp_echo.py" check "$p" 18081 $size 2>&1)
     [ "$r" = ok ] && pass "$n ${size}-byte first write echoed" || fail "$n ${size}-byte first write: $r"
   done
 done
@@ -227,7 +254,7 @@ DL0_TX=$(tls_stat_val TlsTxSw); DL0_RX=$(tls_stat_val TlsRxSw); DL0_NOPAD=$(tls_
 want=$(cat www/big.sha256); mib=$(( $(stat -c %s www/big.bin) / 1048576 ))
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
   t0=$(date +%s.%N)
-  got=$(C $p http://127.0.0.1:18080/big.bin | sha256sum | cut -d' ' -f1)
+  got=$(C "$p" http://127.0.0.1:18080/big.bin | sha256sum | cut -d' ' -f1)
   t=$(echo "$(date +%s.%N) - $t0" | bc)
   [ "$got" = "$want" ] && pass "$n ${mib} MiB download sha256 ok (${t}s)" || fail "$n ${mib} MiB sha256 got $got"
 done
@@ -235,7 +262,7 @@ done
 # and the server splices raw TCP.
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   t0=$(date +%s.%N)
-  got=$(C $p -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1)
+  got=$(C "$p" -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1)
   t=$(echo "$(date +%s.%N) - $t0" | bc)
   [ "$got" = "$want" ] && pass "$n ${mib} MiB HTTPS-in-tunnel sha256 ok (${t}s)" || fail "$n ${mib} MiB HTTPS-in-tunnel sha256 got $got"
 done
@@ -272,7 +299,7 @@ vision_spliced && pass "Vision Direct reached: both directions spliced" \
   || fail "Vision Direct: $(vision_echo_sessions | sed -E 's/.*(up=[0-9]+ down=.*)/\1/')"
 # Upload integrity (client -> server direction).
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
-  r=$(python3 -I "$HERE/tcp_echo.py" check $p 18081 $((32*1048576)) 2>&1)
+  r=$(python3 -I "$HERE/tcp_echo.py" check "$p" 18081 $((32*1048576)) 2>&1)
   [ "$r" = ok ] && pass "$n 32 MiB echo round trip" || fail "$n 32 MiB echo: $r"
 done
 if [ "${EXPECT_KTLS:-0}" = 1 ]; then
@@ -317,22 +344,22 @@ reality_negative() { # name port outbound
   if grep -q "x509: certificate signed by unknown authority" "xray-$1.log"; then pass "$1: refused, client was handed the cover certificate"
   else fail "$1: no cover evidence: $(grep -o 'failed to process outbound traffic.*' "xray-$1.log" | head -1)"; fi
 }
-reality_negative wrong-shortid 11082 "$(reality_out r $PORT $RUUID $PUB fedcba9876543210 xtls-rprx-vision)"
-reality_negative wrong-key     11083 "$(reality_out r $PORT $RUUID $OTHER_PUB $SID xtls-rprx-vision)"
-xray_client wrong-uuid 11084 "$(reality_out r $PORT 22222222-2222-4222-8222-222222222222 $PUB $SID xtls-rprx-vision)"
+reality_negative wrong-shortid 11082 "$(reality_out r $PORT $RUUID "$PUB" fedcba9876543210 xtls-rprx-vision)"
+reality_negative wrong-key     11083 "$(reality_out r $PORT $RUUID "$OTHER_PUB" $SID xtls-rprx-vision)"
+xray_client wrong-uuid 11084 "$(reality_out r $PORT 22222222-2222-4222-8222-222222222222 "$PUB" $SID xtls-rprx-vision)"
 rej0=$(count "rejected path=reality reason=unknown_user")
 if C 11084 --max-time 15 -o /dev/null http://127.0.0.1:18080/small.txt 2>/dev/null; then fail "wrong-uuid: request succeeded"
 else sleep 0.5; [ "$(count "rejected path=reality reason=unknown_user")" -gt "$rej0" ] && pass "wrong-uuid: refused inside REALITY" || fail "wrong-uuid: no rejection logged"; fi
 # Stale timestamp: server clock +10 min, window 60 s.
 server_toml 18453 60000 1 > server-skew.toml
-faketime -f '+10m' "$BIN" run -c server-skew.toml $ARGS > server-skew.log 2>&1 & PIDS+=($!)
-wait_port 18453
-reality_negative stale-timestamp 11085 "$(reality_out r 18453 $RUUID $PUB $SID xtls-rprx-vision)"
+faketime -f '+10m' "$BIN" run -c server-skew.toml "${server_args[@]}" > server-skew.log 2>&1 & SKEW_PID=$!
+wait_port 18453 || exit 2
+reality_negative stale-timestamp 11085 "$(reality_out r 18453 $RUUID "$PUB" $SID xtls-rprx-vision)"
 # Control: same window without skew accepts; and no fallback -> built-in 404.
 server_toml 18473 60000 0 > server-window.toml
-"$BIN" run -c server-window.toml $ARGS > server-window.log 2>&1 & PIDS+=($!)
-wait_port 18473
-xray_client ctl-window 11090 "$(reality_out r 18473 $RUUID $PUB $SID xtls-rprx-vision)"
+"$BIN" run -c server-window.toml "${server_args[@]}" > server-window.log 2>&1 &
+wait_port 18473 || exit 2
+xray_client ctl-window 11090 "$(reality_out r 18473 $RUUID "$PUB" $SID xtls-rprx-vision)"
 [ "$(C 11090 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "control: no skew, 60 s window accepts" || fail "control window"
 r=$(curl -sS -k --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code} %header{server}' --resolve test.vless.local:18473:127.0.0.1 https://test.vless.local:18473/x)
 [ "$r" = "404 nginx" ] && pass "kTLS without fallback answers like nginx ($r)" || fail "built-in 404: '$r'"
@@ -367,7 +394,7 @@ grep -q "127.0.0.1:[0-9]*" <(grep -v -E "listening|dial" server.log) && fail "se
 
 # --- 7. UDP ----------------------------------------------------------------------------
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
-  UDP_SIZES=1,512,1400,4000,7000 python3 -I "$HERE/udp.py" client $p 15353 > udp-$n.out 2>&1 && pass "$n UDP over XUDP: $(tail -1 udp-$n.out)" || fail "$n UDP XUDP: $(tail -3 udp-$n.out)"
+  UDP_SIZES=1,512,1400,4000,7000 python3 -I "$HERE/udp.py" client "$p" 15353 > "udp-$n.out" 2>&1 && pass "$n UDP over XUDP: $(tail -1 "udp-$n.out")" || fail "$n UDP XUDP: $(tail -3 "udp-$n.out")"
 done
 xray_client ktls-cone-off 11088 "$(ktls_out k $PORT $KUUID '')" XRAY_CONE_DISABLED=true
 before=$(count "command=udp")
@@ -382,15 +409,19 @@ grep -qE "session path=ktls user=bob command=udp vision=false secs=[0-9.]+ up=[1
 # Add a user the running generation has never seen: a reload that builds but
 # fails to swap the new Shared still logs "reloaded" and still serves alice, so
 # only a new credential can tell the two apart.
-sed -i "1i log_file = \"$W/server-file.log\"" server.toml
-rm -f server-file.log*
+sed -i '1i log_file = "server-file.log"' server.toml || exit 2
+rm -f -- server-file.log
 cat >> server.toml <<EOF
 
 [[users]]
 name = "carol"
 uuid = "$CUUID"
 EOF
-kill -HUP "$SERVER_PID"; sleep 0.5
+jobs -pr | grep -qx "$SERVER_PID" && kill -HUP "$SERVER_PID" || exit 2
+for _ in $(seq 1 100); do
+  grep -qs "reloaded" server.log server-file.log && break
+  sleep 0.05
+done
 grep -q "reloaded" server.log server-file.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
 xray_client ktls-carol 11092 "$(ktls_out k $PORT $CUUID '')"
 [ "$(C 11092 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] \

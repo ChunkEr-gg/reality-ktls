@@ -19,6 +19,7 @@ jobs:
           tool: cargo-audit@0.23.0
       - run: cargo audit --file Cargo.lock
       - run: cargo build --locked --release
+      - run: python3 tests/test_e2e_fixtures.py target/release/reality-ktls
       - name: Test the release binary with the native client
         env:
           NATIVE_ONLY: '1'
