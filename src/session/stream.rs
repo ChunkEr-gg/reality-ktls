@@ -22,7 +22,7 @@ use super::io::{PlainRead, PlainWrite};
 use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncoder};
 use crate::ktls::sol::{self, Direction};
 use crate::tls::record::{self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, Sealer, Version};
-use crate::util::turn;
+use crate::util::{spare, turn};
 
 /// Initial receive buffer size: fits VLESS headers and small requests without
 /// zero-filling the full buffer on short connections. Grows lazily up to `RX_BUF`.
@@ -35,48 +35,6 @@ const MAX_RX_BATCH: usize = 16;
 
 /// Silence after which a stream gives back buffers that grew during a transfer.
 const IDLE: Duration = Duration::from_secs(1);
-/// Most records one read of a stream being sent fills.
-const MAX_TX_BATCH: usize = 4;
-
-/// Read buffers for the senders of a worker. One is taken when there is
-/// something to read and given back before waiting for more, so that idle
-/// streams hold none and busy ones share memory that is still in the cache.
-mod spare {
-    use std::cell::RefCell;
-
-    use super::{MAX_PLAINTEXT, MAX_TX_BATCH, record};
-
-    const LEN: usize = MAX_TX_BATCH * (MAX_PLAINTEXT + record::MAX_OVERHEAD);
-    /// Streams whose reader is slow keep theirs while they write, so a worker
-    /// may need more than one; what exceeds this is freed.
-    const KEEP: usize = 4;
-
-    thread_local! {
-        static FREE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub fn take() -> Vec<u8> {
-        FREE.with_borrow_mut(Vec::pop).unwrap_or_else(|| vec![0; LEN])
-    }
-
-    pub fn give(buf: Vec<u8>) {
-        let kept = FREE.with_borrow_mut(|free| {
-            let room = free.len() < KEEP;
-            if room {
-                free.push(buf);
-            }
-            room
-        });
-        if !kept {
-            crate::util::trim_heap_soon();
-        }
-    }
-
-    #[cfg(test)]
-    pub fn count() -> usize {
-        FREE.with_borrow(Vec::len)
-    }
-}
 
 #[cfg(any(feature = "client", test))]
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
@@ -868,7 +826,7 @@ impl<'a> Tx<'a> {
         let prefix = self.prefix.as_ref().map_or(&[][..], |p| p);
         buf[lead..][..prefix.len()].copy_from_slice(prefix);
         let mut taken = prefix.len();
-        let mut places: [_; MAX_TX_BATCH] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
+        let mut places: [_; spare::RECORDS] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
         for (place, record) in places.iter_mut().zip(buf.chunks_exact_mut(size)) {
             *place = IoSliceMut::new(&mut record[lead..][..MAX_PLAINTEXT][std::mem::take(&mut taken)..]);
         }

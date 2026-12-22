@@ -239,9 +239,10 @@ when the downlink can switch to raw relay. The outer record payload grows
 with the record count, up to 16384 bytes. Frames can span consecutive
 records. The VLESS response header shares the first frame's record.
 
-`Tx::send_from` takes a read buffer from the worker's spares when there is
-something to read and gives it back before it waits, so an idle stream holds
-none and busy streams share memory that is still in the cache. In userspace TLS
+`Tx::send_from` takes a read buffer from the worker's spares (`util::spare`)
+when there is something to read and gives it back before it waits, so an idle
+stream holds none and busy streams share memory that is still in the cache. So
+does the download of a Mux TCP sub-session. In userspace TLS
 without Vision framing it reads up to four records at once, straight into the
 places their plaintext has on the wire, and seals them there.
 

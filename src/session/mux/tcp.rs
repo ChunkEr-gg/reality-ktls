@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
 use super::codec::OPT_ERROR;
 use super::{Msg, PlainWrite, State, Sub, SubKind, Worker, codec, send_end};
 use crate::server::Shared;
 use crate::session::vless::Address;
+use crate::util::{spare, turn};
 
 #[cfg(test)]
 mod tests;
@@ -367,7 +368,7 @@ async fn tcp_task(
     let id = worker.id;
     let result: io::Result<()> = async {
         let stream = shared.outbound.dial_tcp(&dest.0.host(), dest.1, &shared.local).await?;
-        let (mut r, mut w) = stream.into_split();
+        let (r, mut w) = stream.into_split();
         let up = async {
             let mut sniff = crate::outbound::BtTcpSniff::new(shared.outbound.block_bittorrent());
             while let Some(frame) = data_rx.recv().await {
@@ -393,20 +394,29 @@ async fn tcp_task(
         let down = async {
             // Read up to the writer's current chunk cap (scaling from 8 KiB
             // during Vision to 16 KiB once Vision finishes).
-            let mut buf = vec![0u8; 16 * 1024 - 8];
             loop {
+                turn::readable(r.as_ref()).await?;
                 let payload = counters
                     .session
                     .cap
                     .load(Ordering::Relaxed)
                     .saturating_sub(8)
-                    .clamp(1, buf.len());
-                let n = r.read(&mut buf[..payload]).await?;
+                    .clamp(1, 16 * 1024 - 8);
+                let mut buf = spare::take();
+                let read = r.try_read(&mut buf[..payload]).map(|n| {
+                    let mut f = Vec::with_capacity(8 + n);
+                    codec::encode_tcp(&mut f, id, &buf[..n]);
+                    (n, f)
+                });
+                spare::give(buf);
+                let (n, f) = match read {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    read => read?,
+                };
+                turn::spend(n / turn::BYTES);
                 if n == 0 {
                     return Ok(());
                 }
-                let mut f = Vec::with_capacity(8 + n);
-                codec::encode_tcp(&mut f, id, &buf[..n]);
                 if worker.send(f).await.is_err() {
                     return Ok(());
                 }
