@@ -384,12 +384,13 @@ async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Se
         ctx.activity.touch();
         ctx.count_up(chunk.len());
         let input = pending.join(chunk);
-        let mut start = 0;
-        while let Some((frame, n)) = codec::parse_request(&input[start..])? {
-            start += n;
-            dispatch(ctx, st, &dl_tx, frame).await;
+        let mut rest = input;
+        while let Some((frame, n)) = codec::parse_request(rest)? {
+            rest = &rest[n..];
+            dispatch(ctx, st, &dl_tx, frame, &mut rest).await;
         }
-        pending.consumed(chunk, start);
+        let consumed = input.len() - rest.len();
+        pending.consumed(chunk, consumed);
     }
     st.eof.set(true);
     // Outer uplink closed: drop every sub-session's uplink sender so queued
@@ -419,7 +420,7 @@ async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
         .await;
 }
 
-async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<impl AsRef<[u8]>>) {
+async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<impl AsRef<[u8]>>, rest: &mut &[u8]) {
     let data = f.data.as_ref();
     let payload = (f.option & OPT_DATA != 0 && !data.is_empty()).then_some(data);
     let gen_id = match f.status {
@@ -470,6 +471,9 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
                         (SubKind::Tcp(t), Some(data)) => t.enqueue(data),
                         (SubKind::Udp(Some(u)), Some(data)) => {
                             u.enqueue(&st.udp_queued, f.dest, data);
+                            if f.status == STATUS_KEEP && codec::starts_keep(rest, f.id) {
+                                u.enqueue_keeps(&st.udp_queued, f.id, rest);
+                            }
                             false
                         }
                         _ => false,
