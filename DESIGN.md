@@ -186,7 +186,9 @@ pad, and a padded record is still decrypted correctly, a second time (`TlsRxNoPa
 `/proc/net/tls_stat`; the UML e2e asserts it does not grow). Unit tests cover struct layouts
 and the `ENOENT` path. `splice`: thread-local pool of non-blocking pipes
 (`pipe2(O_NONBLOCK|O_CLOEXEC)`, `F_SETPIPE_SZ` to 256 KiB, at most 16 per worker and 64
-globally to stay well under `fs.pipe-user-pages-soft`). Loop: `from.readable()`, then
+globally to stay well under `fs.pipe-user-pages-soft`). An idle splice holds no pipe: past
+that limit, about 250 pipes, an unprivileged user gets 8 KiB ones, and splicing through
+those costs over four times the CPU. Loop: `from.readable()`, then
 `try_io(Interest::READABLE, || splice(from → pipe, 256 KiB, SPLICE_F_MOVE|SPLICE_F_NONBLOCK))`;
 0 = EOF; then drain the pipe into `to` with `to.writable()` + try_io splice. A pipe that
 still holds data on error is closed, not pooled. Loopback unit tests verify `splice` and EOF

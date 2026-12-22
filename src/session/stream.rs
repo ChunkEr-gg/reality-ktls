@@ -10,11 +10,9 @@
 //! receive) nothing buffered past a record boundary.
 
 use std::cell::RefCell;
-use std::future::poll_fn;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::AsRawFd;
-use std::pin::{Pin, pin};
-use std::task::Poll;
+use std::pin::pin;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -80,26 +78,10 @@ mod spare {
     }
 }
 
-/// Waits until it is this connection's turn and `sock` may have something to
-/// read.
-async fn readable(sock: &TcpStream) -> io::Result<()> {
-    turn::next().await;
-    sock.readable().await
-}
-
-/// What `op` returns if it does not have to wait.
-async fn at_once<T>(op: &mut (impl Future<Output = T> + Unpin)) -> Option<T> {
-    poll_fn(|cx| match Pin::new(&mut *op).poll(cx) {
-        Poll::Ready(v) => Poll::Ready(Some(v)),
-        Poll::Pending => Poll::Ready(None),
-    })
-    .await
-}
-
 #[cfg(any(feature = "client", test))]
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
-        readable(sock).await?;
+        turn::readable(sock).await?;
         match sock.try_read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e),
@@ -408,8 +390,8 @@ impl<'a> Rx<'a> {
     /// Waits until there may be something to read. An empty buffer is released
     /// meanwhile, one larger than `keep` only after a while.
     async fn wait(&mut self, keep: usize) -> io::Result<()> {
-        let mut waiting = pin!(readable(self.sock));
-        if let Some(ready) = at_once(&mut waiting).await {
+        let mut waiting = pin!(turn::readable(self.sock));
+        if let Some(ready) = turn::at_once(&mut waiting).await {
             return ready;
         }
         if self.buf.capacity() > keep {
@@ -828,8 +810,8 @@ impl<'a> Tx<'a> {
         // Empty while there is nothing to send.
         let mut buf = Vec::new();
         while !self.bypasses_userspace() {
-            let mut waiting = pin!(readable(from));
-            match at_once(&mut waiting).await {
+            let mut waiting = pin!(turn::readable(from));
+            match turn::at_once(&mut waiting).await {
                 Some(ready) => ready?,
                 None => {
                     if !buf.is_empty() {

@@ -405,9 +405,10 @@ four concurrent attempts per request.
 ## Tuning the host
 
 The shipped unit sets `MALLOC_ARENA_MAX=2`, which keeps glibc's memory use flat under
-connection churn. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide network
+connection churn. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide
 settings for a proxy server: BBR with the fq qdisc, socket buffers up to 16 MiB,
-`tcp_notsent_lowat`, no slow start after idle, MTU probing and longer accept queues.
+`tcp_notsent_lowat`, no slow start after idle, MTU probing, longer accept queues and room
+for more full-sized pipes.
 Installing the service offers to put it in `/etc/sysctl.d/90-reality-ktls.conf` and apply
 it; uninstalling removes the file (the values last until a reboot). In a container whose
 network settings are read-only, the install reports the keys it could not set.

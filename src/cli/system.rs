@@ -1082,7 +1082,8 @@ mod tests {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
         {
             let (key, value) = line.split_once(" = ").unwrap_or_else(|| panic!("`{line}`"));
-            assert!(key.starts_with("net.core.") || key.starts_with("net.ipv4."), "{key}");
+            let network = key.starts_with("net.core.") || key.starts_with("net.ipv4.");
+            assert!(network || key == "fs.pipe-user-pages-soft", "{key}");
             assert!(!value.is_empty(), "{key}");
         }
         assert!(SYSCTL.contains("net.ipv4.tcp_congestion_control = bbr"));

@@ -298,7 +298,10 @@ pub fn install_service<R: BufRead, W: Write>(
     }
     if !system::tuning_installed() {
         t.note("Network tuning for a proxy: BBR congestion control, larger socket buffers,");
-        t.note(&format!("longer accept queues ({}; system-wide).", system::SYSCTL_PATH));
+        t.note(&format!(
+            "longer accept queues, more pipe memory ({}; system-wide).",
+            system::SYSCTL_PATH
+        ));
         if t.confirm("Install the network tuning now?", true)? {
             match system::install_tuning() {
                 Ok(()) => {
