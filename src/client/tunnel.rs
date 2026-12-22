@@ -15,22 +15,16 @@ use super::{reality, socks};
 use crate::ktls::sol;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
+use crate::session::mux::codec;
+pub(crate) use crate::session::mux::codec::MAX_UDP_PAYLOAD as MAX_XUDP_PAYLOAD;
 use crate::session::stream::{Rx, Tx, read_some, shutdown_write, write_all, write_vectored_all_counted};
 use crate::session::vision::TrafficState;
-use crate::session::vless::{Address, RESPONSE_HEADER, read_port_addr, write_port_addr};
+use crate::session::vless::{Address, RESPONSE_HEADER, write_port_addr};
 use crate::tls::record::{DirectionKeys, Version};
 
 const HE_DELAY: Duration = Duration::from_millis(250);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
-pub const MAX_XUDP_PAYLOAD: usize = 8192;
-const MUX_STATUS_NEW: u8 = 1;
-const MUX_STATUS_KEEP: u8 = 2;
-const MUX_STATUS_END: u8 = 3;
-const MUX_STATUS_KEEPALIVE: u8 = 4;
-const MUX_OPT_DATA: u8 = 1;
-const MUX_NET_UDP: u8 = 2;
-
 pub enum TcpReply {
     Socks5,
     HttpConnect,
@@ -111,7 +105,7 @@ pub async fn run_xudp(
     // Coalesce VLESS Mux header + first XUDP NEW frame into one TLS record.
     let req = mux_request(&profile.uuid);
     let mut first_frame = Vec::with_capacity(64 + first.2.len());
-    encode_xudp_new(&mut first_frame, sub_id, &first.0, first.1, &global_id, &first.2);
+    codec::encode_udp(&mut first_frame, sub_id, &first.0, first.1, Some(&global_id), &first.2);
     timeout_at(deadline, tx.write_prefixed(&req, &first_frame))
         .await
         .map_err(timed_out)
@@ -133,7 +127,7 @@ pub async fn run_xudp(
                     Some(pkt) => pkt,
                     None => {
                         frame.clear();
-                        encode_mux_end(&mut frame, sub_id);
+                        codec::encode_end(&mut frame, sub_id, 0);
                         let _ = tx.write_chunk(&frame).await;
                         return tx.close().await;
                     }
@@ -144,7 +138,7 @@ pub async fn run_xudp(
             }
             frame.clear();
             *upload_last.borrow_mut() = Some((addr.clone(), port));
-            encode_xudp_keep(&mut frame, sub_id, &addr, port, &data);
+            codec::encode_udp(&mut frame, sub_id, &addr, port, None, &data);
             // Coalesce additional already-queued packets into one TLS record.
             while frame.len() < max_batch {
                 match send.try_recv() {
@@ -158,7 +152,7 @@ pub async fn run_xudp(
                             break;
                         }
                         *upload_last.borrow_mut() = Some((next.0.clone(), next.1));
-                        encode_xudp_keep(&mut frame, sub_id, &next.0, next.1, &next.2);
+                        codec::encode_udp(&mut frame, sub_id, &next.0, next.1, None, &next.2);
                     }
                     Err(_) => break,
                 }
@@ -172,30 +166,20 @@ pub async fn run_xudp(
         let mut pending = read_response(&mut rx).await?;
         let mut start = 0_usize;
         loop {
-            while let Some(frame) = parse_xudp_frame(&pending[start..])? {
-                match frame {
-                    XudpFrame::Data {
-                        source,
-                        payload,
-                        consumed,
-                    } => {
-                        let target = source.or_else(|| download_last.borrow().clone());
+            while let Some((frame, consumed)) = codec::parse_reply(&pending[start..])? {
+                match frame.status {
+                    codec::STATUS_END => return Ok(()),
+                    codec::STATUS_KEEPALIVE => idle.touch(),
+                    _ if frame.option & codec::OPT_DATA != 0 => {
+                        let target = frame.dest.or_else(|| download_last.borrow().clone());
                         if let Some((addr, port)) = target {
-                            let bytes = &pending[start + payload.start..start + payload.end];
-                            receive.send(&addr, port, bytes).await;
+                            receive.send(&addr, port, frame.data).await;
                             idle.touch();
                         }
-                        start += consumed;
                     }
-                    XudpFrame::KeepAlive { consumed } => {
-                        idle.touch();
-                        start += consumed;
-                    }
-                    XudpFrame::Control { consumed } => {
-                        start += consumed;
-                    }
-                    XudpFrame::End => return Ok(()),
+                    _ => {}
                 }
+                start += consumed;
             }
             if start == pending.len() {
                 pending.clear();
@@ -651,116 +635,6 @@ fn mux_request(uuid: &[u8; 16]) -> Vec<u8> {
     header.push(0); // empty addons
     header.push(3); // command 3 = Mux
     header
-}
-
-fn encode_xudp_new(out: &mut Vec<u8>, id: u16, addr: &Address, port: u16, global_id: &[u8; 8], data: &[u8]) {
-    let start = out.len();
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.push(MUX_STATUS_NEW);
-    out.push(MUX_OPT_DATA);
-    out.push(MUX_NET_UDP);
-    write_port_addr(out, addr, port);
-    out.extend_from_slice(global_id);
-    let mlen = (out.len() - start - 2) as u16;
-    out[start..start + 2].copy_from_slice(&mlen.to_be_bytes());
-    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    out.extend_from_slice(data);
-}
-
-fn encode_xudp_keep(out: &mut Vec<u8>, id: u16, addr: &Address, port: u16, data: &[u8]) {
-    let start = out.len();
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.push(MUX_STATUS_KEEP);
-    out.push(MUX_OPT_DATA);
-    out.push(MUX_NET_UDP);
-    write_port_addr(out, addr, port);
-    let mlen = (out.len() - start - 2) as u16;
-    out[start..start + 2].copy_from_slice(&mlen.to_be_bytes());
-    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    out.extend_from_slice(data);
-}
-
-fn encode_mux_end(out: &mut Vec<u8>, id: u16) {
-    out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&id.to_be_bytes());
-    out.push(MUX_STATUS_END);
-    out.push(0);
-}
-
-enum XudpFrame {
-    Data {
-        source: Option<(Address, u16)>,
-        payload: std::ops::Range<usize>,
-        consumed: usize,
-    },
-    KeepAlive {
-        consumed: usize,
-    },
-    Control {
-        consumed: usize,
-    },
-    End,
-}
-
-/// Parses one downlink Mux.Cool frame from the front of `buf`.
-fn parse_xudp_frame(buf: &[u8]) -> io::Result<Option<XudpFrame>> {
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let mlen = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
-    if !(4..=512).contains(&mlen) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "xudp: bad metadata length"));
-    }
-    if buf.len() < 2 + mlen {
-        return Ok(None);
-    }
-    let meta = &buf[2..2 + mlen];
-    let status = meta[2];
-    let option = meta[3];
-    if !matches!(
-        status,
-        MUX_STATUS_NEW | MUX_STATUS_KEEP | MUX_STATUS_END | MUX_STATUS_KEEPALIVE
-    ) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "xudp: unknown frame status"));
-    }
-    let mut source = None;
-    if matches!(status, MUX_STATUS_NEW | MUX_STATUS_KEEP) && mlen > 5 && meta[4] == MUX_NET_UDP {
-        let (addr_port, _) =
-            read_port_addr(&meta[5..]).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xudp: bad address"))?;
-        source = Some(addr_port);
-    }
-    let mut total = 2 + mlen;
-    let payload = if option & MUX_OPT_DATA != 0 {
-        if buf.len() < total + 2 {
-            return Ok(None);
-        }
-        let dlen = usize::from(u16::from_be_bytes([buf[total], buf[total + 1]]));
-        total += 2;
-        if buf.len() < total + dlen {
-            return Ok(None);
-        }
-        let r = total..total + dlen;
-        total += dlen;
-        Some(r)
-    } else {
-        None
-    };
-    if status == MUX_STATUS_END {
-        return Ok(Some(XudpFrame::End));
-    }
-    if status == MUX_STATUS_KEEPALIVE {
-        return Ok(Some(XudpFrame::KeepAlive { consumed: total }));
-    }
-    match payload {
-        Some(payload) => Ok(Some(XudpFrame::Data {
-            source,
-            payload,
-            consumed: total,
-        })),
-        None => Ok(Some(XudpFrame::Control { consumed: total })),
-    }
 }
 
 async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream) -> io::Result<()> {
