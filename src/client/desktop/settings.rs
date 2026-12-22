@@ -47,10 +47,7 @@ impl Settings {
     }
 }
 
-pub(super) fn parse_gui_listen(listen: &str) -> Result<SocketAddr, String> {
-    let addr: SocketAddr = listen
-        .parse()
-        .map_err(|_| "SOCKS5 listener must be a loopback IP and port (for example 127.0.0.1:1080).")?;
+pub(super) fn validate_listen(addr: SocketAddr) -> Result<SocketAddr, String> {
     if !addr.ip().is_loopback() {
         return Err("SOCKS5 listener must use a loopback address.".into());
     }
@@ -85,13 +82,19 @@ impl Form {
     }
 
     pub fn apply(&mut self, book: &mut super::store::Book) -> Result<(), String> {
-        let listen = parse_gui_listen(self.listen.trim())?;
-        self.settings.dns = self
+        let listen = self
+            .listen
+            .trim()
+            .parse()
+            .map_err(|_| "SOCKS5 listener must be a loopback IP and port (for example 127.0.0.1:1080).")?;
+        let listen = validate_listen(listen)?;
+        let dns = self
             .dns
             .trim()
             .parse()
             .map_err(|_| "DNS server must be an IP address.")?;
         self.settings.validate()?;
+        self.settings.dns = dns;
         book.listen = listen;
         book.settings = self.settings.clone();
         Ok(())
@@ -151,5 +154,48 @@ impl Form {
                     );
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::desktop::store::Book;
+
+    #[test]
+    fn an_invalid_setting_leaves_the_entire_book_unchanged_and_can_be_corrected() {
+        let mut book = Book::default();
+        let original = toml::to_string(&book).unwrap();
+        let mut form = Form::new(&book);
+        form.settings.auto_start = true;
+        for (listen, dns, timeout, domains, error) in [
+            ("localhost", "::1", 1, "", "listener"),
+            ("0.0.0.0:1080", "::1", 1, "", "loopback"),
+            ("[::]:1080", "::1", 1, "", "loopback"),
+            ("[::1]:0", "example.test", 1, "", "DNS"),
+            ("[::1]:0", "::1", 0, "", "timeout"),
+            ("[::1]:0", "::1", 121, "", "timeout"),
+            ("[::1]:0", "::1", 1, "valid.test\nbad/host", "domain"),
+            ("[::1]:0", "::1", 1, "127.0.0.1", "domain"),
+        ] {
+            form.listen = listen.into();
+            form.dns = dns.into();
+            form.settings.timeout = timeout;
+            form.settings.direct_domains = domains.into();
+            assert!(form.apply(&mut book).unwrap_err().contains(error), "{error}");
+            assert_eq!(toml::to_string(&book).unwrap(), original);
+            assert_eq!(form.settings.dns, book.settings.dns);
+        }
+        form.listen = " [::1]:0 ".into();
+        form.dns = " 2001:db8::1 ".into();
+        form.settings.direct_domains = "Example.TEST.\nother.test".into();
+        for timeout in [1, 120] {
+            form.settings.timeout = timeout;
+            form.apply(&mut book).unwrap();
+            assert_eq!(book.settings.timeout, timeout);
+            assert!(book.settings.auto_start);
+            assert_eq!(book.listen, "[::1]:0".parse().unwrap());
+            assert_eq!(book.settings.dns, "2001:db8::1".parse::<IpAddr>().unwrap());
+        }
     }
 }
