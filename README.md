@@ -371,7 +371,7 @@ NATIVE_ONLY=1 tests/e2e/run.sh
 XRAY=/usr/local/bin/xray tests/e2e/run.sh
 ```
 
-The desktop tests run without a display. To exercise the actual patched
+The desktop unit tests run without a display. To exercise the actual patched
 core, run the following commands from the repository root. The integration
 test uses ephemeral loopback ports. It checks the SOCKS5 listener, traffic
 counters, both a valid and an incorrect TLS pin, and shutdown.
@@ -381,6 +381,16 @@ cargo test --locked --all-features
 desktop-core/build.sh target/debug/reality-sing-box
 RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
   desktop_core_pinned_tls_round_trip -- --ignored
+```
+
+The window smoke test opens a private X11 display, waits for a rendered
+frame, verifies that a second instance sees the profile lock, then closes
+and reopens the app. It uses an empty temporary home directory. On Ubuntu
+it needs `xvfb`, `xauth`, `python3-xlib`, `libxkbcommon-x11-0` and Mesa.
+
+```sh
+cargo build --locked --features desktop
+xvfb-run -a -s "-screen 0 1280x900x24" /usr/bin/python3 tests/desktop_gui.py target/debug/reality-ktls
 ```
 
 The native checks need nginx, curl, openssl and python3. The full Xray suite

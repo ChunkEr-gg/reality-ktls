@@ -101,6 +101,12 @@ jobs:
         run: |
           RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
             desktop_core_pinned_tls_round_trip -- --ignored
+      - name: Render, close and reopen the desktop on a private X11 display
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib libxkbcommon-x11-0 libgl1-mesa-dri
+          xvfb-run -a -s "-screen 0 1280x900x24" /usr/bin/python3 tests/desktop_gui.py target/debug/reality-ktls
   provenance:
     needs: server
     if: (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
