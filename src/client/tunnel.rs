@@ -51,7 +51,7 @@ pub async fn run(dialer: &Rc<Dialer>, opts: ClientOptions, mut job: Job, dest: &
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
     match dialer.open(allow_vision, deadline).await {
-        Ok(opened) => opened.run(dialer.uuid(), opts, job, dest, deadline).await,
+        Ok(opened) => opened.run(dialer.uuid(), &opts, &mut job, dest, deadline).await,
         Err(e) => job.started(Err(e)).await,
     }
 }
@@ -412,14 +412,14 @@ impl Opened {
     pub async fn run(
         self,
         uuid: &[u8; 16],
-        opts: ClientOptions,
-        mut job: Job,
+        opts: &ClientOptions,
+        job: &mut Job,
         dest: &(Address, u16),
         deadline: Instant,
     ) -> io::Result<()> {
         let vision = self.vision;
         let sock = self.sock;
-        let is_udp = matches!(&job, Job::Udp { .. });
+        let is_udp = matches!(job, Job::Udp { .. });
         let request = request(uuid, dest, is_udp, vision);
         let activity = Activity::new();
         let traffic = RefCell::new(TrafficState::new());
@@ -443,7 +443,7 @@ impl Opened {
         }
         let mut sent_initial = 0_usize;
         let write_res = if !vision
-            && let Job::Tcp { initial, .. } = &job
+            && let Job::Tcp { initial, .. } = job
             && !initial.is_empty()
         {
             let take = initial.len().min(tx.max_chunk().saturating_sub(request.len()));
@@ -473,14 +473,14 @@ impl Opened {
         match job {
             Job::Tcp { local, initial, .. } => {
                 let r = tokio::select! {
-                    r = relay_tcp(&sock, &local, &mut rx, &mut tx, &activity, *uuid, vision, initial, sent_initial) => r,
+                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &activity, *uuid, vision, std::mem::take(initial), sent_initial) => r,
                     _ = activity.idle_expired(opts.idle_timeout) => {
                         Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
                     }
                 };
                 if r.is_err() {
                     crate::net::set_linger_zero(&sock);
-                    crate::net::set_linger_zero(&local);
+                    crate::net::set_linger_zero(local);
                 }
                 r
             }
@@ -563,9 +563,9 @@ async fn relay_tcp(
 async fn relay_udp(
     rx: &mut Rx<'_>,
     tx: &mut Tx<'_>,
-    mut send: mpsc::Receiver<Datagrams>,
+    send: &mut mpsc::Receiver<Datagrams>,
     dest: &Destination,
-    mut answers: Answers,
+    answers: &mut Answers,
 ) -> io::Result<()> {
     let idle = Activity::new();
     let upload = async {

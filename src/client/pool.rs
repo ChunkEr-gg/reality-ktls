@@ -641,7 +641,7 @@ mod tests {
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut app = TcpStream::connect(local.local_addr().unwrap()).await.unwrap();
         let (accepted, _) = local.accept().await.unwrap();
-        let job = tunnel::Job::Tcp {
+        let mut job = tunnel::Job::Tcp {
             local: accepted,
             initial: b"ping".to_vec(),
             reply: tunnel::TcpReply::HttpForward,
@@ -649,7 +649,8 @@ mod tests {
         let SocketAddr::V4(dest) = dest else { unreachable!() };
         let dest = (crate::session::vless::Address::V4(*dest.ip()), dest.port());
         let mut got = [0; 4];
-        let run = tunnel.run(dialer.uuid(), ClientOptions::default(), job, &dest, soon());
+        let opts = ClientOptions::default();
+        let run = tunnel.run(dialer.uuid(), &opts, &mut job, &dest, soon());
         tokio::select! {
             r = run => panic!("tunnel ended early: {r:?}"),
             r = tokio::time::timeout(Duration::from_secs(5), app.read_exact(&mut got)) => { r.unwrap().unwrap(); }
