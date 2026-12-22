@@ -46,7 +46,55 @@ const BULK_READERS: usize = 64;
 const BULK_SPARES: usize = 4;
 thread_local! {
     static BULK_IN_USE: Cell<usize> = const { Cell::new(0) };
-    static FREE_BULK: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static FREE_BULK: RefCell<BulkPool> = const { RefCell::new(BulkPool { free: Vec::new(), cold: None }) };
+}
+
+struct BulkPool {
+    free: Vec<Vec<u8>>,
+    /// The bottom of this stack has been unused since the last tick.
+    /// None while the worker has no timer.
+    cold: Option<usize>,
+}
+
+impl BulkPool {
+    fn take(&mut self) -> Option<Vec<u8>> {
+        let buf = self.free.pop()?;
+        if let Some(cold) = &mut self.cold {
+            *cold = (*cold).min(self.free.len());
+        }
+        Some(buf)
+    }
+
+    fn give(&mut self, buf: Vec<u8>) {
+        if self.free.len() >= BULK_SPARES || buf.capacity() != SOFT_BUF {
+            crate::util::trim_heap_soon();
+            return;
+        }
+        if self.cold.is_none() {
+            // The proxy and each server worker own a current-thread runtime.
+            // One timer for the whole pool, no clock reads per batch.
+            self.cold = Some(0);
+            tokio::spawn(async {
+                loop {
+                    tokio::time::sleep(IDLE).await;
+                    if !FREE_BULK.with_borrow_mut(Self::expire) {
+                        break;
+                    }
+                }
+            });
+        }
+        self.free.push(buf);
+    }
+
+    fn expire(&mut self) -> bool {
+        let cold = self.cold.unwrap_or_default();
+        if cold > 0 {
+            self.free.drain(..cold);
+            crate::util::trim_heap_soon();
+        }
+        self.cold = (!self.free.is_empty()).then_some(self.free.len());
+        self.cold.is_some()
+    }
 }
 
 struct BulkRead;
@@ -59,16 +107,6 @@ impl BulkRead {
         }
         BULK_IN_USE.set(used + 1);
         Some(Self)
-    }
-
-    fn recycle(buf: Vec<u8>) {
-        FREE_BULK.with_borrow_mut(|free| {
-            if free.len() < BULK_SPARES && buf.capacity() == SOFT_BUF {
-                free.push(buf);
-            } else {
-                crate::util::trim_heap_soon();
-            }
-        });
     }
 }
 
@@ -380,11 +418,13 @@ impl<'a> Rx<'a> {
             self.start = 0;
             self.end = 0;
             self.bulk = None;
-            BulkRead::recycle(std::mem::take(&mut self.buf));
+            FREE_BULK.with_borrow_mut(|pool| pool.give(std::mem::take(&mut self.buf)));
             waiting.await?;
             self.bulk = BulkRead::acquire();
             if self.bulk.is_some() {
-                self.buf = FREE_BULK.with_borrow_mut(Vec::pop).unwrap_or_else(|| vec![0; SOFT_BUF]);
+                self.buf = FREE_BULK
+                    .with_borrow_mut(BulkPool::take)
+                    .unwrap_or_else(|| vec![0; SOFT_BUF]);
             }
             return Ok(());
         }
@@ -1363,6 +1403,37 @@ mod tests {
         tokio::time::resume();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn bulk_pool_expires_only_unused_batches_and_rearms() {
+        let tick = || tokio::time::sleep(IDLE + Duration::from_millis(10));
+        FREE_BULK.with_borrow_mut(|pool| {
+            for _ in 0..BULK_SPARES {
+                pool.give(vec![0; SOFT_BUF]);
+            }
+        });
+        tick().await;
+        let used = FREE_BULK.with_borrow_mut(|pool| {
+            assert_eq!(pool.free.len(), BULK_SPARES);
+            let buf = pool.take().unwrap();
+            let ptr = buf.as_ptr();
+            pool.give(buf);
+            ptr
+        });
+        tick().await;
+        FREE_BULK.with_borrow(|pool| {
+            assert_eq!(pool.free.len(), 1);
+            assert_eq!(pool.free[0].as_ptr(), used);
+        });
+        tick().await;
+        FREE_BULK.with_borrow_mut(|pool| {
+            assert!(pool.free.is_empty() && pool.cold.is_none());
+            pool.give(vec![0; SOFT_BUF]);
+        });
+        tick().await;
+        tick().await;
+        FREE_BULK.with_borrow(|pool| assert!(pool.free.is_empty() && pool.cold.is_none()));
+    }
+
     #[tokio::test]
     async fn drained_bulk_buffers_leave_early_and_cancel_safely() {
         // Start at a record boundary without any prior readiness in Tokio.
@@ -1379,7 +1450,7 @@ mod tests {
         let batch = rx.buf.as_ptr();
         let (read, ()) = tokio::join!(biased; rx.read_chunk(), async {
             assert_eq!(BULK_IN_USE.get(), 0);
-            assert_eq!(FREE_BULK.with_borrow(|free| free.last().unwrap().as_ptr()), batch);
+            assert_eq!(FREE_BULK.with_borrow(|pool| pool.free.last().unwrap().as_ptr()), batch);
             peer.write_all(&wire[len..2 * len]).await.unwrap();
         });
         assert_eq!(read.unwrap().unwrap(), vec![1; MAX_PLAINTEXT]);
@@ -1390,7 +1461,7 @@ mod tests {
         assert!(timeout(Duration::from_millis(250), rx.read_batch()).await.is_err());
         assert_eq!((rx.start, rx.end, rx.buf.capacity()), (0, 0, 0));
         assert_eq!(BULK_IN_USE.get(), 0);
-        assert_eq!(FREE_BULK.with_borrow(Vec::len), 1);
+        assert_eq!(FREE_BULK.with_borrow(|pool| pool.free.len()), 1);
         tokio::time::resume();
 
         // A new reader can take over after cancellation. Incomplete records
