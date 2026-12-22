@@ -283,6 +283,7 @@ mod tests {
             (&["--tls-pin", ""], "needs a value"),
             (&["--listen=127.0.0.1:0", "--listen", "127.0.0.1:1"], "more than once"),
             (&["--idle-timeout=0"], "1..=86400"),
+            (&["--idle-timeout", "-1"], "1..=86400"),
             (&["vless://private-value@localhost:1234"], "--link-file"),
             (&["--link=private-value"], "unknown option"),
         ] {
