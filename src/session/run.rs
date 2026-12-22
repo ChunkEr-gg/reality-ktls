@@ -149,7 +149,7 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: Tcp
     drop(head);
     rx.release_kernel();
     net::enable_keepalive(&client);
-    dispatch(&shared, user, &client, rx, tx, request, &activity, "reality").await;
+    dispatch(&shared, user, &client, &mut rx, &mut tx, request, &activity, "reality").await;
 }
 
 /// kTLS domains: exactly one application-data record decides, so every
@@ -213,15 +213,15 @@ pub async fn run_ktls(
             drop(first);
             net::enable_keepalive(&client);
             drop(shared);
-            dispatch(&now, user, &client, rx, tx, request, &activity, "ktls").await;
+            dispatch(&now, user, &client, &mut rx, &mut tx, request, &activity, "ktls").await;
         }
         Err(reason) => {
             crate::log!(3, "ktls_fallback", reason = reason);
             crate::fallback::serve(
                 &shared,
                 &client,
-                rx,
-                tx,
+                &mut rx,
+                &mut tx,
                 first,
                 est.alpn.as_deref(),
                 peer,
@@ -238,8 +238,8 @@ async fn dispatch(
     shared: &Arc<Shared>,
     user: usize,
     client: &TcpStream,
-    mut rx: Rx<'_>,
-    mut tx: Tx<'_>,
+    rx: &mut Rx<'_>,
+    tx: &mut Tx<'_>,
     request: Request,
     activity: &Activity,
     path: &'static str,
@@ -276,7 +276,7 @@ async fn dispatch(
                     let totals = std::cell::Cell::new(tcp::Totals::default());
                     let sniff = shared.outbound.block_bittorrent();
                     let r = tokio::select! {
-                        r = tcp::relay(client, &mut rx, &mut tx, &dest, activity, sniff, &totals) => r,
+                        r = tcp::relay(client, rx, tx, &dest, activity, sniff, &totals) => r,
                         _ = activity.idle_expired(idle) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
                     };
                     if r.is_err() {
@@ -313,13 +313,13 @@ async fn dispatch(
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle"))??;
                 tx.kernel_now();
                 if request.command == Command::Mux {
-                    mux::serve_mux(&ctx, &mut rx, &mut tx).await
+                    mux::serve_mux(&ctx, rx, tx).await
                 } else {
                     let dest = request
                         .dest
                         .clone()
                         .ok_or_else(|| io::Error::other("udp without destination"))?;
-                    mux::serve_udp(&ctx, &mut rx, &mut tx, dest).await
+                    mux::serve_udp(&ctx, rx, tx, dest).await
                 }
             };
             // No transport idle timer here: both handlers enforce idleness
@@ -328,7 +328,7 @@ async fn dispatch(
             let mut r = r.await;
             if r.is_ok()
                 && !matches!(
-                    tokio::time::timeout(Duration::from_secs(5), super::io::PlainWrite::close(&mut tx)).await,
+                    tokio::time::timeout(Duration::from_secs(5), super::io::PlainWrite::close(tx)).await,
                     Ok(Ok(()))
                 )
             {

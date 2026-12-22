@@ -19,8 +19,8 @@ use crate::session::tcp;
 pub async fn serve(
     shared: &Shared,
     client: &TcpStream,
-    mut rx: Rx<'_>,
-    mut tx: Tx<'_>,
+    rx: &mut Rx<'_>,
+    tx: &mut Tx<'_>,
     first: Vec<u8>,
     alpn: Option<&[u8]>,
     peer: SocketAddr,
@@ -63,7 +63,7 @@ pub async fn serve(
                 }
                 drop(first);
                 let totals = std::cell::Cell::default();
-                tcp::relay(client, &mut rx, &mut tx, &dest, activity, false, &totals).await
+                tcp::relay(client, rx, tx, &dest, activity, false, &totals).await
             };
             let res = tokio::select! {
                 r = r => r,
@@ -76,7 +76,7 @@ pub async fn serve(
         }
         None => {
             tokio::select! {
-                r = builtin(&mut rx, &mut tx, first) => r,
+                r = builtin(rx, tx, first) => r,
                 _ = activity.idle_expired(Duration::from_secs(75)) => Err(io::ErrorKind::TimedOut.into()),
             }
         }
