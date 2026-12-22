@@ -193,21 +193,30 @@ pub fn systemctl(args: &[&str]) -> Res<()> {
 }
 
 /// The shipped unit, pointed at `bin` and `config`.
-pub fn unit_text(bin: &Path, config: &Path) -> String {
-    UNIT.replace(BIN_PATH, &unit_word(bin))
-        .replace(DEFAULT_CONFIG, &unit_word(config))
+fn unit_text(bin: &Path, config: &Path) -> Res<String> {
+    // Fill both fields together so a literal template path inside an
+    // argument is never rewritten by a second pass.
+    let template = format!("ExecStart={BIN_PATH} run -c {DEFAULT_CONFIG}");
+    let command = format!("ExecStart={} run -c {}", unit_word(bin)?, unit_word(config)?);
+    Ok(UNIT.replacen(&template, &command, 1))
 }
 
 /// `p` as one word of a systemd command line: `%` and `$` would expand as
 /// specifiers and variables, and whitespace or quotes would split the word,
 /// so those are escaped, and the word quoted when it needs to be.
-fn unit_word(p: &Path) -> String {
-    let s = p.display().to_string().replace('%', "%%").replace('$', "$$");
+fn unit_word(p: &Path) -> Res<String> {
+    let s = p
+        .to_str()
+        .ok_or_else(|| format!("{}: expected a UTF-8 path", p.display()))?;
+    if s.contains(['\n', '\r', '\0']) {
+        return Err(format!("{}: path cannot contain newlines or NUL bytes", p.display()));
+    }
+    let s = s.replace('%', "%%").replace('$', "$$");
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,=%$".contains(c);
     if s.chars().all(plain) {
-        return s;
+        return Ok(s);
     }
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
 #[derive(Default)]
@@ -676,16 +685,7 @@ fn write_system_file(path: &str, contents: &str, mode: u32) -> Res<()> {
 }
 
 pub fn write_unit(bin: &Path, config: &Path) -> Res<()> {
-    for p in [bin, config] {
-        if p.as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|&b| matches!(b, b'\n' | b'\r' | 0))
-        {
-            return Err(format!("{}: path cannot contain newlines or NUL bytes", p.display()));
-        }
-    }
-    write_system_file(UNIT_PATH, &unit_text(bin, config), 0o644)?;
+    write_system_file(UNIT_PATH, &unit_text(bin, config)?, 0o644)?;
     systemctl(&["daemon-reload"])
 }
 
@@ -758,6 +758,38 @@ mod tests {
         ] {
             assert_eq!(run_config(bad), None);
         }
+    }
+
+    #[test]
+    fn live_config_uses_the_services_working_directory_and_resolves_links() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("active config.toml");
+        let other = dir.path().join("another.toml");
+        std::fs::write(&config, "same text").unwrap();
+        std::fs::write(&other, "same text").unwrap();
+        std::os::unix::fs::symlink("active config.toml", dir.path().join("link")).unwrap();
+
+        // A shell script waiting for stdin keeps the service's exact argv and cwd
+        // visible via /proc until the test closes the pipe.
+        std::fs::write(dir.path().join("run"), "printf .\nread -r done || exit 0\n").unwrap();
+        let mut child = Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .args(["run", "-c", "link"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+        let service = Status::from_properties(&format!("MainPID={}\n", child.id()));
+        let matches = service.uses_config(&config);
+        let wrong_file = service.uses_config(&other);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(matches);
+        assert!(!wrong_file);
+        assert!(!service.uses_config(&config));
     }
 
     #[test]
@@ -1014,18 +1046,38 @@ mod tests {
     }
 
     #[test]
+    fn unit_rejects_unrepresentable_command_line_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        for bytes in [b"/a\nb".as_slice(), b"/a\rb", b"/a\0b", b"/a\xffb"] {
+            let invalid = Path::new(std::ffi::OsStr::from_bytes(bytes));
+            assert!(unit_word(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn unit_substitution_preserves_literal_template_paths_in_arguments() {
+        let bin = format!("/opt{DEFAULT_CONFIG}/bin");
+        let config = format!("/srv{BIN_PATH}/config");
+        let u = unit_text(Path::new(&bin), Path::new(&config)).unwrap();
+        assert!(
+            u.lines().any(|line| line == format!("ExecStart={bin} run -c {config}")),
+            "{u}"
+        );
+    }
+
+    #[test]
     fn the_unit_follows_the_paths() {
-        let u = unit_text(Path::new("/opt/rk/bin"), Path::new("/srv/rk.toml"));
+        let u = unit_text(Path::new("/opt/rk/bin"), Path::new("/srv/rk.toml")).unwrap();
         assert!(u.contains("ExecStart=/opt/rk/bin run -c /srv/rk.toml"), "{u}");
         assert!(!u.contains(DEFAULT_CONFIG));
-        assert_eq!(unit_text(Path::new(BIN_PATH), Path::new(DEFAULT_CONFIG)), UNIT);
+        assert_eq!(unit_text(Path::new(BIN_PATH), Path::new(DEFAULT_CONFIG)).unwrap(), UNIT);
 
         // One word each, with nothing systemd would expand.
-        let u = unit_text(Path::new("/opt/my rk/bin"), Path::new("/srv/a\"b%i$X.toml"));
+        let u = unit_text(Path::new("/opt/my rk/bin"), Path::new("/srv/a\"b%i$X.toml")).unwrap();
         assert!(
             u.contains(r#"ExecStart="/opt/my rk/bin" run -c "/srv/a\"b%%i$$X.toml""#),
             "{u}"
         );
-        assert_eq!(unit_word(Path::new("/a\\b")), r#""/a\\b""#);
+        assert_eq!(unit_word(Path::new("/a\\b")).unwrap(), r#""/a\\b""#);
     }
 }
