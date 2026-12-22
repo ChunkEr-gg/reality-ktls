@@ -136,6 +136,15 @@ def smoke(work, archive, client_binary):
         assert member.isfile()
         bundle.extract(member, work, filter="data")
     binary = work / "reality-ktls"
+    # Reject undecodable arguments without echoing a path or a credential.
+    for executable in (binary, client_binary):
+        for index, args in [(1, [b"bad\xffcommand"]), (3, ["check", "-c", b"private\xffpath"])]:
+            bad = subprocess.run([executable, *args], capture_output=True, cwd=work, timeout=5)
+            assert bad.returncode == 1 and not bad.stdout
+            assert bad.stderr == f"error: argument {index} must be valid UTF-8\n".encode()
+        # The OS also allows arbitrary bytes in the program name.
+        subprocess.run([b"binary\xff", "--help"], executable=executable, check=True,
+                       stdout=subprocess.DEVNULL, cwd=work, timeout=5)
     disabled = subprocess.run([binary, "client", "--help"], capture_output=True, cwd=work,
                               env={"PATH": "", "HOME": str(work)})
     assert disabled.returncode != 0 and b"client support was not built into this binary" in disabled.stderr
