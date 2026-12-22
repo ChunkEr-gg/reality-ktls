@@ -18,12 +18,8 @@ pub use menu::command as menu;
 pub use setup::command as setup;
 pub use term::stdin_is_tty;
 
-/// Keep the exact source of the settings shown to the operator. An edit must
-/// fail if a different version is on disk by the time a prompt is answered.
 fn snapshot(path: &Path) -> Res<(String, crate::config::Config)> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config = crate::config::parse(&text, path.parent().unwrap_or(Path::new(".")))?;
-    Ok((text, config))
+    crate::config::snapshot(path, None)
 }
 
 fn suggest_user(start: usize, taken: impl Fn(&str) -> bool) -> String {
@@ -81,15 +77,16 @@ pub fn reload(config_path: &Path) -> Res<()> {
 /// A running service is reloaded after a change when this runs as root.
 pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     let mut t = Term::new(std::io::empty(), std::io::stdout(), term::want_color());
-    let (text, config) = snapshot(config_path)?;
-    let exists = |n: &str| config.users.iter().any(|u| u.name == n);
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if matches!(args.as_slice(), [] | ["list"]) {
+        let config = crate::config::load(config_path)?;
         for u in &config.users {
             println!("{}\t{}", u.name, crate::util::format_uuid(&u.uuid));
         }
         return Ok(());
     }
+    let (text, config) = snapshot(config_path)?;
+    let exists = |n: &str| config.users.iter().any(|u| u.name == n);
     let mut d = doc::Doc::new(&text)?;
     let action = match args.as_slice() {
         ["add", name] | ["add", name, _] => {

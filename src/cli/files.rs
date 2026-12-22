@@ -252,20 +252,12 @@ fn editor_backup(path: &Path, previous: &str, meta: &Metadata) -> Res<PathBuf> {
 
 fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let error = |e: std::io::Error| format!("{}: {e}", backup.display());
-    let mut file = match std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(backup)
-    {
+    let mut file = match crate::config::open_file(backup) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(error(e)),
     };
-    if !file.metadata().map_err(error)?.is_file() {
-        return Err(format!("{}: expected a regular backup file", backup.display()));
-    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(error)?;
     Ok(Some(

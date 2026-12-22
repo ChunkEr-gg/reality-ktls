@@ -172,6 +172,11 @@ uuid = "{uuid}"
         assert subprocess.run([binary, "check", "-c", config], capture_output=True).returncode != 0
     write_config(user)
     cli("check", "-c", config)
+    # A one-shot read can still be fed by a pipe.
+    piped = work / "piped.toml"
+    piped.symlink_to("/dev/stdin")
+    subprocess.run([binary, "check", "-c", piped], cwd=work,
+                   input=config.read_bytes(), timeout=5, check=True)
     link = work / "profile"
     link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
     with contextlib.ExitStack() as stack:
@@ -185,7 +190,11 @@ uuid = "{uuid}"
             message = notify.recv(4096).decode()
             assert message == f"READY=1\nSTATUS=Config reload {sequence} {outcome}", message
 
-        def reload(sequence, outcome):
+        sequence = 0
+
+        def reload(outcome):
+            nonlocal sequence
+            sequence += 1
             server.send_signal(signal.SIGHUP)
             assert notify.recv(4096) == b"RELOADING=1"
             ready(sequence, outcome)
@@ -208,19 +217,32 @@ uuid = "{uuid}"
                    f"127.0.0.1:{socks}", f"http://127.0.0.1:{origin.server_port}/"]
         assert subprocess.run(request, stdout=subprocess.PIPE).returncode != 0
         write_config(user, "allow_private_destinations = true")
-        reload(1, "applied")
+        reload("applied")
         assert subprocess.check_output(request) == b"standalone round trip"
+        # A special file at a persistent input must not stall the service or an edit.
+        for source in (config, work / "cert.pem", work / "key.pem"):
+            saved = source.rename(work / "saved")
+            try:
+                os.mkfifo(source)
+                if source == config:
+                    edit = subprocess.run([binary, "user", "add", "blocked", "-c", config],
+                                          cwd=work, timeout=5, capture_output=True)
+                    assert edit.returncode != 0 and b"regular file" in edit.stderr, edit
+                reload("rejected")
+            finally:
+                saved.replace(source)
+            assert subprocess.check_output(request) == b"standalone round trip"
         config.write_text("invalid = [")
-        reload(2, "rejected")
+        reload("rejected")
         # A rejected reload must leave the old generation serving.
         assert subprocess.check_output(request) == b"standalone round trip"
         write_config(user, 'allow_private_destinations = true\nlog_file = "."')
-        reload(3, "log-file-failed")
+        reload("log-file-failed")
         assert subprocess.check_output(request) == b"standalone round trip"
         # A deferred monitoring change must still install the credential revocation.
         write_config("22222222-2222-4222-8222-222222222222",
                      f'allow_private_destinations = true\nmetrics_listen = "127.0.0.1:{monitor}"')
-        reload(4, "applied")
+        reload("applied")
         assert subprocess.run(request, capture_output=True).returncode != 0
         fresh_link = work / "replacement-profile"
         fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))

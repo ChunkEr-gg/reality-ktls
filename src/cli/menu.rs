@@ -62,6 +62,10 @@ fn load(path: &Path) -> Res<(Doc, Config)> {
     Ok((Doc::new(&text)?, config))
 }
 
+fn settings(path: &Path) -> Res<Config> {
+    super::snapshot(path).map(|(_, config)| config)
+}
+
 fn header<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
     t.blank();
     t.banner(&[&format!("reality-ktls {}  ·  management", env!("CARGO_PKG_VERSION"))]);
@@ -92,7 +96,7 @@ fn header<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
         }
     };
     row(t, "Service", &service);
-    match crate::config::load(path) {
+    match settings(path) {
         Ok(c) => {
             let ok = t.paint(Color::Green, "valid");
             row(t, "Config", &format!("{} ({ok})", path.display()));
@@ -201,7 +205,7 @@ fn service<R: BufRead, W: Write>(t: &mut Term<R, W>, verb: &str) -> Res<()> {
 }
 
 fn logs(path: &Path) -> Res<()> {
-    match crate::config::load(path).ok().and_then(|c| c.log_file) {
+    match settings(path).ok().and_then(|c| c.log_file) {
         Some(f) => system::run_foreground(Command::new("tail").args(["-n", "50", "-F", "--"]).arg(f.path)),
         None => system::run_foreground(Command::new("journalctl").args(["-u", SERVICE, "-n", "50", "-f", "-o", "cat"])),
     }
@@ -224,7 +228,7 @@ fn user_names(c: &Config) -> Vec<&str> {
 }
 
 fn list_users<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let c = crate::config::load(path)?;
+    let c = settings(path)?;
     let head = t.paint(Color::Dim, &format!("  {:<20} {:<36}  {}", "name", "uuid", "short id"));
     t.say(&head);
     for u in &c.users {
@@ -322,7 +326,7 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
 }
 
 fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let config = crate::config::load(path)?;
+    let config = settings(path)?;
     let standalone = crate::config::check_monitor_bind(&config);
     crate::server::preflight(&config)?;
     match standalone {
@@ -335,7 +339,7 @@ fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 }
 
 fn check_covers<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let c = crate::config::load(path)?;
+    let c = settings(path)?;
     let r = c.reality.as_ref().ok_or("there is no [reality] section")?;
     let targets = crate::check_cover::targets_from_config(r, None);
     let addrs = crate::net::LocalAddrs::new();
@@ -474,7 +478,7 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 }
 
 fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &mut Command) -> Res<()> {
-    let before = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let before = crate::config::read_file(path)?;
     // Isolate swap files and editor-created backups along with the draft.
     // The config parser still resolves paths relative to the live config.
     let dir = tempfile::Builder::new()
@@ -537,7 +541,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &mut
 }
 
 fn install<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let config = crate::config::load(path).ok();
+    let config = settings(path).ok();
     actions::install_service(t, path, config.as_ref(), false)?;
     if t.confirm("Start (or restart) it now?", true)? {
         actions::start_service(t)?;
@@ -583,7 +587,7 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 /// stays as it is. A valid certificate is still renewed through certbot,
 /// which decides whether it is due.
 fn certificate<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let c = crate::config::load(path)?;
+    let c = settings(path)?;
     if c.ktls.is_none() {
         t.note("There is no [ktls] section; REALITY needs no certificate.");
         return Ok(());
