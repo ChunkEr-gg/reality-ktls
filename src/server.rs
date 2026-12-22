@@ -331,14 +331,10 @@ pub async fn serve(
         Some(addr) => Some(monitor::bind(addr).await?),
         None => None,
     };
-    let mut registered = Vec::with_capacity(listeners.len());
-    for listener in listeners {
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        // SAFETY: the listener owns its socket fd and stays alive inside AsyncFd.
-        let listener =
-            unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }.map_err(|e| e.to_string())?;
-        registered.push(listener);
-    }
+    let registered = listeners
+        .into_iter()
+        .map(register_listener)
+        .collect::<Result<Vec<_>, _>>()?;
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
@@ -647,6 +643,12 @@ fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net::Tcp
     Ok((stream, peer))
 }
 
+fn register_listener(listener: std::net::TcpListener) -> Result<AsyncFd<std::net::TcpListener>, String> {
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    // SAFETY: the listener owns its socket fd and stays alive inside AsyncFd.
+    unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }.map_err(|e| e.to_string())
+}
+
 async fn accept_loop(
     listener: AsyncFd<std::net::TcpListener>,
     current: Current,
@@ -658,33 +660,25 @@ async fn accept_loop(
         // Accept first. Taking a permit while parked in accept() means every
         // idle listener permanently holds one, starving the busy listener when
         // the cap is small.
-        let (sock, peer) = loop {
-            let mut guard = match listener.readable().await {
-                Ok(g) => g,
-                Err(e) => {
-                    crate::log!(1, "accept_failed", error = e);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            match guard.try_io(|inner| accept_raw(inner.as_raw_fd())) {
-                Ok(Ok(x)) => break x,
-                Ok(Err(e))
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Ok(Err(e)) => {
+        // async_io clears stale readiness and spends Tokio's cooperative
+        // budget even when a continuous backlog keeps accept4 ready.
+        let accepted = listener
+            .async_io(Interest::READABLE, |inner| accept_raw(inner.as_raw_fd()))
+            .await;
+        let (sock, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) {
                     // EMFILE and friends: back off instead of spinning.
                     crate::log!(1, "accept_failed", error = e);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Err(_would_block) => continue,
+                continue;
             }
         };
         let permit = limiter.admit().await;
@@ -889,6 +883,49 @@ mod tests {
             .expect("the retired probe is still waiting for a response")
             .unwrap();
         std::net::TcpListener::bind(addr).expect("the cancelled server still accepts connections");
+    }
+
+    #[tokio::test]
+    async fn a_ready_listener_yields_when_the_task_budget_runs_out() {
+        use tokio::task::coop;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener = register_listener(listener).unwrap();
+        let _clients = [(); 4].map(|_| std::net::TcpStream::connect(addr).unwrap());
+        listener.readable().await.unwrap().retain_ready();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let workers = Arc::new(Workers {
+            senders: vec![tx],
+            active: vec![Arc::new(AtomicUsize::new(0))],
+            rejected: AtomicU64::new(0),
+        });
+        let shared = Shared::build(test_config(), true, None).unwrap();
+        let current = Arc::new(RwLock::new(Arc::new(shared)));
+        tokio::spawn(async move {
+            let mut accept = Box::pin(accept_loop(listener, current, Limiter::new(4), workers));
+            let mut poll_once = async || {
+                std::future::poll_fn(|cx| {
+                    assert!(accept.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            };
+            for _ in 0..1024 {
+                if !coop::has_budget_remaining() {
+                    break;
+                }
+                coop::consume_budget().await;
+            }
+            assert!(!coop::has_budget_remaining(), "test needs a budgeted task");
+            poll_once().await;
+            assert_eq!(rx.len(), 0, "drained the backlog after the budget ran out");
+            tokio::task::yield_now().await;
+            poll_once().await;
+            assert_eq!(rx.len(), 4, "lost readiness across a yield");
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
