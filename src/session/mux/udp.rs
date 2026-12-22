@@ -596,6 +596,7 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     tx: &mut W,
     dest: (Address, u16),
 ) -> io::Result<()> {
+    let mut cap = super::write_limit(tx)?;
     let sock = DualUdp::bind()?;
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
     let outbound = &ctx.shared.outbound;
@@ -652,9 +653,17 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                 continue;
             }
             buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
-            tx.write_chunk(&buf[..2 + n]).await?;
-            ctx.count_down(2 + n);
-            ctx.activity.touch();
+            // Keep one length prefix for the entire datagram. The underlying
+            // stream can require several writes and change its cap after each.
+            let mut rest = &buf[..2 + n];
+            while !rest.is_empty() {
+                let (chunk, next) = rest.split_at(cap.min(rest.len()));
+                tx.write_chunk(chunk).await?;
+                ctx.count_down(chunk.len());
+                ctx.activity.touch();
+                rest = next;
+                cap = super::write_limit(tx)?;
+            }
         }
     };
     tokio::select! {

@@ -202,6 +202,17 @@ impl State {
     }
 }
 
+/// A zero cap would leave split writes spinning without making progress.
+fn write_limit(tx: &impl PlainWrite) -> io::Result<usize> {
+    match tx.max_chunk() {
+        0 => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "zero plaintext write limit",
+        )),
+        cap => Ok(cap),
+    }
+}
+
 /// Serves one Mux.Cool stream until either side ends it.
 ///
 /// The VLESS response header is the caller's business; this writes only Mux
@@ -209,8 +220,7 @@ impl State {
 pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &mut W) -> io::Result<()> {
     // Everything this session writes must fit the writer's chunk budget, or
     // Vision rejects the frame and the whole Mux session is torn down.
-    let cap = tx.max_chunk().max(1024);
-    let st = State::new(cap);
+    let st = State::new(write_limit(tx)?);
     let (dl_tx, dl_rx) = mpsc::channel::<Msg>(DOWN_QUEUE);
     // `backpressure` reaps only while the uplink is waiting; this catches what
     // it never sees, chiefly sub-sessions the client has already ended.
@@ -263,7 +273,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
     let mut batch: Vec<u8> = Vec::new();
     loop {
         let Some(first) = dl_rx.recv().await else { return Ok(()) };
-        let mut cap = st.tcp.update_cap(tx);
+        let mut cap = st.tcp.update_cap(tx)?;
         let mut next = Some(first);
         while let Some(m) = next.take() {
             if let Some(f) = m.apply(st) {
@@ -280,7 +290,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
                         ctx.count_down(cap);
                         ctx.activity.touch();
                         rest = &rest[cap..];
-                        cap = st.tcp.update_cap(tx);
+                        cap = st.tcp.update_cap(tx)?;
                     }
                     if !rest.is_empty() {
                         if let Ok(more) = dl_rx.try_recv() {
@@ -300,7 +310,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
                             ctx.count_down(batch.len());
                             ctx.activity.touch();
                             batch.clear();
-                            cap = st.tcp.update_cap(tx);
+                            cap = st.tcp.update_cap(tx)?;
                         }
                         let take = (cap - batch.len()).min(rest.len());
                         batch.extend_from_slice(&rest[..take]);

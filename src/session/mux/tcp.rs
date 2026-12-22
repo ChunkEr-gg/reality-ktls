@@ -115,10 +115,10 @@ impl SessionBacklog {
         instant_of(self.progress.load(Ordering::Relaxed))
     }
 
-    pub(super) fn update_cap(&self, tx: &impl PlainWrite) -> usize {
-        let cap = tx.max_chunk().max(1024);
+    pub(super) fn update_cap(&self, tx: &impl PlainWrite) -> io::Result<usize> {
+        let cap = super::write_limit(tx)?;
         self.cap.store(cap, Ordering::Relaxed);
-        cap
+        Ok(cap)
     }
 
     fn over_budget(&self) -> bool {

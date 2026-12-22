@@ -436,6 +436,64 @@ impl PlainWrite for CappedTx {
     }
 }
 
+#[tokio::test]
+async fn plain_udp_splits_large_replies_without_changing_datagram_boundaries() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ctx = test_ctx();
+    let (up_tx, up_rx) = unbounded_channel();
+    let (down_tx, mut down_rx) = unbounded_channel();
+    let mut rx = MockRx {
+        rx: up_rx,
+        cur: Vec::new(),
+    };
+    let mut tx = CappedTx(down_tx, 8192);
+    let script = async {
+        up_tx.send(vec![0, 1, 1]).unwrap();
+        let (_, peer) = server.recv_from(&mut [0; 8]).await.unwrap();
+        let mut expected = Vec::new();
+        for len in [33_001u16, 0, 2] {
+            let bytes = vec![len as u8; len as usize];
+            server.send_to(&bytes, peer).await.unwrap();
+            expected.extend_from_slice(&len.to_be_bytes());
+            expected.extend_from_slice(&bytes);
+        }
+        let mut got = Vec::new();
+        while got.len() < expected.len() {
+            got.extend(down_rx.recv().await.unwrap());
+        }
+        assert_eq!(got, expected);
+        assert_eq!(ctx.down.get(), expected.len() as u64);
+        drop(up_tx);
+    };
+    let destination = v4(server.local_addr().unwrap().port());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(serve_udp(&ctx, &mut rx, &mut tx, destination), script);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_zero_write_limit_fails_without_waiting_for_input() {
+    let ctx = test_ctx();
+    let (_keep_open, up_rx) = unbounded_channel();
+    let (down_tx, _) = unbounded_channel();
+    let mut rx = MockRx {
+        rx: up_rx,
+        cur: Vec::new(),
+    };
+    let mut tx = CappedTx(down_tx, 0);
+    let result = tokio::time::timeout(Duration::from_millis(100), serve_mux(&ctx, &mut rx, &mut tx))
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    let result = tokio::time::timeout(Duration::from_millis(100), serve_udp(&ctx, &mut rx, &mut tx, v4(1)))
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
 pub(super) fn empty_state() -> State {
     let st = State::new(16 * 1024);
     st.eof.set(true);
@@ -448,7 +506,7 @@ pub(super) fn empty_state() -> State {
 async fn downlink_splits_at_the_writer_chunk_cap() {
     let ctx = test_ctx();
     let st = empty_state();
-    let cap = 1024;
+    let cap = 509;
     let (dl_tx, dl_rx) = mpsc::channel(4);
     let (out_tx, mut out_rx) = unbounded_channel();
     let mut tx = CappedTx(out_tx, cap);
