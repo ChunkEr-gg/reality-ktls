@@ -181,17 +181,45 @@ pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, action: Edit
     Ok(())
 }
 
-/// Makes a key or certificate readable by the service group (root:group 0640).
+/// Never change permissions on a certificate managed through another path.
+/// Change the group and permissions on the same open file, even if a renewal
+/// replaces its directory entry in between.
 fn share_file<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
-    if !path.exists() {
-        return;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+
+    let share = || -> std::io::Result<()> {
+        let file = match std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(std::io::Error::other("expected a regular file with a single link"));
+        }
+        if system::is_root()
+            && let Some(gid) = system::group_id(system::ACCOUNT)
+        {
+            fchown(&file, None, Some(gid))?;
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o640))
+    };
+    if let Err(e) = share() {
+        t.warn(&format!(
+            "{}: {e}. Check that the service can read this file.",
+            path.display()
+        ));
     }
-    let r = system::give_group(path, system::ACCOUNT).and_then(|()| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).map_err(|e| e.to_string())
-    });
-    if let Err(e) = r {
-        t.warn(&format!("{}: {e}", path.display()));
-    }
+}
+
+/// Setup, the service and certbot must all resolve relative certificate and
+/// key paths against the same directory, including for a linked config.
+fn absolute_path(path: &Path) -> Res<std::path::PathBuf> {
+    std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Installs the account, binary and unit and enables the service; does not
@@ -215,13 +243,17 @@ pub fn install_service<R: BufRead, W: Write>(
     }
     let bin = system::install_binary()?;
     t.ok(&format!("binary at {}", bin.display()));
-    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-    let _ = system::give_group(&config_path, system::ACCOUNT);
+    let config_path = absolute_path(config_path)?;
+    if let Err(e) = system::give_group(&config_path, system::ACCOUNT) {
+        t.warn(&e);
+    }
     // Only our own directory is regrouped; a directory shared with other
     // files keeps its group.
     if let Some(dir) = config_path.parent() {
         if own_dir || Path::new(system::DEFAULT_CONFIG).parent() == Some(dir) {
-            let _ = system::give_group(dir, system::ACCOUNT);
+            if let Err(e) = system::give_group(dir, system::ACCOUNT) {
+                t.warn(&e);
+            }
         } else if std::fs::metadata(dir).is_ok_and(|m| {
             use std::os::unix::fs::MetadataExt;
             let ours = system::group_id(system::ACCOUNT) == Some(m.gid());
@@ -238,8 +270,10 @@ pub fn install_service<R: BufRead, W: Write>(
     // config directory (or /etc/reality-ktls); never alter permissions on files
     // managed by another service elsewhere on the host.
     let owned_file = |p: &Path| {
-        let dir = p.parent();
-        dir == config_path.parent() || dir == Some(Path::new(CERT_DIR))
+        absolute_path(p).is_ok_and(|path| {
+            let dir = path.parent();
+            dir == config_path.parent() || dir == Some(Path::new(CERT_DIR))
+        })
     };
     if let Some(f) = config
         .and_then(|c| c.reality.as_ref())
@@ -463,16 +497,16 @@ fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res
     system::run_foreground_checked("certbot", &refs)
 }
 
-fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
+fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> Res<String> {
     // Absolute: certbot runs hooks from its own working directory.
-    let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let config_path = absolute_path(config_path)?;
     let quote = |p: &Path| p.display().to_string().replace('\'', "'\\''");
     let (domain, config, bin) = (shell_word(domain), quote(&config_path), quote(bin));
-    CERTBOT_HOOK.replacen(
+    Ok(CERTBOT_HOOK.replacen(
         "set -eu\n",
         &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\nBIN=${{BIN:-'{bin}'}}\n"),
         1,
-    )
+    ))
 }
 
 pub fn offer_certbot_hook<R: BufRead, W: Write>(
@@ -617,7 +651,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         system::give_group(cert_dir, system::ACCOUNT)?;
         let _ = std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750));
     }
-    let hook = hook_for(domain, config_path, &bin);
+    let hook = hook_for(domain, config_path, &bin)?;
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -707,6 +741,53 @@ fn unreadable_by_service(k: &crate::config::Ktls) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::term::tests::{output, scripted};
+
+    #[test]
+    fn sharing_a_certificate_leaves_external_files_and_directories_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = dir.path().join("managed-by-another-service");
+        let link = dir.path().join("linked.pem");
+        let alias = dir.path().join("alias.pem");
+        let subdir = dir.path().join("subdir");
+        let local = dir.path().join("local.pem");
+        std::fs::write(&external, "external").unwrap();
+        std::fs::write(&local, "ours").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        for path in [&external, &local] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        std::fs::hard_link(&external, &alias).unwrap();
+        let mut t = scripted("");
+        share_file(&mut t, &local);
+        assert_eq!(mode(&local), 0o640);
+        share_file(&mut t, &dir.path().join("missing.pem"));
+        assert!(output(&t).is_empty());
+        for path in [&link, &alias, &subdir] {
+            share_file(&mut t, path);
+            assert_eq!(mode(&external), 0o600);
+            assert_eq!(mode(&subdir), 0o700);
+            assert!(output(&t).contains(path.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn the_hook_and_service_keep_the_config_directory_for_relative_certificate_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let target = elsewhere.join("current.toml");
+        std::fs::write(&target, "settings").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let hook = hook_for("vpn.example.org", &link, Path::new("/bin/true")).unwrap();
+        assert_eq!(absolute_path(&link).unwrap(), link);
+        assert!(hook.contains(link.to_str().unwrap()));
+        assert!(!hook.contains(target.to_str().unwrap()));
+    }
 
     /// One lineage for every domain; wildcards make it a DNS-01 request and
     /// name it after their parent when there is no exact name.
@@ -827,7 +908,7 @@ mod tests {
         let config = dest.join("config.toml");
         std::fs::write(&config, "").unwrap();
 
-        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false")).unwrap();
         assert!(hook.contains("DOMAIN=${DOMAIN:-vpn.example.org}"), "{hook}");
         assert!(
             hook.contains(&format!("CONFIG=${{CONFIG:-'{}'}}", config.display())),
@@ -859,7 +940,7 @@ mod tests {
         std::fs::write(live.join("privkey.pem"), "wrong").unwrap();
         let config = dest.join("config.toml");
         std::fs::write(&config, "").unwrap();
-        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false"));
+        let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false")).unwrap();
         let run = |bin: &str| {
             let group = std::process::Command::new("id").arg("-gn").output().unwrap();
             std::process::Command::new("sh")
