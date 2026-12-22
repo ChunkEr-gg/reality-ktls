@@ -45,7 +45,7 @@ CUUID=33333333-3333-4333-8333-333333333333
 PORT=18443 COVER_PORT=18444
 
 # --- fixtures -----------------------------------------------------------------
-bash "$HERE/fixtures.sh" "$BIN" "${BIG_MB:-256}" || exit 2
+bash "$HERE/fixtures.sh" "$BIN" "${BIG_MB:-256}" "$NATIVE_ONLY" || exit 2
 NGINX_USER=""; [ "$(id -u)" = 0 ] && NGINX_USER="user root;"
 cat > nginx.conf <<EOF || exit 2
 $NGINX_USER worker_processes 1; pid nginx.pid; error_log nginx-error.log;
@@ -131,11 +131,11 @@ ktls_out() { # tag port uuid flow
   echo "{\"tag\":\"$1\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"127.0.0.1\",\"port\":$2,\"users\":[{\"id\":\"$3\",\"encryption\":\"none\",\"flow\":\"$4\"}]}]},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"test.vless.local\",\"fingerprint\":\"chrome\",\"pinnedPeerCertSha256\":\"$PIN\"}}}"; }
 xray_client() { # name socks-port outbound-json [env...]
   local name=$1 port=$2 out=$3; shift 3
-  echo "{\"log\":{\"loglevel\":\"info\"},\"inbounds\":[{\"listen\":\"127.0.0.1\",\"port\":$port,\"protocol\":\"socks\",\"settings\":{\"udp\":true,\"ip\":\"127.0.0.1\"}}],\"outbounds\":[$out]}" > "xray-$name.json"
+  echo "{\"log\":{\"loglevel\":\"info\"},\"inbounds\":[{\"listen\":\"127.0.0.1\",\"port\":$port,\"protocol\":\"socks\",\"settings\":{\"udp\":true,\"ip\":\"127.0.0.1\"}}],\"outbounds\":[$out]}" > "xray-$name.json" || exit 2
   env "$@" "$XRAY" run -c "xray-$name.json" > "xray-$name.log" 2>&1 &
   wait_port "$port" || exit 2
 }
-C() { curl -sS --max-time 600 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
+C() { curl --disable -sS --max-time 600 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
 count() { grep -c "$1" server.log; }
 tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError|TlsRxNoPadViolation/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
 tls_stat_val() { awk -v k="$1" '$1==k {v=$2} END {printf "%.0f\n",v+0}' /proc/net/tls_stat 2>/dev/null || echo 0; }
@@ -183,10 +183,6 @@ check_kernel() {
   [[ $session == *splice_down=true* ]] && pass "kTLS download used splice" || fail "no spliced kTLS download"
 }
 
-for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092) $(seq 11100 11106); do
-  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use"; exit 2; fi
-done
-
 # --- processes ------------------------------------------------------------------
 # Keep the nginx master as a child. A stale pid file must never stop an
 # unrelated nginx instance on a failed start or a port conflict.
@@ -197,13 +193,13 @@ wait_port "$COVER_PORT" && wait_port 18446 && kill -0 "$NGINX_PID" 2>/dev/null |
   cat nginx.log >&2
   exit 2
 }
-(cd www && exec python3 -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) &
-(cd www && exec python3 -m http.server 18082 --bind 127.0.0.1 > "$W/http-proxied.log" 2>&1) &
+(cd www && exec python3 -I -m http.server 18080 --bind 127.0.0.1 > "$W/http.log" 2>&1) &
+(cd www && exec python3 -I -m http.server 18082 --bind 127.0.0.1 > "$W/http-proxied.log" 2>&1) &
 python3 -I "$HERE/socks5.py" 11095 rk e2e-secret > socks5.log 2>&1 &
 python3 -I "$HERE/udp.py" server 15353 > udp-server.log 2>&1 &
 python3 -I "$HERE/tcp_echo.py" serve 18081 > tcp-echo.log 2>&1 &
 python3 -I "$HERE/https_echo.py" serve 18447 cert.pem key.pem > https-echo.log 2>&1 &
-server_toml $PORT 90000 1 > server.toml
+server_toml $PORT 90000 1 > server.toml || exit 2
 "$BIN" check -c server.toml && pass "config check" || fail "config check"
 "$BIN" run -c server.toml "${server_args[@]}" > server.log 2>&1 & SERVER_PID=$!
 wait_port 18080 && wait_port 18081 && wait_port 18082 && wait_port 18447 && wait_port 11095 && wait_port "$PORT" || exit 2
@@ -215,13 +211,10 @@ native_client() { # name socks-port link-file [client flags]
   "$CLIENT_BIN" client --listen "127.0.0.1:$port" --link-file "$link" "$@" > "native-$name.log" 2>&1 &
   wait_port "$port" || exit 2
 }
-(
-  umask 077
-  "$BIN" share -c server.toml alice --address 127.0.0.1 | grep 'security=reality' > native-reality.link
-  "$BIN" share -c server.toml bob --address 127.0.0.1 | grep 'security=tls' > native-tls.link
-  sed 's/&flow=xtls-rprx-vision//' native-reality.link > native-no-vision.link
-  sed 's/sid=0123456789abcdef/sid=fedcba9876543210/' native-reality.link > native-wrong-id.link
-)
+"$BIN" share -c server.toml alice --address 127.0.0.1 | grep 'security=reality' > native-reality.link || exit 2
+"$BIN" share -c server.toml bob --address 127.0.0.1 | grep 'security=tls' > native-tls.link || exit 2
+sed 's/&flow=xtls-rprx-vision//' native-reality.link > native-no-vision.link || exit 2
+sed 's/sid=0123456789abcdef/sid=fedcba9876543210/' native-reality.link > native-wrong-id.link || exit 2
 native_client reality 11100 native-reality.link --http-listen 127.0.0.1:11105 || exit 2
 wait_port 11105 || exit 2
 native_client tls 11101 native-tls.link --tls-pin "$PIN" || exit 2
@@ -238,9 +231,9 @@ for m in reality:11100 tls:11101 no-vision:11102; do n=${m%%:*} p=${m##*:}
   UDP_SIZES=0,1400,16384,33001 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
     && pass "native $n plain UDP" || fail "native $n plain UDP: $(tail -2 "native-udp-$n.log")"
 done
-[ "$(curl -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt)" = "$want" ] \
+[ "$(curl --disable -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt)" = "$want" ] \
   && pass "native HTTP proxy forward" || fail "native HTTP proxy forward"
-[ "$(curl -sS -k --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 https://127.0.0.1:18446/small.txt)" = "$want" ] \
+[ "$(curl --disable -sS -k --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 https://127.0.0.1:18446/small.txt)" = "$want" ] \
   && pass "native HTTP proxy CONNECT" || fail "native HTTP proxy CONNECT"
 UDP_SIZES=1,512,1400,7000 python3 -I "$HERE/udp.py" client 11106 15353 > native-xudp.log 2>&1 \
   && pass "native REALITY XUDP" || fail "native REALITY XUDP: $(tail -2 native-xudp.log)"
@@ -270,7 +263,7 @@ if [ "$NATIVE_ONLY" = 1 ]; then
     fi
     check_kernel
   fi
-  body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
+  body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
   [ "$body" = "COVER-SITE-OK" ] && pass "HTTPS probe with REALITY SNI gets the cover site" || fail "cover via REALITY SNI: '$body'"
   "$BIN" check-cover 127.0.0.1:$COVER_PORT --sni cover.test > check-cover.out 2>&1; rc=$?
   [ $rc != 0 ] && grep -qi "TLS 1.3" check-cover.out && grep -qi "h2" check-cover.out \
@@ -360,11 +353,11 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
 done
 
 # --- 4. probes see the cover -------------------------------------------------------
-body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
+body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
 [ "$body" = "COVER-SITE-OK" ] && pass "HTTPS probe with REALITY SNI gets the cover site" || fail "cover via REALITY SNI: '$body'"
 subj=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername cover.test 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
 [ "$subj" = "$(openssl x509 -in cover.pem -noout -subject)" ] && pass "TLS probe gets the cover certificate" || fail "cover cert: '$subj'"
-body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve other.example:$PORT:127.0.0.1 https://other.example:$PORT/)
+body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve other.example:$PORT:127.0.0.1 https://other.example:$PORT/)
 [ "$body" = "COVER-SITE-OK" ] && pass "unknown SNI goes to the cover" || fail "unknown SNI: '$body'"
 # The reply through the server must be the cover's own (nginx's "plain HTTP
 # request was sent to HTTPS port" page), not just any answer: the local decoy
@@ -374,7 +367,7 @@ direct=$(plain_get $COVER_PORT); r=$(plain_get $PORT)
 [ -n "$r" ] && [ "$r" = "$direct" ] && echo "$r" | grep -q 'plain HTTP request was sent to HTTPS port' \
   && pass "plain HTTP to the port is spliced to the cover ($(echo "$r" | head -1))" \
   || fail "plain HTTP probe: '$(echo "$r" | head -1)' vs the cover's '$(echo "$direct" | head -1)'"
-r=$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_version}' --http2 -k --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/ 2>&1)
+r=$(curl --disable -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_version}' --http2 -k --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/ 2>&1)
 [ "$r" = 2 ] && pass "cover negotiates h2 through the REALITY port" || fail "cover h2: $r"
 
 # --- 5. REALITY negatives ----------------------------------------------------------
@@ -392,17 +385,17 @@ rej0=$(count "rejected path=reality reason=unknown_user")
 if C 11084 --max-time 15 -o /dev/null http://127.0.0.1:18080/small.txt 2>/dev/null; then fail "wrong-uuid: request succeeded"
 else sleep 0.5; [ "$(count "rejected path=reality reason=unknown_user")" -gt "$rej0" ] && pass "wrong-uuid: refused inside REALITY" || fail "wrong-uuid: no rejection logged"; fi
 # Stale timestamp: server clock +10 min, window 60 s.
-server_toml 18453 60000 1 > server-skew.toml
+server_toml 18453 60000 1 > server-skew.toml || exit 2
 faketime -f '+10m' "$BIN" run -c server-skew.toml "${server_args[@]}" > server-skew.log 2>&1 & SKEW_PID=$!
 wait_port 18453 || exit 2
 reality_negative stale-timestamp 11085 "$(reality_out r 18453 $RUUID "$PUB" $SID xtls-rprx-vision)"
 # Control: same window without skew accepts; and no fallback -> built-in 404.
-server_toml 18473 60000 0 > server-window.toml
+server_toml 18473 60000 0 > server-window.toml || exit 2
 "$BIN" run -c server-window.toml "${server_args[@]}" > server-window.log 2>&1 &
 wait_port 18473 || exit 2
 xray_client ctl-window 11090 "$(reality_out r 18473 $RUUID "$PUB" $SID xtls-rprx-vision)"
 [ "$(C 11090 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "control: no skew, 60 s window accepts" || fail "control window"
-r=$(curl -sS -k --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code} %header{server}' --resolve test.vless.local:18473:127.0.0.1 https://test.vless.local:18473/x)
+r=$(curl --disable -sS -k --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code} %header{server}' --resolve test.vless.local:18473:127.0.0.1 https://test.vless.local:18473/x)
 [ "$r" = "404 nginx" ] && pass "kTLS without fallback answers like nginx ($r)" || fail "built-in 404: '$r'"
 
 # --- 6. kTLS negatives go to the fallback --------------------------------------------
@@ -414,7 +407,7 @@ ktls_negative() { # name port outbound reason
 }
 ktls_negative ktls-wrong-uuid 11086 "$(ktls_out k $PORT 22222222-2222-4222-8222-222222222222 '')" unknown_user
 ktls_negative ktls-vision-flow 11087 "$(ktls_out k $PORT $KUUID xtls-rprx-vision)" vision_on_ktls
-body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve test.vless.local:$PORT:127.0.0.1 https://test.vless.local:$PORT/small.txt)
+body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve test.vless.local:$PORT:127.0.0.1 https://test.vless.local:$PORT/small.txt)
 [ "$body" = "$(cat www/small.txt)" ] && pass "plain HTTPS to the kTLS domain is served by the fallback" || fail "ktls https probe: '$body'"
 short_probe() { # name bytes-python-expr reason
   local before; before=$(count "ktls_fallback reason=$3")
