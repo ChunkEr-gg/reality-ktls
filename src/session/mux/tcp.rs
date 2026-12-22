@@ -74,10 +74,13 @@ pub(super) struct TcpSub {
 }
 
 impl TcpSub {
-    pub(super) fn enqueue(&self, data: Vec<u8>) -> bool {
+    /// Report whether the uplink needs to wait. Check here while it already
+    /// has this sub-session, avoiding a second map lookup on every Keep.
+    pub(super) fn enqueue(&self, data: &[u8]) -> bool {
         self.tx
             .as_ref()
-            .is_some_and(|tx| tx.send(self.counters.charge(data)).is_ok())
+            .is_some_and(|tx| tx.send(self.counters.charge(data.to_vec())).is_ok())
+            && (self.counters.over_budget() || self.counters.session.over_budget())
     }
 
     pub(super) fn finish(&mut self) {
@@ -85,15 +88,47 @@ impl TcpSub {
     }
 }
 
+/// Update bytes (low half) and messages (high half) together. The single
+/// uplink waits after the frame that crosses a limit, so even one extra
+/// maximum-size Mux frame cannot carry into the message count.
+#[derive(Default)]
+struct QueueDepth(AtomicU64);
+
+const _: () = assert!(MAX_SESSION_BACKLOG + u16::MAX as usize <= u32::MAX as usize);
+const _: () = assert!(MAX_SESSION_QUEUE < u32::MAX as usize);
+
+impl QueueDepth {
+    const FRAME: u64 = 1 << 32;
+
+    /// Whether this starts a new backlog.
+    fn add(&self, bytes: usize) -> bool {
+        self.0.fetch_add(Self::FRAME + bytes as u64, Ordering::Relaxed) == 0
+    }
+
+    /// True only when this release brings a count back within its limit.
+    fn remove(&self, bytes: usize, max_bytes: usize, max_msgs: usize) -> bool {
+        let previous = self.0.fetch_sub(Self::FRAME + bytes as u64, Ordering::Relaxed);
+        let (total, messages) = Self::unpack(previous);
+        messages == max_msgs + 1 || (total > max_bytes && total - bytes <= max_bytes)
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        Self::unpack(self.0.load(Ordering::Relaxed))
+    }
+
+    fn unpack(n: u64) -> (usize, usize) {
+        (n as u32 as usize, (n >> 32) as usize)
+    }
+}
+
 /// Session-wide TCP backlog accounting shared across all TCP sub-sessions of
 /// one Mux session behind a single `Arc`.
 pub(super) struct SessionBacklog {
-    queued: AtomicUsize,
-    msgs: AtomicUsize,
+    depth: QueueDepth,
     /// `now_ms()` when any TCP sub-session last wrote to its destination.
     progress: AtomicU64,
-    /// Number of tasks currently parked in `backpressure()` awaiting `drained`.
-    waiters: AtomicUsize,
+    /// Only the uplink waits for room. A permit remembers a crossing that
+    /// happens between its budget check and the wait.
     drained: Notify,
     /// Current writer chunk budget (updated dynamically by `downlink` once
     /// Vision ends, so TCP sub-sessions scale from 8 KiB to 16 KiB frames).
@@ -103,10 +138,8 @@ pub(super) struct SessionBacklog {
 impl SessionBacklog {
     pub(super) fn new(cap: usize) -> Arc<Self> {
         Arc::new(Self {
-            queued: AtomicUsize::new(0),
-            msgs: AtomicUsize::new(0),
+            depth: QueueDepth::default(),
             progress: AtomicU64::new(now_ms()),
-            waiters: AtomicUsize::new(0),
             drained: Notify::new(),
             cap: AtomicUsize::new(cap),
         })
@@ -123,8 +156,8 @@ impl SessionBacklog {
     }
 
     fn over_budget(&self) -> bool {
-        self.queued.load(Ordering::Relaxed) > MAX_SESSION_BACKLOG
-            || self.msgs.load(Ordering::Relaxed) > MAX_SESSION_QUEUE
+        let (bytes, msgs) = self.depth.counts();
+        bytes > MAX_SESSION_BACKLOG || msgs > MAX_SESSION_QUEUE
     }
 }
 
@@ -135,7 +168,7 @@ impl SessionBacklog {
 pub(super) fn draining(st: &State) -> bool {
     let now = now_ms();
     st.subs.borrow().values().any(|s| match &s.kind {
-        SubKind::Tcp(t) => t.counters.msgs.load(Ordering::Relaxed) > 0 && !t.counters.stalled(now),
+        SubKind::Tcp(t) => t.counters.depth.counts().1 > 0 && t.counters.recent_progress(now),
         SubKind::Udp(_) => false,
     })
 }
@@ -143,8 +176,7 @@ pub(super) fn draining(st: &State) -> bool {
 /// One TCP sub-session's backlog, and its share of the session's.
 struct Counters {
     session: Arc<SessionBacklog>,
-    bytes: AtomicUsize,
-    msgs: AtomicUsize,
+    depth: QueueDepth,
     /// `now_ms()` when the backlog last moved: a write completed, or the queue
     /// went from empty to non-empty.
     moved: AtomicU64,
@@ -153,8 +185,7 @@ struct Counters {
 impl Counters {
     fn new(session: &Arc<SessionBacklog>) -> Arc<Self> {
         Arc::new(Self {
-            bytes: AtomicUsize::new(0),
-            msgs: AtomicUsize::new(0),
+            depth: QueueDepth::default(),
             moved: AtomicU64::new(now_ms()),
             session: Arc::clone(session),
         })
@@ -162,12 +193,10 @@ impl Counters {
 
     fn charge(self: &Arc<Self>, data: Vec<u8>) -> QueuedFrame {
         let n = data.len();
-        if self.msgs.fetch_add(1, Ordering::Relaxed) == 0 {
+        if self.depth.add(n) {
             self.moved.store(now_ms(), Ordering::Relaxed);
         }
-        self.bytes.fetch_add(n, Ordering::Relaxed);
-        self.session.queued.fetch_add(n, Ordering::Relaxed);
-        self.session.msgs.fetch_add(1, Ordering::Relaxed);
+        self.session.depth.add(n);
         QueuedFrame {
             data,
             counters: Arc::clone(self),
@@ -182,23 +211,20 @@ impl Counters {
     }
 
     fn release(&self, n: usize) {
-        self.bytes.fetch_sub(n, Ordering::Relaxed);
-        self.msgs.fetch_sub(1, Ordering::Relaxed);
-        self.session.queued.fetch_sub(n, Ordering::Relaxed);
-        self.session.msgs.fetch_sub(1, Ordering::Relaxed);
-        if self.session.waiters.load(Ordering::Acquire) > 0 {
-            self.session.drained.notify_waiters();
+        let stream = self.depth.remove(n, MAX_TCP_BACKLOG, MAX_TCP_QUEUE);
+        let session = self.session.depth.remove(n, MAX_SESSION_BACKLOG, MAX_SESSION_QUEUE);
+        if stream || session {
+            self.session.drained.notify_one();
         }
     }
 
     fn over_budget(&self) -> bool {
-        self.bytes.load(Ordering::Relaxed) > MAX_TCP_BACKLOG || self.msgs.load(Ordering::Relaxed) > MAX_TCP_QUEUE
+        let (bytes, msgs) = self.depth.counts();
+        bytes > MAX_TCP_BACKLOG || msgs > MAX_TCP_QUEUE
     }
 
-    /// Holding a backlog that has not moved for `STALL_GRACE`.
-    fn stalled(&self, now: u64) -> bool {
-        self.msgs.load(Ordering::Relaxed) > 0
-            && now.saturating_sub(self.moved.load(Ordering::Relaxed)) >= STALL_GRACE.as_millis() as u64
+    fn recent_progress(&self, now: u64) -> bool {
+        now.saturating_sub(self.moved.load(Ordering::Relaxed)) < STALL_GRACE.as_millis() as u64
     }
 }
 
@@ -217,14 +243,6 @@ impl Drop for QueuedFrame {
     }
 }
 
-struct WaiterGuard<'a>(&'a AtomicUsize);
-
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
 /// Holds the uplink while sub-session `id` or the session as a whole is over
 /// its queue budget.
 pub(super) async fn backpressure(st: &State, dl_tx: &mpsc::Sender<Msg>, id: u16, gen_id: u64) {
@@ -239,22 +257,10 @@ pub(super) async fn backpressure(st: &State, dl_tx: &mpsc::Sender<Msg>, id: u16,
         };
         own || st.tcp.over_budget()
     };
-    if !over() {
-        return;
-    }
-    st.tcp.waiters.fetch_add(1, Ordering::AcqRel);
-    let _guard = WaiterGuard(&st.tcp.waiters);
-    loop {
-        let drained = st.tcp.drained.notified();
-        tokio::pin!(drained);
-        // Registered before the check, so a drain in between is not missed.
-        drained.as_mut().enable();
-        if !over() {
-            return;
-        }
+    while over() {
         reap(st, dl_tx).await;
         tokio::select! {
-            () = &mut drained => {}
+            () = st.tcp.drained.notified() => {}
             () = tokio::time::sleep(REAP_TICK) => {}
         }
     }
@@ -269,15 +275,11 @@ pub(super) async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
         .borrow()
         .iter()
         .filter_map(|(&id, s)| match &s.kind {
-            SubKind::Tcp(t) if t.counters.stalled(now) => {
+            SubKind::Tcp(t) if !t.counters.recent_progress(now) => {
+                let (bytes, msgs) = t.counters.depth.counts();
                 let ended = t.tx.is_none();
-                Some((
-                    id,
-                    t.counters.bytes.load(Ordering::Relaxed),
-                    t.counters.msgs.load(Ordering::Relaxed),
-                    ended || t.counters.over_budget(),
-                    ended,
-                ))
+                let must = ended || bytes > MAX_TCP_BACKLOG || msgs > MAX_TCP_QUEUE;
+                (msgs > 0).then_some((id, bytes, msgs, must, ended))
             }
             _ => None,
         })
@@ -285,8 +287,7 @@ pub(super) async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
     if stalled.is_empty() {
         return;
     }
-    let mut bytes = st.tcp.queued.load(Ordering::Relaxed);
-    let mut msgs = st.tcp.msgs.load(Ordering::Relaxed);
+    let (mut bytes, mut msgs) = st.tcp.depth.counts();
     // The ones that go regardless first, so what they free is counted before
     // any open stream is shed for the session's budget.
     let (must, mut optional): (Vec<_>, Vec<_>) = stalled.into_iter().partition(|&(.., must, _)| must);
@@ -338,7 +339,7 @@ pub(super) fn open(
     worker: Worker,
     shared: Arc<Shared>,
     dest: (Address, u16),
-    payload: Option<Vec<u8>>,
+    payload: Option<&[u8]>,
 ) -> Sub {
     // The channel itself is unbounded. The counters bound queued bytes
     // and messages, including the opening payload and any pending write.

@@ -32,6 +32,8 @@ pub struct HostAddrs {
 struct Inner {
     host: String,
     port: u16,
+    /// Literal endpoints never expire or need a new address list per dial.
+    literal: Option<Addrs>,
     latest: Mutex<Option<Arc<Lookup>>>,
 }
 
@@ -39,6 +41,11 @@ struct Inner {
 struct Lookup {
     started: Instant,
     answer: SetOnce<Answer>,
+}
+
+enum Join {
+    Cached(Addrs),
+    Pending(Arc<Lookup>, bool),
 }
 
 struct Answer {
@@ -65,14 +72,6 @@ impl Lookup {
             answer: SetOnce::new_with(answer),
         })
     }
-
-    /// Whether a dial that comes now can use it.
-    fn usable(&self) -> bool {
-        match self.answer.get() {
-            Some(answer) => answer.addrs.is_ok() && answer.at.elapsed() < TTL,
-            None => self.started.elapsed() < PATIENCE,
-        }
-    }
 }
 
 impl HostAddrs {
@@ -81,6 +80,10 @@ impl HostAddrs {
             inner: Arc::new(Inner {
                 host: host.to_owned(),
                 port,
+                literal: host
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| Arc::from([SocketAddr::new(ip, port)])),
                 latest: Mutex::new(None),
             }),
         }
@@ -96,25 +99,31 @@ impl HostAddrs {
         F: Future<Output = io::Result<Addrs>> + Send + 'static,
     {
         let inner = &self.inner;
-        if let Ok(ip) = inner.host.parse::<IpAddr>() {
-            return Ok((Arc::from([SocketAddr::new(ip, inner.port)]), false));
+        if let Some(literal) = &inner.literal {
+            return Ok((Arc::clone(literal), false));
         }
-        let (lookup, shared) = inner.join(look_up);
-        let answer = timeout_at(deadline, lookup.answer.wait())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))?;
+        let (lookup, shared) = match inner.join(look_up) {
+            Join::Cached(addrs) => return Ok((addrs, true)),
+            Join::Pending(lookup, shared) => (lookup, shared),
+        };
+        let answer = match lookup.answer.get() {
+            Some(answer) => answer,
+            None => timeout_at(deadline, lookup.answer.wait())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))?,
+        };
         let addrs = answer
             .addrs
             .clone()
             .map_err(|(kind, text)| io::Error::new(kind, text))?;
-        if answer.at.elapsed() >= REFRESH_AGE && !answer.refreshed.swap(true, Ordering::Relaxed) {
-            tokio::spawn(Arc::clone(inner).refresh(Arc::clone(&lookup)));
-        }
         Ok((addrs, shared))
     }
 
     /// Drops the addresses `used` by a dial that failed. Newer ones stay.
     pub fn forget(&self, used: &Addrs) {
+        if self.inner.literal.is_some() {
+            return;
+        }
         self.inner.latest().take_if(|lookup| {
             let addrs = lookup.answer.get().and_then(|answer| answer.addrs.as_ref().ok());
             addrs.is_some_and(|addrs| Arc::ptr_eq(addrs, used))
@@ -127,20 +136,37 @@ impl Inner {
         self.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The latest lookup and `true`, or a new one if there is none to use.
-    fn join<F>(&self, look_up: impl FnOnce() -> F) -> (Arc<Lookup>, bool)
+    /// A cache hit needs just the address list and one sample of its age.
+    /// Only waiters and the background refresher need the lookup itself.
+    fn join<F>(self: &Arc<Self>, look_up: impl FnOnce() -> F) -> Join
     where
         F: Future<Output = io::Result<Addrs>> + Send + 'static,
     {
         let mut latest = self.latest();
-        if let Some(lookup) = latest.as_ref().filter(|lookup| lookup.usable()) {
-            return (Arc::clone(lookup), true);
+        if let Some(lookup) = latest.as_ref() {
+            if let Some(answer) = lookup.answer.get() {
+                let age = answer.at.elapsed();
+                if age < TTL
+                    && let Ok(addrs) = &answer.addrs
+                {
+                    let addrs = Arc::clone(addrs);
+                    if age >= REFRESH_AGE && !answer.refreshed.swap(true, Ordering::Relaxed) {
+                        let old = Arc::clone(lookup);
+                        drop(latest);
+                        tokio::spawn(Arc::clone(self).refresh(old));
+                    }
+                    return Join::Cached(addrs);
+                }
+            } else if lookup.started.elapsed() < PATIENCE {
+                return Join::Pending(Arc::clone(lookup), true);
+            }
         }
         let lookup = Lookup::new(None);
         *latest = Some(Arc::clone(&lookup));
+        drop(latest);
         let (running, answer) = (Arc::clone(&lookup), look_up());
         tokio::spawn(async move { running.answer.set(Answer::new(answer.await)) });
-        (lookup, false)
+        Join::Pending(lookup, false)
     }
 
     /// Replaces `old`, unless a dial has done so already. If the lookup fails,
@@ -304,11 +330,14 @@ mod tests {
     async fn an_address_is_not_looked_up() {
         for (host, addr) in [("192.0.2.1", "192.0.2.1:443"), ("::1", "[::1]:443")] {
             let host = HostAddrs::new(host, 443);
-            for _ in 0..2 {
-                let (addrs, cached) = host.get(soon()).await.unwrap();
-                assert!(!cached);
-                assert_eq!(*addrs, [addr.parse().unwrap()]);
-            }
+            let (addrs, cached) = host.get(soon()).await.unwrap();
+            assert!(!cached);
+            assert_eq!(*addrs, [addr.parse().unwrap()]);
+            host.forget(&addrs);
+            let (again, cached) = host.get(soon()).await.unwrap();
+            assert!(!cached);
+            assert!(Arc::ptr_eq(&addrs, &again));
+            assert!(host.inner.latest().is_none());
         }
     }
 }

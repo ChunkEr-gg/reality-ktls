@@ -20,6 +20,7 @@
 //! quarter of its TTL is resolved again in the background. Failures are cached
 //! briefly, so a client retrying a dead name cannot turn into a query storm.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -118,9 +119,18 @@ type Slot = Arc<OnceCell<Cached>>;
 /// What is asked for: the addresses of `host`, in lower case, or `only` those
 /// of one family.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Question {
-    host: String,
+struct Question<'a> {
+    host: Cow<'a, str>,
     only: Option<Family>,
+}
+
+impl Question<'_> {
+    fn owned(&self) -> Question<'static> {
+        Question {
+            host: Cow::Owned(self.host.to_string()),
+            only: self.only,
+        }
+    }
 }
 
 struct Cached {
@@ -157,7 +167,7 @@ impl Cached {
 
 pub struct Resolver {
     cfg: DnsConfig,
-    cache: RwLock<HashMap<Question, Slot>>,
+    cache: RwLock<HashMap<Question<'static>, Slot>>,
     /// Index of the most recently healthy server in `cfg.servers`, so a dead
     /// primary server doesn't stall every subsequent cache miss.
     preferred: AtomicUsize,
@@ -186,24 +196,42 @@ impl Resolver {
             return Err(io::Error::from(Failure::NotFound));
         }
         let key = Question {
-            host: host.to_ascii_lowercase(),
+            host: if host.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                Cow::Owned(host.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(host)
+            },
             only,
         };
-        let slot = self.slot(&key);
+        // A fresh hit needs only the answer. Borrow the name and the slot
+        // under the read lock, and take no second clock sample.
+        let existing = if let Ok(map) = self.cache.read()
+            && let Some(slot) = map.get(&key)
+        {
+            let now = Instant::now();
+            match slot.get() {
+                Some(c) if now < c.refresh_at => return c.answer.clone().map_err(io::Error::from),
+                Some(c) if now >= c.expires => None,
+                _ => Some(Arc::clone(slot)),
+            }
+        } else {
+            None
+        };
+        let slot = existing.unwrap_or_else(|| self.slot(&key));
         let cached = slot
             // Boxed: its state takes 10 KiB, which every session that looks up
             // a name would keep for as long as it lasts.
             .get_or_init(|| Box::pin(self.resolve(&key)))
             .await;
         if cached.claim_refresh() {
-            tokio::spawn(Arc::clone(self).refresh(key, Arc::clone(&slot)));
+            tokio::spawn(Arc::clone(self).refresh(key.owned(), Arc::clone(&slot)));
         }
         cached.answer.clone().map_err(io::Error::from)
     }
 
     /// Replaces the cached answer `old`, unless a newer one has already. If the
     /// new one is missing or only half of one, the old one serves out its TTL.
-    async fn refresh(self: Arc<Self>, key: Question, old: Slot) {
+    async fn refresh(self: Arc<Self>, key: Question<'static>, old: Slot) {
         let cached = self.resolve(&key).await;
         if cached.answer.is_ok()
             && !cached.partial
@@ -215,19 +243,12 @@ impl Resolver {
         }
     }
 
-    fn slot(&self, key: &Question) -> Slot {
-        let now = Instant::now();
-        // Fast path: shared read lock on cache hit.
-        if let Ok(map) = self.cache.read()
-            && let Some(s) = map.get(key)
-            && s.get().is_none_or(|c| c.expires > now)
-        {
-            return Arc::clone(s);
-        }
+    fn slot(&self, key: &Question<'_>) -> Slot {
         let Ok(mut map) = self.cache.write() else {
             // A poisoned cache still resolves, it just stops caching.
             return Arc::new(OnceCell::new());
         };
+        let now = Instant::now();
         if let Some(s) = map.get(key)
             && s.get().is_none_or(|c| c.expires > now)
         {
@@ -240,13 +261,13 @@ impl Resolver {
         // Full of lookups still in flight: resolve this one uncached rather
         // than grow past the limit.
         if map.len() < self.cfg.cache_size {
-            map.insert(key.clone(), Arc::clone(&s));
+            map.insert(key.owned(), Arc::clone(&s));
         }
         s
     }
 
-    async fn resolve(&self, question: &Question) -> Cached {
-        let host = question.host.as_str();
+    async fn resolve(&self, question: &Question<'_>) -> Cached {
+        let host = question.host.as_ref();
         // RFC 6761: `localhost` and `*.localhost` always resolve to loopback
         // directly, for both system and custom DNS server backends.
         if host == "localhost" || host.ends_with(".localhost") {
@@ -278,7 +299,7 @@ impl Resolver {
         Cached::new(answer, ttl, partial)
     }
 
-    async fn resolve_system(&self, question: &Question) -> (Answer, Duration) {
+    async fn resolve_system(&self, question: &Question<'_>) -> (Answer, Duration) {
         let absolute = format!("{}.", question.host);
         let only = question.only;
         let ask = || {
@@ -310,7 +331,7 @@ impl Resolver {
     }
 
     /// The answer, its TTL, and whether it is partial (see `combine`).
-    async fn resolve_servers(&self, question: &Question) -> (Answer, Duration, bool) {
+    async fn resolve_servers(&self, question: &Question<'_>) -> (Answer, Duration, bool) {
         let Some(name) = encode_name(&question.host) else {
             return (Err(Failure::NotFound), NEGATIVE_TTL, false);
         };
@@ -439,7 +460,7 @@ fn getaddrinfo(host: &str, only: Option<Family>) -> Result<Vec<IpAddr>, Failure>
 /// Drops expired entries, and empty ones nobody is resolving any more (their
 /// caller was cancelled mid-lookup); if that is not enough, the eighth of the
 /// rest that expires soonest. Entries still being resolved are kept.
-fn evict(map: &mut HashMap<Question, Slot>, cap: usize, now: Instant) {
+fn evict(map: &mut HashMap<Question<'static>, Slot>, cap: usize, now: Instant) {
     map.retain(|_, s| match s.get() {
         Some(c) => c.expires > now,
         None => Arc::strong_count(s) > 1,
@@ -878,9 +899,9 @@ pub mod tests {
     }
 
     /// The question for both families of `host`.
-    fn both(host: &str) -> Question {
+    fn both(host: &str) -> Question<'static> {
         Question {
-            host: host.to_owned(),
+            host: Cow::Owned(host.to_owned()),
             only: None,
         }
     }
@@ -1383,6 +1404,8 @@ pub mod tests {
     async fn localhost_is_loopback() {
         let r = Arc::new(Resolver::new(DnsConfig::default()));
         let got = r.lookup("LocalHost.", None).await.unwrap();
+        let same = r.lookup("localhost", None).await.unwrap();
+        assert!(Arc::ptr_eq(&got, &same));
         assert!(got.iter().all(|ip| ip.is_loopback()) && got.len() == 2);
         for (only, ip) in [(Family::V4, "127.0.0.1"), (Family::V6, "::1")] {
             let got = r.lookup("localhost", Some(only)).await.unwrap();

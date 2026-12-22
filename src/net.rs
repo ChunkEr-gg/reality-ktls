@@ -343,6 +343,34 @@ pub fn restore_default_notsent_lowat(s: &TcpStream) {
     let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, 0);
 }
 
+/// Bytes that wait in `s` to be read, without the end of the stream.
+pub fn queued(s: &TcpStream) -> usize {
+    let mut n = 0_i32;
+    // SAFETY: `FIONREAD` writes one int.
+    let r = unsafe { libc::ioctl(s.as_raw_fd(), libc::FIONREAD, &raw mut n) };
+    if r < 0 { 0 } else { n.max(0) as usize }
+}
+
+/// `try_write_vectored` that leaves what does not fill a packet to the next
+/// write. Without one, that goes out with the next acknowledgement, or 200 ms
+/// later.
+pub fn try_write_more(s: &TcpStream, parts: &[io::IoSlice<'_>]) -> io::Result<usize> {
+    s.try_io(Interest::WRITABLE, || {
+        // SAFETY: all-zero is a valid msghdr. `IoSlice` has the layout of `iovec`, and `parts` outlives the call.
+        let n = unsafe {
+            let mut msg: libc::msghdr = mem::zeroed();
+            msg.msg_iov = parts.as_ptr().cast_mut().cast();
+            msg.msg_iovlen = parts.len() as _;
+            libc::sendmsg(s.as_raw_fd(), &raw const msg, libc::MSG_MORE | libc::MSG_NOSIGNAL)
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    })
+}
+
 pub const MAX_PARALLEL_DIALS: usize = 4;
 
 /// Happy-Eyeballs connect over already-vetted addresses.

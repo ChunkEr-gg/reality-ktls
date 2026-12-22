@@ -30,7 +30,9 @@ mod tcp;
 mod tests;
 mod udp;
 
-use codec::{Frame, NET_TCP, OPT_DATA, OPT_ERROR, STATUS_END, STATUS_KEEP, STATUS_NEW, parse_frame};
+#[cfg(test)]
+use codec::parse_frame;
+use codec::{Frame, NET_TCP, OPT_DATA, OPT_ERROR, STATUS_END, STATUS_KEEP, STATUS_NEW};
 use tcp::{REAP_TICK, TcpSub};
 use udp::UdpSub;
 pub use udp::{XudpCache, serve_udp};
@@ -293,7 +295,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
         let mut next = Some(first);
         while let Some(m) = next.take() {
             if let Some(f) = m.apply(st) {
-                // Mux.Cool is a byte stream that `parse_frame` re-buffers
+                // Mux.Cool is a byte stream that the uplink re-buffers
                 // across reads, so splitting a frame — or a batch — is
                 // legal. What is not legal is handing the writer a chunk
                 // larger than it can frame.
@@ -350,27 +352,45 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
     }
 }
 
+/// Mux frames and length-prefixed UDP datagrams may cross plaintext reads.
+/// Borrow a whole read directly unless the previous one ended mid-frame.
+#[derive(Default)]
+struct Fragments(Vec<u8>);
+
+impl Fragments {
+    fn join<'a>(&'a mut self, chunk: &'a [u8]) -> &'a [u8] {
+        if self.0.is_empty() {
+            chunk
+        } else {
+            self.0.extend_from_slice(chunk);
+            &self.0
+        }
+    }
+
+    /// Keep just the incomplete suffix of the joined input. A suffix moved
+    /// to the front stays there until the frame is complete.
+    fn consumed(&mut self, chunk: &[u8], n: usize) {
+        if self.0.is_empty() {
+            self.0.extend_from_slice(&chunk[n..]);
+        } else if n != 0 {
+            self.0.drain(..n);
+        }
+    }
+}
+
 async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Sender<Msg>) -> io::Result<()> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut start = 0usize;
-    loop {
-        {
-            let Some(chunk) = rx.read_chunk().await? else { break };
-            ctx.activity.touch();
-            ctx.count_up(chunk.len());
-            buf.extend_from_slice(chunk);
+    let mut pending = Fragments::default();
+    while let Some(chunk) = rx.read_chunk().await? {
+        ctx.activity.touch();
+        ctx.count_up(chunk.len());
+        let input = pending.join(chunk);
+        let mut rest = input;
+        while let Some((frame, n)) = codec::parse_request(rest)? {
+            rest = &rest[n..];
+            dispatch(ctx, st, &dl_tx, frame, &mut rest).await;
         }
-        while let Some((frame, n)) = parse_frame(&buf[start..])? {
-            start += n;
-            dispatch(ctx, st, &dl_tx, frame).await;
-        }
-        if start == buf.len() {
-            buf.clear();
-            start = 0;
-        } else if start >= 64 * 1024 {
-            buf.drain(..start);
-            start = 0;
-        }
+        let consumed = input.len() - rest.len();
+        pending.consumed(chunk, consumed);
     }
     st.eof.set(true);
     // Outer uplink closed: drop every sub-session's uplink sender so queued
@@ -400,8 +420,9 @@ async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
         .await;
 }
 
-async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
-    let payload = (f.option & OPT_DATA != 0 && !f.data.is_empty()).then_some(f.data);
+async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<impl AsRef<[u8]>>, rest: &mut &[u8]) {
+    let data = f.data.as_ref();
+    let payload = (f.option & OPT_DATA != 0 && !data.is_empty()).then_some(data);
     let gen_id = match f.status {
         STATUS_NEW => {
             st.subs.borrow_mut().remove(&f.id);
@@ -450,6 +471,9 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                         (SubKind::Tcp(t), Some(data)) => t.enqueue(data),
                         (SubKind::Udp(Some(u)), Some(data)) => {
                             u.enqueue(&st.udp_queued, f.dest, data);
+                            if f.status == STATUS_KEEP && codec::starts_keep(rest, f.id) {
+                                u.enqueue_keeps(&st.udp_queued, f.id, rest);
+                            }
                             false
                         }
                         _ => false,

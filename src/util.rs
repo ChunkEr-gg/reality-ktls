@@ -457,10 +457,17 @@ pub mod turn {
         coop::consume_budget().await;
     }
 
-    /// `next`, then waits until `sock` may have something to read.
+    /// `next`, then waits until `sock` may have something to read. For one
+    /// task per socket: only the last one to wait is woken. That is what makes
+    /// it cheaper than `TcpStream::readable`, which keeps a list.
     pub async fn readable(sock: &TcpStream) -> io::Result<()> {
-        next().await;
-        sock.readable().await
+        poll_fn(|cx| sock.poll_read_ready(cx)).await
+    }
+
+    /// Waits until `sock` may take more, once it took no more. For one task
+    /// per socket, like `readable`.
+    pub async fn writable(sock: &TcpStream) -> io::Result<()> {
+        poll_fn(|cx| sock.poll_write_ready(cx)).await
     }
 
     /// What `op` returns if it does not have to wait: a chance to let go of
@@ -495,12 +502,15 @@ pub mod spare {
     /// Full TLS records that fit.
     pub const RECORDS: usize = 4;
     const LEN: usize = RECORDS * (MAX_PLAINTEXT + MAX_OVERHEAD);
+    /// Bytes of a small one: enough for what most streams receive at once.
+    pub const SMALL: usize = 4096;
     /// Streams whose reader is slow keep theirs while they write, so a worker
     /// may need more than one; what exceeds this is freed.
     const KEEP: usize = 4;
 
     thread_local! {
         static FREE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+        static FREE_SMALL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     }
 
     pub fn take() -> Vec<u8> {
@@ -508,21 +518,38 @@ pub mod spare {
     }
 
     pub fn give(buf: Vec<u8>) {
-        let kept = FREE.with_borrow_mut(|free| {
-            let room = free.len() < KEEP;
-            if room {
-                free.push(buf);
-            }
-            room
-        });
-        if !kept {
+        if !FREE.with_borrow_mut(|free| keep(free, buf)) {
             super::trim_heap_soon();
+        }
+    }
+
+    fn keep(free: &mut Vec<Vec<u8>>, buf: Vec<u8>) -> bool {
+        let room = free.len() < KEEP;
+        if room {
+            free.push(buf);
+        }
+        room
+    }
+
+    pub fn take_small() -> Vec<u8> {
+        FREE_SMALL.with_borrow_mut(Vec::pop).unwrap_or_else(|| vec![0; SMALL])
+    }
+
+    /// Takes any buffer, and keeps it if it is a small one.
+    pub fn give_small(buf: Vec<u8>) {
+        if (buf.len(), buf.capacity()) == (SMALL, SMALL) {
+            FREE_SMALL.with_borrow_mut(|free| keep(free, buf));
         }
     }
 
     #[cfg(test)]
     pub fn count() -> usize {
         FREE.with_borrow(Vec::len)
+    }
+
+    #[cfg(test)]
+    pub fn count_small() -> usize {
+        FREE_SMALL.with_borrow(Vec::len)
     }
 }
 
