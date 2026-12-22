@@ -3,7 +3,7 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use super::doc::{Doc, string, strings};
+use super::doc::Doc;
 use super::system::{self, SERVICE};
 use super::term::{Color, Res, Term};
 use super::{actions, files, show_cover_report, valid_address, valid_user_name};
@@ -58,7 +58,7 @@ const ITEMS: &[(&str, &[(&str, &str)])] = &[
 fn load(path: &Path) -> Res<(Doc, Config)> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let config = crate::config::parse(&text, path.parent().unwrap_or(Path::new(".")))?;
-    Ok((Doc::new(&text), config))
+    Ok((Doc::new(&text)?, config))
 }
 
 fn header<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
@@ -91,8 +91,8 @@ fn header<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
         }
     };
     row(t, "Service", &service);
-    match load(path) {
-        Ok((_, c)) => {
+    match crate::config::load(path) {
+        Ok(c) => {
             let ok = t.paint(Color::Green, "valid");
             row(t, "Config", &format!("{} ({ok})", path.display()));
             let mut paths = Vec::new();
@@ -200,7 +200,7 @@ fn service<R: BufRead, W: Write>(t: &mut Term<R, W>, verb: &str) -> Res<()> {
 }
 
 fn logs(path: &Path) -> Res<()> {
-    match load(path).ok().and_then(|(_, c)| c.log_file) {
+    match crate::config::load(path).ok().and_then(|c| c.log_file) {
         Some(f) => system::run_foreground("tail", &["-n", "50", "-F", "--", &f.path.display().to_string()]),
         None => system::run_foreground("journalctl", &["-u", SERVICE, "-n", "50", "-f", "-o", "cat"]),
     }
@@ -232,7 +232,7 @@ fn pick_user<R: BufRead, W: Write>(t: &mut Term<R, W>, c: &Config, q: &str) -> R
 }
 
 fn list_users<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let (_, c) = load(path)?;
+    let c = crate::config::load(path)?;
     let head = t.paint(Color::Dim, &format!("  {:<20} {:<36}  {}", "name", "uuid", "short id"));
     t.say(&head);
     for u in &c.users {
@@ -255,14 +255,14 @@ fn link_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, c: &Confi
     let a = t.ask_valid("Public address", None, |s| valid_address(s).map(|()| s.to_owned()))?;
     if t.confirm("Save it as public_address?", true)? {
         let (mut doc, _) = load(path)?;
-        doc.set(None, "public_address", &string(&a));
+        doc.set(None, "public_address", a.as_str())?;
         actions::save(t, path, &doc)?;
     }
     Ok(Some(a))
 }
 
 fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let (_, c) = load(path)?;
+    let c = crate::config::load(path)?;
     let mut names = users(&c);
     if names.len() > 1 {
         let mut refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -299,14 +299,14 @@ fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             .map(|u| util::format_uuid(&u))
             .ok_or_else(|| "not a UUID".to_owned())
     })?;
-    doc.add_user(&name, &uuid);
+    doc.add_user(&name, &uuid)?;
     let Some(runnable) = actions::save_for_apply(t, path, &doc)? else {
         return Ok(());
     };
     if runnable {
         actions::apply(t, path, false)?;
     }
-    let (_, c) = load(path)?;
+    let c = crate::config::load(path)?;
     let address = link_address(t, path, &c)?;
     actions::print_links(t, &c, &name, address.as_deref());
     Ok(())
@@ -344,7 +344,7 @@ fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 }
 
 fn check_covers<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let (_, c) = load(path)?;
+    let c = crate::config::load(path)?;
     let r = c.reality.as_ref().ok_or("there is no [reality] section")?;
     let targets = crate::check_cover::targets_from_config(r, None);
     let addrs = crate::net::LocalAddrs::new();
@@ -394,7 +394,7 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
         }
     }
     let listen: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
-    doc.set(None, "listen", &strings(&listen));
+    doc.set(None, "listen", toml_edit::Array::from_iter(listen))?;
     if actions::save_for_apply(t, path, &doc)? == Some(true) {
         t.note("Remember to open the new port in the firewall.");
         actions::apply(t, path, true)?;
@@ -420,7 +420,7 @@ fn change_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<
     if a.is_empty() {
         doc.unset(None, "public_address");
     } else {
-        doc.set(None, "public_address", &string(&a));
+        doc.set(None, "public_address", a.as_str())?;
     }
     // Only share links use it; nothing to reload.
     actions::save(t, path, &doc).map(drop)
@@ -438,7 +438,7 @@ fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Re
         t.note("Log level unchanged.");
         return Ok(());
     }
-    doc.set(None, "log_level", &string(levels[i]));
+    doc.set(None, "log_level", levels[i])?;
     if actions::save_for_apply(t, path, &doc)? == Some(true) {
         actions::apply(t, path, false)?;
     }
@@ -447,13 +447,6 @@ fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Re
 
 fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
-    let table = doc.table()?;
-    let mut block: Vec<String> = table
-        .get("outbound")
-        .and_then(|o| o.get("block"))
-        .and_then(|b| b.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default();
     let on = c.outbound.block.bittorrent;
     let q = if on {
         "BitTorrent is blocked. Allow it?"
@@ -463,18 +456,7 @@ fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> R
     if !t.confirm(q, true)? {
         return Ok(());
     }
-    if on {
-        block.retain(|b| !b.eq_ignore_ascii_case("bittorrent"));
-    } else {
-        block.push("bittorrent".into());
-    }
-    if block.is_empty() {
-        if !doc.unset(Some("outbound"), "block") {
-            return Err("could not update `outbound.block` automatically (inline table?); edit the config file".into());
-        }
-    } else {
-        doc.set(Some("outbound"), "block", &strings(&block));
-    }
+    doc.set_bittorrent_block(!on)?;
     if actions::save_for_apply(t, path, &doc)? == Some(true) {
         actions::apply(t, path, false)?;
     }
@@ -565,7 +547,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
 }
 
 fn install<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let config = load(path).map(|(_, c)| c).ok();
+    let config = crate::config::load(path).ok();
     actions::install_service(t, path, config.as_ref(), false)?;
     if t.confirm("Start (or restart) it now?", true)? {
         actions::start_service(t)?;
@@ -611,7 +593,7 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 /// stays as it is. A valid certificate is still renewed through certbot,
 /// which decides whether it is due.
 fn certificate<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
-    let (_, c) = load(path)?;
+    let c = crate::config::load(path)?;
     if c.ktls.is_none() {
         t.note("There is no [ktls] section; REALITY needs no certificate.");
         return Ok(());
@@ -709,8 +691,8 @@ echo '# another writer' >> "$1"
         let start = std::sync::Barrier::new(2);
         let writes = std::thread::scope(|scope| {
             let workers = ["warn", "error"].map(|level| {
-                let mut doc = Doc::new(&original);
-                doc.set(None, "log_level", &string(level));
+                let mut doc = Doc::new(&original).unwrap();
+                doc.set(None, "log_level", level).unwrap();
                 let (path, start) = (&path, &start);
                 scope.spawn(move || {
                     start.wait();
@@ -735,7 +717,7 @@ echo '# another writer' >> "$1"
         let mut old = std::fs::File::open(&link).unwrap();
         let before = old.metadata().unwrap();
         let (mut doc, _) = load(&link).unwrap();
-        doc.set(None, "log_level", &string("warn"));
+        doc.set(None, "log_level", "warn").unwrap();
         assert!(actions::save(&mut scripted(""), &link, &doc).unwrap());
         let mut snapshot = String::new();
         old.read_to_string(&mut snapshot).unwrap();
@@ -796,7 +778,8 @@ echo '# another writer' >> "$1"
         assert!(!files::backup_path(&path).exists());
         assert!(!output(&t).contains("Restart"));
         let (mut doc, _) = load(&path).unwrap();
-        doc.set(None, "listen", r#"["[::]:9108"]"#);
+        doc.set(None, "listen", toml_edit::Array::from_iter(["[::]:9108"]))
+            .unwrap();
         std::fs::write(&path, doc.text()).unwrap();
         let mut t = scripted("");
         check(&mut t, &path).unwrap();
@@ -811,8 +794,8 @@ echo '# another writer' >> "$1"
         let source = std::fs::read_to_string(&path).unwrap();
         let source = format!("metrics_listen = \"127.0.0.1:443\"\n{source}");
         std::fs::write(&path, &source).unwrap();
-        let mut doc = Doc::new(&source);
-        doc.set(None, "log_level", r#""debug""#);
+        let mut doc = Doc::new(&source).unwrap();
+        doc.set(None, "log_level", "debug").unwrap();
         let mut t = scripted("");
         assert!(actions::save(&mut t, &path, &doc).unwrap());
         assert!(output(&t).contains("Standalone startup would fail"));
@@ -869,8 +852,8 @@ echo '# another writer' >> "$1"
             draft
         );
 
-        let mut doc = Doc::new(&revised);
-        doc.set(None, "log_level", r#""info""#);
+        let mut doc = Doc::new(&revised).unwrap();
+        doc.set(None, "log_level", "info").unwrap();
         assert!(actions::save(&mut scripted(""), &path, &doc).unwrap());
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -952,16 +935,16 @@ echo '# another writer' >> "$1"
         let original = std::fs::read_to_string(&path).unwrap();
         let backup = files::backup_path(&path);
         std::fs::write(&backup, [0xff, 0xfe, 0x23, 0]).unwrap();
-        let mut doc = Doc::new(&original);
-        doc.set(None, "log_level", r#""debug""#);
+        let mut doc = Doc::new(&original).unwrap();
+        doc.set(None, "log_level", "debug").unwrap();
         assert!(actions::save(&mut scripted(""), &path, &doc).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
         // A real I/O error must still block the write.
         std::fs::remove_file(&backup).unwrap();
         std::fs::create_dir(&backup).unwrap();
-        let mut second = Doc::new(&doc.text());
-        second.set(None, "log_level", r#""info""#);
+        let mut second = Doc::new(&doc.text()).unwrap();
+        second.set(None, "log_level", "info").unwrap();
         assert!(actions::save(&mut scripted(""), &path, &second).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();

@@ -64,22 +64,23 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     let text = std::fs::read_to_string(config_path).map_err(|e| format!("{}: {e}", config_path.display()))?;
     let base = config_path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base)?;
-    let mut d = doc::Doc::new(&text);
     let exists = |n: &str| config.users.iter().any(|u| u.name == n);
-    let action = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] | ["list"] => {
-            for u in &config.users {
-                println!("{}\t{}", u.name, crate::util::format_uuid(&u.uuid));
-            }
-            return Ok(());
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if matches!(args.as_slice(), [] | ["list"]) {
+        for u in &config.users {
+            println!("{}\t{}", u.name, crate::util::format_uuid(&u.uuid));
         }
+        return Ok(());
+    }
+    let mut d = doc::Doc::new(&text)?;
+    let action = match args.as_slice() {
         ["add", name] => {
             valid_user_name(name)?;
             if exists(name) {
                 return Err(format!("user `{name}` already exists"));
             }
             let uuid = crate::util::random_uuid();
-            d.add_user(name, &crate::util::format_uuid(&uuid));
+            d.add_user(name, &crate::util::format_uuid(&uuid))?;
             ("add", *name)
         }
         ["add", name, uuid] => {
@@ -88,7 +89,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
                 return Err(format!("user `{name}` already exists"));
             }
             let uuid = crate::util::parse_uuid(uuid).ok_or(format!("`{uuid}` is not a UUID"))?;
-            d.add_user(name, &crate::util::format_uuid(&uuid));
+            d.add_user(name, &crate::util::format_uuid(&uuid))?;
             ("add", *name)
         }
         ["remove", name] => {
