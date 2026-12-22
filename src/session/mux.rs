@@ -27,20 +27,13 @@ use tokio::task::JoinHandle;
 
 use super::ctx::Ctx;
 use super::io::{PlainRead, PlainWrite};
-use super::vless::{Address, read_port_addr, write_port_addr};
+use super::vless::Address;
 use crate::net::DualUdp;
 use crate::server::Shared;
 
-const STATUS_NEW: u8 = 1;
-const STATUS_KEEP: u8 = 2;
-const STATUS_END: u8 = 3;
-const STATUS_KEEPALIVE: u8 = 4;
-const OPT_DATA: u8 = 1;
-const OPT_ERROR: u8 = 2;
-const NET_TCP: u8 = 1;
-const NET_UDP: u8 = 2;
+pub(crate) mod codec;
+use codec::{Frame, MAX_UDP_PAYLOAD, NET_TCP, OPT_DATA, OPT_ERROR, STATUS_END, STATUS_KEEP, STATUS_NEW, parse_frame};
 
-const MAX_META: usize = 512;
 /// Concurrent sub-sessions per Mux session.
 const MAX_SUBS: usize = 1024;
 /// Queued uplink items per sub-session.
@@ -95,11 +88,6 @@ fn now_ms() -> u64 {
 fn instant_of(ms: u64) -> tokio::time::Instant {
     clock_epoch() + Duration::from_millis(ms.saturating_sub(CLOCK_START_MS))
 }
-/// Largest UDP payload one Mux frame may carry: Xray's `buf.Size`. Its client
-/// fails a larger packet frame with "packet size too large", and that error ends
-/// its whole Mux connection, every sub-session with it. The writer's chunk size
-/// is not the limit: `downlink` splits frames across chunks.
-const MAX_UDP_PAYLOAD: usize = 8192;
 
 /// Queued downlink messages for the writer: with frames of up to one writer
 /// chunk (~16 KiB) this is what one session can hold for a client that is not
@@ -411,130 +399,6 @@ impl Drop for Lease {
         if let Some(k) = self.key {
             self.shared.xudp.release(k);
         }
-    }
-}
-
-// ---------------------------------------------------------------- frames
-
-#[derive(Debug)]
-struct Frame {
-    id: u16,
-    status: u8,
-    option: u8,
-    network: u8,
-    dest: Option<(Address, u16)>,
-    global_id: Option<[u8; 8]>,
-    data: Vec<u8>,
-}
-
-fn bad(msg: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
-}
-
-/// Parses one frame from the front of `buf`; `Ok(None)` means incomplete.
-fn parse_frame(buf: &[u8]) -> io::Result<Option<(Frame, usize)>> {
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let mlen = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-    if !(4..=MAX_META).contains(&mlen) {
-        return Err(bad("mux: bad metadata length"));
-    }
-    if buf.len() < 2 + mlen {
-        return Ok(None);
-    }
-    let meta = &buf[2..2 + mlen];
-    let id = u16::from_be_bytes([meta[0], meta[1]]);
-    let status = meta[2];
-    let option = meta[3];
-    let mut network = 0;
-    let mut dest = None;
-    let mut global_id = None;
-    match status {
-        STATUS_NEW => {
-            if mlen < 5 {
-                return Err(bad("mux: New without network"));
-            }
-            network = meta[4];
-            if network != NET_TCP && network != NET_UDP {
-                return Err(bad("mux: unknown network"));
-            }
-            let (d, n) = read_port_addr(&meta[5..]).map_err(|_| bad("mux: bad address"))?;
-            dest = Some(d);
-            let rest = &meta[5 + n..];
-            if network == NET_UDP && rest.len() >= 8 {
-                let mut g = [0u8; 8];
-                g.copy_from_slice(&rest[..8]);
-                // Xray treats an all-zero GlobalID as "no GlobalID" (fresh socket).
-                if g != [0u8; 8] {
-                    global_id = Some(g);
-                }
-            }
-        }
-        STATUS_KEEP if mlen > 4 => {
-            network = meta[4];
-            if network == NET_UDP && mlen > 5 {
-                let (d, _) = read_port_addr(&meta[5..]).map_err(|_| bad("mux: bad address"))?;
-                dest = Some(d);
-            }
-        }
-        STATUS_KEEP | STATUS_END | STATUS_KEEPALIVE => {}
-        _ => return Err(bad("mux: unknown status")),
-    }
-    let mut total = 2 + mlen;
-    let mut data = Vec::new();
-    if option & OPT_DATA != 0 {
-        if buf.len() < total + 2 {
-            return Ok(None);
-        }
-        let dlen = u16::from_be_bytes([buf[total], buf[total + 1]]) as usize;
-        total += 2;
-        if buf.len() < total + dlen {
-            return Ok(None);
-        }
-        if status != STATUS_KEEPALIVE {
-            data = buf[total..total + dlen].to_vec();
-        }
-        total += dlen;
-    }
-    Ok(Some((
-        Frame {
-            id,
-            status,
-            option,
-            network,
-            dest,
-            global_id,
-            data,
-        },
-        total,
-    )))
-}
-
-/// Appends one frame. `addr` (network 2 + port/address) is written only for
-/// XUDP responses.
-fn encode_frame(
-    out: &mut Vec<u8>,
-    id: u16,
-    status: u8,
-    option: u8,
-    addr: Option<(&Address, u16)>,
-    data: Option<&[u8]>,
-) {
-    let start = out.len();
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.push(status);
-    out.push(option);
-    if let Some((a, p)) = addr {
-        out.push(NET_UDP);
-        write_port_addr(out, a, p);
-    }
-    let mlen = (out.len() - start - 2) as u16;
-    out[start..start + 2].copy_from_slice(&mlen.to_be_bytes());
-    if let Some(d) = data {
-        out.extend_from_slice(&(d.len() as u16).to_be_bytes());
-        out.extend_from_slice(d);
     }
 }
 
@@ -1015,7 +879,7 @@ async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Se
 
 async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
     let mut f = Vec::with_capacity(8);
-    encode_frame(&mut f, id, STATUS_END, option, None, None);
+    codec::encode_end(&mut f, id, option);
     let _ = dl_tx.send(Msg::Frame(f)).await;
 }
 
@@ -1385,11 +1249,7 @@ async fn tcp_task(
                     return Ok(());
                 }
                 let mut f = Vec::with_capacity(8 + n);
-                f.extend_from_slice(&4u16.to_be_bytes());
-                f.extend_from_slice(&id.to_be_bytes());
-                f.extend_from_slice(&[STATUS_KEEP, OPT_DATA]);
-                f.extend_from_slice(&(n as u16).to_be_bytes());
-                f.extend_from_slice(&buf[..n]);
+                codec::encode_tcp(&mut f, id, &buf[..n]);
                 if dl_tx.send(Msg::Frame(f)).await.is_err() {
                     return Ok(());
                 }
@@ -1566,7 +1426,7 @@ async fn reply(dl_tx: &mpsc::Sender<Msg>, id: u16, src: SocketAddr, data: &[u8])
 fn encode_udp_reply(id: u16, src: SocketAddr, data: &[u8]) -> Vec<u8> {
     let (a, p) = socket_address(src);
     let mut f = Vec::with_capacity(data.len() + 32);
-    encode_frame(&mut f, id, STATUS_KEEP, OPT_DATA, Some((&a, p)), Some(data));
+    codec::encode_udp(&mut f, id, &a, p, None, data);
     f
 }
 
@@ -1649,8 +1509,10 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
 
 #[cfg(test)]
 mod tests {
+    use super::codec::{NET_UDP, STATUS_KEEPALIVE};
     use super::*;
     use crate::net::LocalAddrs;
+    use crate::session::vless::write_port_addr;
     use std::path::Path;
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -1793,8 +1655,8 @@ mod tests {
     fn frame_codec_round_trip() {
         let (a, p) = (Address::Domain("example.com".into()), 53);
         let mut out = vec![];
-        encode_frame(&mut out, 7, STATUS_KEEP, OPT_DATA, Some((&a, p)), Some(b"hello"));
-        encode_frame(&mut out, 9, STATUS_END, 0, None, None);
+        codec::encode_udp(&mut out, 7, &a, p, None, b"hello");
+        codec::encode_end(&mut out, 9, 0);
         let (f, n) = parse_frame(&out).unwrap().unwrap();
         assert_eq!(
             (f.id, f.status, f.network, f.data.as_slice()),
@@ -2226,7 +2088,7 @@ mod tests {
 
         let payload = vec![7u8; 8 * 1024];
         let mut f = Vec::new();
-        encode_frame(&mut f, 1, STATUS_KEEP, OPT_DATA, None, Some(&payload));
+        codec::encode_tcp(&mut f, 1, &payload);
         dl_tx.send(Msg::Frame(f)).await.unwrap();
         drop(dl_tx);
 
