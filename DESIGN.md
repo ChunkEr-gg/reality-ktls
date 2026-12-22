@@ -313,7 +313,9 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   same way and writes the replies of one batch together. The native client's SOCKS5 relay
   uses the same socket type towards the app: it queues a batch for the tunnels, letting
   them run when a queue is full before it drops anything, and sends the app all answers
-  of one read together.
+  of one read together. XUDP sockets and the client's towards the app ask for a deeper
+  receive buffer, since their readers never wait for a client; the others keep the
+  kernel's default, which bounds the delay a slow client can build up.
 - UDP replies larger than 8192 bytes (Xray's `buf.Size`) are dropped. Xray's client
   rejects a larger packet frame with an error that ends its whole Mux connection. The
   writer's chunk size is not the limit: frames are split across chunks.

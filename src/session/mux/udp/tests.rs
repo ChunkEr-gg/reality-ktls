@@ -41,8 +41,10 @@ async fn cache_evicts_idle_and_never_blocks_new() {
             .unwrap();
         assert!(hub.is_some());
     }
-    let (_, hub) = cache.acquire_at(ukey(2, 250), t0 + Duration::from_secs(1002)).unwrap();
+    let (sock, hub) = cache.acquire_at(ukey(2, 250), t0 + Duration::from_secs(1002)).unwrap();
     assert!(hub.is_none());
+    // Without a hub its reader waits for the client: no deep queue.
+    assert_eq!(sock.receive_buffer(), DualUdp::bind().unwrap().receive_buffer());
 }
 
 #[tokio::test]
