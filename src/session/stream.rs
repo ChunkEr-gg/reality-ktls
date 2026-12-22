@@ -1306,6 +1306,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_keeps_the_partial_record_and_stops_at_close_notify() {
+        let (sock, mut peer) = socket_pair().await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut sealer = Sealer::new(keys()).unwrap();
+        let mut wire = Vec::new();
+        sealer.seal(CT_APPLICATION_DATA, b"first", 0, &mut wire).unwrap();
+        let split = wire.len() + record::HEADER_LEN + 1;
+        sealer.seal(CT_APPLICATION_DATA, b"next", 3, &mut wire).unwrap();
+        sealer.seal(CT_APPLICATION_DATA, b"", 0, &mut wire).unwrap();
+        sealer.seal(CT_APPLICATION_DATA, b"last", 0, &mut wire).unwrap();
+        sealer.seal(CT_ALERT, &[1, 0], 0, &mut wire).unwrap();
+        sealer.seal(CT_APPLICATION_DATA, b"ignored", 0, &mut wire).unwrap();
+        let tail = wire.split_off(split);
+        let mut rx = Rx::new(&sock, keys(), wire, false, &traffic, &activity).unwrap();
+        let first = rx.read_batch().await.unwrap().unwrap();
+        assert_eq!(first.as_slices().len(), 1);
+        assert_eq!(&first.as_slices()[0][..], b"first");
+        peer.write_all(&tail).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        while let Some(batch) = rx.read_batch().await.unwrap() {
+            got.extend(batch.as_slices().iter().map(|part| part.to_vec()));
+        }
+        assert_eq!(got, [b"next".to_vec(), b"last".to_vec()]);
+    }
+
+    #[tokio::test]
     async fn a_bulk_stream_arrives_intact_in_large_batches() {
         let (sock, mut peer) = socket_pair().await;
         let (count, len) = (256, MAX_PLAINTEXT);
