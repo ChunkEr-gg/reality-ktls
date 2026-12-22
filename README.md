@@ -248,6 +248,10 @@ sends a HEAD request to the address you enter. Closing the dialog cancels a runn
 Profiles and the listener address are saved to
 `$XDG_CONFIG_HOME/reality-ktls/client.toml` (defaults to
 `~/.config/reality-ktls/client.toml`). The file is private to the current user.
+If you manage your profiles with symlinks, link the whole `reality-ktls` directory
+so all windows share its lock. The app can read a linked `client.toml` but
+declines edits that would break the link.
+
 The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Test results appear beside the profile name and are saved locally.
 
 ### Command line

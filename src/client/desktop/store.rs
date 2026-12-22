@@ -192,7 +192,7 @@ impl Store {
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(dir.join("client.lock"))
             .map_err(|e| format!("Could not open the profile lock: {e}"))?;
         let meta = lock
@@ -223,7 +223,11 @@ impl Store {
     }
 
     fn read(path: &std::path::Path) -> io::Result<Option<String>> {
-        let file = match File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
             Err(e) => return Err(e),
@@ -286,14 +290,30 @@ impl Store {
             let directory = File::open(dir)?;
             let held = self.lock.metadata()?;
             let current = dir.join("client.lock").symlink_metadata()?;
-            if (held.dev(), held.ino()) != (current.dev(), current.ino())
-                || Self::read(&self.path)?.as_deref().map(fingerprint) != self.saved
-            {
-                return Err(io::Error::other(
-                    "Profile files changed outside the app. Reopen the app before saving.",
-                ));
+            let changed = || io::Error::other("Profile files changed outside the app. Reopen the app before saving.");
+            if current.nlink() != 1 || (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                return Err(changed());
             }
-            temp.persist(&self.path).map_err(|e| e.error)?;
+            if self.saved.is_some() {
+                if Self::read(&self.path)?.as_deref().map(fingerprint) != self.saved {
+                    return Err(changed());
+                }
+                // A rename would silently separate this name from a managed file.
+                let file = self.path.symlink_metadata()?;
+                if !file.is_file() || file.nlink() != 1 {
+                    return Err(io::Error::other(
+                        "Cannot replace a linked client.toml. Link the whole profile directory to enable edits.",
+                    ));
+                }
+                temp.persist(&self.path).map_err(|e| e.error)?;
+            } else {
+                // Protect a first save even if another tool creates the file
+                // between our last check and publication.
+                temp.persist_noclobber(&self.path).map_err(|e| match e.error.kind() {
+                    io::ErrorKind::AlreadyExists => changed(),
+                    _ => e.error,
+                })?;
+            }
             self.saved = Some(fingerprint(&encoded));
             // The rename already committed. Report a durability warning while
             // keeping the in-memory book consistent with the visible file.
@@ -343,6 +363,52 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/dev/null", dir.path().join("client.toml")).unwrap();
         assert!(Store::open_at(dir.path().into()).is_err());
+    }
+
+    #[test]
+    fn saving_does_not_break_a_link_to_a_profile_file() {
+        for symlink in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let original = dir.path().join("managed.toml");
+            let path = dir.path().join("client.toml");
+            std::fs::write(&original, "# managed\n").unwrap();
+            if symlink {
+                std::os::unix::fs::symlink(&original, &path).unwrap();
+            } else {
+                std::fs::hard_link(&original, &path).unwrap();
+            }
+            let (mut store, mut book) = Store::open_at(dir.path().into()).unwrap();
+            book.listen.set_port(9090);
+            assert!(store.save(&book).is_err());
+            assert_eq!(path.metadata().unwrap().ino(), original.metadata().unwrap().ino());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "# managed\n");
+        }
+    }
+
+    #[test]
+    fn a_link_to_the_directory_keeps_the_lock_and_updates_the_real_store() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("managed");
+        let link = root.path().join("linked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let (mut store, mut book) = Store::open_at(link).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o750);
+        assert!(Store::open_at(dir.clone()).is_err());
+        book.listen.set_port(9090);
+        store.save(&book).unwrap();
+        drop(store);
+        assert_eq!(Store::open_at(dir).unwrap().1.listen, book.listen);
+    }
+
+    #[test]
+    fn an_extra_link_to_the_open_lock_prevents_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, book) = Store::open_at(dir.path().into()).unwrap();
+        std::fs::hard_link(dir.path().join("client.lock"), dir.path().join("other")).unwrap();
+        assert!(store.save(&book).is_err());
+        assert!(!store.path.exists());
     }
 
     #[test]
