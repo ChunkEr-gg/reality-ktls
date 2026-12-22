@@ -116,6 +116,8 @@ impl Run {
         let output = tempfile::tempfile().map_err(|e| e.to_string())?;
         let error = tempfile::tempfile().map_err(|e| e.to_string())?;
         let mut cmd = Command::new("curl");
+        #[cfg(target_os = "linux")]
+        super::stop_with_parent(&mut cmd);
         cmd.stdin(Stdio::null())
             .env("LC_ALL", "C")
             .args([

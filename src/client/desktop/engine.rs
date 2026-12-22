@@ -200,7 +200,10 @@ async fn run_core(
     let mut hosts: Vec<_> = resolved.map(|addr| addr.ip()).collect();
     hosts.dedup();
     let payload = serde_json::to_vec(&config(&profile, &hosts, listen, &settings)?).map_err(|e| e.to_string())?;
-    let child = Command::new(binary)
+    let mut command = Command::new(binary);
+    #[cfg(target_os = "linux")]
+    super::stop_with_parent(command.as_std_mut());
+    let child = command
         .args(["run", "--disable-color", "-c", "stdin"])
         .env("RK_DESKTOP_EVENTS", "1")
         .stdin(Stdio::piped())

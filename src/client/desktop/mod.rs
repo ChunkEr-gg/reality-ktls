@@ -35,6 +35,31 @@ const FAILED_TEXT: Color32 = Color32::from_rgb(255, 174, 177);
 const MAX_LOG: usize = 80;
 const COPIED_DISPLAY: Duration = Duration::from_secs(2);
 
+/// Ask helpers to shut down even if a crash bypasses the GUI's exit hook.
+/// Linux ties this to the thread that spawns the helper. Each such thread
+/// stays alive until the child is reaped during an ordinary shutdown.
+#[cfg(target_os = "linux")]
+fn stop_with_parent(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent = std::process::id();
+    // SAFETY: the child executes only the two system calls and constructs
+    // OS errors from errno without allocating or taking locks before exec.
+    unsafe {
+        command.pre_exec(move || {
+            let zero: libc::c_ulong = 0;
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, zero, zero, zero) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may already have exited between fork and prctl.
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let (store, book) = Store::open()?;
     let options = eframe::NativeOptions {
@@ -893,4 +918,22 @@ impl Traffic {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desktop_helper_exits_when_its_launching_thread_is_lost() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // Keep the handle in this test so it can always reap the child. The
+    // launching thread exits without any desktop shutdown code running.
+    let mut child = std::thread::spawn(|| {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("1");
+        stop_with_parent(&mut command);
+        command.spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
 }
