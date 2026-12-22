@@ -67,7 +67,9 @@ fn show_cover_report<R: BufRead, W: Write>(t: &mut Term<R, W>, lines: &[Line]) -
 
 /// Noninteractive reload for scripts and the certificate renewal hook.
 pub fn reload(config_path: &Path) -> Res<()> {
-    actions::reload(&mut term::std_term(), config_path)
+    let mut t = term::std_term();
+    actions::reload(&mut t, config_path)?;
+    t.flush()
 }
 
 /// `reality-ktls user list | add NAME [UUID] | remove NAME`, for scripts.
@@ -120,7 +122,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     } else {
         t.note("Reload the server that uses this configuration to apply the change.");
     }
-    Ok(())
+    t.flush().map_err(|e| format!("configuration saved, {e}"))
 }
 
 #[cfg(test)]

@@ -156,7 +156,7 @@ pub fn command(path: &Path) -> Res<()> {
 pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     loop {
         header(t, path);
-        let Ok(choice) = t.ask("Choose", None) else {
+        let Some(choice) = t.prompt("Choose", None)? else {
             return Ok(());
         };
         let r = match choice.as_str() {
@@ -194,7 +194,7 @@ pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
         if let Err(e) = r {
             t.err(&e);
         }
-        t.pause();
+        t.pause()?;
     }
 }
 
@@ -811,6 +811,18 @@ echo '# another writer' >> "$1"
         std::fs::remove_file(&path).unwrap();
         assert!(actions::save(&mut scripted(""), &path, &doc).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn menu_exits_normally_only_on_eof_or_an_explicit_exit() {
+        let path = temp_config("io");
+        run(&mut scripted(""), &path).unwrap();
+        run(&mut scripted("q\n"), &path).unwrap();
+        for input in [&b"\xff\n"[..], &b"1\n\xff\n"[..]] {
+            let mut t = Term::new(std::io::Cursor::new(input), Vec::new(), false);
+            let error = run(&mut t, &path).unwrap_err();
+            assert!(error.starts_with("reading input:"), "{error}");
+        }
     }
 
     #[test]
