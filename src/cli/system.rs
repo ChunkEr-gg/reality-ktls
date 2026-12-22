@@ -1,8 +1,8 @@
 //! The host side of setup and the menu: systemd, files and permissions.
 
 use std::ffi::CString;
-use std::io::Write;
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -478,26 +478,33 @@ pub fn ensure_account() -> Res<bool> {
     Ok(true)
 }
 
+// Use the running image even if the original download was moved or
+// replaced while the wizard was open.
+const RUNNING_IMAGE: &str = "/proc/self/exe";
+
 /// Copies this executable to `BIN_PATH` unless it already is that file.
 /// Returns where the service will run it from. A dedicated copy kept for the
 /// certbot hook is updated too, so renewals check with the same build. Both
 /// copies are staged before either is put in place, so a hook copy that
 /// cannot be written leaves the service binary untouched.
 pub fn install_binary() -> Res<PathBuf> {
-    let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
+    let me = Path::new(RUNNING_IMAGE);
     let target = PathBuf::from(BIN_PATH);
-    // Replace a symlink at BIN_PATH rather than leaving the service pointing into
-    // a transient or user-owned build directory.
-    let target_is_link = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink());
-    let same = !target_is_link
-        && std::fs::canonicalize(&target).is_ok_and(|t| std::fs::canonicalize(&me).is_ok_and(|m| m == t));
+    // A symlink must be replaced even if it currently points to this build.
+    let image = me.metadata().map_err(|e| format!("current executable: {e}"))?;
+    let same = target
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (image.dev(), image.ino()) && root_only(&target));
     let hook_copy = Path::new(HOOK_BIN_PATH);
     let mut staged = Vec::new();
-    if hook_copy.exists() {
-        staged.push((stage_binary(&me, hook_copy, &root_only)?, hook_copy));
+    if hook_copy
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", hook_copy.display()))?
+    {
+        staged.push((stage_binary(me, hook_copy, &root_only)?, hook_copy));
     }
     if !same {
-        staged.push((stage_binary(&me, &target, &|_| true)?, target.as_path()));
+        staged.push((stage_binary(me, &target, &|_| true)?, target.as_path()));
     }
     // Install the service binary last. Dropping an uncommitted TempPath
     // removes its staging file on either a copy or a rename failure.
@@ -517,11 +524,11 @@ pub const HOOK_BIN_PATH: &str = "/usr/local/libexec/reality-ktls/reality-ktls";
 /// unit runs it with its own config) is never replaced, and a user's
 /// checkout is never run.
 pub fn binary_for_hook() -> Res<PathBuf> {
-    let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
-    match hook_binary(&me, Path::new(BIN_PATH), Path::new(HOOK_BIN_PATH), &root_only) {
+    let me = Path::new(RUNNING_IMAGE);
+    match hook_binary(me, Path::new(BIN_PATH), Path::new(HOOK_BIN_PATH), &root_only) {
         HookBinary::Use(p) => Ok(p),
         HookBinary::Copy(p) => {
-            let tmp = stage_binary(&me, &p, &root_only)?;
+            let tmp = stage_binary(me, &p, &root_only)?;
             files::publish(tmp, &p)?;
             Ok(p)
         }
@@ -530,14 +537,61 @@ pub fn binary_for_hook() -> Res<PathBuf> {
 
 /// Owned by root and writable by no one else.
 fn root_only(p: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+    p.symlink_metadata()
+        .is_ok_and(|m| !m.is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
-/// Every existing directory from `dir` up passes `ok`. Missing ones are
-/// created by root, 0755.
-fn dirs_ok(dir: &Path, ok: &dyn Fn(&Path) -> bool) -> bool {
-    dir.ancestors().filter(|d| d.exists()).all(ok)
+/// Check both the path used for installation and the directories behind
+/// any symlink in it. Validate existing parents before creating missing ones.
+fn check_bin_dir(dir: &Path, ok: &dyn Fn(&Path) -> bool) -> Res<()> {
+    let check = |path: &Path| {
+        if ok(path) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{}: must be owned by root and writable by no one else",
+                path.display()
+            ))
+        }
+    };
+    for path in dir.ancestors() {
+        let show = |e: std::io::Error| format!("{}: {e}", path.display());
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(show(e)),
+        };
+        check(path)?;
+        if meta.is_symlink() {
+            let resolved = path.canonicalize().map_err(show)?;
+            resolved.ancestors().try_for_each(check)?;
+        }
+    }
+    Ok(())
+}
+
+/// Compare in bounded space and bail out on the first different block.
+fn same_build(me: &Path, target: &Path) -> std::io::Result<bool> {
+    let mut other = files::open_regular(target)?;
+    let mut image = std::fs::File::open(me)?;
+    let (a, b) = (image.metadata()?, other.metadata()?);
+    if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+        return Ok(true);
+    }
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    let (mut expected, mut found) = ([0; 16384], [0; 16384]);
+    loop {
+        let n = image.read(&mut expected)?;
+        if n == 0 {
+            return Ok(other.read(&mut found)? == 0);
+        }
+        other.read_exact(&mut found[..n])?;
+        if expected[..n] != found[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -548,30 +602,21 @@ enum HookBinary {
 
 /// `ok` says whether only root controls a file or directory.
 fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool) -> HookBinary {
-    let in_safe_dir = |p: &Path| p.parent().is_none_or(|d| dirs_ok(d, ok));
-    // Anything at `target`, a dangling symlink included, belongs to someone.
-    let Ok(meta) = std::fs::symlink_metadata(target) else {
-        return HookBinary::Copy(if in_safe_dir(target) { target } else { own }.to_path_buf());
-    };
-    // A symlinked install points at a file updates do not maintain (a
-    // versioned copy, removed after an upgrade): the hook gets its own copy,
-    // which `install_binary` keeps current.
-    if meta.file_type().is_symlink() {
-        return HookBinary::Copy(own.to_path_buf());
+    let in_safe_dir = |p: &Path| p.parent().is_none_or(|d| check_bin_dir(d, ok).is_ok());
+    // Even a dangling symlink belongs to an existing installation. Only
+    // claim a path when we know it is free and its parents are trusted.
+    let own_copy = || HookBinary::Copy(own.to_path_buf());
+    match target.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && in_safe_dir(target) => {
+            return HookBinary::Copy(target.to_path_buf());
+        }
+        Ok(m) if m.is_file() && m.mode() & 0o100 != 0 => {}
+        _ => return own_copy(),
     }
-    let me = std::fs::canonicalize(me).unwrap_or_else(|_| me.to_path_buf());
-    // The same build: this file, or a copy of it (setup installed the
-    // service from a download a moment ago).
-    let same_build = |t: &Path| t == me || std::fs::read(t).is_ok_and(|a| std::fs::read(&me).is_ok_and(|b| a == b));
-    let runnable = |t: &Path| {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(t).is_ok_and(|m| m.is_file() && m.mode() & 0o100 != 0)
-    };
-    match std::fs::canonicalize(target) {
-        // The resolved path (a directory above may be a link) is what was
-        // checked, so it is what the hook records and runs.
-        Ok(t) if same_build(&t) && runnable(&t) && ok(&t) && in_safe_dir(&t) => HookBinary::Use(t),
-        _ => HookBinary::Copy(own.to_path_buf()),
+    // The resolved path is what the hook will actually run.
+    match target.canonicalize() {
+        Ok(t) if in_safe_dir(&t) && ok(&t) && same_build(me, &t).unwrap_or(false) => HookBinary::Use(t),
+        _ => own_copy(),
     }
 }
 
@@ -582,17 +627,13 @@ fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool)
 /// where someone else could swap it.
 fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<tempfile::TempPath> {
     if let Some(dir) = to.parent() {
+        check_bin_dir(dir, dir_ok)?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o755)
             .create(dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        if let Some(bad) = dir.ancestors().find(|d| !dir_ok(d)) {
-            return Err(format!(
-                "{}: must be owned by root and writable by no one else",
-                bad.display()
-            ));
-        }
+        check_bin_dir(dir, dir_ok)?;
     }
     let mut src = std::fs::File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
     files::stage_file(to, 0o755, |dst| std::io::copy(&mut src, dst).map(drop))
@@ -896,6 +937,53 @@ mod tests {
     }
 
     #[test]
+    fn comparing_binaries_checks_the_partial_final_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = dir.path().join("this");
+        let target = dir.path().join("installed");
+        let mut image = vec![42; 32_769];
+        std::fs::write(&me, &image).unwrap();
+        std::fs::write(&target, &image).unwrap();
+        assert!(same_build(&me, &target).unwrap());
+        *image.last_mut().unwrap() += 1;
+        std::fs::write(&target, &image).unwrap();
+        assert!(!same_build(&me, &target).unwrap());
+        std::fs::write(&target, &image[..32_768]).unwrap();
+        assert!(!same_build(&me, &target).unwrap());
+        assert!(same_build(Path::new(RUNNING_IMAGE), &std::env::current_exe().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn hook_selection_never_waits_on_a_pipe_or_uses_a_non_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = dir.path().join("this");
+        let target = dir.path().join("installed");
+        let own = dir.path().join("own");
+        std::fs::write(&me, b"image").unwrap();
+        assert!(Command::new("mkfifo").arg(&target).status().unwrap().success());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(hook_binary(&me, &target, &own, &|_| true), HookBinary::Copy(own));
+    }
+
+    #[test]
+    fn a_hook_install_cannot_skip_an_untrusted_parent_via_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("shared");
+        let bin = base.join("bin");
+        let link = dir.path().join("shortcut");
+        let me = dir.path().join("this");
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        std::fs::write(&me, b"image").unwrap();
+        let target = link.join("tool");
+        let ok = |p: &Path| p != base;
+        assert_eq!(hook_binary(&me, &target, &own, &ok), HookBinary::Copy(own));
+        assert!(stage_binary(&me, &target, &ok).is_err());
+        assert!(std::fs::read_dir(&bin).unwrap().next().is_none());
+    }
+
+    #[test]
     fn the_hook_only_runs_a_copy_no_one_else_controls() {
         let dir = std::env::temp_dir().join(format!("rk-hookbin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -972,7 +1060,7 @@ mod tests {
         let group = dir.join("group");
         std::fs::create_dir(&group).unwrap();
         std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(!root_only(&group) && !dirs_ok(&group, &root_only));
+        assert!(!root_only(&group) && check_bin_dir(&group, &root_only).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
