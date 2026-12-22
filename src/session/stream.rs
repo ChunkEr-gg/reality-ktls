@@ -13,7 +13,8 @@ use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::AsRawFd;
-use std::pin::pin;
+use std::pin::{Pin, pin};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -21,7 +22,7 @@ use tokio::net::TcpStream;
 use super::ctx::Activity;
 use super::io::{PlainRead, PlainWrite};
 use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncoder};
-use crate::ktls::sol::{self, Direction, KernelRead};
+use crate::ktls::sol::{self, Direction};
 use crate::tls::record::{self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, Sealer, Version};
 use crate::util::turn;
 
@@ -79,27 +80,26 @@ mod spare {
     }
 }
 
-/// Waits until `sock` may have something to read and it is this connection's
-/// turn. Calls `rest` first if that takes any time.
-async fn ready(sock: &TcpStream, mut rest: impl FnMut()) -> io::Result<()> {
-    let mut wait = pin!(async {
-        turn::next().await;
-        sock.readable().await
-    });
-    poll_fn(|cx| {
-        let ready = wait.as_mut().poll(cx);
-        if ready.is_pending() {
-            rest();
-        }
-        ready
+/// Waits until it is this connection's turn and `sock` may have something to
+/// read.
+async fn readable(sock: &TcpStream) -> io::Result<()> {
+    turn::next().await;
+    sock.readable().await
+}
+
+/// What `op` returns if it does not have to wait.
+async fn at_once<T>(op: &mut (impl Future<Output = T> + Unpin)) -> Option<T> {
+    poll_fn(|cx| match Pin::new(&mut *op).poll(cx) {
+        Poll::Ready(v) => Poll::Ready(Some(v)),
+        Poll::Pending => Poll::Ready(None),
     })
     .await
 }
 
+#[cfg(any(feature = "client", test))]
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
-        turn::next().await;
-        sock.readable().await?;
+        readable(sock).await?;
         match sock.try_read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e),
@@ -109,12 +109,6 @@ pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
             }
         }
     }
-}
-
-/// Runs a read into a buffer that has grown. `None` if nothing came for a
-/// while: time to go on with a small one.
-async fn unless_idle<T>(read: impl Future<Output = io::Result<T>>) -> io::Result<Option<T>> {
-    tokio::time::timeout(IDLE, read).await.map_or(Ok(None), |r| r.map(Some))
 }
 
 pub async fn write_all(sock: &TcpStream, data: &[u8]) -> io::Result<()> {
@@ -260,13 +254,11 @@ impl<'a> Rx<'a> {
         activity: &'a Activity,
     ) -> io::Result<Self> {
         let kernel_ok = kernel_ok && keys.version == Version::Tls13;
-        let mut buf = leftover;
-        let end = buf.len();
-        buf.resize(RX_BUF_INIT.max(end), 0);
+        let end = leftover.len();
         Ok(Rx {
             sock,
             mode: RxMode::Pending(keys),
-            buf,
+            buf: leftover,
             start: 0,
             end,
             plain: Vec::new(),
@@ -413,48 +405,73 @@ impl<'a> Rx<'a> {
         }
     }
 
+    /// Waits until there may be something to read. An empty buffer is released
+    /// meanwhile, one larger than `keep` only after a while.
+    async fn wait(&mut self, keep: usize) -> io::Result<()> {
+        let mut waiting = pin!(readable(self.sock));
+        if let Some(ready) = at_once(&mut waiting).await {
+            return ready;
+        }
+        if self.buf.capacity() > keep {
+            if let Ok(ready) = tokio::time::timeout(IDLE, &mut waiting).await {
+                return ready;
+            }
+            self.shrink(keep);
+        }
+        if self.start == self.end {
+            self.buf = Vec::new();
+            // The caller may be dropped here, and the next one starts over.
+            self.start = 0;
+            self.end = 0;
+        }
+        waiting.await
+    }
+
     /// Reads more ciphertext. Record-exact while the kernel may still take
     /// over, so the kernel's queue starts at a record boundary.
     async fn fill(&mut self, needed: usize) -> io::Result<usize> {
         let have = self.end - self.start;
         debug_assert!(needed > have);
-        if self.start == self.end {
-            self.start = 0;
-            self.end = 0;
-        } else if self.start > 0 && self.buf.len() - self.end < record::HEADER_LEN + record::MAX_CIPHERTEXT {
-            self.buf.copy_within(self.start..self.end, 0);
-            self.end -= self.start;
-            self.start = 0;
-        }
-        let target = self.start + needed;
-        if target > self.buf.len() {
-            self.buf.resize(target.max((self.buf.len() * 2).min(RX_BUF)), 0);
-        }
-        let mut limit = if self.kernel_ok {
-            needed - have
-        } else {
-            self.buf.len() - self.end
-        };
-        let idle_size = RX_BUF_INIT.max(needed);
-        if self.buf.capacity() > idle_size {
-            let end = self.end;
-            if let Some(n) = unless_idle(read_some(self.sock, &mut self.buf[end..end + limit])).await? {
-                return Ok(self.filled(n));
+        loop {
+            self.wait(RX_BUF_INIT.max(needed)).await?;
+            if have == 0 {
+                self.start = 0;
+                self.end = 0;
+            } else if self.start > 0 && self.buf.len() - self.end < record::HEADER_LEN + record::MAX_CIPHERTEXT {
+                self.buf.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
             }
-            self.shrink(idle_size);
-            limit = limit.min(idle_size - self.end);
+            let target = self.start + needed;
+            if target > self.buf.len() {
+                let len = target.max(RX_BUF_INIT).max((self.buf.len() * 2).min(RX_BUF));
+                self.buf.resize(len, 0);
+            }
+            let limit = if self.kernel_ok {
+                needed - have
+            } else {
+                self.buf.len() - self.end
+            };
+            match self.sock.try_read(&mut self.buf[self.end..][..limit]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                read => {
+                    let n = read?;
+                    turn::spend(n / turn::BYTES);
+                    return Ok(self.filled(n));
+                }
+            }
         }
-        let end = self.end;
-        let n = read_some(self.sock, &mut self.buf[end..end + limit]).await?;
-        Ok(self.filled(n))
     }
 
     /// A quiet stream may still hold a prefix of the next record. Keep it
     /// at the front of the smaller buffer with space to finish that record.
     fn shrink(&mut self, size: usize) {
         let pending = &self.buf[self.start..self.end];
-        let mut buf = vec![0; size];
-        buf[..pending.len()].copy_from_slice(pending);
+        let mut buf = Vec::new();
+        if !pending.is_empty() {
+            buf.resize(size, 0);
+            buf[..pending.len()].copy_from_slice(pending);
+        }
         self.end = pending.len();
         self.start = 0;
         self.buf = buf;
@@ -491,13 +508,26 @@ impl<'a> Rx<'a> {
         }
         loop {
             match self.mode {
-                RxMode::Raw => {
-                    if self.start < self.end {
-                        self.chunk = Some(self.start..self.end);
-                        self.start = self.end;
-                        return Ok(true);
+                RxMode::Raw if self.start < self.end => {
+                    self.chunk = Some(self.start..self.end);
+                    self.start = self.end;
+                    return Ok(true);
+                }
+                RxMode::Raw | RxMode::Kernel => {
+                    self.wait(RX_BUF_INIT).await?;
+                    if self.buf.is_empty() {
+                        self.buf.resize(RX_BUF_INIT, 0);
                     }
-                    let n = read_some(self.sock, &mut self.buf).await?;
+                    let read = if matches!(self.mode, RxMode::Raw) {
+                        self.sock.try_read(&mut self.buf)
+                    } else {
+                        sol::try_read_kernel(self.sock, &mut self.buf, self.allow_server_tickets).await
+                    };
+                    let n = match read {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        read => read?,
+                    };
+                    turn::spend(n / turn::BYTES);
                     if n == 0 {
                         self.eof = true;
                         return Ok(false);
@@ -505,39 +535,13 @@ impl<'a> Rx<'a> {
                     self.touch();
                     self.start = 0;
                     self.end = 0;
+                    if n == self.buf.len() && self.buf.len() < RX_BUF {
+                        // Next read gets a bigger buffer without moving `0..n`.
+                        let next = (self.buf.len() * 2).min(RX_BUF);
+                        self.buf.resize(next, 0);
+                    }
                     self.chunk = Some(0..n);
                     return Ok(true);
-                }
-                RxMode::Kernel => {
-                    let grown = self.buf.len() > RX_BUF_INIT;
-                    let read = sol::read_kernel_with_tickets(self.sock, &mut self.buf, self.allow_server_tickets);
-                    let read = if grown {
-                        // Nothing is lost: the kernel delivers whole records,
-                        // so a read that has begun does not wait again.
-                        let Some(read) = unless_idle(read).await? else {
-                            self.shrink(RX_BUF_INIT);
-                            continue;
-                        };
-                        read
-                    } else {
-                        read.await?
-                    };
-                    match read {
-                        KernelRead::Eof => {
-                            self.eof = true;
-                            return Ok(false);
-                        }
-                        KernelRead::Data(n) => {
-                            self.touch();
-                            if n == self.buf.len() && self.buf.len() < RX_BUF {
-                                // Next read gets a bigger buffer without moving `0..n`.
-                                let next = (self.buf.len() * 2).min(RX_BUF);
-                                self.buf.resize(next, 0);
-                            }
-                            self.chunk = Some(0..n);
-                            return Ok(true);
-                        }
-                    }
                 }
                 RxMode::Pending(_) | RxMode::Soft(_) => {
                     let avail = &self.buf[self.start..self.end];
@@ -824,13 +828,17 @@ impl<'a> Tx<'a> {
         // Empty while there is nothing to send.
         let mut buf = Vec::new();
         while !self.bypasses_userspace() {
-            ready(from, || {
-                if !buf.is_empty() {
-                    spare::give(std::mem::take(&mut buf));
+            let mut waiting = pin!(readable(from));
+            match at_once(&mut waiting).await {
+                Some(ready) => ready?,
+                None => {
+                    if !buf.is_empty() {
+                        spare::give(std::mem::take(&mut buf));
+                    }
+                    self.out = Vec::new();
+                    waiting.await?;
                 }
-                self.out = Vec::new();
-            })
-            .await?;
+            }
             if buf.is_empty() {
                 buf = spare::take();
             }
@@ -1376,6 +1384,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_receiver_holds_no_buffer() {
+        async fn waits(rx: &mut Rx<'_>) {
+            assert!(timeout(Duration::from_millis(20), rx.read_chunk()).await.is_err());
+            assert_eq!(rx.buf.capacity(), 0);
+        }
+        let wire = records(2, 1000);
+        for mode in [None, Some(RxMode::Raw), Some(RxMode::Kernel)] {
+            let (sock, mut peer) = socket_pair().await;
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            let (soft, kernel) = (mode.is_none(), matches!(mode, Some(RxMode::Kernel)));
+            if let Some(mode) = mode {
+                rx.mode = mode;
+            }
+            waits(&mut rx).await;
+            // Without TLS_RX on the socket there is nothing to read this way.
+            if kernel {
+                continue;
+            }
+            for (i, record) in wire.chunks(wire.len() / 2).enumerate() {
+                peer.write_all(record).await.unwrap();
+                let expected = if soft { vec![i as u8; 1000] } else { record.to_vec() };
+                let mut got = Vec::new();
+                while got.len() < expected.len() {
+                    got.extend_from_slice(rx.read_chunk().await.unwrap().unwrap());
+                }
+                assert_eq!(got, expected);
+                waits(&mut rx).await;
+            }
+        }
+    }
+
+    /// The first record comes with the handshake, so that the socket was never
+    /// found readable when the wait is cancelled.
+    #[tokio::test]
+    async fn a_cancelled_wait_leaves_the_receiver_usable() {
+        let wire = records(2, 1000);
+        let (first, second) = wire.split_at(wire.len() / 2);
+        let (sock, mut peer) = socket_pair().await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), first.to_vec(), false, &traffic, &activity).unwrap();
+        assert_eq!(rx.read_chunk().await.unwrap().unwrap(), [0; 1000]);
+        for _ in 0..2 {
+            assert!(timeout(Duration::from_millis(20), rx.read_batch()).await.is_err());
+        }
+        peer.write_all(second).await.unwrap();
+        assert_eq!(rx.read_chunk().await.unwrap().unwrap(), [1; 1000]);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_takes_its_turn_in_every_mode() {
+        for mode in [None, Some(RxMode::Raw), Some(RxMode::Kernel)] {
+            let (sock, mut peer) = socket_pair().await;
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            if let Some(mode) = mode {
+                rx.mode = mode;
+            }
+            peer.write_all(&records(1, 1000)).await.unwrap();
+            sock.readable().await.unwrap();
+            assert!(fairness::ends_with_the_budget(rx.read_chunk()).await);
+        }
+    }
+
+    #[tokio::test]
     async fn an_idle_receiver_gives_its_grown_buffer_back() {
         let (sock, mut peer) = socket_pair().await;
         let len = MAX_PLAINTEXT;
@@ -1392,7 +1465,7 @@ mod tests {
         assert!(rx.buf.len() > RX_BUF_INIT);
         assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![127; len]);
         two_quiet_seconds(rx.read_chunk()).await;
-        assert_eq!(rx.buf.len(), RX_BUF_INIT);
+        assert_eq!(rx.buf.capacity(), 0);
         // The next transfer finds a working stream.
         let mut peer = send.await.unwrap();
         let mut next = keys();
@@ -1458,7 +1531,13 @@ mod tests {
     async fn one_read_fills_records_from_the_first_on() {
         let data: Vec<u8> = (0..MAX_PLAINTEXT + 100).map(|i| (i % 251) as u8).collect();
         for prefix in [&[][..], &[0; 2]] {
-            let ((from, mut origin), (sock, _peer)) = (socket_pair().await, socket_pair().await);
+            let (sock, _peer) = socket_pair().await;
+            // Room for all of it, whatever the system's default is.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let from = tokio::net::TcpSocket::new_v4().unwrap();
+            from.set_recv_buffer_size(4 * MAX_PLAINTEXT as u32).unwrap();
+            let from = from.connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut origin, _) = listener.accept().await.unwrap();
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
             let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
             if let Ok(prefix) = prefix.try_into() {

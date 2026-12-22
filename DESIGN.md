@@ -243,9 +243,10 @@ none and busy streams share memory that is still in the cache. In userspace TLS
 without Vision framing it reads up to four records at once, straight into the
 places their plaintext has on the wire, and seals them there.
 
-`Rx` starts with a small buffer and doubles it while reads fill it. After one
-second of silence the grown buffer is replaced by a small one, and
-`util::trim_heap_soon` returns the freed memory to the system: one
+`Rx` starts with a small buffer and doubles it while reads fill it. It waits
+without a buffer when nothing is buffered. One that has grown is kept for a
+second of silence, so that a transfer does not start over at every pause;
+then `util::trim_heap_soon` returns the freed memory to the system: one
 `malloc_trim` on the blocking pool, five seconds later, for all streams that
 went quiet meanwhile. Streams whose buffer never grew arm no timer.
 
