@@ -20,7 +20,6 @@
 //! quarter of its TTL is resolved again in the background. Failures are cached
 //! briefly, so a client retrying a dead name cannot turn into a query storm.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -52,14 +51,23 @@ const QTYPE_OPT: u16 = 41;
 /// Cap retained IPs per address family so a huge TCP DNS reply cannot cause
 /// O(N^2) deduplication or pass thousands of addresses to callers.
 const MAX_IPS_PER_FAMILY: usize = 32;
-/// Once one family returns addresses, wait at most this long for the other
-/// family (RFC 8305 resolution delay) instead of stalling for the full timeout.
-const FAMILY_WAIT_CAP: Duration = Duration::from_millis(150);
+/// Once IPv4 addresses are there, wait at most this long for IPv6 ones (the
+/// resolution delay of RFC 8305) instead of stalling for the full timeout.
+const V6_WAIT: Duration = Duration::from_millis(50);
+/// The same the other way round. IPv4 is what a dial falls back to where IPv6
+/// does not work, so it gets more time.
+const V4_WAIT: Duration = Duration::from_millis(150);
 /// When a query over UDP is taken for lost and sent again. The wait doubles
 /// each time.
 const RESEND: Duration = Duration::from_millis(400);
 /// How long a server has to itself before the next one is asked as well.
 const SERVER_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Family {
+    V4,
+    V6,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsConfig {
@@ -107,6 +115,14 @@ type Answer = Result<Arc<[IpAddr]>, Failure>;
 /// One cache entry: filled once, by whichever caller got there first.
 type Slot = Arc<OnceCell<Cached>>;
 
+/// What is asked for: the addresses of `host`, in lower case, or `only` those
+/// of one family.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Question {
+    host: String,
+    only: Option<Family>,
+}
+
 struct Cached {
     answer: Answer,
     expires: Instant,
@@ -141,7 +157,7 @@ impl Cached {
 
 pub struct Resolver {
     cfg: DnsConfig,
-    cache: RwLock<HashMap<String, Slot>>,
+    cache: RwLock<HashMap<Question, Slot>>,
     /// Index of the most recently healthy server in `cfg.servers`, so a dead
     /// primary server doesn't stall every subsequent cache miss.
     preferred: AtomicUsize,
@@ -162,16 +178,16 @@ impl Resolver {
 
     /// Addresses for `host` (a name, never an IP literal), from the cache when
     /// it has a live answer. A name still in use when most of its TTL is over
-    /// is asked again meanwhile, so that nobody waits when it expires.
-    pub async fn lookup(self: &Arc<Self>, host: &str) -> io::Result<Arc<[IpAddr]>> {
+    /// is asked again meanwhile, so that nobody waits when it expires. With
+    /// `only`, the other family is neither asked for nor waited for.
+    pub async fn lookup(self: &Arc<Self>, host: &str, only: Option<Family>) -> io::Result<Arc<[IpAddr]>> {
         let host = host.trim_end_matches('.');
         if host.is_empty() {
             return Err(io::Error::from(Failure::NotFound));
         }
-        let key = if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            Cow::Owned(host.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(host)
+        let key = Question {
+            host: host.to_ascii_lowercase(),
+            only,
         };
         let slot = self.slot(&key);
         let cached = slot
@@ -180,14 +196,14 @@ impl Resolver {
             .get_or_init(|| Box::pin(self.resolve(&key)))
             .await;
         if cached.claim_refresh() {
-            tokio::spawn(Arc::clone(self).refresh(key.into_owned(), Arc::clone(&slot)));
+            tokio::spawn(Arc::clone(self).refresh(key, Arc::clone(&slot)));
         }
         cached.answer.clone().map_err(io::Error::from)
     }
 
     /// Replaces the cached answer `old`, unless a newer one has already. If the
     /// new one is missing or only half of one, the old one serves out its TTL.
-    async fn refresh(self: Arc<Self>, key: String, old: Slot) {
+    async fn refresh(self: Arc<Self>, key: Question, old: Slot) {
         let cached = self.resolve(&key).await;
         if cached.answer.is_ok()
             && !cached.partial
@@ -199,7 +215,7 @@ impl Resolver {
         }
     }
 
-    fn slot(&self, key: &str) -> Slot {
+    fn slot(&self, key: &Question) -> Slot {
         let now = Instant::now();
         // Fast path: shared read lock on cache hit.
         if let Ok(map) = self.cache.read()
@@ -224,24 +240,30 @@ impl Resolver {
         // Full of lookups still in flight: resolve this one uncached rather
         // than grow past the limit.
         if map.len() < self.cfg.cache_size {
-            map.insert(key.to_owned(), Arc::clone(&s));
+            map.insert(key.clone(), Arc::clone(&s));
         }
         s
     }
 
-    async fn resolve(&self, host: &str) -> Cached {
+    async fn resolve(&self, question: &Question) -> Cached {
+        let host = question.host.as_str();
         // RFC 6761: `localhost` and `*.localhost` always resolve to loopback
         // directly, for both system and custom DNS server backends.
         if host == "localhost" || host.ends_with(".localhost") {
             let lo: [IpAddr; 2] = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+            let lo = match question.only {
+                None => &lo[..],
+                Some(Family::V6) => &lo[..1],
+                Some(Family::V4) => &lo[1..],
+            };
             let ttl = self.cfg.system_ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl);
             return Cached::new(Ok(lo.into()), ttl, false);
         }
         let (answer, ttl, partial) = if self.cfg.servers.is_empty() {
-            let (answer, ttl) = self.resolve_system(host).await;
+            let (answer, ttl) = self.resolve_system(question).await;
             (answer, ttl, false)
         } else {
-            self.resolve_servers(host).await
+            self.resolve_servers(question).await
         };
         let ttl = match answer {
             // Partial: one family failed, so it is asked again soon; min_ttl
@@ -256,8 +278,9 @@ impl Resolver {
         Cached::new(answer, ttl, partial)
     }
 
-    async fn resolve_system(&self, host: &str) -> (Answer, Duration) {
-        let absolute = format!("{host}.");
+    async fn resolve_system(&self, question: &Question) -> (Answer, Duration) {
+        let absolute = format!("{}.", question.host);
+        let only = question.only;
         let ask = || {
             let permit = system_lookups().clone().try_acquire_owned().ok()?;
             let absolute = absolute.clone();
@@ -265,7 +288,7 @@ impl Resolver {
             // free again once getaddrinfo has really returned.
             let lookup = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                getaddrinfo(&absolute)
+                getaddrinfo(&absolute, only)
             });
             Some(async { lookup.await.unwrap_or(Err(Failure::Failed)) })
         };
@@ -287,18 +310,23 @@ impl Resolver {
     }
 
     /// The answer, its TTL, and whether it is partial (see `combine`).
-    async fn resolve_servers(&self, host: &str) -> (Answer, Duration, bool) {
-        let Some(name) = encode_name(host) else {
+    async fn resolve_servers(&self, question: &Question) -> (Answer, Duration, bool) {
+        let Some(name) = encode_name(&question.host) else {
             return (Err(Failure::NotFound), NEGATIVE_TTL, false);
         };
         let deadline = Instant::now() + self.cfg.timeout;
-        let q6 = query(&self.cfg.servers, &self.preferred, &name, QTYPE_AAAA, deadline);
-        let q4 = query(&self.cfg.servers, &self.preferred, &name, QTYPE_A, deadline);
+        let ask = |qtype| query(&self.cfg.servers, &self.preferred, &name, qtype, deadline);
+        match question.only {
+            Some(Family::V4) => return combine(TypeAnswer::NoData, ask(QTYPE_A).await),
+            Some(Family::V6) => return combine(ask(QTYPE_AAAA).await, TypeAnswer::NoData),
+            None => {}
+        }
+        let (q6, q4) = (ask(QTYPE_AAAA), ask(QTYPE_A));
         tokio::pin!(q6, q4);
         let (v6, v4) = tokio::select! {
             r6 = &mut q6 => {
                 let d4 = if matches!(r6, TypeAnswer::Found(..)) {
-                    deadline.min(Instant::now() + FAMILY_WAIT_CAP)
+                    deadline.min(Instant::now() + V4_WAIT)
                 } else {
                     deadline
                 };
@@ -307,7 +335,7 @@ impl Resolver {
             }
             r4 = &mut q4 => {
                 let d6 = if matches!(r4, TypeAnswer::Found(..)) {
-                    deadline.min(Instant::now() + FAMILY_WAIT_CAP)
+                    deadline.min(Instant::now() + V6_WAIT)
                 } else {
                     deadline
                 };
@@ -349,18 +377,24 @@ fn system_lookups() -> &'static Arc<tokio::sync::Semaphore> {
 /// that does not exist is `NotFound` (remembered for the negative TTL); a
 /// resolver that could not answer (`EAI_AGAIN`, a dead server) is `Failed`,
 /// remembered only briefly.
-fn getaddrinfo(host: &str) -> Result<Vec<IpAddr>, Failure> {
+fn getaddrinfo(host: &str, only: Option<Family>) -> Result<Vec<IpAddr>, Failure> {
+    /// The name has addresses, but none of the family asked for. Missing in `libc`.
+    const EAI_ADDRFAMILY: libc::c_int = -9;
     let name = std::ffi::CString::new(host).map_err(|_| Failure::NotFound)?;
     // SAFETY: an all-zero addrinfo is the documented "no hints" value.
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_family = match only {
+        None => libc::AF_UNSPEC,
+        Some(Family::V4) => libc::AF_INET,
+        Some(Family::V6) => libc::AF_INET6,
+    };
     hints.ai_socktype = libc::SOCK_STREAM;
     let mut res: *mut libc::addrinfo = std::ptr::null_mut();
     // SAFETY: valid C string and hints; `res` is freed below on success.
     let rc = unsafe { libc::getaddrinfo(name.as_ptr(), std::ptr::null(), &raw const hints, &raw mut res) };
     if rc != 0 {
         return Err(match rc {
-            libc::EAI_NONAME | libc::EAI_NODATA | libc::EAI_FAMILY => Failure::NotFound,
+            libc::EAI_NONAME | libc::EAI_NODATA | libc::EAI_FAMILY | EAI_ADDRFAMILY => Failure::NotFound,
             _ => Failure::Failed,
         });
     }
@@ -405,7 +439,7 @@ fn getaddrinfo(host: &str) -> Result<Vec<IpAddr>, Failure> {
 /// Drops expired entries, and empty ones nobody is resolving any more (their
 /// caller was cancelled mid-lookup); if that is not enough, the eighth of the
 /// rest that expires soonest. Entries still being resolved are kept.
-fn evict(map: &mut HashMap<String, Slot>, cap: usize, now: Instant) {
+fn evict(map: &mut HashMap<Question, Slot>, cap: usize, now: Instant) {
     map.retain(|_, s| match s.get() {
         Some(c) => c.expires > now,
         None => Arc::strong_count(s) > 1,
@@ -419,9 +453,9 @@ fn evict(map: &mut HashMap<String, Slot>, cap: usize, now: Instant) {
         return;
     }
     // Partition in O(N) without cloning all keys, then clone only the excess keys.
-    let mut entries: Vec<(Instant, &str)> = map
+    let mut entries: Vec<(Instant, &Question)> = map
         .iter()
-        .filter_map(|(k, s)| s.get().map(|c| (c.expires, k.as_str())))
+        .filter_map(|(k, s)| s.get().map(|c| (c.expires, k)))
         .collect();
     if entries.is_empty() {
         return;
@@ -430,7 +464,7 @@ fn evict(map: &mut HashMap<String, Slot>, cap: usize, now: Instant) {
     if take < entries.len() {
         entries.select_nth_unstable_by_key(take - 1, |(e, _)| *e);
     }
-    let doomed: Vec<String> = entries[..take].iter().map(|(_, k)| (*k).to_owned()).collect();
+    let doomed: Vec<Question> = entries[..take].iter().map(|&(_, k)| k.clone()).collect();
     for k in doomed {
         map.remove(&k);
     }
@@ -843,6 +877,14 @@ pub mod tests {
         u16_at(query, end).unwrap()
     }
 
+    /// The question for both families of `host`.
+    fn both(host: &str) -> Question {
+        Question {
+            host: host.to_owned(),
+            only: None,
+        }
+    }
+
     /// A UDP DNS server answering every A query with 192.0.2.7 (ttl 300) and
     /// every AAAA with NODATA, counting the queries it gets.
     async fn fake_server(answer_a: Vec<u8>) -> (SocketAddr, Arc<AtomicUsize>) {
@@ -978,7 +1020,7 @@ pub mod tests {
     #[test]
     fn a_lookup_takes_little_room_in_its_caller() {
         let resolver = Arc::new(Resolver::new(DnsConfig::default()));
-        let size = size_of_val(&resolver.lookup("a.example"));
+        let size = size_of_val(&resolver.lookup("a.example", None));
         assert!(size < 1024, "{size} bytes");
     }
 
@@ -1021,16 +1063,64 @@ pub mod tests {
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let r = Arc::clone(&r);
-            set.spawn(async move { r.lookup("Example.COM.").await.unwrap() });
+            set.spawn(async move { r.lookup("Example.COM.", None).await.unwrap() });
         }
         while let Some(got) = set.join_next().await {
             assert_eq!(&got.unwrap()[..], &["192.0.2.7".parse::<IpAddr>().unwrap()]);
         }
         assert_eq!(count.load(Ordering::SeqCst), 2, "one A and one AAAA query in all");
-        r.lookup("example.com").await.unwrap();
-        r.lookup("example.com.").await.unwrap();
-        r.lookup("EXAMPLE.COM").await.unwrap();
+        r.lookup("example.com", None).await.unwrap();
+        r.lookup("example.com.", None).await.unwrap();
+        r.lookup("EXAMPLE.COM", None).await.unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 2, "the second lookup is a cache hit");
+    }
+
+    #[tokio::test]
+    async fn a_family_that_is_not_wanted_is_not_asked_for() {
+        let (server, count) = fake_server(vec![192, 0, 2, 7]).await;
+        let r = Arc::new(Resolver::new(DnsConfig {
+            servers: vec![server],
+            ..DnsConfig::default()
+        }));
+        // Neither answer is taken for that of another question.
+        for (only, found, queries) in [
+            (Some(Family::V4), true, 1),
+            (Some(Family::V6), false, 1),
+            (None, true, 2),
+        ] {
+            assert_eq!(r.lookup("one.example", only).await.is_ok(), found);
+            assert_eq!(count.swap(0, Ordering::SeqCst), queries);
+        }
+        assert!(getaddrinfo("192.0.2.7", Some(Family::V4)).is_ok());
+        assert_eq!(getaddrinfo("192.0.2.7", Some(Family::V6)), Err(Failure::NotFound));
+        assert_eq!(getaddrinfo("2001:db8::7", Some(Family::V4)), Err(Failure::NotFound));
+    }
+
+    /// The server answers for one family and is silent about the other.
+    #[tokio::test(start_paused = true)]
+    async fn ipv4_addresses_wait_less_for_the_other_family() {
+        for (known, data, wait) in [(QTYPE_A, vec![192, 0, 2, 7], 50), (QTYPE_AAAA, vec![0x20; 16], 150)] {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server = sock.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0; 2048];
+                loop {
+                    let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                    if qtype_of(&buf[..n]) == known {
+                        let r = reply(&buf[..n], 0, false, &[(known, 300, data.clone())]);
+                        let _ = sock.send_to(&r, from).await;
+                    }
+                }
+            });
+            let r = Arc::new(Resolver::new(DnsConfig {
+                servers: vec![server],
+                ..DnsConfig::default()
+            }));
+            let start = Instant::now();
+            assert_eq!(r.lookup("half.example", None).await.unwrap().len(), 1);
+            let took = start.elapsed();
+            assert!((wait..wait + 20).contains(&(took.as_millis() as u64)), "{took:?}");
+        }
     }
 
     #[tokio::test]
@@ -1044,7 +1134,7 @@ pub mod tests {
             timeout: Duration::from_secs(2),
             ..DnsConfig::default()
         }));
-        let got = r.lookup("a.example").await.unwrap();
+        let got = r.lookup("a.example", None).await.unwrap();
         assert_eq!(&got[..], &["192.0.2.8".parse::<IpAddr>().unwrap()]);
     }
 
@@ -1081,7 +1171,7 @@ pub mod tests {
             servers: vec![server],
             ..DnsConfig::default()
         }));
-        let got = timeout(Duration::from_secs(1), r.lookup("a.example")).await;
+        let got = timeout(Duration::from_secs(1), r.lookup("a.example", None)).await;
         assert_eq!(got.expect("waited too long").unwrap().len(), 1);
     }
 
@@ -1093,10 +1183,10 @@ pub mod tests {
             servers: vec![silent.local_addr().unwrap(), live],
             ..DnsConfig::default()
         }));
-        let got = timeout(Duration::from_millis(1500), r.lookup("a.example")).await;
+        let got = timeout(Duration::from_millis(1500), r.lookup("a.example", None)).await;
         assert_eq!(got.expect("waited too long").unwrap().len(), 1);
         let before = Instant::now();
-        r.lookup("b.example").await.unwrap();
+        r.lookup("b.example", None).await.unwrap();
         assert!(
             before.elapsed() < Duration::from_millis(500),
             "the live one is asked first now"
@@ -1130,11 +1220,11 @@ pub mod tests {
             servers: vec![server],
             ..DnsConfig::default()
         }));
-        assert_eq!(r.lookup("a.example").await.unwrap().len(), 2);
+        assert_eq!(r.lookup("a.example", None).await.unwrap().len(), 2);
         pass(80).await;
-        assert_eq!(r.lookup("a.example").await.unwrap().len(), 2);
+        assert_eq!(r.lookup("a.example", None).await.unwrap().len(), 2);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(r.lookup("a.example").await.unwrap().len(), 2);
+        assert_eq!(r.lookup("a.example", None).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1146,7 +1236,7 @@ pub mod tests {
             max_ttl: Duration::ZERO,
             ..DnsConfig::default()
         }));
-        r.lookup("a.example").await.unwrap();
+        r.lookup("a.example", None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(queries.load(Ordering::SeqCst), 2);
     }
@@ -1158,12 +1248,12 @@ pub mod tests {
             servers: vec![server],
             ..DnsConfig::default()
         }));
-        r.lookup("a.example").await.unwrap();
-        let old = r.slot("a.example");
+        r.lookup("a.example", None).await.unwrap();
+        let old = r.slot(&both("a.example"));
         pass(101).await;
-        assert_eq!(r.lookup("a.example").await.unwrap()[0].to_string(), "192.0.2.2");
-        Arc::clone(&r).refresh("a.example".into(), old).await;
-        assert_eq!(r.lookup("a.example").await.unwrap()[0].to_string(), "192.0.2.2");
+        assert_eq!(r.lookup("a.example", None).await.unwrap()[0].to_string(), "192.0.2.2");
+        Arc::clone(&r).refresh(both("a.example"), old).await;
+        assert_eq!(r.lookup("a.example", None).await.unwrap()[0].to_string(), "192.0.2.2");
     }
 
     #[tokio::test]
@@ -1173,7 +1263,7 @@ pub mod tests {
             servers: vec![server],
             ..DnsConfig::default()
         }));
-        let last = async || r.lookup("a.example").await.unwrap()[0].to_string();
+        let last = async || r.lookup("a.example", None).await.unwrap()[0].to_string();
         assert_eq!(last().await, "192.0.2.1");
         pass(70).await;
         assert_eq!(last().await, "192.0.2.1");
@@ -1214,7 +1304,7 @@ pub mod tests {
             ..DnsConfig::default()
         }));
         assert!(r.cfg.min_ttl > FAILURE_TTL);
-        let Cached { answer, expires, .. } = r.resolve("half.example").await;
+        let Cached { answer, expires, .. } = r.resolve(&both("half.example")).await;
         assert_eq!(&answer.unwrap()[..], &["192.0.2.9".parse::<IpAddr>().unwrap()]);
         assert!(expires <= Instant::now() + FAILURE_TTL);
     }
@@ -1228,15 +1318,15 @@ pub mod tests {
             ..DnsConfig::default()
         }));
         assert_eq!(
-            r.lookup("gone.example").await.unwrap_err().kind(),
+            r.lookup("gone.example", None).await.unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
         let before = Instant::now();
-        assert!(r.lookup("gone.example").await.is_err());
+        assert!(r.lookup("gone.example", None).await.is_err());
         assert_eq!(Instant::now(), before, "answered from the cache, no new query");
         tokio::time::advance(FAILURE_TTL).await;
         let before = Instant::now();
-        assert!(r.lookup("gone.example").await.is_err());
+        assert!(r.lookup("gone.example", None).await.is_err());
         assert!(Instant::now() > before, "expired: asked again");
     }
 
@@ -1250,9 +1340,9 @@ pub mod tests {
             ..DnsConfig::default()
         }));
         assert!(r.cfg.timeout > FAILURE_TTL);
-        assert!(r.lookup("gone.example").await.is_err());
+        assert!(r.lookup("gone.example", None).await.is_err());
         let before = Instant::now();
-        assert!(r.lookup("gone.example").await.is_err());
+        assert!(r.lookup("gone.example", None).await.is_err());
         assert_eq!(Instant::now(), before, "answered from the cache, no new query");
     }
 
@@ -1268,13 +1358,13 @@ pub mod tests {
             ..DnsConfig::default()
         }));
         for i in 0..20 {
-            let _ = tokio::time::timeout(Duration::from_millis(5), r.lookup(&format!("n{i}.example"))).await;
+            let _ = tokio::time::timeout(Duration::from_millis(5), r.lookup(&format!("n{i}.example"), None)).await;
         }
         assert!(r.cache.read().unwrap().len() <= 4, "cancelled lookups are evicted");
         let held: Vec<_> = (0..8)
             .map(|i| {
                 let r = Arc::clone(&r);
-                tokio::spawn(async move { r.lookup(&format!("held{i}.example")).await })
+                tokio::spawn(async move { r.lookup(&format!("held{i}.example"), None).await })
             })
             .collect();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1292,10 +1382,14 @@ pub mod tests {
     #[tokio::test]
     async fn localhost_is_loopback() {
         let r = Arc::new(Resolver::new(DnsConfig::default()));
-        let got = r.lookup("LocalHost.").await.unwrap();
+        let got = r.lookup("LocalHost.", None).await.unwrap();
         assert!(got.iter().all(|ip| ip.is_loopback()) && got.len() == 2);
+        for (only, ip) in [(Family::V4, "127.0.0.1"), (Family::V6, "::1")] {
+            let got = r.lookup("localhost", Some(only)).await.unwrap();
+            assert_eq!(got[..], [ip.parse::<IpAddr>().unwrap()]);
+        }
         assert!(
-            r.lookup("app.localhost")
+            r.lookup("app.localhost", None)
                 .await
                 .unwrap()
                 .iter()
@@ -1331,20 +1425,23 @@ pub mod tests {
     #[test]
     fn eviction_keeps_the_cache_under_its_size() {
         let now = Instant::now();
-        let mut map: HashMap<String, Slot> = HashMap::new();
+        let mut map: HashMap<Question, Slot> = HashMap::new();
         for i in 0..100u64 {
             let cached = Cached::new(Err(Failure::NotFound), Duration::from_secs(i + 1), false);
-            map.insert(format!("n{i}"), Arc::new(OnceCell::new_with(Some(cached))));
+            map.insert(both(&format!("n{i}")), Arc::new(OnceCell::new_with(Some(cached))));
         }
         let pending: Slot = Arc::new(OnceCell::new());
-        map.insert("pending".into(), Arc::clone(&pending));
+        map.insert(both("pending"), Arc::clone(&pending));
         // Empty and owned by nobody else: its lookup was cancelled.
-        map.insert("abandoned".into(), Arc::new(OnceCell::new()));
+        map.insert(both("abandoned"), Arc::new(OnceCell::new()));
         evict(&mut map, 100, now);
         assert!(map.len() < 100);
-        assert!(map.contains_key("pending"), "in-flight entries are never evicted");
-        assert!(!map.contains_key("abandoned"), "abandoned ones are");
-        assert!(map.contains_key("n99"), "the longest-lived survive");
-        assert!(!map.contains_key("n0"));
+        assert!(
+            map.contains_key(&both("pending")),
+            "in-flight entries are never evicted"
+        );
+        assert!(!map.contains_key(&both("abandoned")), "abandoned ones are");
+        assert!(map.contains_key(&both("n99")), "the longest-lived survive");
+        assert!(!map.contains_key(&both("n0")));
     }
 }

@@ -388,9 +388,13 @@ eviction of idle entries, and session id ≠ 0.
   query, checks the question, sends EDNS(0) at 1232 and falls back to TCP on TC. It sends
   an unanswered query again after 400 ms (doubling), and asks the next server as well
   after 1 s of silence, or at once on a failure; the server that answered is asked first
-  from then on. A and AAAA are queried in parallel; when one of them fails (not merely
-  empty), the other's addresses are cached only for the failure TTL, so the lost family
-  is asked again soon.
+  from then on. A and AAAA are queried in parallel. Once A has addresses, AAAA gets 50 ms
+  more (RFC 8305); the other way round it is 150 ms, as IPv4 is the fallback. When one of
+  them is late or fails (not merely empty), the other's addresses are cached only for the
+  failure TTL, so the lost family is asked again soon. With `outbound.ip` at `ipv4_only`
+  or `ipv6_only`, only that family of a destination is looked up, by the system resolver
+  too. The cache tells such answers from those for both families, which the SOCKS5 proxy's
+  own name gets.
 - `host.rs`: the addresses of the hosts the process itself dials, which are the covers
   and a client's server. They come from the system resolver and are used for 60 s. Dials
   that miss together share one lookup and its result, even a failure. The lookup runs on
