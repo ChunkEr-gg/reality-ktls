@@ -137,6 +137,15 @@ fields were invalid. If broken TOML obscures the previous settings and the propo
 monitor address is occupied, the menu saves the repair and leaves the decision to
 restart to the operator after checking the live listeners.
 For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
+After an edit, the menu and root-run user command check the active service's
+arguments in `/proc` before applying the change. If the running configuration
+cannot be matched, the file stays saved and the service is left alone.
+
+The server reports each reload through systemd's `StatusText`. A rejected reload
+keeps the previous configuration. If only the log file failed to open, the
+new configuration runs with the old log sink. When the result cannot be
+confirmed, check the server log for `reloaded` or `reload_failed` before
+assuming a change took effect.
 
 ## Use
 

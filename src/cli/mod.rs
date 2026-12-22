@@ -57,29 +57,6 @@ fn show_cover_report<R: BufRead, W: Write>(t: &mut Term<R, W>, lines: &[Line]) -
     !failed
 }
 
-/// Whether `config_path` matches the config file referenced by the installed
-/// systemd unit (defaulting to `DEFAULT_CONFIG` if the unit file cannot be read).
-fn matches_service_config(config_path: &Path) -> bool {
-    let target = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-    let unit_cfg = std::fs::read_to_string(system::UNIT_PATH)
-        .ok()
-        .and_then(|unit| {
-            unit.lines().find_map(|line| {
-                let rest = line.trim().strip_prefix("ExecStart=")?;
-                let mut it = rest.split_whitespace();
-                while let Some(w) = it.next() {
-                    if w == "-c" || w == "--config" {
-                        return it.next().map(|p| p.trim_matches('"').to_owned());
-                    }
-                }
-                None
-            })
-        })
-        .unwrap_or_else(|| system::DEFAULT_CONFIG.to_owned());
-    let unit_target = std::fs::canonicalize(&unit_cfg).unwrap_or_else(|_| Path::new(&unit_cfg).to_path_buf());
-    target == unit_target
-}
-
 /// `reality-ktls user list | add NAME [UUID] | remove NAME`, for scripts.
 /// A running service is reloaded after a change when this runs as root.
 pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
@@ -130,17 +107,10 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     } else {
         t.ok(&format!("removed {}", action.1));
     }
-    if system::is_root()
-        && matches_service_config(config_path)
-        && system::status().is_some_and(|s| s.active == "active")
-    {
-        system::systemctl(&["reload", system::SERVICE])?;
-        // The unit's reload only sends SIGHUP: the server applies it on its
-        // own and says so in its log, so success here is only "asked".
-        t.ok("asked the running service to reload");
-        t.note("It logs `reloaded`, or `reload_failed` with the reason: journalctl -u reality-ktls -n 5");
+    if system::is_root() {
+        actions::reload(&mut t, config_path)?;
     } else {
-        t.note("Reload the server to apply: systemctl reload reality-ktls");
+        t.note("Reload the server that uses this configuration to apply the change.");
     }
     Ok(())
 }

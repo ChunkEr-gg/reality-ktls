@@ -165,7 +165,7 @@ pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             "6" => actions::start_service(t),
             "7" => service(t, "stop"),
             "8" => service(t, "restart"),
-            "9" => service(t, "reload"),
+            "9" => actions::reload(t, path),
             "10" => logs(path),
             "11" => toggle_boot(t),
             "12" => check(t, path),
@@ -304,7 +304,7 @@ fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
         return Ok(());
     };
     if runnable {
-        actions::apply(t, false)?;
+        actions::apply(t, path, false)?;
     }
     let (_, c) = load(path)?;
     let address = link_address(t, path, &c)?;
@@ -325,7 +325,7 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
         return Err(format!("could not find `{name}` in the file"));
     }
     if actions::save_for_apply(t, path, &doc)? == Some(true) {
-        actions::apply(t, false)?;
+        actions::apply(t, path, false)?;
     }
     Ok(())
 }
@@ -397,7 +397,7 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     doc.set(None, "listen", &strings(&listen));
     if actions::save_for_apply(t, path, &doc)? == Some(true) {
         t.note("Remember to open the new port in the firewall.");
-        actions::apply(t, true)?;
+        actions::apply(t, path, true)?;
     }
     Ok(())
 }
@@ -440,7 +440,7 @@ fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Re
     }
     doc.set(None, "log_level", &string(levels[i]));
     if actions::save_for_apply(t, path, &doc)? == Some(true) {
-        actions::apply(t, false)?;
+        actions::apply(t, path, false)?;
     }
     Ok(())
 }
@@ -476,7 +476,7 @@ fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> R
         doc.set(Some("outbound"), "block", &strings(&block));
     }
     if actions::save_for_apply(t, path, &doc)? == Some(true) {
-        actions::apply(t, false)?;
+        actions::apply(t, path, false)?;
     }
     Ok(())
 }
@@ -559,7 +559,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &str
         }
         Some(action) => {
             t.ok("the edited config passed validation");
-            actions::apply(t, matches!(action, actions::EditApply::Restart))
+            actions::apply(t, path, matches!(action, actions::EditApply::Restart))
         }
     }
 }

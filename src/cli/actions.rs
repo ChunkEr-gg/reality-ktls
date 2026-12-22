@@ -122,25 +122,51 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
     Ok(save_for_apply(t, path, doc)?.is_some())
 }
 
-/// Offers to apply a saved change to the running service. Listen addresses
-/// change only on restart; everything else reloads without dropping
-/// connections.
-pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, restart: bool) -> Res<()> {
-    let running = system::status().is_some_and(|s| s.active == "active");
-    if !running {
-        t.note("The service is not running; the change applies when it starts.");
+/// Check the running process, including when the installed unit has been
+/// modified since startup. Never guess which config a service uses.
+fn running_config<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Option<system::Status> {
+    match system::status() {
+        Some(status) if status.active == "active" => {
+            if status.uses_config(path) {
+                return Some(status);
+            }
+            t.warn(&format!(
+                "Could not verify that the running service uses {}. No service action was taken.",
+                path.display()
+            ));
+        }
+        _ => t.note("No active systemd service found. Apply this configuration when starting the server."),
+    }
+    None
+}
+
+pub fn reload<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+    use crate::net::Reload;
+    let Some(status) = running_config(t, path) else {
+        return Ok(());
+    };
+    match status.request_reload()? {
+        Some(Reload::Applied) => t.ok("The service confirmed the reload."),
+        Some(Reload::LogFileFailed) => t.warn("The service reloaded but could not open the new log. The previous log remains active."),
+        Some(Reload::Rejected) => return Err("The service rejected the reload. Its previous configuration is still active. Check the server log for reload_failed.".into()),
+        Some(Reload::Ready) | None => t.note("Reload requested. Check the server log for reloaded or reload_failed to confirm the result."),
+    }
+    Ok(())
+}
+
+pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, restart: bool) -> Res<()> {
+    if running_config(t, path).is_none() {
         return Ok(());
     }
-    let (q, verb) = if restart {
-        ("Restart the service now (open connections are closed)?", "restart")
-    } else {
-        ("Reload the service now (connections stay up)?", "reload")
-    };
-    if t.confirm(q, true)? {
-        match system::systemctl(&[verb, SERVICE]) {
-            Ok(()) => t.ok(&format!("{verb}ed")),
-            Err(e) => t.err(&e),
+    if restart {
+        if t.confirm("Restart the service now (open connections are closed)?", true)?
+            && running_config(t, path).is_some()
+        {
+            system::systemctl(&["restart", SERVICE])?;
+            t.ok("restarted");
         }
+    } else if t.confirm("Reload the service now (connections stay up)?", true)? {
+        reload(t, path)?;
     }
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::term::Res;
+use crate::net::Reload;
 
 pub const SERVICE: &str = "reality-ktls";
 pub const ACCOUNT: &str = "reality-ktls";
@@ -98,6 +99,8 @@ pub struct Status {
     /// enabled, disabled, or empty when the unit is not installed.
     pub enabled: String,
     pub since: String,
+    main_pid: u32,
+    reload: Option<(u64, Reload)>,
 }
 
 /// The service's state, or `None` without systemd.
@@ -106,22 +109,83 @@ pub fn status() -> Option<Status> {
         return None;
     }
     let out = Command::new("systemctl")
-        .args(["show", SERVICE, "-p", "ActiveState,UnitFileState,ActiveEnterTimestamp"])
+        .args([
+            "show",
+            SERVICE,
+            "-p",
+            "ActiveState,UnitFileState,ActiveEnterTimestamp,MainPID,StatusText",
+        ])
         .stdin(Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let get = |k: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    Some(Status {
-        active: get("ActiveState"),
-        enabled: get("UnitFileState"),
-        since: get("ActiveEnterTimestamp"),
-    })
+    out.status
+        .success()
+        .then(|| Status::from_properties(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn run_config(cmdline: &[u8]) -> Option<PathBuf> {
+    // /proc uses NUL-separated arguments, after systemd expands and unquotes
+    // ExecStart (including drop-ins). Avoid re-implementing the unit syntax.
+    let mut argv = std::str::from_utf8(cmdline.strip_suffix(&[0])?).ok()?.split('\0');
+    argv.next()?;
+    if argv.next()? != "run" {
+        return None;
+    }
+    let opts = crate::parse_opts(&argv.map(String::from).collect::<Vec<_>>()).ok()?;
+    opts.positional.is_empty().then_some(opts.config)
+}
+
+impl Status {
+    fn from_properties(text: &str) -> Self {
+        let get = |k: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+                .unwrap_or_default()
+        };
+        Self {
+            active: get("ActiveState").into(),
+            enabled: get("UnitFileState").into(),
+            since: get("ActiveEnterTimestamp").into(),
+            main_pid: get("MainPID").parse().unwrap_or(0),
+            reload: Reload::parse(get("StatusText")),
+        }
+    }
+
+    pub fn uses_config(&self, path: &Path) -> bool {
+        let proc = PathBuf::from(format!("/proc/{}", self.main_pid));
+        let Some(config) = std::fs::read(proc.join("cmdline"))
+            .ok()
+            .and_then(|args| run_config(&args))
+        else {
+            return false;
+        };
+        let live = proc.join("cwd").join(config);
+        matches!((live.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    fn confirmation(&self, next: &Self) -> Option<Reload> {
+        let (previous, _) = self.reload?;
+        let (sequence, outcome) = next.reload?;
+        (self.main_pid != 0 && self.main_pid == next.main_pid && sequence == previous.checked_add(1)?)
+            .then_some(outcome)
+    }
+
+    /// ExecReload only sends HUP. Older servers don't publish StatusText,
+    /// and an unobservable or ambiguous result remains unconfirmed.
+    pub fn request_reload(&self) -> Res<Option<Reload>> {
+        systemctl(&["reload", SERVICE])?;
+        if self.reload.is_some() {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < until {
+                let Some(next) = status() else { break };
+                if next.main_pid != self.main_pid || next.reload != self.reload {
+                    return Ok(self.confirmation(&next));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub fn systemctl(args: &[&str]) -> Res<()> {
@@ -675,6 +739,49 @@ pub fn remove_unit() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_target_uses_actual_arguments_including_spaces_and_specifiers() {
+        let command = b"/opt/my proxy\0run\0--no-kernel-tls\0-c\0/srv/a \"b%i$X.toml\0";
+        assert_eq!(run_config(command), Some(PathBuf::from("/srv/a \"b%i$X.toml")));
+        assert_eq!(
+            run_config(b"rk\0run\0--config=one path.toml\0"),
+            Some(PathBuf::from("one path.toml"))
+        );
+        assert_eq!(run_config(b"rk\0run\0"), Some(PathBuf::from(DEFAULT_CONFIG)));
+        for bad in [
+            b"".as_slice(),
+            b"rk\0check\0",
+            b"rk\0run\0-c\0",
+            b"rk\0run\0--config=\xff\0",
+            b"rk\0run\0extra\0",
+        ] {
+            assert_eq!(run_config(bad), None);
+        }
+    }
+
+    #[test]
+    fn reload_acknowledgement_must_be_new_and_from_the_same_process() {
+        let before = Status::from_properties("ActiveState=active\nMainPID=123\nStatusText=Config reload 2 applied\n");
+        let status = |pid, text| Status::from_properties(&format!("MainPID={pid}\nStatusText={text}\n"));
+        assert_eq!(before.confirmation(&before), None);
+        assert_eq!(before.confirmation(&status(123, "")), None);
+        assert_eq!(before.confirmation(&status(123, "Config reload 1 applied")), None);
+        assert_eq!(before.confirmation(&status(124, "Config reload 3 applied")), None);
+        assert_eq!(before.confirmation(&status(123, "Config reload 4 applied")), None);
+        assert_eq!(
+            before.confirmation(&status(123, "Config reload 3 applied")),
+            Some(Reload::Applied)
+        );
+        assert_eq!(
+            before.confirmation(&status(123, "Config reload 3 rejected")),
+            Some(Reload::Rejected)
+        );
+        assert_eq!(
+            before.confirmation(&status(123, "Config reload 3 log-file-failed")),
+            Some(Reload::LogFileFailed)
+        );
+    }
 
     #[test]
     fn effective_unit_masks_certificate_paths_by_component() {
