@@ -26,20 +26,22 @@ are error, warning, info, and debug. Session logs omit client IP addresses.
 
 ## Shared interfaces
 
-- `tls/record.rs`: `DirectionKeys { version, aead, key, iv, seq }`, `Sealer::seal(ct, plaintext, pad, &mut out)`,
+- `tls/record.rs`: `Copy` `DirectionKeys { version, aead, key: [u8; 32], iv, seq }`, `Sealer::{seal, seal_slices}`,
   `Opener::open(&mut record) -> (inner_ct, range)`, `record_len(buf)`, `DirectionKeys::tls13(aead, hash, secret)`,
   `DirectionKeys::from_rustls(..)`, `Aead::from_tls13_suite`.
-- `crypto.rs`: `hmac`, `hmac_sha256`, `hmac_sha512`, `hkdf_extract`, `hkdf_expand`, `hkdf_expand_label`, `digest`,
+- `crypto.rs`: `hmac_buf`, `hmac_sha256`, `hmac_sha512`, `hkdf_extract_buf`, `hkdf_expand_with_key_into`,
+  `hkdf_expand_label_with_key_into`, `TranscriptHash`, `digest`, `SecretBuf`,
   `Hash::{Sha256,Sha384}`, `StaticX25519`, `key_exchange(group, client_share) -> (server_share, secret)`,
   `server_share_len(group)`, `aes_256_gcm_open`, group ids `X25519`, `SECP256R1`, `X25519MLKEM768`.
-- `config.rs`: `Config`, `Reality`, `Ktls`, `User { name, uuid, short_id }`, `split_host_port`.
+- `config.rs`: `Config`, `Reality`, `Ktls`, `User { name, uuid, short_id }`, `split_host_port`, `valid_server_name`.
 - `session/io.rs`: `PlainRead::read_chunk`, `PlainWrite::{max_chunk, write_chunk, close}`.
   `max_chunk` is the largest chunk one `write_chunk` call accepts (Vision is the
   binding constraint: a chunk is reshaped into frames and any piece over the
   frame limit aborts the session). Batchers must split at that boundary.
-- `session/ctx.rs`: `Ctx { shared, user, activity }`, `Activity::{touch, idle_expired}`.
-- `server.rs`: `Shared { config, reality, ktls, local: LocalAddrs, xudp: XudpCache }`.
-- `util.rs`: base64, hex, uuid, `random_bytes::<N>()`, `random_below(n)`.
+- `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, idle_expired}`.
+- `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, kernel: KernelCaps, local: LocalAddrs, dns: Arc<Resolver>, outbound: Outbound, xudp: XudpCache, stats: Arc<Stats> }`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch, loopback `/healthz`, `/readyz`, `/metrics`.
+- `client/`: native VLESS client (`mod.rs`, `profile.rs`, `reality.rs`, `tunnel.rs`, `socks.rs`, `http.rs`, and optional `desktop/` GUI) reusing `Rx`/`Tx`, kTLS `SOL_TLS`, Vision Direct splice, HTTP/1.1 proxy (`CONNECT` + forward), and full-cone XUDP.
+- `util.rs`: base64, hex, uuid, `random_bytes::<N>()`, `random_below(n)`, lock-free stderr logging and rotating 0600 log file.
 
 ---
 
@@ -72,9 +74,10 @@ The plaintext is `[ver0, ver1, ver2, 0, unix_secs u32 BE, short_id 8 bytes]`. By
 must be 0. `short_id` maps to a user (constant-time compare over all users). Accept
 only when `|now - unix_secs| * 1000 <= max_time_diff_ms`. Also require TLS 1.3 offered
 and SNI in `server_names` (exact match, or `*.suffix` wildcard). **Replay cache**: key =
-`hello.random`, TTL = `cfg.replay_retention()`, std `Mutex<HashMap>` with periodic
-purge, capped at 1,000,000 entries (when full, reject: fail closed to the cover). Also a
-per-user token bucket (e.g. burst 64, 16/s). Insert only after full auth succeeds.
+`hello.random`, TTL = `cfg.replay_retention()`, 16 keyed shards (`[Mutex<Replay>; 16]` with a
+random per-instance salt inherited across reloads) with periodic purge, capped at 1,000,000
+entries total (when full, reject: fail closed to the cover). Also a per-user token bucket
+(burst 64, 16/s). Insert only after full auth succeeds.
 
 **Cert** (`cert.rs`). At startup, generate one Ed25519 key pair
 (`aws_lc_rs::signature::Ed25519KeyPair`) and hand-build a DER X.509 v3 certificate
@@ -143,8 +146,9 @@ vectors. The loopback suite exercises the built-in REALITY client and Xray-core.
 Build a `ServerConfig` with the aws-lc-rs provider (default kx groups with
 X25519MLKEM768 first, as the `prefer-post-quantum` feature gives), TLS 1.3 and 1.2,
 `alpn_protocols = cfg.alpn`, `enable_secret_extraction = true`,
-`send_tls13_tickets = 2`, and a session storage/ticketer like a normal server. Set
-`kernel = cfg.kernel && sol::probe()`.
+`send_tls13_tickets = 2`, and a session storage/ticketer like a normal server. `Shared::kernel`
+holds per-AEAD `KernelCaps { aes128, aes256, chacha20 }` probed once via `sol::probe()` when
+`cfg.kernel` is enabled.
 
 `handshake`: create a `rustls::ServerConnection`, feed `hello.wire`
 (`read_tls` + `process_new_packets`), then loop: write all pending `write_tls` output
@@ -160,26 +164,27 @@ output (NewSessionTickets) and call `dangerous_extract_secrets()`, mapping into
 (key 16, iv 8, salt 4, rec_seq 8), AES_GCM_256 = 52 (key 32), CHACHA20_POLY1305 = 54
 (key 32, iv 12, salt 0, rec_seq 8). crypto_info iv = `keys.iv[4..12]` with salt =
 `keys.iv[0..4]` for GCM, and the full 12-byte iv for ChaCha. rec_seq = `keys.seq` BE.
-`probe()` builds a loopback pair and tries ULP plus TX/RX installs with dummy keys.
-After an RX install, `TLS_RX_EXPECT_NO_PAD` (4) is set, best effort (Linux 6.0+): Xray's
-clients never pad, and a padded record is still decrypted correctly, a second time
-(`TlsRxNoPadViolation` in /proc/net/tls_stat; the UML e2e asserts it stays 0).
-**This devbox's kernel has no CONFIG_TLS** (ULP returns ENOENT), so `probe()` must
-return false cleanly. Unit-test the struct layouts and the ENOENT path. `splice`:
-thread-local pool of non-blocking pipes (`pipe2(O_NONBLOCK|O_CLOEXEC)`, try
-`F_SETPIPE_SZ` to 512 KiB, keep at most 64 per thread). Loop: `from.readable()`,
-then `try_io(Interest::READABLE, || splice(from → pipe, 512 KiB, SPLICE_F_MOVE|SPLICE_F_NONBLOCK))`;
+`probe()` builds a loopback pair and probes `TCP_ULP` + `TLS_TX`/`TLS_RX` independently for
+AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305, returning `KernelCaps` (`KernelCaps::NONE`
+cleanly on kernels without `CONFIG_TLS`). After an RX install, `TLS_RX_EXPECT_NO_PAD` (4) is
+set best-effort (Linux 6.0+, cached after `ENOPROTOOPT`/`EOPNOTSUPP`): Xray's clients never
+pad, and a padded record is still decrypted correctly, a second time (`TlsRxNoPadViolation` in
+`/proc/net/tls_stat`; the UML e2e asserts it does not grow). Unit tests cover struct layouts
+and the `ENOENT` path. `splice`: thread-local pool of non-blocking pipes
+(`pipe2(O_NONBLOCK|O_CLOEXEC)`, `F_SETPIPE_SZ` to 256 KiB, at most 16 per worker and 64
+globally to stay well under `fs.pipe-user-pages-soft`). Loop: `from.readable()`, then
+`try_io(Interest::READABLE, || splice(from → pipe, 256 KiB, SPLICE_F_MOVE|SPLICE_F_NONBLOCK))`;
 0 = EOF; then drain the pipe into `to` with `to.writable()` + try_io splice. A pipe that
-still holds data on error is closed, not pooled. Loopback unit tests verify `splice` and EOF propagation.
-The User-Mode Linux suite exercises kernel TLS transmit and receive.
+still holds data on error is closed, not pooled. Loopback unit tests verify `splice` and EOF
+propagation. The User-Mode Linux suite exercises kernel TLS transmit and receive.
 
 ## Sockets and destinations — `src/net.rs`
 
 `LocalAddrs` collects interface addresses through `getifaddrs`. The server
-refreshes the list every 60 seconds and on reload. Destination checks inspect
-embedded IPv4 addresses in mapped, compatible, NAT64, 6to4, and Teredo
-addresses. Even with private destinations enabled, the server rejects its own
-non-loopback addresses and infrastructure ranges. TCP destinations also
+refreshes the list every 60 seconds and on reload. Destination checks inspect embedded IPv4 addresses in mapped, compatible, SIIT
+(`::ffff:0:0/96`), ISATAP (`fe80::5efe:*`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`
+unconditionally blocked), 6to4, and Teredo addresses. Even with private destinations enabled,
+the server rejects its own non-loopback addresses and infrastructure ranges. TCP destinations also
 exclude the active monitor. UDP may use the same address and port because
 the monitor listens on TCP.
 

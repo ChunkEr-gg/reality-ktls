@@ -64,7 +64,7 @@ server_names = ["www.example.com"]
 [ktls]
 domains = ["vpn.example.org"]  # "*.example.org" covers one label, as in a certificate
 # Copy the certificate here (see reality-ktls.service for the permissions);
-# `check` runs unprivileged and cannot traverse certbot's root-only live/ dir.
+# the service runs unprivileged and cannot traverse certbot's root-only live/ dir.
 # deploy/certbot-deploy-hook.sh does the copy and reload on every renewal.
 # The certificate must be valid for every name in domains, or loading fails.
 cert = "/etc/reality-ktls/fullchain.pem"

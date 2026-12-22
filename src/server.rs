@@ -1,17 +1,21 @@
-//! OWNER: lead. Listener, ClientHello router, shared state, reload.
+//! Listener, ClientHello router, shared state, reload.
 
 mod monitor;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::net::TcpStream;
 
 use crate::config::Config;
 use crate::dns::Resolver;
 use crate::ktls::accept::KtlsState;
+use crate::ktls::sol::KernelCaps;
 use crate::net::{self, LocalAddrs};
 use crate::outbound::Outbound;
 use crate::reality::{self, Outcome, RealityState};
@@ -19,6 +23,35 @@ use crate::session::ctx::Activity;
 use crate::session::mux::XudpCache;
 use crate::session::{run, stream, tcp};
 use crate::tls::hello::{self, ClientHello, ReadHello};
+
+/// Process-wide lightweight counters exposed on `/metrics`, carried across reloads.
+#[derive(Default)]
+pub struct Stats {
+    pub reality_ok: AtomicU64,
+    pub reality_failed: AtomicU64,
+    pub ktls_ok: AtomicU64,
+    pub ktls_failed: AtomicU64,
+    pub bytes_up: AtomicU64,
+    pub bytes_down: AtomicU64,
+}
+
+impl Stats {
+    pub fn record_session(&self, path: &str, ok: bool, up: u64, down: u64) {
+        let counter = match (path, ok) {
+            ("reality", true) => &self.reality_ok,
+            ("reality", false) => &self.reality_failed,
+            (_, true) => &self.ktls_ok,
+            (_, false) => &self.ktls_failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if up > 0 {
+            self.bytes_up.fetch_add(up, Ordering::Relaxed);
+        }
+        if down > 0 {
+            self.bytes_down.fetch_add(down, Ordering::Relaxed);
+        }
+    }
+}
 
 pub struct Shared {
     pub config: Config,
@@ -31,17 +64,23 @@ pub struct Shared {
     pub outbound: Outbound,
     /// Process-wide, so a reload does not split a XUDP GlobalID's mapping.
     pub xudp: Arc<XudpCache>,
-    /// Whether SOL_TLS is usable, probed once per generation. Independent of
+    /// Process-wide session & traffic counters for `/metrics`.
+    pub stats: Arc<Stats>,
+    /// Per-AEAD kernel TLS support, probed once per generation. Independent of
     /// the optional `[ktls]` section: a REALITY-only deployment is entitled to
     /// kernel offload too.
-    pub kernel: bool,
+    pub kernel: KernelCaps,
 }
 
 impl Shared {
     pub fn build(config: Config, no_kernel: bool, previous: Option<&Shared>) -> Result<Self, String> {
         // `[ktls].kernel = false` is a global disable; `--no-kernel-tls` too.
         // Anything else may use the kernel, whether or not [ktls] is configured.
-        let kernel = !no_kernel && !config.ktls.as_ref().is_some_and(|k| !k.kernel) && crate::ktls::sol::probe();
+        let kernel = if !no_kernel && !config.ktls.as_ref().is_some_and(|k| !k.kernel) {
+            crate::ktls::sol::probe()
+        } else {
+            KernelCaps::NONE
+        };
         let reality = match &config.reality {
             Some(r) => {
                 let mut state = RealityState::new(r, &config.users)?;
@@ -102,6 +141,9 @@ impl Shared {
             xudp: previous
                 .map(|p| Arc::clone(&p.xudp))
                 .unwrap_or_else(|| Arc::new(XudpCache::new())),
+            stats: previous
+                .map(|p| Arc::clone(&p.stats))
+                .unwrap_or_else(|| Arc::new(Stats::default())),
             kernel,
         })
     }
@@ -109,6 +151,9 @@ impl Shared {
 
 /// `*.example.com` matches one or more labels in front of example.com.
 pub fn name_matches(pattern: &str, name: &str) -> bool {
+    if name.contains('*') {
+        return false;
+    }
     match pattern.strip_prefix("*.") {
         Some(suffix) => {
             name.len() > suffix.len() + 1
@@ -123,6 +168,9 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 /// way a certificate's wildcard does (RFC 6125 6.4.3). kTLS serves its own
 /// certificate, so it takes only the names that certificate can be valid for.
 pub fn cert_name_matches(pattern: &str, name: &str) -> bool {
+    if name.contains('*') {
+        return false;
+    }
     match pattern.strip_prefix("*.") {
         Some(suffix) => name_matches(pattern, name) && !name[..name.len() - suffix.len() - 1].contains('.'),
         None => pattern == name,
@@ -194,23 +242,18 @@ impl Limiter {
         new != old
     }
 
-    /// Waits for a slot. Never `None`; the `Option` keeps the call sites'
-    /// shape from when this was a closable semaphore.
-    async fn admit(self: &Arc<Self>) -> Option<Admission> {
+    /// Waits until a slot is available. Only the caller can cancel this wait.
+    async fn admit(self: &Arc<Self>) -> Admission {
+        if let Some(slot) = self.try_admit() {
+            return slot;
+        }
         loop {
-            // Registered before the check, so a slot freed in between still
-            // wakes this waiter.
+            // Register before rechecking to avoid missing a release.
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            {
-                let mut s = self.slots();
-                if s.used < s.max {
-                    s.used += 1;
-                    return Some(Admission {
-                        limiter: Arc::clone(self),
-                    });
-                }
+            if let Some(slot) = self.try_admit() {
+                return slot;
             }
             freed.await;
         }
@@ -277,28 +320,28 @@ pub async fn serve(
     let metrics_listen = config.metrics_listen;
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
     log_ready(&shared, no_kernel);
+    let stats = Arc::clone(&shared.stats);
     let current: Current = Arc::new(RwLock::new(shared));
-    let workers = Arc::new(spawn_workers()?);
+    let (workers, _worker_handles) = spawn_workers(Arc::clone(&handshakes), Arc::clone(&covers))?;
+    let workers = Arc::new(workers);
 
+    let mut accept_tasks = Vec::with_capacity(listeners.len());
     for std_listener in listeners {
         std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let listener = TcpListener::from_std(std_listener).map_err(|e| e.to_string())?;
-        crate::log!(
-            2,
-            "listening",
-            addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_default()
-        );
-        tokio::spawn(accept_loop(
+        let addr = std_listener.local_addr().map(|a| a.to_string()).unwrap_or_default();
+        // SAFETY: `std_listener` owns its socket fd and stays alive inside `AsyncFd`.
+        let listener =
+            unsafe { AsyncFd::register_with_interest(std_listener, Interest::READABLE) }.map_err(|e| e.to_string())?;
+        crate::log!(2, "listening", addr = addr);
+        accept_tasks.push(tokio::spawn(accept_loop(
             listener,
             Arc::clone(&current),
             Arc::clone(&limiter),
-            Arc::clone(&handshakes),
-            Arc::clone(&covers),
             Arc::clone(&workers),
-        ));
+        )));
     }
 
-    {
+    let sweep_task = {
         let current = Arc::clone(&current);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -310,12 +353,24 @@ pub async fn serve(
                     s.xudp.sweep();
                 }
             }
-        });
-    }
+        })
+    };
 
-    if let Some(addr) = metrics_listen {
-        monitor::start(addr, Arc::clone(&workers), Arc::clone(&limiter)).await?;
-    }
+    let monitor_task = if let Some(addr) = metrics_listen {
+        Some(
+            monitor::start(
+                addr,
+                Arc::clone(&workers),
+                Arc::clone(&limiter),
+                Arc::clone(&handshakes),
+                Arc::clone(&covers),
+                stats,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     net::sd_notify("READY=1");
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
@@ -370,6 +425,18 @@ pub async fn serve(
     }
     net::sd_notify("STOPPING=1");
     crate::log!(2, "stopping");
+    for task in accept_tasks {
+        task.abort();
+    }
+    sweep_task.abort();
+    if let Some(task) = monitor_task {
+        task.abort();
+    }
+    if let Ok(shared) = current.read()
+        && let Some(r) = &shared.reality
+    {
+        r.covers.stop_prober();
+    }
     Ok(())
 }
 
@@ -379,10 +446,10 @@ fn log_ready(shared: &Shared, no_kernel: bool) {
         "ready",
         reality = shared.reality.is_some(),
         ktls = shared.ktls.is_some(),
-        kernel_tls = shared.kernel,
+        kernel_tls = shared.kernel.any(),
         users = shared.config.users.len()
     );
-    if shared.kernel {
+    if shared.kernel.any() {
         return;
     }
     // Telling the operator to load a module they deliberately skipped is noise.
@@ -413,23 +480,59 @@ struct Job {
     peer: SocketAddr,
     shared: Arc<Shared>,
     permit: Admission,
-    handshakes: Arc<Limiter>,
-    covers: Arc<Limiter>,
 }
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
 
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Workers {
     senders: Vec<tokio::sync::mpsc::Sender<Job>>,
+    active: Vec<Arc<AtomicUsize>>,
     rejected: AtomicU64,
 }
 
 impl Workers {
+    /// Picks the least-loaded worker (active sessions + queued jobs) with
+    /// available queue space, breaking ties round-robin via `next`. Falls back
+    /// to trying every worker so a full queue never drops a job while another
+    /// worker has room.
     fn dispatch(&self, mut job: Job, next: &mut usize) {
-        for _ in &self.senders {
-            let tx = &self.senders[*next];
-            *next = (*next + 1) % self.senders.len();
-            match tx.try_send(job) {
+        let n = self.senders.len();
+        if n == 0 {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let start = *next % n;
+        let mut best = None;
+        let mut best_load = usize::MAX;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let cap = self.senders[idx].capacity();
+            if cap == 0 {
+                continue;
+            }
+            let queued = self.senders[idx].max_capacity() - cap;
+            let load = self.active[idx].load(Ordering::Relaxed) + queued;
+            if load < best_load {
+                best_load = load;
+                best = Some(idx);
+                if load == 0 {
+                    break;
+                }
+            }
+        }
+        let first = best.unwrap_or(start);
+        *next = (first + 1) % n;
+        for offset in 0..n {
+            let idx = (first + offset) % n;
+            match self.senders[idx].try_send(job) {
                 Ok(()) => return,
                 Err(e) => job = e.into_inner(),
             }
@@ -441,16 +544,25 @@ impl Workers {
 
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
-fn spawn_workers() -> Result<Workers, String> {
+fn spawn_workers(
+    handshakes: Arc<Limiter>,
+    covers: Arc<Limiter>,
+) -> Result<(Workers, Vec<std::thread::JoinHandle<()>>), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut senders = Vec::with_capacity(n);
+    let mut active = Vec::with_capacity(n);
+    let mut handles = Vec::with_capacity(n);
     for i in 0..n {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(WORKER_QUEUE_CAPACITY);
+        let load = Arc::new(AtomicUsize::new(0));
+        let worker_load = Arc::clone(&load);
+        let handshakes = Arc::clone(&handshakes);
+        let covers = Arc::clone(&covers);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
                 let local = tokio::task::LocalSet::new();
@@ -459,8 +571,13 @@ fn spawn_workers() -> Result<Workers, String> {
                         let Ok(sock) = TcpStream::from_std(job.sock) else {
                             continue;
                         };
+                        worker_load.fetch_add(1, Ordering::Relaxed);
+                        let guard = ActiveGuard(Arc::clone(&worker_load));
+                        let handshakes = Arc::clone(&handshakes);
+                        let covers = Arc::clone(&covers);
                         tokio::task::spawn_local(async move {
-                            handle(job.shared, sock, job.peer, &job.handshakes, &job.covers).await;
+                            let _active = guard;
+                            handle(job.shared, sock, job.peer, &handshakes, &covers).await;
                             drop(job.permit);
                         });
                     }
@@ -468,19 +585,66 @@ fn spawn_workers() -> Result<Workers, String> {
             })
             .map_err(|e| e.to_string())?;
         senders.push(tx);
+        active.push(load);
+        handles.push(handle);
     }
-    Ok(Workers {
-        senders,
-        rejected: AtomicU64::new(0),
-    })
+    Ok((
+        Workers {
+            senders,
+            active,
+            rejected: AtomicU64::new(0),
+        },
+        handles,
+    ))
+}
+
+/// Accepts one connection directly into a nonblocking `std::net::TcpStream`
+/// without registering/unregistering it on the main runtime's epoll instance.
+fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net::TcpStream, SocketAddr)> {
+    // SAFETY: sockaddr_storage is plain data; accept4 fills it and updates `len`.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `listener_fd` is a valid open listening socket, and `storage`/`len`
+    // are valid out-parameters for `accept4`.
+    let fd = unsafe {
+        libc::accept4(
+            listener_fd,
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut len,
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh open socket descriptor owned exclusively by us.
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    let peer = match i32::from(storage.ss_family) {
+        libc::AF_INET if (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() => {
+            // SAFETY: family checked and length verified.
+            let sa = unsafe { std::ptr::read_unaligned((&raw const storage).cast::<libc::sockaddr_in>()) };
+            SocketAddr::from((
+                std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)),
+                u16::from_be(sa.sin_port),
+            ))
+        }
+        libc::AF_INET6 if (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: family checked and length verified.
+            let sa = unsafe { std::ptr::read_unaligned((&raw const storage).cast::<libc::sockaddr_in6>()) };
+            SocketAddr::from((
+                std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr),
+                u16::from_be(sa.sin6_port),
+            ))
+        }
+        _ => stream.peer_addr()?,
+    };
+    Ok((stream, peer))
 }
 
 async fn accept_loop(
-    listener: TcpListener,
+    listener: AsyncFd<std::net::TcpListener>,
     current: Current,
     limiter: Arc<Limiter>,
-    handshakes: Arc<Limiter>,
-    covers: Arc<Limiter>,
     workers: Arc<Workers>,
 ) {
     let mut next = 0_usize;
@@ -488,31 +652,46 @@ async fn accept_loop(
         // Accept first. Taking a permit while parked in accept() means every
         // idle listener permanently holds one, starving the busy listener when
         // the cap is small.
-        let (sock, peer) = match listener.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                // EMFILE and friends: back off instead of spinning.
-                crate::log!(1, "accept_failed", error = e);
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+        let (sock, peer) = loop {
+            let mut guard = match listener.readable().await {
+                Ok(g) => g,
+                Err(e) => {
+                    crate::log!(1, "accept_failed", error = e);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            match guard.try_io(|inner| accept_raw(inner.as_raw_fd())) {
+                Ok(Ok(x)) => break x,
+                Ok(Err(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    // EMFILE and friends: back off instead of spinning.
+                    crate::log!(1, "accept_failed", error = e);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(_would_block) => continue,
             }
         };
-        let Some(permit) = limiter.admit().await else {
-            return;
-        };
+        let permit = limiter.admit().await;
         let shared = match current.read() {
             Ok(s) => Arc::clone(&s),
             Err(_) => continue,
         };
-        let Ok(sock) = sock.into_std() else { continue };
         workers.dispatch(
             Job {
                 sock,
                 peer,
                 shared,
                 permit,
-                handshakes: Arc::clone(&handshakes),
-                covers: Arc::clone(&covers),
             },
             &mut next,
         );
@@ -524,8 +703,8 @@ async fn accept_loop(
 /// handshake that does not finish in time.
 async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Admission> {
     match tokio::time::timeout(shared.config.handshake_timeout, handshakes.admit()).await {
-        Ok(Some(slot)) => Some(slot),
-        _ => {
+        Ok(slot) => Some(slot),
+        Err(_) => {
             crate::log!(1, "handshake_slots_exhausted", max = shared.config.max_handshakes);
             None
         }
@@ -544,7 +723,7 @@ async fn handle(
     let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
         Ok(ReadHello::Hello(h)) => h,
         Ok(ReadHello::NotHello(bytes)) => return to_cover(&shared, sock, bytes, covers).await,
-        Err(_) => return,
+        Ok(ReadHello::Closed) | Err(_) => return,
     };
     let timeout = shared.config.handshake_timeout;
     match route(&shared, &hello) {
@@ -553,7 +732,7 @@ async fn handle(
             let Some(slot) = handshake_slot(&shared, handshakes).await else {
                 return net::set_linger_zero(&sock);
             };
-            let result = crate::ktls::accept::handshake(k, &mut sock, &hello, timeout).await;
+            let result = crate::ktls::accept::handshake(k, &mut sock, &hello, timeout, shared.kernel.any()).await;
             drop(slot);
             // The parsed hello (two copies of up to 16 KiB and more) is done
             // with; don't carry it through the session.
@@ -676,13 +855,12 @@ mod tests {
             peer,
             shared: Arc::clone(&shared),
             permit: limiter.try_admit().unwrap(),
-            handshakes: Arc::clone(&limiter),
-            covers: Arc::clone(&limiter),
         };
         let (first, mut first_rx) = tokio::sync::mpsc::channel(1);
         let (second, mut second_rx) = tokio::sync::mpsc::channel(1);
         let workers = Workers {
             senders: vec![first, second],
+            active: vec![Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))],
             rejected: AtomicU64::new(0),
         };
         // Start from the same full queue to exercise the fallback.
@@ -695,6 +873,47 @@ mod tests {
         drop(first_rx.try_recv().unwrap());
         drop(second_rx.try_recv().unwrap());
         assert_eq!(limiter.available(), 3);
+    }
+
+    #[tokio::test]
+    async fn dispatch_prefers_least_loaded_worker() {
+        let config = crate::config::parse(
+            r#"
+            [reality]
+            private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
+            covers = ["127.0.0.1:1"]
+            server_names = ["test.example"]
+            [[users]]
+            name = "test"
+            uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+        "#,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        let shared = Arc::new(Shared::build(config, true, None).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let sock = std::net::TcpStream::connect(peer).unwrap();
+        let limiter = Limiter::new(4);
+        let (tx0, mut rx0) = tokio::sync::mpsc::channel(4);
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(4);
+        let workers = Workers {
+            senders: vec![tx0, tx1],
+            active: vec![Arc::new(AtomicUsize::new(10)), Arc::new(AtomicUsize::new(1))],
+            rejected: AtomicU64::new(0),
+        };
+        let mut next = 0;
+        workers.dispatch(
+            Job {
+                sock: sock.try_clone().unwrap(),
+                peer,
+                shared: Arc::clone(&shared),
+                permit: limiter.try_admit().unwrap(),
+            },
+            &mut next,
+        );
+        assert!(rx0.try_recv().is_err(), "busy worker 0 should be skipped");
+        assert!(rx1.try_recv().is_ok(), "lighter worker 1 should receive the job");
     }
 
     /// Cover relays get half the connection slots, never none, and a full
@@ -718,7 +937,7 @@ mod tests {
         let limiter = Limiter::new(4);
         let mut live: Vec<Admission> = Vec::new();
         for _ in 0..4 {
-            live.push(limiter.admit().await.unwrap());
+            live.push(limiter.admit().await);
         }
         assert!(limiter.resize(2));
         assert!(!limiter.resize(2), "an unchanged limit is not a change");
@@ -736,26 +955,26 @@ mod tests {
     #[tokio::test]
     async fn raising_the_limit_admits_waiters_and_cancels_debt() {
         let limiter = Limiter::new(1);
-        let first = limiter.admit().await.unwrap();
+        let first = limiter.admit().await;
         let waiter = tokio::spawn({
             let limiter = Arc::clone(&limiter);
-            async move { limiter.admit().await.is_some() }
+            async move { limiter.admit().await }
         });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
         limiter.resize(2);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), waiter)
-                .await
-                .unwrap()
-                .unwrap()
-        );
+        let second = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(limiter.available(), 0);
+        drop(second);
         drop(first);
 
         let limiter = Limiter::new(4);
         let mut live = Vec::new();
         for _ in 0..4 {
-            live.push(limiter.admit().await.unwrap());
+            live.push(limiter.admit().await);
         }
         limiter.resize(2);
         limiter.resize(3);
@@ -770,7 +989,7 @@ mod tests {
         let limiter = Limiter::new(8);
         let mut live = Vec::new();
         for _ in 0..8 {
-            live.push(limiter.admit().await.unwrap());
+            live.push(limiter.admit().await);
         }
         let waiter = tokio::spawn({
             let limiter = Arc::clone(&limiter);
@@ -783,7 +1002,7 @@ mod tests {
         assert!(!waiter.is_finished(), "admitted with seven live under a limit of four");
         live.truncate(3);
         let admitted = tokio::time::timeout(Duration::from_secs(5), waiter).await;
-        let _held = admitted.unwrap().unwrap().expect("admitted once under the limit");
+        let _held = admitted.expect("admitted once under the limit").unwrap();
         assert_eq!(limiter.available(), 0, "three live plus the waiter is the limit");
     }
 

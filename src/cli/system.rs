@@ -24,9 +24,18 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Whether `cmd` is on PATH.
+/// Whether `cmd` is an executable file on PATH.
 pub fn have(cmd: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+    std::env::var_os("PATH").is_some_and(|p| {
+        std::env::split_paths(&p).any(|d| {
+            let full = d.join(cmd);
+            full.is_file()
+                && cstr(&full).is_ok_and(|c| {
+                    // SAFETY: `c` is a valid NUL-terminated path string.
+                    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
+                })
+        })
+    })
 }
 
 /// Runs a command to completion and returns its stdout; stderr becomes the
@@ -197,15 +206,24 @@ impl ServicePathMask {
                 .iter()
                 .any(|destination| path.starts_with(destination))
         };
-        if exposed(path) {
-            return false;
-        }
         let hidden = |path: &Path| {
             (self.home && ["/home", "/root", "/run/user"].iter().any(|p| path.starts_with(p)))
                 || (self.tmp && ["/tmp", "/var/tmp"].iter().any(|p| path.starts_with(p)))
         };
+        // Check symlink target before trusting an exposed prefix so a link
+        // inside a bind-mounted directory pointing into a hidden path is caught.
+        if let Ok(resolved) = std::fs::canonicalize(path)
+            && hidden(&resolved)
+            && !exposed(&resolved)
+        {
+            return true;
+        }
+        if exposed(path) {
+            return false;
+        }
         path.ancestors().any(|p| {
-            hidden(p) || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved) && !exposed(&resolved))
+            (hidden(p) && !exposed(p))
+                || std::fs::canonicalize(p).is_ok_and(|resolved| hidden(&resolved) && !exposed(&resolved))
         })
     }
 }
@@ -214,14 +232,34 @@ fn cstr(p: &Path) -> Res<CString> {
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| format!("{}: bad path", p.display()))
 }
 
-/// The uid and primary gid of the user `name`.
+/// The uid and primary gid of the user `name` (thread-safe via `getpwnam_r`).
 pub fn user_ids(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
     let n = CString::new(name).ok()?;
-    // SAFETY: getpwnam returns a pointer into static storage or null; it is
-    // read immediately.
-    let p = unsafe { libc::getpwnam(n.as_ptr()) };
-    // SAFETY: non-null pointers from getpwnam point to a valid passwd.
-    (!p.is_null()).then(|| unsafe { ((*p).pw_uid, (*p).pw_gid) })
+    let mut size = 1024usize;
+    for _ in 0..8 {
+        let mut buf = vec![0u8; size];
+        // SAFETY: `passwd` is plain C data zero-initialized before `getpwnam_r`.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `n`, `pwd`, `buf`, and `result` are valid pointers for `getpwnam_r`.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                n.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            return (!result.is_null()).then_some((pwd.pw_uid, pwd.pw_gid));
+        }
+        if rc != libc::ERANGE {
+            return None;
+        }
+        size = size.saturating_mul(2);
+    }
+    None
 }
 
 /// Whether the user `name` can read every one of `files`, as the kernel
@@ -230,39 +268,52 @@ pub fn user_ids(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
 /// As anyone but root it can only check its own user; false otherwise, or if
 /// the check cannot run.
 pub fn readable_by(name: &str, files: &[&Path]) -> bool {
-    use std::os::unix::process::CommandExt;
     let Some((uid, gid)) = user_ids(name) else { return false };
-    let mut c = Command::new("test");
-    for (i, f) in files.iter().enumerate() {
-        if i > 0 {
-            c.arg("-a");
-        }
-        c.arg("-r").arg(f);
-    }
-    if is_root() {
-        let Some(groups) = CString::new(name).ok().and_then(|n| group_list(&n, gid)) else {
+    let groups = if is_root() {
+        let Some(g) = CString::new(name).ok().and_then(|n| group_list(&n, gid)) else {
             return false;
         };
-        // SAFETY: only async-signal-safe syscalls between fork and exec; the
-        // group list was built before the fork.
-        unsafe {
-            c.pre_exec(move || {
-                if libc::setgroups(groups.len(), groups.as_ptr()) != 0
-                    || libc::setgid(gid) != 0
-                    || libc::setuid(uid) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        Some(g)
     } else {
         // SAFETY: getuid has no preconditions.
         if uid != unsafe { libc::getuid() } {
             return false;
         }
+        None
+    };
+    let test_bin = ["/usr/bin/test", "/bin/test"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("test");
+    for f in files {
+        let mut c = Command::new(test_bin);
+        c.arg("-r").arg(f);
+        if let Some(groups) = groups.clone() {
+            // SAFETY: only async-signal-safe syscalls between fork and exec; the
+            // group list was built before the fork.
+            unsafe {
+                c.pre_exec(move || {
+                    if libc::setgroups(groups.len(), groups.as_ptr()) != 0
+                        || libc::setgid(gid) != 0
+                        || libc::setuid(uid) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let ok = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return false;
+        }
     }
-    c.stdin(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+    true
 }
 
 /// The groups `name` belongs to (primary `gid` included), as initgroups
@@ -285,11 +336,31 @@ fn group_list(name: &CString, gid: libc::gid_t) -> Option<Vec<libc::gid_t>> {
 
 pub fn group_id(name: &str) -> Option<libc::gid_t> {
     let n = CString::new(name).ok()?;
-    // SAFETY: getgrnam returns a pointer into static storage or null; it is
-    // read immediately.
-    let g = unsafe { libc::getgrnam(n.as_ptr()) };
-    // SAFETY: non-null pointers from getgrnam point to a valid group.
-    (!g.is_null()).then(|| unsafe { (*g).gr_gid })
+    let mut size = 1024usize;
+    for _ in 0..8 {
+        let mut buf = vec![0u8; size];
+        // SAFETY: `group` is plain C data zero-initialized before `getgrnam_r`.
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `n`, `grp`, `buf`, and `result` are valid pointers for `getgrnam_r`.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                n.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            return (!result.is_null()).then_some(grp.gr_gid);
+        }
+        if rc != libc::ERANGE {
+            return None;
+        }
+        size = size.saturating_mul(2);
+    }
+    None
 }
 
 /// `chgrp group path`, the owner unchanged (only as root; a no-op otherwise).
@@ -351,18 +422,21 @@ pub fn write_config_with_backup(path: &Path, text: &str, backup: &Path) -> Res<(
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
         give_group(dir, ACCOUNT)?;
     }
+    // Create 0600 first so group-read is never exposed to root's default group
+    // before `give_group` assigns the service group.
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o640)
+        .mode(0o600)
         .open(path)
-        .map_err(show)?;
-    // The umask may have taken the group bit; the service group must read it.
-    f.set_permissions(std::fs::Permissions::from_mode(0o640))
         .map_err(show)?;
     f.write_all(text.as_bytes()).map_err(show)?;
     f.sync_all().map_err(show)?;
-    give_group(path, ACCOUNT)
+    give_group(path, ACCOUNT)?;
+    // The umask may have taken the group bit; the service group must read it.
+    f.set_permissions(std::fs::Permissions::from_mode(0o640))
+        .map_err(show)?;
+    sync_dir(path).map_err(show)
 }
 
 /// Replaces `f`'s contents with `text` and waits for the disk.
@@ -408,15 +482,20 @@ fn dir_writable(path: &Path) -> bool {
 /// is replaced, never written through.
 pub fn write_snapshot(path: &Path, text: &str, bak: &Path) -> Res<()> {
     let mut tmp = bak.as_os_str().to_owned();
-    tmp.push(format!(".tmp{}", std::process::id()));
+    tmp.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        crate::util::hex(&crate::util::random_bytes::<4>())
+    ));
     let tmp = PathBuf::from(tmp);
     let show = |e: std::io::Error| format!("{}: {e}", bak.display());
+    // Never make a config backup world-readable or executable even if the
+    // original config had looser permissions.
     let mode = std::fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .permissions()
         .mode()
-        & 0o777;
-    let _ = std::fs::remove_file(&tmp);
+        & 0o640;
     let created = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -445,24 +524,27 @@ pub fn backup_path(path: &Path) -> PathBuf {
 
 /// Creates the service account when it is missing; true when created.
 pub fn ensure_account() -> Res<bool> {
-    if group_id(ACCOUNT).is_some() && run("id", &["-u", ACCOUNT]).is_ok() {
+    let has_user = user_ids(ACCOUNT).is_some();
+    let has_group = group_id(ACCOUNT).is_some();
+    if has_user && has_group {
         return Ok(false);
+    }
+    if !has_group && has_user {
+        run("groupadd", &["--system", ACCOUNT])?;
+        return Ok(true);
     }
     let nologin = ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"]
         .into_iter()
         .find(|p| Path::new(p).exists())
         .unwrap_or("/bin/false");
-    run(
-        "useradd",
-        &[
-            "--system",
-            "--no-create-home",
-            "--user-group",
-            "--shell",
-            nologin,
-            ACCOUNT,
-        ],
-    )?;
+    let mut args = vec!["--system", "--no-create-home", "--shell", nologin];
+    if has_group {
+        args.extend(["--gid", ACCOUNT]);
+    } else {
+        args.push("--user-group");
+    }
+    args.push(ACCOUNT);
+    run("useradd", &args)?;
     Ok(true)
 }
 
@@ -474,7 +556,11 @@ pub fn ensure_account() -> Res<bool> {
 pub fn install_binary() -> Res<PathBuf> {
     let me = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
     let target = PathBuf::from(BIN_PATH);
-    let same = std::fs::canonicalize(&target).is_ok_and(|t| std::fs::canonicalize(&me).is_ok_and(|m| m == t));
+    // Replace a symlink at BIN_PATH rather than leaving the service pointing into
+    // a transient or user-owned build directory.
+    let target_is_link = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink());
+    let same = !target_is_link
+        && std::fs::canonicalize(&target).is_ok_and(|t| std::fs::canonicalize(&me).is_ok_and(|m| m == t));
     let hook_copy = Path::new(HOOK_BIN_PATH);
     let mut staged = Vec::new();
     let mut stage_all = || -> Res<()> {
@@ -501,6 +587,7 @@ pub fn install_binary() -> Res<PathBuf> {
             }
             return Err(format!("{}: {e}", to.display()));
         }
+        let _ = sync_dir(to);
     }
     Ok(target)
 }
@@ -520,7 +607,11 @@ pub fn binary_for_hook() -> Res<PathBuf> {
         HookBinary::Use(p) => Ok(p),
         HookBinary::Copy(p) => {
             let tmp = stage_binary(&me, &p, &root_only)?;
-            std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if let Err(e) = std::fs::rename(&tmp, &p) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{}: {e}", p.display()));
+            }
+            let _ = sync_dir(&p);
             Ok(p)
         }
     }
@@ -592,15 +683,73 @@ fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<P
             ));
         }
     }
-    let tmp = to.with_extension("new");
-    std::fs::copy(from, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(format!(
+        ".new-{}-{}",
+        std::process::id(),
+        crate::util::hex(&crate::util::random_bytes::<6>())
+    ));
+    let tmp = PathBuf::from(tmp);
+    let mut src = std::fs::File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let copy_res = (|| -> std::io::Result<()> {
+        std::io::copy(&mut src, &mut dst)?;
+        dst.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        dst.sync_all()
+    })();
+    if let Err(e) = copy_res {
+        drop(dst);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
     Ok(tmp)
 }
 
+fn write_system_file(path: &str, contents: &str, mode: u32) -> Res<()> {
+    let p = Path::new(path);
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        crate::util::hex(&crate::util::random_bytes::<4>())
+    ));
+    let tmp = PathBuf::from(tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let res = (|| -> std::io::Result<()> {
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, p)?;
+        sync_dir(p)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{path}: {e}"));
+    }
+    Ok(())
+}
+
 pub fn write_unit(bin: &Path, config: &Path) -> Res<()> {
-    std::fs::write(UNIT_PATH, unit_text(bin, config)).map_err(|e| format!("{UNIT_PATH}: {e}"))?;
+    for p in [bin, config] {
+        if p.as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'\n' | b'\r' | 0))
+        {
+            return Err(format!("{}: path cannot contain newlines or NUL bytes", p.display()));
+        }
+    }
+    write_system_file(UNIT_PATH, &unit_text(bin, config), 0o644)?;
     systemctl(&["daemon-reload"])
 }
 
@@ -616,7 +765,7 @@ pub fn tls_module_loaded() -> bool {
 /// Loads the tls module now and at every boot.
 pub fn load_tls_module() -> Res<()> {
     run("modprobe", &["tls"])?;
-    std::fs::write(MODULES_LOAD, "tls\n").map_err(|e| format!("{MODULES_LOAD}: {e}"))
+    write_system_file(MODULES_LOAD, "tls\n", 0o644)
 }
 
 /// Whether the network tuning is installed.
@@ -628,7 +777,7 @@ pub fn tuning_installed() -> bool {
 /// some key cannot be applied (a kernel without BBR, say): the error says
 /// which, and the rest is in effect.
 pub fn install_tuning() -> Res<()> {
-    std::fs::write(SYSCTL_PATH, SYSCTL).map_err(|e| format!("{SYSCTL_PATH}: {e}"))?;
+    write_system_file(SYSCTL_PATH, SYSCTL, 0o644)?;
     run("sysctl", &["-p", SYSCTL_PATH]).map(drop)
 }
 

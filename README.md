@@ -139,9 +139,9 @@ For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
 ```sh
 reality-ktls setup | menu | user ...
 reality-ktls generate x25519 | uuid | short-id
-reality-ktls check -c /etc/reality-ktls/config.toml
+reality-ktls check -c /etc/reality-ktls/config.toml [--ignore-bind-overlap]
 reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
-reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--format xray]
+reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--port PORT] [--format xray]
 reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 ```
 
@@ -236,15 +236,17 @@ reality-ktls client --link-file alice.link
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
-The client listens on `127.0.0.1:1080` by default. Use `--listen [::1]:1080`
-for IPv6 loopback or `--link-file -` to read the link from stdin. Configure
-applications to resolve destination names through SOCKS5 so that the backend
-performs the DNS lookup. SOCKS5 supports TCP CONNECT and UDP ASSOCIATE. TCP can
-use Vision on REALITY, including Direct for compatible inner TLS sessions.
-The backend sends its TCP response header with the destination's first bytes,
-so a destination dial failure closes the stream after the SOCKS5 CONNECT reply.
-UDP uses plain VLESS datagrams with one tunnel per destination. XUDP
-multiplexing is currently available through external clients such as Xray-core.
+The client listens on `127.0.0.1:1080` by default. Options:
+
+- `--listen LOOPBACK:PORT`: local SOCKS5 listener (for example `[::1]:1080`).
+- `--http-listen LOOPBACK:PORT`: optional local HTTP/1.1 proxy supporting `CONNECT` and plain `http://` request forwarding.
+- `--link-file FILE`: read one `vless://` link from `FILE`, or `-` for stdin.
+- `--tls-pin SHA256`: 64-hex leaf certificate SHA-256 fingerprint for TLS links.
+- `--xudp`: multiplex SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram); without `--xudp`, UDP uses plain VLESS datagrams with one tunnel per destination.
+- `--no-kernel-tls`: keep TLS in userspace even when kernel `SOL_TLS` is available.
+- `--max-connections N`, `--connect-timeout SECS`, `--idle-timeout SECS`: bound local concurrency (1..=65536, default 1024), handshake deadline (default 15 s) and idle TCP tunnel lifetime (default 300 s).
+
+Configure applications to resolve destination names through SOCKS5 (or HTTP `CONNECT`) so that the backend performs the DNS lookup. SOCKS5 supports TCP CONNECT and UDP ASSOCIATE. TCP can use Vision on REALITY, including Direct splice for compatible inner TLS sessions, and kernel TLS when available. The backend sends its TCP response header with the destination's first bytes, so a destination dial failure closes the stream after the SOCKS5 CONNECT reply.
 
 The TLS path uses the system trust store and verifies the link's server name.
 For a self-signed certificate, supply the leaf certificate's SHA-256
@@ -273,8 +275,9 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
   created if missing.
 - **Handshake limits:** `max_handshakes` slots are shared by REALITY and kTLS handshakes,
   taken once the ClientHello has arrived (reading it is bounded by
-  `client_hello_timeout_ms`); each handshake has `handshake_timeout_ms`. Connections that
-  find no slot are reset, so a flood of slow handshakes cannot use up `max_connections`.
+  `client_hello_timeout_ms`). A connection waits up to `handshake_timeout_ms` for a
+  slot before it is reset. Once admitted, the handshake has its own
+  `handshake_timeout_ms` deadline. Waiting connections count toward `max_connections`.
   Relays to the cover (probes, unknown SNIs, failed authentication) may use at most half
   of `max_connections`; past that they are reset without dialling the cover.
 - **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
@@ -291,7 +294,7 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
 ### Monitoring and admission
 
 Set `metrics_listen = "127.0.0.1:9108"` at the top of the config and restart.
-The optional HTTP listener exposes `/healthz` for liveness, `/readyz` for
+The optional HTTP listener exposes `GET`/`HEAD` `/healthz` for liveness, `GET`/`HEAD` `/readyz` for
 connection slots, worker availability and queue headroom after listener setup, and `/metrics` for Prometheus.
 Scrape that loopback endpoint from a local agent with job name `reality-ktls`.
 Load `deploy/alerts.yml` in Prometheus and route its alerts through Alertmanager.
@@ -299,10 +302,15 @@ The outbound TCP policy reserves the active monitor address even when private
 egress is enabled. A UDP service can use the same address and port.
 On reload, listener changes wait for restart while user and routing changes take effect.
 
-Each worker accepts up to 64 queued connections. Dispatch tries other workers
-before closing a connection and counting a rejection. Metrics expose total queue
-depth, capacity, rejections and admitted connections. Direct and SOCKS5 address
-races allow four concurrent attempts per request.
+Each worker accepts up to 64 queued connections. Dispatch picks the least-loaded
+worker (active connections plus queued jobs) and tries other workers before
+closing a connection and counting a rejection. `/metrics` exposes
+`reality_ktls_ready`, `reality_ktls_admitted_connections`,
+`reality_ktls_queue_depth`, `reality_ktls_queue_capacity`,
+`reality_ktls_queue_rejections_total`, `reality_ktls_handshakes_active`,
+`reality_ktls_cover_relays_active`, `reality_ktls_sessions_total{path,outcome}`,
+and `reality_ktls_bytes_total{direction}`. Direct and SOCKS5 address races allow
+four concurrent attempts per request.
 
 ## Data plane
 

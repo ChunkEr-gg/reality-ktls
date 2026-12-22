@@ -1,18 +1,20 @@
 //! Client share links (vless:// URIs or Xray outbound JSON) for a user.
 
+use std::fmt::Write as _;
+
 use crate::config::Config;
 use crate::{crypto, util};
 
 fn percent(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                char::from(b).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// `s` as a JSON string body: quotes, backslashes and control characters
@@ -23,7 +25,9 @@ fn json(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -75,6 +79,9 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
         .iter()
         .find(|u| u.name == name)
         .ok_or(format!("share: no user `{name}`"))?;
+    if o.port == Some(0) {
+        return Err("share: --port must be nonzero".into());
+    }
     let port = o
         .port
         .unwrap_or_else(|| config.listen.first().map_or(443, |a| a.port()));
@@ -85,14 +92,22 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
         return Err(format!("share: --format must be uri or xray, not `{}`", o.format));
     }
     // --address, else the config's public_address.
-    let address = o.address.map(str::to_owned).or_else(|| config.public_address.clone());
-    if let Some(a) = &address
-        && a.contains(':')
-        && a.parse::<std::net::Ipv6Addr>().is_err()
+    let address = match o.address {
+        Some(raw) => {
+            let trimmed = raw
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+                .unwrap_or(raw);
+            crate::config::check_public_address(trimmed).map_err(|e| format!("share: {e}"))?;
+            Some(trimmed.to_owned())
+        }
+        None => config.public_address.clone(),
+    };
+    if let Some(s) = o.sni
+        && (s.starts_with("*.") || !crate::config::valid_server_name(s))
     {
-        return Err(format!(
-            "share: `{a}` carries a port; give the host only (and --port for the port)"
-        ));
+        return Err(format!("share: --sni `{s}` must be a concrete server name"));
     }
     // `--sni` can only serve one SNI namespace: route() checks the ktls domains
     // first, so a REALITY link carrying a ktls name is handed to rustls and can
@@ -114,7 +129,9 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
     if o.sni.is_some() && !sni_hits_ktls && !sni_hits_reality {
         return Err("share: --sni matches neither ktls.domains nor reality.server_names".into());
     }
-    if let Some(k) = &config.ktls {
+    if (o.sni.is_none() || sni_hits_ktls)
+        && let Some(k) = &config.ktls
+    {
         // A wildcard is not a usable SNI (`name_matches` rejects the bare
         // suffix) and stripping one gives a name the config never declares, so
         // both the SNI and the dial host come from a concrete entry.
@@ -150,7 +167,9 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
             None => notes.push("skipping the ktls link; ktls.domains are all wildcards (pass --sni)".into()),
         }
     }
-    if let Some(r) = &config.reality {
+    if (o.sni.is_none() || sni_hits_reality)
+        && let Some(r) = &config.reality
+    {
         let public = crypto::StaticX25519::new(&r.private_key)
             .ok_or("bad private key")?
             .public_key();
@@ -159,6 +178,7 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
         // A wildcard is not a usable SNI: `name_matches` rejects the bare
         // suffix, so exporting `*.example.com` would produce a dead link.
         let shadowed = |name: &str| config.ktls.as_ref().is_some_and(|k| ktls_sni_in(&k.domains, name));
+        let has_concrete = r.server_names.iter().any(|s| !s.starts_with("*."));
         let concrete = r
             .server_names
             .iter()
@@ -190,7 +210,12 @@ pub fn links(config: &Config, name: &str, o: &Opts) -> Result<Links, String> {
                 }));
             }
             (None, _) => {
-                notes.push("skipping the reality link; reality.server_names are all wildcards (pass --sni)".into())
+                let reason = if has_concrete {
+                    "every concrete entry in reality.server_names is shadowed by ktls.domains (pass --sni)"
+                } else {
+                    "reality.server_names are all wildcards (pass --sni)"
+                };
+                notes.push(format!("skipping the reality link; {reason}"));
             }
         }
     }
@@ -266,5 +291,69 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         c.ktls = None;
         let e = links(&c, "alice", &o).err().unwrap();
         assert!(e.contains("REALITY needs the server's address"), "{e}");
+    }
+
+    #[test]
+    fn share_validates_address_sni_and_scopes_to_sni_namespace() {
+        let text = r#"
+[reality]
+private_key = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY"
+covers = ["www.example.com:443"]
+server_names = ["*.cover.example"]
+
+[ktls]
+domains = ["vpn.example.org"]
+cert = "c.pem"
+key = "k.pem"
+
+[[users]]
+name = "alice"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+"#;
+        let c = crate::config::parse(text, std::path::Path::new("/")).unwrap();
+        // Passing --sni for ktls emits only the ktls link and no wildcard skip note for reality.
+        let l = links(
+            &c,
+            "alice",
+            &Opts {
+                address: Some("[2001:db8::1]"),
+                sni: Some("vpn.example.org"),
+                port: None,
+                format: "uri",
+            },
+        )
+        .unwrap();
+        assert_eq!(l.lines.len(), 1);
+        assert_eq!(l.lines[0].0, "ktls");
+        assert!(l.lines[0].1.contains("@[2001:db8::1]:443?"));
+        assert!(l.notes.is_empty(), "unexpected notes: {:?}", l.notes);
+
+        // URI-injecting --address and wildcard --sni are refused.
+        assert!(
+            links(
+                &c,
+                "alice",
+                &Opts {
+                    address: Some("evil.example?foo=bar"),
+                    sni: None,
+                    port: None,
+                    format: "uri",
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            links(
+                &c,
+                "alice",
+                &Opts {
+                    address: Some("203.0.113.1"),
+                    sni: Some("*.cover.example"),
+                    port: None,
+                    format: "uri",
+                }
+            )
+            .is_err()
+        );
     }
 }

@@ -7,11 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config;
-use crate::crypto::{self, Hash, StaticX25519};
+use crate::crypto::{self, StaticX25519};
 use crate::tls::hello::ClientHello;
+use crate::util::random_bytes;
 
 /// Fail closed (reject to the cover) once this many hellos are remembered.
 const REPLAY_CAP: usize = 1_000_000;
+const REPLAY_SHARDS: usize = 16;
+const REPLAY_SHARD_CAP: usize = REPLAY_CAP / REPLAY_SHARDS;
 const BUCKET_BURST: f64 = 64.0;
 const BUCKET_RATE: f64 = 16.0;
 
@@ -23,9 +26,11 @@ pub struct Authenticator {
     retention: Duration,
     /// Shared with the previous generation across a reload: rebuilding the
     /// authenticator must not reopen the replay window for hellos captured
-    /// before the reload.
-    replay: Arc<Mutex<Replay>>,
-    buckets: Mutex<Vec<Bucket>>,
+    /// before the reload. Sharded by a per-process keyed hash of `hello.random`
+    /// to avoid both global lock contention and targeted single-shard flooding.
+    replay: Arc<[Mutex<Replay>; REPLAY_SHARDS]>,
+    shard_salt: [u8; 8],
+    buckets: Vec<Mutex<Bucket>>,
 }
 
 pub struct Authed {
@@ -53,19 +58,22 @@ impl Authenticator {
             short_ids: users.iter().map(|u| u.short_id).collect(),
             max_diff_ms: u64::try_from(cfg.max_time_diff.as_millis()).unwrap_or(u64::MAX),
             retention: cfg.replay_retention(),
-            replay: Arc::new(Mutex::new(Replay {
-                seen: HashMap::new(),
-                last_purge: now,
+            replay: Arc::new(std::array::from_fn(|_| {
+                Mutex::new(Replay {
+                    seen: HashMap::new(),
+                    last_purge: now,
+                })
             })),
-            buckets: Mutex::new(
-                users
-                    .iter()
-                    .map(|_| Bucket {
+            shard_salt: random_bytes::<8>(),
+            buckets: users
+                .iter()
+                .map(|_| {
+                    Mutex::new(Bucket {
                         tokens: BUCKET_BURST,
                         last: now,
                     })
-                    .collect(),
-            ),
+                })
+                .collect(),
         })
     }
 
@@ -73,18 +81,20 @@ impl Authenticator {
     /// stay fresh: sharing them would break if the reload changed the user list.
     pub fn inherit_replay(&mut self, previous: &Authenticator) {
         self.replay = Arc::clone(&previous.replay);
+        self.shard_salt = previous.shard_salt;
     }
 
     /// SNI must equal a configured name, or match a `*.suffix` wildcard.
     pub fn server_name_allowed(&self, sni: &str) -> bool {
-        let sni = sni.to_ascii_lowercase();
+        let sni = sni.as_bytes();
         self.names.iter().any(|n| match n.strip_prefix("*.") {
             Some(suffix) => {
+                let suffix = suffix.as_bytes();
                 sni.len() > suffix.len() + 1
-                    && sni.ends_with(suffix)
-                    && sni.as_bytes()[sni.len() - suffix.len() - 1] == b'.'
+                    && sni[sni.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                    && sni[sni.len() - suffix.len() - 1] == b'.'
             }
-            None => *n == sni,
+            None => sni.eq_ignore_ascii_case(n.as_bytes()),
         })
     }
 
@@ -100,19 +110,21 @@ impl Authenticator {
             return None;
         }
         let client_pub = hello.reality_x25519()?;
-        let aad = hello.reality_aad()?;
-        let shared = self.key.agree(&client_pub)?;
-        let auth_key: [u8; 32] = crypto::hkdf_expand(
-            Hash::Sha256,
-            &crypto::hkdf_extract(Hash::Sha256, &hello.random[..20], &shared),
-            b"REALITY",
-            32,
-        )
-        .try_into()
-        .ok()?;
-        let nonce: [u8; 12] = hello.random[20..32].try_into().ok()?;
         let mut sealed: [u8; 32] = hello.session_id.as_slice().try_into().ok()?;
-        let plain = crypto::aes_256_gcm_open(&auth_key, &nonce, &aad, &mut sealed)?;
+        let shared = self.key.agree(&client_pub)?;
+        // RFC 5869 single-block HKDF-SHA256 for 32-byte key: zero heap allocations.
+        let prk = crypto::hmac_sha256(&hello.random[..20], &[&shared]);
+        let auth_key = crypto::hmac_sha256(&prk, &[b"REALITY", &[1]]);
+        let nonce: [u8; 12] = hello.random[20..32].try_into().ok()?;
+        let mut stack_aad = [0_u8; 2048];
+        let mut heap_aad = Vec::new();
+        let aad = if let Some(slice) = hello.write_reality_aad_slice(&mut stack_aad) {
+            slice
+        } else {
+            hello.write_reality_aad(&mut heap_aad)?;
+            &heap_aad
+        };
+        let plain = crypto::aes_256_gcm_open(&auth_key, &nonce, aad, &mut sealed)?;
         if plain[3] != 0 {
             return None;
         }
@@ -125,14 +137,14 @@ impl Authenticator {
         }
         // Everything below mutates state, so it only runs for a fully valid hello.
         {
-            let mut replay = self.replay.lock().ok()?;
-            let full = replay.seen.len() >= REPLAY_CAP;
+            let shard = self.shard_for(&hello.random);
+            let mut replay = self.replay[shard].lock().ok()?;
+            let full = replay.seen.len() >= REPLAY_SHARD_CAP;
             replay.purge_if_due(now, self.retention, full);
-            if replay.seen.contains_key(&hello.random) || replay.seen.len() >= REPLAY_CAP {
+            if replay.seen.contains_key(&hello.random) || replay.seen.len() >= REPLAY_SHARD_CAP {
                 return None;
             }
-            let mut buckets = self.buckets.lock().ok()?;
-            let bucket = buckets.get_mut(user)?;
+            let mut bucket = self.buckets.get(user)?.lock().ok()?;
             let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
             bucket.tokens = (bucket.tokens + elapsed * BUCKET_RATE).min(BUCKET_BURST);
             bucket.last = now;
@@ -145,16 +157,25 @@ impl Authenticator {
         Some(Authed { user, auth_key })
     }
 
+    /// Keyed mixer so a client cannot pin `hello.random` to a single replay shard.
+    fn shard_for(&self, random: &[u8; 32]) -> usize {
+        let mut h = u64::from_le_bytes(self.shard_salt);
+        for chunk in random.as_chunks::<8>().0 {
+            h ^= u64::from_le_bytes(*chunk);
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+        }
+        (h as usize) & (REPLAY_SHARDS - 1)
+    }
+
     /// Compares against every configured short id, never exiting early.
     fn find_user(&self, short_id: &[u8; 8]) -> Option<usize> {
-        let mut found = None;
+        let mut found = usize::MAX;
         for (i, s) in self.short_ids.iter().enumerate() {
-            let diff = s.iter().zip(short_id).fold(0_u8, |acc, (a, b)| acc | (a ^ b));
-            if diff == 0 {
-                found = Some(i);
-            }
+            let hit = aws_lc_rs::constant_time::verify_slices_are_equal(s, short_id).is_ok();
+            let mask = usize::from(std::hint::black_box(hit)).wrapping_neg();
+            found = (found & !mask) | (i & mask);
         }
-        found
+        (found != usize::MAX).then_some(found)
     }
 }
 
@@ -261,6 +282,7 @@ pub(crate) mod tests {
 
     /// A valid REALITY ClientHello for `spec`, plus the auth key the server must derive.
     pub fn transcript(spec: &Spec) -> (ClientHello, [u8; 32]) {
+        use crate::crypto::Hash;
         let server_pub = StaticX25519::new(&SERVER_SECRET).unwrap().public_key();
         let client = StaticX25519::new(&spec.client_secret).unwrap();
         let client_pub = client.public_key();
@@ -421,5 +443,30 @@ pub(crate) mod tests {
             ..Spec::default()
         });
         assert!(a.check_at(&h, NOW, t0 + Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn sharded_replay_cache_inherits_across_reloads() {
+        let a = auth();
+        let t0 = Instant::now();
+        let mut hellos = Vec::new();
+        for shard in 0..REPLAY_SHARDS as u8 {
+            let mut random = [0x44; 32];
+            random[0] = shard;
+            let (h, _) = transcript(&Spec {
+                random,
+                ..Spec::default()
+            });
+            assert!(a.check_at(&h, NOW, t0).is_some(), "shard {shard} first accept");
+            hellos.push(h);
+        }
+        let mut reloaded = auth();
+        reloaded.inherit_replay(&a);
+        for (shard, h) in hellos.iter().enumerate() {
+            assert!(
+                reloaded.check_at(h, NOW, t0).is_none(),
+                "shard {shard} must stay rejected after reload"
+            );
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! OWNER: agent `mux`. Mux.Cool with XUDP (VLESS command 3) and plain VLESS
+//! Mux.Cool with XUDP (VLESS command 3) and plain VLESS
 //! UDP (command 2). See DESIGN.md "Agent `mux`".
 //!
 //! Layout of one Mux session (all inside the caller's task):
@@ -176,8 +176,13 @@ impl UdpHub {
             // datagram cannot be mistaken for a complete, maximum-size one.
             let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
             loop {
-                let Ok((n, src)) = sock.recv_from(&mut buf).await else {
-                    return;
+                let (n, src) = match sock.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        crate::log!(2, "mux_udp_hub_stopped", error = e);
+                        return;
+                    }
                 };
                 if n > MAX_UDP_PAYLOAD {
                     crate::log!(3, "mux_udp_reply_dropped", len_at_least = n, max = MAX_UDP_PAYLOAD);
@@ -460,7 +465,10 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<(Frame, usize)>> {
             if network == NET_UDP && rest.len() >= 8 {
                 let mut g = [0u8; 8];
                 g.copy_from_slice(&rest[..8]);
-                global_id = Some(g);
+                // Xray treats an all-zero GlobalID as "no GlobalID" (fresh socket).
+                if g != [0u8; 8] {
+                    global_id = Some(g);
+                }
             }
         }
         STATUS_KEEP if mlen > 4 => {
@@ -484,7 +492,9 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<(Frame, usize)>> {
         if buf.len() < total + dlen {
             return Ok(None);
         }
-        data = buf[total..total + dlen].to_vec();
+        if status != STATUS_KEEPALIVE {
+            data = buf[total..total + dlen].to_vec();
+        }
         total += dlen;
     }
     Ok(Some((
@@ -563,7 +573,7 @@ enum SubKind {
     /// holds the uplink while a sub-session or the session is over budget.
     Tcp(TcpSub),
     Udp {
-        tx: mpsc::Sender<Datagram>,
+        tx: Option<mpsc::Sender<Datagram>>,
         dest: Option<(Address, u16)>,
     },
 }
@@ -651,34 +661,53 @@ struct Sub {
     handle: JoinHandle<()>,
 }
 
+/// Session-wide TCP backlog accounting shared across all TCP sub-sessions of
+/// one Mux session behind a single `Arc`.
+struct SessionBacklog {
+    queued: AtomicUsize,
+    msgs: AtomicUsize,
+    /// `now_ms()` when any TCP sub-session last wrote to its destination.
+    progress: AtomicU64,
+    /// Number of tasks currently parked in `backpressure()` awaiting `drained`.
+    waiters: AtomicUsize,
+    drained: Notify,
+    /// Current writer chunk budget (updated dynamically by `downlink` once
+    /// Vision ends, so TCP sub-sessions scale from 8 KiB to 16 KiB frames).
+    cap: AtomicUsize,
+}
+
+/// Per-TCP-sub-session backlog accounting behind a single `Arc`.
+struct SubCounters {
+    bytes: AtomicUsize,
+    msgs: AtomicUsize,
+    /// `now_ms()` when the backlog last moved: a write completed, or the queue
+    /// went from empty to non-empty.
+    moved: AtomicU64,
+}
+
 struct State {
     subs: RefCell<HashMap<u16, Sub>>,
     eof: Cell<bool>,
     next_gen: Cell<u64>,
-    /// Bytes and messages queued across every TCP sub-session of this Mux
-    /// session; shared with the tasks so they stay accurate without a lock.
-    queued: Arc<AtomicUsize>,
-    msgs: Arc<AtomicUsize>,
-    /// Signalled whenever any TCP sub-session's backlog shrinks.
-    drained: Arc<Notify>,
-    /// `now_ms()` when any TCP sub-session last wrote to its destination. An
-    /// upload held by `backpressure` moves no client bytes while it drains,
-    /// and that is not idleness.
-    progress: Arc<AtomicU64>,
+    session: Arc<SessionBacklog>,
     /// Bytes queued across every UDP sub-session (see `MAX_UDP_BACKLOG`).
     udp_queued: Arc<AtomicUsize>,
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(cap: usize) -> Self {
         State {
             subs: RefCell::new(HashMap::new()),
             eof: Cell::new(false),
             next_gen: Cell::new(0),
-            queued: Arc::new(AtomicUsize::new(0)),
-            msgs: Arc::new(AtomicUsize::new(0)),
-            drained: Arc::new(Notify::new()),
-            progress: Arc::new(AtomicU64::new(now_ms())),
+            session: Arc::new(SessionBacklog {
+                queued: AtomicUsize::new(0),
+                msgs: AtomicUsize::new(0),
+                progress: AtomicU64::new(now_ms()),
+                waiters: AtomicUsize::new(0),
+                drained: Notify::new(),
+                cap: AtomicUsize::new(cap),
+            }),
             udp_queued: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -689,96 +718,93 @@ impl State {
     /// stuck one.
     fn draining(&self, now: u64) -> bool {
         self.subs.borrow().values().any(|s| match &s.kind {
-            SubKind::Tcp(t) => t.counters.msgs.load(Ordering::Relaxed) > 0 && !t.counters.stalled(now),
+            SubKind::Tcp(t) => t.counters.sub.msgs.load(Ordering::Relaxed) > 0 && !t.counters.stalled(now),
             SubKind::Udp { .. } => false,
         })
     }
 
     fn over_budget(&self) -> bool {
-        self.queued.load(Ordering::Relaxed) > MAX_SESSION_BACKLOG
-            || self.msgs.load(Ordering::Relaxed) > MAX_SESSION_QUEUE
+        self.session.queued.load(Ordering::Relaxed) > MAX_SESSION_BACKLOG
+            || self.session.msgs.load(Ordering::Relaxed) > MAX_SESSION_QUEUE
     }
 }
 
 /// One TCP sub-session's backlog, and its share of the session's.
 #[derive(Clone)]
 struct Counters {
-    bytes: Arc<AtomicUsize>,
-    msgs: Arc<AtomicUsize>,
-    session_bytes: Arc<AtomicUsize>,
-    session_msgs: Arc<AtomicUsize>,
-    /// `now_ms()` when the backlog last moved: a write completed, or the queue
-    /// went from empty to non-empty. Measuring from the last write alone would
-    /// make a sub-session that sat idle look stalled the moment data arrived.
-    moved: Arc<AtomicU64>,
-    /// The session's `State::progress`.
-    progress: Arc<AtomicU64>,
-    drained: Arc<Notify>,
+    sub: Arc<SubCounters>,
+    session: Arc<SessionBacklog>,
 }
 
 impl Counters {
     fn new(st: &State) -> Self {
         Counters {
-            bytes: Arc::new(AtomicUsize::new(0)),
-            msgs: Arc::new(AtomicUsize::new(0)),
-            session_bytes: Arc::clone(&st.queued),
-            session_msgs: Arc::clone(&st.msgs),
-            moved: Arc::new(AtomicU64::new(now_ms())),
-            progress: Arc::clone(&st.progress),
-            drained: Arc::clone(&st.drained),
+            sub: Arc::new(SubCounters {
+                bytes: AtomicUsize::new(0),
+                msgs: AtomicUsize::new(0),
+                moved: AtomicU64::new(now_ms()),
+            }),
+            session: Arc::clone(&st.session),
         }
     }
 
     /// Charges one frame. Every call must pair with exactly one `Charge` drop.
     fn charge(&self, n: usize) {
-        if self.msgs.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.moved.store(now_ms(), Ordering::Relaxed);
+        if self.sub.msgs.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.sub.moved.store(now_ms(), Ordering::Relaxed);
         }
-        self.bytes.fetch_add(n, Ordering::Relaxed);
-        self.session_bytes.fetch_add(n, Ordering::Relaxed);
-        self.session_msgs.fetch_add(1, Ordering::Relaxed);
+        self.sub.bytes.fetch_add(n, Ordering::Relaxed);
+        self.session.queued.fetch_add(n, Ordering::Relaxed);
+        self.session.msgs.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Some of the backlog reached the destination.
     fn wrote(&self) {
         let now = now_ms();
-        self.moved.store(now, Ordering::Relaxed);
-        self.progress.store(now, Ordering::Relaxed);
+        self.sub.moved.store(now, Ordering::Relaxed);
+        self.session.progress.store(now, Ordering::Relaxed);
     }
 
     /// Undoes one `charge` without owning it (the shed/rollback paths).
     fn release(&self, n: usize) {
-        self.bytes.fetch_sub(n, Ordering::Relaxed);
-        self.msgs.fetch_sub(1, Ordering::Relaxed);
-        self.session_bytes.fetch_sub(n, Ordering::Relaxed);
-        self.session_msgs.fetch_sub(1, Ordering::Relaxed);
-        self.drained.notify_waiters();
+        self.sub.bytes.fetch_sub(n, Ordering::Relaxed);
+        self.sub.msgs.fetch_sub(1, Ordering::Relaxed);
+        self.session.queued.fetch_sub(n, Ordering::Relaxed);
+        self.session.msgs.fetch_sub(1, Ordering::Relaxed);
+        if self.session.waiters.load(Ordering::Acquire) > 0 {
+            self.session.drained.notify_waiters();
+        }
     }
 
     fn over_budget(&self) -> bool {
-        self.bytes.load(Ordering::Relaxed) > MAX_TCP_BACKLOG || self.msgs.load(Ordering::Relaxed) > MAX_TCP_QUEUE
+        self.sub.bytes.load(Ordering::Relaxed) > MAX_TCP_BACKLOG
+            || self.sub.msgs.load(Ordering::Relaxed) > MAX_TCP_QUEUE
     }
 
     /// Holding a backlog that has not moved for `STALL_GRACE`.
     fn stalled(&self, now: u64) -> bool {
-        self.msgs.load(Ordering::Relaxed) > 0
-            && now.saturating_sub(self.moved.load(Ordering::Relaxed)) >= STALL_GRACE.as_millis() as u64
+        self.sub.msgs.load(Ordering::Relaxed) > 0
+            && now.saturating_sub(self.sub.moved.load(Ordering::Relaxed)) >= STALL_GRACE.as_millis() as u64
     }
 }
 
-/// Owns the charge for one frame and gives it back on drop.
-///
-/// A trailing cleanup loop is not enough: a destination write that fails has
-/// already removed its frame from the channel, and an aborted sub-session task
-/// never reaches its tail. Drop runs in both cases.
-struct Charge {
-    counters: Counters,
+/// Owns the charge for one frame and gives it back on drop without cloning `Arc`s.
+struct Charge<'a> {
+    counters: &'a Counters,
     n: usize,
 }
 
-impl Drop for Charge {
+impl Drop for Charge<'_> {
     fn drop(&mut self) {
         self.counters.release(self.n);
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -816,7 +842,7 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
     // Everything this session writes must fit the writer's chunk budget, or
     // Vision rejects the frame and the whole Mux session is torn down.
     let cap = tx.max_chunk().max(1024);
-    let st = Rc::new(State::new());
+    let st = Rc::new(State::new(cap));
     let _guard = AbortAll(st.clone());
     let (dl_tx, dl_rx) = mpsc::channel::<Msg>(DOWN_QUEUE);
     // `backpressure` reaps only while the uplink is waiting; this catches what
@@ -830,7 +856,7 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
             }
         }
     };
-    let up = uplink(ctx, rx, &st, cap, dl_tx);
+    let up = uplink(ctx, rx, &st, dl_tx);
     let down = downlink(ctx, tx, &st, dl_rx);
     tokio::pin!(up, down, reaper);
     let idle = ctx.idle_timeout();
@@ -851,12 +877,14 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
                 // queued upload holds the session open, but only while it
                 // still moves: one stuck for STALL_GRACE does not (the reaper
                 // leaves a stuck stream that fits the budgets in place).
-                let wrote = instant_of(st.progress.load(Ordering::Relaxed));
-                if wrote + idle > tokio::time::Instant::now() {
+                let now = tokio::time::Instant::now();
+                let wrote = instant_of(st.session.progress.load(Ordering::Relaxed));
+                if wrote + idle > now {
                     ctx.activity.touch_at(wrote);
                 } else if st.draining(now_ms()) {
-                    // Not `touch_at(wrote)`: that is already past, a busy loop.
-                    ctx.activity.touch();
+                    // Re-check soon (after REAP_TICK) rather than extending by
+                    // a full `idle` window past STALL_GRACE.
+                    tokio::time::sleep(REAP_TICK.min(idle)).await;
                 } else {
                     return Ok(());
                 }
@@ -866,10 +894,13 @@ pub async fn serve_mux<R: PlainRead, W: PlainWrite>(ctx: &Ctx, rx: &mut R, tx: &
 }
 
 async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: mpsc::Receiver<Msg>) -> io::Result<()> {
-    let cap = tx.max_chunk().max(1024);
-    let mut batch: Vec<u8> = Vec::with_capacity(cap + 1024);
+    let mut cap = tx.max_chunk().max(1024);
+    st.session.cap.store(cap, Ordering::Relaxed);
+    let mut batch: Vec<u8> = Vec::new();
     loop {
         let Some(first) = dl_rx.recv().await else { return Ok(()) };
+        cap = tx.max_chunk().max(1024);
+        st.session.cap.store(cap, Ordering::Relaxed);
         let mut next = Some(first);
         while let Some(m) = next.take() {
             match m {
@@ -879,16 +910,42 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
                     // legal. What is not legal is handing the writer a chunk
                     // larger than it can frame.
                     let mut rest = &f[..];
-                    while !rest.is_empty() {
-                        if batch.len() == cap {
-                            tx.write_chunk(&batch).await?;
-                            ctx.count_down(batch.len());
+                    // Fast path: write full chunks straight from `f` without
+                    // copying into `batch` when `batch` is empty.
+                    if batch.is_empty() {
+                        while rest.len() >= cap {
+                            tx.write_chunk(&rest[..cap]).await?;
+                            ctx.count_down(cap);
                             ctx.activity.touch();
-                            batch.clear();
+                            rest = &rest[cap..];
+                            cap = tx.max_chunk().max(1024);
+                            st.session.cap.store(cap, Ordering::Relaxed);
                         }
-                        let take = (cap - batch.len()).min(rest.len());
-                        batch.extend_from_slice(&rest[..take]);
-                        rest = &rest[take..];
+                        if !rest.is_empty() {
+                            if let Ok(more) = dl_rx.try_recv() {
+                                batch.extend_from_slice(rest);
+                                next = Some(more);
+                                continue;
+                            }
+                            tx.write_chunk(rest).await?;
+                            ctx.count_down(rest.len());
+                            ctx.activity.touch();
+                            continue;
+                        }
+                    } else {
+                        while !rest.is_empty() {
+                            if batch.len() >= cap {
+                                tx.write_chunk(&batch).await?;
+                                ctx.count_down(batch.len());
+                                ctx.activity.touch();
+                                batch.clear();
+                                cap = tx.max_chunk().max(1024);
+                                st.session.cap.store(cap, Ordering::Relaxed);
+                            }
+                            let take = (cap - batch.len()).min(rest.len());
+                            batch.extend_from_slice(&rest[..take]);
+                            rest = &rest[take..];
+                        }
                     }
                 }
                 Msg::Done(id, g) => {
@@ -915,13 +972,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
     }
 }
 
-async fn uplink<R: PlainRead>(
-    ctx: &Ctx,
-    rx: &mut R,
-    st: &State,
-    cap: usize,
-    dl_tx: mpsc::Sender<Msg>,
-) -> io::Result<()> {
+async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Sender<Msg>) -> io::Result<()> {
     let mut buf: Vec<u8> = Vec::new();
     let mut start = 0usize;
     loop {
@@ -933,7 +984,7 @@ async fn uplink<R: PlainRead>(
         }
         while let Some((frame, n)) = parse_frame(&buf[start..])? {
             start += n;
-            dispatch(ctx, st, &dl_tx, cap, frame).await;
+            dispatch(ctx, st, &dl_tx, frame).await;
         }
         if start == buf.len() {
             buf.clear();
@@ -944,6 +995,20 @@ async fn uplink<R: PlainRead>(
         }
     }
     st.eof.set(true);
+    // Outer uplink closed: drop every sub-session's uplink sender so queued
+    // TCP writes drain + FIN and UDP sub-sessions exit instead of leaking
+    // FDs/leases until `idle_timeout` (or forever on noisy UDP peers).
+    for s in st.subs.borrow_mut().values_mut() {
+        match &mut s.kind {
+            SubKind::Tcp(t) => {
+                t.tx = None;
+                t.client_ended.store(true, Ordering::Relaxed);
+            }
+            SubKind::Udp { tx, .. } => {
+                *tx = None;
+            }
+        }
+    }
     let _ = dl_tx.send(Msg::Wake).await;
     Ok(())
 }
@@ -956,28 +1021,29 @@ async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
 
 /// Holds the uplink while sub-session `id` or the session as a whole is over
 /// its queue budget.
-///
-/// Not reading the Mux stream is what pushes back on the client: its TCP window
-/// closes, so a fast upload runs at its destination's pace instead of filling
-/// memory or being killed. A destination that is slow but moving is waited for.
-/// One that has stalled is shed by `reap`, the largest backlog first, so
-/// waiting never outlasts `STALL_GRACE` by more than a tick.
 async fn backpressure(st: &State, dl_tx: &mpsc::Sender<Msg>, id: u16, gen_id: u64) {
-    loop {
-        let drained = st.drained.notified();
-        tokio::pin!(drained);
-        // Registered before the check, so a drain in between is not missed.
-        drained.as_mut().enable();
+    let over = || {
         let own = match st.subs.borrow().get(&id) {
             Some(Sub {
                 kind: SubKind::Tcp(t),
                 gen_id: g,
                 ..
             }) if *g == gen_id => t.counters.over_budget(),
-            // Shed or replaced: none of its backlog is left to wait for.
             _ => false,
         };
-        if !own && !st.over_budget() {
+        own || st.over_budget()
+    };
+    if !over() {
+        return;
+    }
+    st.session.waiters.fetch_add(1, Ordering::AcqRel);
+    let _guard = WaiterGuard(&st.session.waiters);
+    loop {
+        let drained = st.session.drained.notified();
+        tokio::pin!(drained);
+        // Registered before the check, so a drain in between is not missed.
+        drained.as_mut().enable();
+        if !over() {
             return;
         }
         reap(st, dl_tx).await;
@@ -989,16 +1055,7 @@ async fn backpressure(st: &State, dl_tx: &mpsc::Sender<Msg>, id: u16, gen_id: u6
 }
 
 /// Sheds TCP sub-sessions whose backlog has not moved for `STALL_GRACE`, where
-/// keeping them costs something:
-///
-/// - the client already ended it, so nothing else will ever time it out;
-/// - it is over its own budget, so it is holding up the uplink;
-/// - the session is over budget. Then the largest stalled backlogs go first,
-///   and only as many as it takes, so the sub-session that is clogging the
-///   session is the one shed rather than whichever frame crossed the line.
-///
-/// A stalled sub-session that costs nothing is left alone: a destination that
-/// is not reading is not by itself a reason to kill the client's stream.
+/// keeping them costs something.
 async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
     let now = now_ms();
     let stalled: Vec<(u16, usize, usize, bool, bool)> = st
@@ -1010,8 +1067,8 @@ async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
                 let ended = t.client_ended.load(Ordering::Relaxed);
                 Some((
                     id,
-                    t.counters.bytes.load(Ordering::Relaxed),
-                    t.counters.msgs.load(Ordering::Relaxed),
+                    t.counters.sub.bytes.load(Ordering::Relaxed),
+                    t.counters.sub.msgs.load(Ordering::Relaxed),
                     ended || t.counters.over_budget(),
                     ended,
                 ))
@@ -1022,8 +1079,8 @@ async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
     if stalled.is_empty() {
         return;
     }
-    let mut bytes = st.queued.load(Ordering::Relaxed);
-    let mut msgs = st.msgs.load(Ordering::Relaxed);
+    let mut bytes = st.session.queued.load(Ordering::Relaxed);
+    let mut msgs = st.session.msgs.load(Ordering::Relaxed);
     // The ones that go regardless first, so what they free is counted before
     // any open stream is shed for the session's budget.
     let (must, mut optional): (Vec<_>, Vec<_>) = stalled.into_iter().partition(|&(.., must, _)| must);
@@ -1033,7 +1090,11 @@ async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
         msgs = msgs.saturating_sub(m);
         shed.push((id, ended));
     }
-    optional.sort_unstable_by_key(|&(_, bytes, ..)| std::cmp::Reverse(bytes));
+    if bytes <= MAX_SESSION_BACKLOG && msgs > MAX_SESSION_QUEUE {
+        optional.sort_unstable_by_key(|&(_, _, msgs, ..)| std::cmp::Reverse(msgs));
+    } else {
+        optional.sort_unstable_by_key(|&(_, bytes, ..)| std::cmp::Reverse(bytes));
+    }
     for (id, b, m, _, ended) in optional {
         if bytes <= MAX_SESSION_BACKLOG && msgs <= MAX_SESSION_QUEUE {
             break;
@@ -1066,7 +1127,7 @@ async fn reap(st: &State, dl_tx: &mpsc::Sender<Msg>) {
     let _ = dl_tx.send(Msg::Wake).await;
 }
 
-async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, f: Frame) {
+async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
     let has_data = f.option & OPT_DATA != 0;
     match f.status {
         STATUS_NEW => {
@@ -1107,7 +1168,6 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     },
                     counters.clone(),
                     Arc::clone(&client_ended),
-                    cap,
                     dl_tx.clone(),
                 ));
                 Sub {
@@ -1145,7 +1205,10 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                 ));
                 Sub {
                     gen_id,
-                    kind: SubKind::Udp { tx, dest: Some(dest) },
+                    kind: SubKind::Udp {
+                        tx: Some(tx),
+                        dest: Some(dest),
+                    },
                     handle,
                 }
             };
@@ -1157,7 +1220,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
         STATUS_KEEP => {
             enum Target {
                 Tcp(TcpSub, u64),
-                Udp(mpsc::Sender<Datagram>, Option<(Address, u16)>),
+                Udp(Option<mpsc::Sender<Datagram>>, Option<(Address, u16)>),
             }
             let target = match st.subs.borrow().get(&f.id) {
                 Some(Sub {
@@ -1186,7 +1249,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                     }
                     backpressure(st, dl_tx, f.id, gen_id).await;
                 }
-                Some(Target::Udp(t, default)) => {
+                Some(Target::Udp(Some(t), default)) => {
                     if let Some((a, p)) = f.dest.or(default)
                         && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
                     {
@@ -1194,22 +1257,45 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, cap: usize, 
                         let _ = t.try_send((a, p, f.data, c));
                     }
                 }
+                Some(Target::Udp(None, _)) => {}
             }
         }
         STATUS_END => {
             // A TCP sub-session with queued bytes must drain before its socket
             // is shut: aborting the task here drops the client's final write.
-            // Drop the sender instead; tcp_task drains, shuts down, and reports
-            // Done, which removes the entry.
+            // Forward any final OPT_DATA payload, then drop the sender so the
+            // task drains, shuts down, and reports Done.
             let half_closed = {
                 let mut subs = st.subs.borrow_mut();
                 match subs.get_mut(&f.id).map(|s| &mut s.kind) {
                     Some(SubKind::Tcp(t)) => {
+                        if has_data
+                            && !f.data.is_empty()
+                            && let Some(tx) = &t.tx
+                        {
+                            let n = f.data.len();
+                            t.counters.charge(n);
+                            if tx.send(f.data).is_err() {
+                                t.counters.release(n);
+                            }
+                        }
                         t.tx = None;
                         t.client_ended.store(true, Ordering::Relaxed);
                         true
                     }
-                    _ => false,
+                    Some(SubKind::Udp { tx, dest }) => {
+                        if has_data
+                            && !f.data.is_empty()
+                            && let Some(sender) = tx.as_ref()
+                            && let Some((a, p)) = f.dest.or_else(|| dest.clone())
+                            && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
+                        {
+                            let _ = sender.try_send((a, p, f.data, c));
+                        }
+                        *tx = None;
+                        false
+                    }
+                    None => false,
                 }
             };
             if !half_closed && let Some(s) = st.subs.borrow_mut().remove(&f.id) {
@@ -1248,12 +1334,8 @@ async fn tcp_task(
     data_rx: QueuedRx,
     counters: Counters,
     client_ended: Arc<AtomicBool>,
-    cap: usize,
     dl_tx: mpsc::Sender<Msg>,
 ) {
-    // One frame is 8 bytes of Mux metadata plus payload, and the frame has to
-    // fit one writer chunk or Vision rejects it and kills the session.
-    let payload = cap.saturating_sub(8).max(1);
     let result: io::Result<()> = async {
         let stream = shared.outbound.dial_tcp(&dest.0.host(), dest.1, &shared.local).await?;
         let (mut r, mut w) = stream.into_split();
@@ -1263,10 +1345,9 @@ async fn tcp_task(
             while let Some(d) = data_rx.rx.recv().await {
                 // Gives the charge back when this frame is written, when the
                 // write fails or is refused, or when the task is aborted
-                // mid-write. Taken first: a frame dequeued and then dropped
-                // without it would shrink the session's budget for good.
+                // mid-write. Borrows `counters` directly: zero Arc clones/frame.
                 let _charge = Charge {
-                    counters: counters.clone(),
+                    counters: &counters,
                     n: d.len(),
                 };
                 if sniff.blocks(&d) {
@@ -1289,11 +1370,17 @@ async fn tcp_task(
             w.shutdown().await
         };
         let down = async {
-            // One read buffer for the sub-session; each frame is sized to what
-            // was read, so a queued frame costs its own bytes, not a chunk.
-            let mut buf = vec![0u8; payload];
+            // Read up to the writer's current chunk cap (scaling from 8 KiB
+            // during Vision to 16 KiB once Vision finishes).
+            let mut buf = vec![0u8; 16 * 1024 - 8];
             loop {
-                let n = r.read(&mut buf).await?;
+                let payload = counters
+                    .session
+                    .cap
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(8)
+                    .clamp(1, buf.len());
+                let n = r.read(&mut buf[..payload]).await?;
                 if n == 0 {
                     return Ok(());
                 }
@@ -1360,7 +1447,11 @@ async fn udp_task(
                     Ok(*sa)
                 }
                 _ => {
-                    let r = shared.outbound.resolve_udp(&addr, port, &shared.local, prefer).await;
+                    let r = shared
+                        .outbound
+                        .resolve_udp(&addr, port, &shared.local, prefer)
+                        .await
+                        .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
                     if matches!(&addr, Address::V4(_)) {
                         last = r.as_ref().ok().map(|sa| (addr, port, *sa, now));
                     }
@@ -1499,6 +1590,7 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
         t = outbound.resolve_udp(&dest.0, dest.1, &ctx.shared.local, prefer) => t?,
         _ = ctx.activity.idle_expired(idle) => return Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
     };
+    let target = SocketAddr::new(target.ip().to_canonical(), target.port());
     let sock = &sock;
     let mut bt = BtFilter::new(outbound.block_bittorrent());
 
@@ -1613,7 +1705,8 @@ mod tests {
             local: Arc::new(LocalAddrs::new()),
             outbound,
             xudp: Arc::new(XudpCache::new()),
-            kernel: false,
+            stats: Arc::default(),
+            kernel: crate::ktls::sol::KernelCaps::NONE,
         });
         Ctx::new(shared, 0)
     }
@@ -2040,7 +2133,7 @@ mod tests {
     }
 
     fn empty_state() -> Rc<State> {
-        let st = State::new();
+        let st = State::new(16 * 1024);
         st.eof.set(true);
         Rc::new(st)
     }
@@ -2081,6 +2174,7 @@ mod tests {
             tx.send(vec![0u8; backlog]).unwrap();
         }
         counters
+            .sub
             .moved
             .store(now_ms().saturating_sub(idle_ms), Ordering::Relaxed);
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2091,7 +2185,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             if go_rx.await.is_ok() {
                 while let Ok(d) = queued.rx.try_recv() {
-                    queued.counters.moved.store(now_ms(), Ordering::Relaxed);
+                    queued.counters.sub.moved.store(now_ms(), Ordering::Relaxed);
                     queued.counters.release(d.len());
                 }
             }
@@ -2186,7 +2280,7 @@ mod tests {
         let st = empty_state();
         let (_counters, go) = stuck_sub(&st, 1, MAX_TCP_BACKLOG, 0, false);
         let (dl_tx, mut dl_rx) = mpsc::channel(8);
-        let d = dispatch(&ctx, &st, &dl_tx, 16 * 1024, keep(1, 1024));
+        let d = dispatch(&ctx, &st, &dl_tx, keep(1, 1024));
         tokio::pin!(d);
         assert!(
             tokio::time::timeout(Duration::from_millis(300), &mut d).await.is_err(),
@@ -2216,12 +2310,9 @@ mod tests {
         stuck_sub(&st, 10, 10, stale(), false);
         stuck_sub(&st, 20, 0, 0, false);
         let (dl_tx, mut dl_rx) = mpsc::channel(8);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            dispatch(&ctx, &st, &dl_tx, 16 * 1024, keep(20, 100)),
-        )
-        .await
-        .expect("shedding the hog must free the uplink");
+        tokio::time::timeout(Duration::from_secs(5), dispatch(&ctx, &st, &dl_tx, keep(20, 100)))
+            .await
+            .expect("shedding the hog must free the uplink");
         settle().await;
         let gone: Vec<u16> = {
             let subs = st.subs.borrow();
@@ -2236,7 +2327,7 @@ mod tests {
         let (end, _) = parse_frame(&f).unwrap().unwrap();
         assert_eq!((end.id, end.status, end.option), (gone[0], STATUS_END, OPT_ERROR));
         assert_eq!(
-            st.queued.load(Ordering::Relaxed),
+            st.session.queued.load(Ordering::Relaxed),
             7 * MAX_TCP_BACKLOG + 10 + 100,
             "the shed stream's backlog must unwind"
         );
@@ -2613,7 +2704,7 @@ mod tests {
             global_id: None,
             data: handshake,
         };
-        dispatch(&ctx, &st, &dl_tx, 16 * 1024, new).await;
+        dispatch(&ctx, &st, &dl_tx, new).await;
         let Msg::Frame(f) = tokio::time::timeout(Duration::from_secs(5), dl_rx.recv())
             .await
             .unwrap()
@@ -2629,8 +2720,16 @@ mod tests {
             .expect("the destination connection is closed")
             .unwrap();
         assert_eq!(forwarded, 0, "nothing may be forwarded");
-        assert_eq!(st.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
-        assert_eq!(st.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
+        assert_eq!(
+            st.session.queued.load(Ordering::Relaxed),
+            0,
+            "session bytes must unwind"
+        );
+        assert_eq!(
+            st.session.msgs.load(Ordering::Relaxed),
+            0,
+            "session messages must unwind"
+        );
     }
 
     /// The stall clock measures how long the backlog has not moved. A
@@ -2642,11 +2741,11 @@ mod tests {
         let (counters, _go) = stuck_sub(&st, 1, 0, 10 * stale(), false);
         let (dl_tx, mut dl_rx) = mpsc::channel(8);
         for _ in 0..MAX_TCP_QUEUE {
-            dispatch(&ctx, &st, &dl_tx, 16 * 1024, keep(1, 1)).await;
+            dispatch(&ctx, &st, &dl_tx, keep(1, 1)).await;
         }
         assert!(!counters.stalled(now_ms()), "the burst restarts the stall clock");
         // One more is over the message budget: the uplink waits, it does not shed.
-        let d = dispatch(&ctx, &st, &dl_tx, 16 * 1024, keep(1, 1));
+        let d = dispatch(&ctx, &st, &dl_tx, keep(1, 1));
         assert!(
             tokio::time::timeout(Duration::from_millis(300), d).await.is_err(),
             "over its budget, the uplink must wait"
@@ -2678,8 +2777,12 @@ mod tests {
             "only a Wake, no End for a sub-session the client ended"
         );
         assert!(dl_rx.try_recv().is_err());
-        assert_eq!(st.queued.load(Ordering::Relaxed), 200, "its backlog must unwind");
-        assert_eq!(st.msgs.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            st.session.queued.load(Ordering::Relaxed),
+            200,
+            "its backlog must unwind"
+        );
+        assert_eq!(st.session.msgs.load(Ordering::Relaxed), 2);
     }
 
     /// A stalled sub-session over its own budget is shed while the uplink
@@ -2690,12 +2793,9 @@ mod tests {
         let st = empty_state();
         stuck_sub(&st, 1, MAX_TCP_BACKLOG, stale(), false);
         let (dl_tx, mut dl_rx) = mpsc::channel(8);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            dispatch(&ctx, &st, &dl_tx, 16 * 1024, keep(1, 1)),
-        )
-        .await
-        .expect("shedding the stalled sub must free the uplink");
+        tokio::time::timeout(Duration::from_secs(5), dispatch(&ctx, &st, &dl_tx, keep(1, 1)))
+            .await
+            .expect("shedding the stalled sub must free the uplink");
         settle().await;
         assert!(!st.subs.borrow().contains_key(&1), "a stalled sub must be shed");
         let Msg::Frame(f) = dl_rx.recv().await.unwrap() else {
@@ -2703,8 +2803,16 @@ mod tests {
         };
         let (end, _) = parse_frame(&f).unwrap().unwrap();
         assert_eq!((end.id, end.status, end.option), (1, STATUS_END, OPT_ERROR));
-        assert_eq!(st.queued.load(Ordering::Relaxed), 0, "session bytes must unwind");
-        assert_eq!(st.msgs.load(Ordering::Relaxed), 0, "session messages must unwind");
+        assert_eq!(
+            st.session.queued.load(Ordering::Relaxed),
+            0,
+            "session bytes must unwind"
+        );
+        assert_eq!(
+            st.session.msgs.load(Ordering::Relaxed),
+            0,
+            "session messages must unwind"
+        );
     }
 
     /// #11: the cache is process-wide, so a reload does not split a GlobalID's
@@ -2742,8 +2850,8 @@ mod tests {
             (0usize, MAX_SESSION_QUEUE, 1usize),
         ] {
             let st = empty_state();
-            st.queued.store(bytes, Ordering::Relaxed);
-            st.msgs.store(msgs, Ordering::Relaxed);
+            st.session.queued.store(bytes, Ordering::Relaxed);
+            st.session.msgs.store(msgs, Ordering::Relaxed);
             let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (a, p) = v4(sink.local_addr().unwrap().port());
             let (dl_tx, mut dl_rx) = mpsc::channel(8);
@@ -2751,7 +2859,6 @@ mod tests {
                 &ctx,
                 &st,
                 &dl_tx,
-                16 * 1024,
                 Frame {
                     id: 5,
                     status: STATUS_NEW,
@@ -2774,8 +2881,8 @@ mod tests {
             assert_eq!(got, vec![9u8; payload]);
             assert!(st.subs.borrow().contains_key(&5), "the stream must not be rejected");
             assert!(dl_rx.try_recv().is_err(), "no End may be sent");
-            assert_eq!(st.queued.load(Ordering::Relaxed), bytes);
-            assert_eq!(st.msgs.load(Ordering::Relaxed), msgs);
+            assert_eq!(st.session.queued.load(Ordering::Relaxed), bytes);
+            assert_eq!(st.session.msgs.load(Ordering::Relaxed), msgs);
         }
     }
 

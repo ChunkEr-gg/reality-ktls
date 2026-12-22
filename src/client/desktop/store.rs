@@ -1,17 +1,20 @@
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
 use super::super::profile::{Profile, Transport};
-use super::super::{DEFAULT_LISTEN, MAX_LINK_SIZE, parse_listen};
+use super::super::{DEFAULT_LISTEN, MAX_LINK_SIZE};
+use super::params::Params;
+use super::settings::parse_gui_listen;
 
 const MAX_PROFILES: usize = 128;
 const MAX_BOOK_SIZE: u64 = 4 * 1024 * 1024;
+const MAX_RESULT_CHARS: usize = 48;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -31,18 +34,41 @@ impl Default for Book {
     }
 }
 
+/// Canonical identity of a saved profile so query parameter ordering, trailing
+/// slashes, or fragment renames do not create duplicate entries.
+fn canonical_key(profile: &SavedProfile) -> String {
+    let params = Params::from_profile(profile);
+    let mut key = format!(
+        "{}|{}|{}|{}",
+        params.uuid.to_ascii_lowercase(),
+        params.host.to_ascii_lowercase(),
+        params.port,
+        params.pin.to_ascii_lowercase()
+    );
+    for (k, v) in &params.query {
+        key.push('|');
+        key.push_str(k);
+        key.push('=');
+        key.push_str(v);
+    }
+    key
+}
+
 impl Book {
     pub fn insert(&mut self, profile: SavedProfile, replace: Option<usize>) -> Result<(), String> {
-        let key = profile.link.split('#').next();
+        let key = canonical_key(&profile);
         if self
             .profiles
             .iter()
             .enumerate()
-            .any(|(index, existing)| Some(index) != replace && existing.link.split('#').next() == key)
+            .any(|(index, existing)| Some(index) != replace && canonical_key(existing) == key)
         {
             return Err("This link is already saved.".into());
         }
         if let Some(i) = replace {
+            if i >= self.profiles.len() {
+                return Err("Profile no longer exists.".into());
+            }
             self.profiles[i] = profile;
         } else {
             if self.profiles.len() >= MAX_PROFILES {
@@ -118,6 +144,20 @@ pub struct Store {
     lock: File,
 }
 
+fn sanitize_result(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_RESULT_CHARS)
+        .collect()
+}
+
+fn line_col(text: &str, at: usize) -> (usize, usize) {
+    let before = &text[..text.floor_char_boundary(at.min(text.len()))];
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    (before.matches('\n').count() + 1, before[start..].chars().count() + 1)
+}
+
 impl Store {
     pub fn open() -> Result<(Self, Book), String> {
         let root = std::env::var_os("XDG_CONFIG_HOME")
@@ -134,6 +174,8 @@ impl Store {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| format!("Could not create the profile directory: {e}"))?;
+        // Tighten permissions even if the directory pre-existed with wider mode.
+        let _ = std::fs::set_permissions(&dir, Permissions::from_mode(0o700));
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -141,6 +183,7 @@ impl Store {
             .mode(0o600)
             .open(dir.join("client.lock"))
             .map_err(|e| format!("Could not open the profile lock: {e}"))?;
+        let _ = lock.set_permissions(Permissions::from_mode(0o600));
         lock.try_lock()
             .map_err(|e| format!("Could not lock the profile store. Check for another open client window. {e}"))?;
         let store = Self {
@@ -161,9 +204,20 @@ impl Store {
         if text.len() as u64 > MAX_BOOK_SIZE {
             return Err("profile file is too large".into());
         }
-        let book: Book = toml::from_str(&text).map_err(|_| "invalid desktop profile file")?;
+        let book: Book = toml::from_str(&text).map_err(|mut e| {
+            // Never echo raw source lines (may contain UUIDs/keys).
+            e.set_input(None);
+            match e.span() {
+                Some(span) => {
+                    let (line, col) = line_col(&text, span.start);
+                    format!("invalid desktop profile file at line {line}, column {col}")
+                }
+                None => "invalid desktop profile file".into(),
+            }
+        })?;
+        book.settings.validate()?;
         let mut checked = Book {
-            listen: parse_listen(&book.listen.to_string())?,
+            listen: parse_gui_listen(&book.listen.to_string())?,
             settings: book.settings,
             profiles: Vec::new(),
         };
@@ -174,7 +228,7 @@ impl Store {
                 profile.pin.as_deref().unwrap_or_default(),
             )
             .map_err(|e| format!("profile {}: {e}", i + 1))?;
-            validated.results = profile.results;
+            validated.results = profile.results.map(|s| sanitize_result(&s));
             checked.insert(validated, None)?;
         }
         Ok(checked)
@@ -188,9 +242,13 @@ impl Store {
         let result = (|| {
             let dir = self.path.parent().expect("profile file has a parent directory");
             let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            temp.as_file().set_permissions(Permissions::from_mode(0o600))?;
             temp.write_all(encoded.as_bytes())?;
             temp.as_file().sync_all()?;
             temp.persist(&self.path).map_err(|e| e.error)?;
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
             Ok::<_, io::Error>(())
         })();
         result.map_err(|e| format!("Could not save desktop profiles: {e}"))

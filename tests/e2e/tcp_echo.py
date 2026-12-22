@@ -26,15 +26,25 @@ def echo(conn):
             conn.sendall(data)
 
 
+def recv_exact(s, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return bytes(buf)
+
+
 def check(socks_port, dest_port, size):
     payload = os.urandom(size)
     s = socket.create_connection(("127.0.0.1", socks_port), timeout=15)
     s.sendall(b"\x05\x01\x00")
-    if s.recv(2) != b"\x05\x00":
+    if recv_exact(s, 2) != b"\x05\x00":
         return "SOCKS greeting refused"
     s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + dest_port.to_bytes(2, "big"))
-    reply = s.recv(10)
-    if len(reply) < 2 or reply[1] != 0:
+    reply = recv_exact(s, 10)
+    if len(reply) < 10 or reply[1] != 0:
         return f"SOCKS connect failed {reply!r}"
     # Send from a thread while this one reads, so a payload larger than the
     # buffering along the path cannot deadlock the check, and read until the

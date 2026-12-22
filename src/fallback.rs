@@ -1,4 +1,4 @@
-//! OWNER: lead. Where kTLS-domain connections that are not VLESS go: the
+//! Where kTLS-domain connections that are not VLESS go: the
 //! operator's web server (chosen by ALPN, optionally with PROXY v2), or a
 //! built-in responder that answers like a default nginx.
 
@@ -12,7 +12,7 @@ use crate::net;
 use crate::server::Shared;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
-use crate::session::stream::{Rx, Tx, write_all};
+use crate::session::stream::{Rx, Tx, write_all, write_vectored_all_counted};
 use crate::session::tcp;
 
 #[allow(clippy::too_many_arguments)]
@@ -28,6 +28,9 @@ pub async fn serve(
     activity: &Activity,
 ) {
     let Some(k) = shared.config.ktls.as_ref() else { return };
+    // Fallback has no VLESS prefix or Vision: move TX into the kernel right away
+    // so even the very first HTTP response can splice zero-copy.
+    tx.kernel_now();
     let upstream = if alpn == Some(b"h2") {
         k.fallback.h2c.as_ref()
     } else {
@@ -36,28 +39,40 @@ pub async fn serve(
     let idle = shared.config.idle_timeout;
     let result = match upstream {
         Some(addr) => {
-            let r = async {
-                let dest = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr.as_str()))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fallback connect"))??;
-                crate::net::tune_stream(&dest);
-                let mut head = Vec::with_capacity(first.len() + 28);
-                if k.fallback.proxy_protocol {
-                    head.extend_from_slice(&net::proxy_v2_header(peer, local));
+            let dest = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr.as_str())).await {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => {
+                    crate::log!(3, "fallback_ended", error = e);
+                    net::set_linger_zero(client);
+                    return;
                 }
-                head.extend_from_slice(&first);
-                write_all(&dest, &head).await?;
-                let totals = std::cell::Cell::default();
-                let r = tcp::relay(client, &mut rx, &mut tx, &dest, activity, false, &totals).await;
-                if r.is_err() {
-                    net::set_linger_zero(&dest);
+                Err(_) => {
+                    crate::log!(3, "fallback_ended", error = "fallback connect");
+                    net::set_linger_zero(client);
+                    return;
                 }
-                r
             };
-            tokio::select! {
+            crate::net::tune_stream(&dest);
+            activity.touch();
+            let r = async {
+                if k.fallback.proxy_protocol {
+                    let hdr = net::proxy_v2_header(peer, local);
+                    write_vectored_all_counted(&dest, &[&hdr, &first], |_| activity.touch()).await?;
+                } else {
+                    write_all(&dest, &first).await?;
+                }
+                drop(first);
+                let totals = std::cell::Cell::default();
+                tcp::relay(client, &mut rx, &mut tx, &dest, activity, false, &totals).await
+            };
+            let res = tokio::select! {
                 r = r => r,
                 _ = activity.idle_expired(idle.min(Duration::from_secs(120))) => Err(io::ErrorKind::TimedOut.into()),
+            };
+            if res.is_err() {
+                net::set_linger_zero(&dest);
             }
+            res
         }
         None => {
             tokio::select! {
@@ -76,6 +91,12 @@ pub async fn serve(
 const MAX_HEAD: usize = 16 * 1024;
 /// nginx's default `client_max_body_size`: a larger declared body gets 413.
 const MAX_BODY: u64 = 1024 * 1024;
+/// Maximum total bytes accepted in chunked trailers.
+const MAX_TRAILERS: usize = 8 * 1024;
+/// Overall deadline for receiving one HTTP request head in the decoy.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Overall deadline for draining a keep-alive request body in the decoy.
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// nginx's `lingering_timeout` and `lingering_time` defaults: after a 413 it
 /// keeps reading, and closes once the client has been quiet this long...
 const LINGER_IDLE: Duration = Duration::from_secs(5);
@@ -263,7 +284,12 @@ fn parse_head(buf: &[u8]) -> Option<Answer> {
                 _ => return bad(),
             }
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            chunked = Some(value.eq_ignore_ascii_case(b"chunked"));
+            let is_chunked = value.eq_ignore_ascii_case(b"chunked");
+            chunked = match chunked {
+                None => Some(is_chunked),
+                // Duplicate/conflicting Transfer-Encoding headers are rejected.
+                Some(_) => Some(false),
+            };
         } else if name.eq_ignore_ascii_case(b"connection") {
             close |= contains_ci(value, b"close");
             keep |= contains_ci(value, b"keep-alive");
@@ -326,7 +352,7 @@ fn trim_spaces(mut s: &[u8]) -> &[u8] {
 
 /// Where a chunked body being discarded has got to.
 #[derive(Debug, Default)]
-enum Chunked {
+enum ChunkedPhase {
     #[default]
     Size,
     Data(u64),
@@ -334,22 +360,34 @@ enum Chunked {
     Trailer,
 }
 
+#[derive(Debug, Default)]
+struct Chunked {
+    phase: ChunkedPhase,
+    total_body: u64,
+    trailer_bytes: usize,
+}
+
 impl Chunked {
     /// Consumes what it can of `buf`: `Ok(true)` once the body has ended,
-    /// `Ok(false)` for more bytes, `Err` for a body nginx would not accept.
+    /// `Ok(false)` for more bytes, `Err` for a body nginx would not accept or
+    /// one that exceeds `MAX_BODY` / `MAX_TRAILERS`.
     fn skip(&mut self, buf: &mut Vec<u8>) -> Result<bool, ()> {
         let mut i = 0;
         let r = loop {
-            match *self {
-                Chunked::Size | Chunked::Trailer => {
+            match self.phase {
+                ChunkedPhase::Size | ChunkedPhase::Trailer => {
                     let Some(nl) = find(&buf[i..], b"\n") else {
                         break if buf.len() - i > 4096 { Err(()) } else { Ok(false) };
                     };
                     let line = trim_cr(&buf[i..i + nl]);
                     i += nl + 1;
-                    if matches!(self, Chunked::Trailer) {
+                    if matches!(self.phase, ChunkedPhase::Trailer) {
                         if line.is_empty() {
                             break Ok(true);
+                        }
+                        self.trailer_bytes = self.trailer_bytes.saturating_add(nl + 1);
+                        if self.trailer_bytes > MAX_TRAILERS {
+                            break Err(());
                         }
                         continue;
                     }
@@ -362,26 +400,34 @@ impl Chunked {
                         .ok()
                         .and_then(|h| u64::from_str_radix(h, 16).ok())
                         .ok_or(())?;
-                    *self = if n == 0 { Chunked::Trailer } else { Chunked::Data(n) };
+                    self.total_body = self.total_body.saturating_add(n);
+                    if self.total_body > MAX_BODY {
+                        break Err(());
+                    }
+                    self.phase = if n == 0 {
+                        ChunkedPhase::Trailer
+                    } else {
+                        ChunkedPhase::Data(n)
+                    };
                 }
-                Chunked::Data(n) => {
+                ChunkedPhase::Data(n) => {
                     let take = n.min((buf.len() - i) as u64);
                     i += take as usize;
                     if take < n {
-                        *self = Chunked::Data(n - take);
+                        self.phase = ChunkedPhase::Data(n - take);
                         break Ok(false);
                     }
-                    *self = Chunked::DataEnd;
+                    self.phase = ChunkedPhase::DataEnd;
                 }
-                Chunked::DataEnd => match buf.get(i..).unwrap_or_default() {
+                ChunkedPhase::DataEnd => match buf.get(i..).unwrap_or_default() {
                     [] | [b'\r'] => break Ok(false),
                     [b'\n', ..] => {
                         i += 1;
-                        *self = Chunked::Size;
+                        self.phase = ChunkedPhase::Size;
                     }
                     [b'\r', b'\n', ..] => {
                         i += 2;
-                        *self = Chunked::Size;
+                        self.phase = ChunkedPhase::Size;
                     }
                     _ => break Err(()),
                 },
@@ -398,13 +444,16 @@ impl Chunked {
 async fn builtin<R: PlainRead, W: PlainWrite>(rx: &mut R, tx: &mut W, first: Vec<u8>) -> io::Result<()> {
     let mut buf = first;
     loop {
+        let head_deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
         let answer = loop {
             match parse_head(&buf) {
                 Some(a) => break a,
                 None if buf.len() > MAX_HEAD => break Answer::reject(Status::BadRequest, false),
-                None => match rx.read_chunk().await? {
-                    Some(more) => buf.extend_from_slice(more),
-                    None => return tx.close().await,
+                None => match tokio::time::timeout_at(head_deadline, rx.read_chunk()).await {
+                    Ok(Ok(Some(more))) => buf.extend_from_slice(more),
+                    Ok(Ok(None)) => return tx.close().await,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return tx.close().await,
                 },
             }
         };
@@ -422,7 +471,8 @@ async fn builtin<R: PlainRead, W: PlainWrite>(rx: &mut R, tx: &mut W, first: Vec
             let _ = tokio::time::timeout(LINGER_MAX, discard_body(rx, &mut buf, answer.body, Some(LINGER_IDLE))).await;
             return tx.close().await;
         }
-        if !discard_body(rx, &mut buf, answer.body, None).await? {
+        let body_done = tokio::time::timeout(BODY_TIMEOUT, discard_body(rx, &mut buf, answer.body, None)).await;
+        if !matches!(body_done, Ok(Ok(true))) {
             return tx.close().await;
         }
     }
@@ -482,8 +532,11 @@ async fn discard_body<R: PlainRead>(
 /// response. It closes once the client is quiet for `LINGER_IDLE`.
 async fn linger<R: PlainRead, W: PlainWrite>(rx: &mut R, tx: &mut W) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + LINGER_MAX;
-    loop {
-        let wait = LINGER_IDLE.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+    while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        let wait = LINGER_IDLE.min(rem);
         match tokio::time::timeout(wait, rx.read_chunk()).await {
             Ok(Ok(Some(_))) => {}
             _ => break,

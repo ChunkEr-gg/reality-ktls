@@ -60,11 +60,12 @@ impl Aead {
 }
 
 /// Key material for one direction: what both userspace and the kernel need.
-#[derive(Clone)]
+/// Stored inline so key handoffs require no heap allocations.
+#[derive(Clone, Copy)]
 pub struct DirectionKeys {
     pub version: Version,
     pub aead: Aead,
-    pub key: Vec<u8>,
+    key: [u8; 32],
     pub iv: [u8; 12],
     /// Sequence number of the next record.
     pub seq: u64,
@@ -81,15 +82,37 @@ impl std::fmt::Debug for DirectionKeys {
 }
 
 impl DirectionKeys {
+    pub fn from_bytes(version: Version, aead: Aead, key_bytes: &[u8], iv: [u8; 12], seq: u64) -> Option<Self> {
+        if key_bytes.len() != aead.key_len() {
+            return None;
+        }
+        let mut key = [0_u8; 32];
+        key[..key_bytes.len()].copy_from_slice(key_bytes);
+        Some(DirectionKeys {
+            version,
+            aead,
+            key,
+            iv,
+            seq,
+        })
+    }
+
+    pub fn key_bytes(&self) -> &[u8] {
+        &self.key[..self.aead.key_len()]
+    }
+
     /// RFC 8446 section 7.3 traffic keys from a traffic secret.
     pub fn tls13(aead: Aead, hash: crate::crypto::Hash, secret: &[u8]) -> Self {
-        let key = crate::crypto::hkdf_expand_label(hash, secret, b"key", &[], aead.key_len());
-        let iv = crate::crypto::hkdf_expand_label(hash, secret, b"iv", &[], 12);
+        let prk = aws_lc_rs::hmac::Key::new(hash.hmac(), secret);
+        let mut key = [0_u8; 32];
+        crate::crypto::hkdf_expand_label_with_key_into(&prk, b"key", &[], &mut key[..aead.key_len()]);
+        let mut iv = [0_u8; 12];
+        crate::crypto::hkdf_expand_label_with_key_into(&prk, b"iv", &[], &mut iv);
         DirectionKeys {
             version: Version::Tls13,
             aead,
             key,
-            iv: iv.try_into().unwrap_or([0; 12]),
+            iv,
             seq: 0,
         }
     }
@@ -103,13 +126,7 @@ impl DirectionKeys {
             S::Chacha20Poly1305 { key, iv } => (Aead::Chacha20Poly1305, key, iv),
             _ => return None,
         };
-        Some(DirectionKeys {
-            version,
-            aead,
-            key: key.as_ref().to_vec(),
-            iv: iv.as_ref().try_into().ok()?,
-            seq,
-        })
+        DirectionKeys::from_bytes(version, aead, key.as_ref(), iv.as_ref().try_into().ok()?, seq)
     }
 
     fn nonce(&self) -> [u8; 12] {
@@ -122,7 +139,7 @@ impl DirectionKeys {
 
     fn key(&self) -> Option<LessSafeKey> {
         Some(LessSafeKey::new(
-            UnboundKey::new(self.aead.algorithm(), &self.key).ok()?,
+            UnboundKey::new(self.aead.algorithm(), self.key_bytes()).ok()?,
         ))
     }
 }
@@ -167,40 +184,103 @@ impl Sealer {
         pad: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), RecordError> {
+        self.seal_slices(content_type, &[plaintext], pad, out)
+    }
+
+    /// Appends one protected record carrying `prefix || plaintext`, avoiding an
+    /// intermediate join allocation (used to prepend the VLESS response header).
+    pub fn seal_prefixed(
+        &mut self,
+        content_type: u8,
+        prefix: &[u8],
+        plaintext: &[u8],
+        pad: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RecordError> {
+        self.seal_slices(content_type, &[prefix, plaintext], pad, out)
+    }
+
+    /// Appends one protected record carrying the concatenation of `slices`,
+    /// enforcing RFC 8446 / RFC 5246 plaintext and ciphertext bounds.
+    pub fn seal_slices(
+        &mut self,
+        content_type: u8,
+        slices: &[&[u8]],
+        pad: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RecordError> {
         if self.keys.seq == u64::MAX {
             return Err(RecordError::SeqExhausted);
+        }
+        let mut total_plain = 0_usize;
+        for s in slices {
+            total_plain = total_plain.checked_add(s.len()).ok_or(RecordError::Malformed)?;
+        }
+        if total_plain > MAX_PLAINTEXT {
+            return Err(RecordError::Malformed);
         }
         let nonce = self.keys.nonce();
         let start = out.len();
         match self.keys.version {
             Version::Tls13 => {
-                let inner_len = plaintext.len() + 1 + pad;
-                let wire_len = inner_len + TAG_LEN;
+                let inner_len = total_plain
+                    .checked_add(1)
+                    .and_then(|n| n.checked_add(pad))
+                    .ok_or(RecordError::Malformed)?;
+                let wire_len = inner_len.checked_add(TAG_LEN).ok_or(RecordError::Malformed)?;
+                if wire_len > MAX_CIPHERTEXT {
+                    return Err(RecordError::Malformed);
+                }
+                out.reserve(HEADER_LEN + wire_len);
                 out.extend_from_slice(&[CT_APPLICATION_DATA, 3, 3]);
                 out.extend_from_slice(&(wire_len as u16).to_be_bytes());
-                out.extend_from_slice(plaintext);
+                for s in slices {
+                    out.extend_from_slice(s);
+                }
                 out.push(content_type);
-                out.resize(out.len() + pad, 0);
+                if pad > 0 {
+                    out.resize(out.len() + pad, 0);
+                }
                 let (header, body) = out[start..].split_at_mut(HEADER_LEN);
-                let tag = self
-                    .key
-                    .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&*header), body)
-                    .map_err(|_| RecordError::Decrypt)?;
+                let tag = match self.key.seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(&*header),
+                    body,
+                ) {
+                    Ok(tag) => tag,
+                    Err(_) => {
+                        out.truncate(start);
+                        return Err(RecordError::Decrypt);
+                    }
+                };
                 out.extend_from_slice(tag.as_ref());
             }
             Version::Tls12 => {
+                if pad != 0 {
+                    return Err(RecordError::Malformed);
+                }
                 let explicit = self.keys.aead.explicit_nonce(Version::Tls12);
-                let wire_len = explicit + plaintext.len() + TAG_LEN;
+                let wire_len = explicit + total_plain + TAG_LEN;
+                out.reserve(HEADER_LEN + wire_len);
                 out.extend_from_slice(&[content_type, 3, 3]);
                 out.extend_from_slice(&(wire_len as u16).to_be_bytes());
                 out.extend_from_slice(&nonce[12 - explicit..]);
-                out.extend_from_slice(plaintext);
-                let aad = tls12_aad(self.keys.seq, content_type, plaintext.len());
+                for s in slices {
+                    out.extend_from_slice(s);
+                }
+                let aad = tls12_aad(self.keys.seq, content_type, total_plain);
                 let body = &mut out[start + HEADER_LEN + explicit..];
-                let tag = self
-                    .key
-                    .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), body)
-                    .map_err(|_| RecordError::Decrypt)?;
+                let tag =
+                    match self
+                        .key
+                        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), body)
+                    {
+                        Ok(tag) => tag,
+                        Err(_) => {
+                            out.truncate(start);
+                            return Err(RecordError::Decrypt);
+                        }
+                    };
                 out.extend_from_slice(tag.as_ref());
             }
         }
@@ -237,14 +317,20 @@ impl Opener {
     /// Decrypts one whole record (header included) in place. Returns the
     /// inner content type and the plaintext range within `record`.
     pub fn open(&mut self, record: &mut [u8]) -> Result<(u8, std::ops::Range<usize>), RecordError> {
+        if self.keys.seq == u64::MAX {
+            return Err(RecordError::SeqExhausted);
+        }
         if record.len() < HEADER_LEN + TAG_LEN {
             return Err(RecordError::Malformed);
         }
         let mut nonce = self.keys.nonce();
         let (header, body) = record.split_at_mut(HEADER_LEN);
+        if usize::from(u16::from_be_bytes([header[3], header[4]])) != body.len() {
+            return Err(RecordError::Malformed);
+        }
         let result = match self.keys.version {
             Version::Tls13 => {
-                if header[0] != CT_APPLICATION_DATA {
+                if header[0] != CT_APPLICATION_DATA || body.len() > MAX_CIPHERTEXT {
                     return Err(RecordError::Malformed);
                 }
                 let header: [u8; 5] = header[..5].try_into().map_err(|_| RecordError::Malformed)?;
@@ -256,6 +342,9 @@ impl Opener {
                 // Strip zero padding, then the inner content type.
                 let inner = &body[..plain_len];
                 let type_at = inner.iter().rposition(|b| *b != 0).ok_or(RecordError::Malformed)?;
+                if type_at > MAX_PLAINTEXT {
+                    return Err(RecordError::Malformed);
+                }
                 (inner[type_at], HEADER_LEN..HEADER_LEN + type_at)
             }
             Version::Tls12 => {
@@ -267,6 +356,9 @@ impl Opener {
                     nonce[4..].copy_from_slice(&body[..8]);
                 }
                 let plain_len = body.len() - explicit - TAG_LEN;
+                if plain_len > MAX_PLAINTEXT {
+                    return Err(RecordError::Malformed);
+                }
                 let aad = tls12_aad(self.keys.seq, header[0], plain_len);
                 let plain = self
                     .key
@@ -293,7 +385,7 @@ pub fn record_len(buf: &[u8]) -> Result<Option<usize>, RecordError> {
         return Ok(None);
     }
     let len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
-    if len > MAX_CIPHERTEXT + 2048 || buf[1] != 3 {
+    if len == 0 || len > MAX_PLAINTEXT + 2048 || buf[1] != 3 {
         return Err(RecordError::Malformed);
     }
     Ok(Some(HEADER_LEN + len))
@@ -304,14 +396,9 @@ mod tests {
     use super::*;
 
     fn pair(version: Version, aead: Aead) -> (Sealer, Opener) {
-        let keys = DirectionKeys {
-            version,
-            aead,
-            key: vec![7; aead.key_len()],
-            iv: [9; 12],
-            seq: 3,
-        };
-        (Sealer::new(keys.clone()).unwrap(), Opener::new(keys).unwrap())
+        let key_bytes = vec![7; aead.key_len()];
+        let keys = DirectionKeys::from_bytes(version, aead, &key_bytes, [9; 12], 3).unwrap();
+        (Sealer::new(keys).unwrap(), Opener::new(keys).unwrap())
     }
 
     #[test]
@@ -341,5 +428,55 @@ mod tests {
         s.seal(CT_APPLICATION_DATA, b"hello", 0, &mut wire).unwrap();
         wire[7] ^= 1;
         assert!(matches!(o.open(&mut wire), Err(RecordError::Decrypt)));
+    }
+
+    #[test]
+    fn seal_prefixed_matches_joined_seal() {
+        for version in [Version::Tls12, Version::Tls13] {
+            for aead in [Aead::Aes128Gcm, Aead::Aes256Gcm, Aead::Chacha20Poly1305] {
+                let (mut s, mut o) = pair(version, aead);
+                let prefix = [0_u8, 0];
+                let body = b"vless payload after response header";
+                let mut wire = Vec::new();
+                s.seal_prefixed(CT_APPLICATION_DATA, &prefix, body, 0, &mut wire)
+                    .unwrap();
+                let (ct, range) = o.open(&mut wire).unwrap();
+                assert_eq!(ct, CT_APPLICATION_DATA);
+                assert_eq!(&wire[range.start..range.start + 2], &prefix);
+                assert_eq!(&wire[range.start + 2..range.end], body);
+            }
+        }
+    }
+
+    #[test]
+    fn enforces_record_bounds_and_seq_exhaustion() {
+        assert!(DirectionKeys::from_bytes(Version::Tls13, Aead::Aes256Gcm, &[0; 16], [0; 12], 0).is_none());
+        let (mut s, _) = pair(Version::Tls13, Aead::Aes128Gcm);
+        let mut wire = Vec::new();
+        assert!(matches!(
+            s.seal(CT_APPLICATION_DATA, &vec![0; MAX_PLAINTEXT + 1], 0, &mut wire),
+            Err(RecordError::Malformed)
+        ));
+        assert!(matches!(
+            s.seal(CT_APPLICATION_DATA, &vec![0; MAX_PLAINTEXT], 240, &mut wire),
+            Err(RecordError::Malformed)
+        ));
+        assert!(wire.is_empty());
+
+        let (mut s12, _) = pair(Version::Tls12, Aead::Aes128Gcm);
+        assert!(matches!(
+            s12.seal(CT_APPLICATION_DATA, b"hi", 1, &mut wire),
+            Err(RecordError::Malformed)
+        ));
+
+        let keys = DirectionKeys::from_bytes(Version::Tls13, Aead::Aes128Gcm, &[7; 16], [9; 12], u64::MAX).unwrap();
+        let mut opener = Opener::new(keys).unwrap();
+        let mut dummy = vec![CT_APPLICATION_DATA, 3, 3, 0, 20];
+        dummy.extend_from_slice(&[0; 20]);
+        assert!(matches!(opener.open(&mut dummy), Err(RecordError::SeqExhausted)));
+        assert!(matches!(
+            record_len(&[CT_APPLICATION_DATA, 3, 3, 0, 0]),
+            Err(RecordError::Malformed)
+        ));
     }
 }
