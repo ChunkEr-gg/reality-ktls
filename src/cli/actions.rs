@@ -885,12 +885,79 @@ mod tests {
         let group = std::process::Command::new("id").arg("-gn").output().unwrap();
         std::process::Command::new("sh")
             .arg("-c")
-            .arg(script)
+            .arg(format!("systemctl() {{ return 1; }}\n{script}"))
+            .env_remove("DOMAIN")
+            .env_remove("CONFIG")
+            .env_remove("BIN")
             .env("DEST", dest)
             .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
             .env("RENEWED_LINEAGE", lineage)
             .output()
             .unwrap()
+    }
+
+    #[test]
+    fn the_hook_rolls_back_a_failed_second_rename_and_preserves_linked_originals() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("certificate directory");
+        let live = dir.path().join("vpn.example.org");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        let cert = dest.join("fullchain.pem");
+        let key = dest.join("privkey.pem");
+        std::fs::write(live.join("fullchain.pem"), "new cert").unwrap();
+        std::fs::write(live.join("privkey.pem"), "new key").unwrap();
+        std::fs::write(dest.join("old cert"), "old cert").unwrap();
+        std::os::unix::fs::symlink("old cert", &cert).unwrap();
+        std::fs::write(&key, "old key").unwrap();
+        let hook = hook_for("vpn.example.org", &dest.join("config.toml"), Path::new("/bin/true")).unwrap();
+        let fail_key = r#"
+mv() {
+    case "$*" in
+        *privkey.pem.new*) echo "simulated key failure" >&2; return 1 ;;
+        *) command mv "$@" ;;
+    esac
+}
+"#;
+        let failed = run_hook(&format!("{fail_key}\n{hook}"), &dest, &live);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("simulated key failure"));
+        assert_eq!(std::fs::read_to_string(&cert).unwrap(), "old cert");
+        assert_eq!(std::fs::read_link(&cert).unwrap(), Path::new("old cert"));
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "old key");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn renewal_uses_private_staging_and_leaves_existing_scratch_names_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let live = dir.path().join("vpn.example.org");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        let marker = dest.join("unrelated");
+        std::fs::write(&marker, "leave alone").unwrap();
+        std::os::unix::fs::symlink(&marker, dest.join("privkey.pem.old")).unwrap();
+        std::fs::write(dest.join("fullchain.pem.new"), "unrelated").unwrap();
+        for file in ["fullchain.pem", "privkey.pem"] {
+            std::fs::write(live.join(file), format!("renewed {file}")).unwrap();
+            std::fs::write(dest.join(file), "old").unwrap();
+        }
+        let hook = hook_for("vpn.example.org", &dest.join("config.toml"), Path::new("/bin/true")).unwrap();
+        let renewed = run_hook(&hook, &dest, &live);
+        assert!(renewed.status.success(), "{:?}", renewed.stderr);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "leave alone");
+        assert!(dest.join("privkey.pem.old").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("fullchain.pem.new")).unwrap(),
+            "unrelated"
+        );
+        for file in ["fullchain.pem", "privkey.pem"] {
+            let installed = dest.join(file);
+            assert_eq!(std::fs::read_to_string(&installed).unwrap(), format!("renewed {file}"));
+            assert_eq!(installed.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        }
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 5);
     }
 
     /// The installed hook names its lineage and config, and the hook leaves
