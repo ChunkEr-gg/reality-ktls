@@ -49,11 +49,7 @@ pub enum Job {
 pub async fn run(dialer: &Rc<Dialer>, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
-    match timeout_at(deadline, dialer.open(allow_vision, deadline))
-        .await
-        .map_err(timed_out)
-        .and_then(|r| r)
-    {
+    match dialer.open(allow_vision, deadline).await {
         Ok(opened) => opened.run(dialer.uuid(), opts, job, dest, deadline).await,
         Err(e) => job.started(Err(e)).await,
     }
@@ -77,10 +73,7 @@ pub async fn run_xudp(
         }
     };
     let deadline = Instant::now() + opts.connect_timeout;
-    let opened = timeout_at(deadline, dialer.open(false, deadline))
-        .await
-        .map_err(timed_out)
-        .and_then(|r| r)?;
+    let opened = dialer.open(false, deadline).await?;
     let sock = opened.sock;
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
@@ -258,7 +251,14 @@ async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStr
     }
 }
 
-pub async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
+/// Opens a tunnel, giving up at `deadline` wherever it got to.
+pub async fn open_by(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
+    timeout_at(deadline, open(profile, allow_vision, deadline))
+        .await
+        .unwrap_or_else(|elapsed| Err(timed_out(elapsed)))
+}
+
+async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
     let (mut sock, cached) = dial_server(profile, deadline).await?;
     let (keys, vision) = match &profile.transport {
         Transport::Reality {
@@ -718,7 +718,7 @@ async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
     ))
 }
 
-fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
+pub fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "timed out opening the VLESS tunnel")
 }
 
