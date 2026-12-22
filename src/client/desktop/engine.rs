@@ -8,7 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
-use super::{params::Params, settings::Settings, store::SavedProfile};
+use super::super::profile::Security;
+use super::{settings::Settings, store::SavedProfile};
 use crate::util;
 
 const MAX_LOG_LINE: usize = 16 * 1024;
@@ -17,18 +18,6 @@ pub(super) enum Event {
     Listening(SocketAddr),
     Log(String, bool),
     Bytes(Instant, u64, u64),
-}
-
-fn canonical_uuid(raw: &str) -> String {
-    util::parse_uuid(raw).map_or_else(|| raw.to_owned(), |u| util::format_uuid(&u))
-}
-
-fn canonical_pbk(raw: &str) -> String {
-    util::base64_decode(raw).map_or_else(|| raw.to_owned(), |b| util::base64url_encode(&b))
-}
-
-fn canonical_sid(raw: &str) -> String {
-    util::unhex(raw).map_or_else(|| raw.to_owned(), |b| util::hex(&b))
 }
 
 fn canonical_fp(raw: Option<&String>) -> &str {
@@ -40,27 +29,32 @@ fn canonical_fp(raw: Option<&String>) -> &str {
 }
 
 fn config(profile: &SavedProfile, host: &str, listen: SocketAddr, settings: &Settings) -> Value {
-    let params = Params::from_profile(profile);
-    let mut tls = json!({"enabled":true,"server_name":profile.details.sni,"min_version":"1.3"});
+    let parsed = &profile.details.parsed;
+    let mut tls = json!({"enabled":true,"server_name":parsed.name.to_str(),"min_version":"1.3"});
     let mut flow = "";
-    if params.query.get("security").is_some_and(|s| s == "reality") {
-        let pbk = params.query.get("pbk").map_or("", String::as_str);
-        let sid = params.query.get("sid").map_or("", String::as_str);
-        tls["reality"] = json!({
-            "enabled": true,
-            "public_key": canonical_pbk(pbk),
-            "short_id": canonical_sid(sid),
-        });
-        tls["utls"] = json!({"enabled":true,"fingerprint":canonical_fp(params.query.get("fp"))});
-        if params.query.get("flow").is_some_and(|v| !v.is_empty()) {
-            flow = "xtls-rprx-vision";
+    match &parsed.security {
+        Security::Reality {
+            public_key,
+            short_id,
+            vision,
+        } => {
+            tls["reality"] = json!({
+                "enabled": true,
+                "public_key": util::base64url_encode(public_key),
+                "short_id": util::hex(short_id),
+            });
+            tls["utls"] = json!({"enabled":true,"fingerprint":canonical_fp(parsed.query.get("fp"))});
+            if *vision {
+                flow = "xtls-rprx-vision";
+            }
         }
-    } else {
-        if !params.pin.is_empty() {
-            tls["certificate_leaf_sha256"] = json!(params.pin.to_ascii_lowercase());
-        }
-        if let Some(alpn) = params.query.get("alpn").filter(|s| !s.is_empty()) {
-            tls["alpn"] = json!(alpn.split(',').collect::<Vec<_>>());
+        Security::Tls { pin, alpn } => {
+            if let Some(pin) = pin {
+                tls["certificate_leaf_sha256"] = json!(util::hex(pin));
+            }
+            if !alpn.is_empty() {
+                tls["alpn"] = json!(alpn);
+            }
         }
     }
     let mut inbounds = vec![json!({"type":"socks","tag":"local","listen":listen.ip(),"listen_port":listen.port()})];
@@ -98,8 +92,8 @@ fn config(profile: &SavedProfile, host: &str, listen: SocketAddr, settings: &Set
                 "type":"vless",
                 "tag":"proxy",
                 "server":host,
-                "server_port":params.port.parse::<u16>().expect("validated port"),
-                "uuid":canonical_uuid(&params.uuid),
+                "server_port":parsed.port,
+                "uuid":util::format_uuid(&parsed.uuid),
                 "flow":flow,
                 "packet_encoding":"xudp",
                 "connect_timeout":format!("{}s",settings.timeout),
@@ -163,11 +157,10 @@ pub(super) async fn run(
     mut cancel: oneshot::Receiver<()>,
     emit: impl Fn(Event),
 ) -> Result<(), String> {
-    let params = Params::from_profile(&profile);
-    let port = params.port.parse::<u16>().map_err(|_| "Invalid port")?;
+    let parsed = &profile.details.parsed;
     let host = tokio::select! {
         _ = &mut cancel => return Ok(()),
-        result = tokio::time::timeout(Duration::from_secs(settings.timeout.into()),tokio::net::lookup_host((params.host.as_str(),port))) =>
+        result = tokio::time::timeout(Duration::from_secs(settings.timeout.into()),tokio::net::lookup_host((parsed.host.as_str(),parsed.port))) =>
             result.map_err(|_|"Server DNS lookup timed out")?.map_err(|e|format!("Server DNS lookup: {e}"))?.next().ok_or("Server DNS returned no addresses")?.ip(),
     };
     let payload =
@@ -273,6 +266,37 @@ fn log_line(line: String) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_core_config_uses_validated_transport_fields() {
+        let uuid = "eeeeeeee-1111-4111-8111-111111111111";
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let host = "127.0.0.1";
+        let base = format!("vless://{uuid}@edge.test:8443?security=");
+        let key = util::base64url_encode(&[42; 32]);
+        let uri = format!("{base}reality&pbk={key}&sid=AB01&fp=firefox&flow=xtls-rprx-vision-udp443#Node");
+        let profile = SavedProfile::new("", &uri, "").unwrap();
+        let cfg = config(&profile, host, listen, &Settings::default());
+        let outbound = &cfg["outbounds"][0];
+        assert_eq!(outbound["server"], host);
+        assert_eq!(outbound["server_port"], 8443);
+        assert_eq!(outbound["uuid"], uuid);
+        assert_eq!(outbound["flow"], "xtls-rprx-vision");
+        let tls = &outbound["tls"];
+        assert_eq!(tls["server_name"], "edge.test");
+        assert_eq!(tls["reality"]["public_key"], key);
+        assert_eq!(tls["reality"]["short_id"], "ab01");
+        assert_eq!(tls["utls"]["fingerprint"], "firefox");
+        assert!(tls.get("certificate_leaf_sha256").is_none());
+
+        let uri = format!("{base}tls&alpn=h2%2Chttp%2F1.1&pinnedPeerCertSha256=bad");
+        let profile = SavedProfile::new("", &uri, &"AB".repeat(32)).unwrap();
+        let cfg = config(&profile, host, listen, &Settings::default());
+        let tls = &cfg["outbounds"][0]["tls"];
+        assert_eq!(tls["certificate_leaf_sha256"], "ab".repeat(32));
+        assert_eq!(tls["alpn"], json!(["h2", "http/1.1"]));
+        assert!(tls.get("reality").is_none());
+    }
 
     fn fake_core(script: &str) -> Child {
         Command::new("sh")

@@ -3,28 +3,30 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
-use super::super::profile::{Profile, Transport};
+use super::super::profile::{Security, ShareLink};
 use super::super::{DEFAULT_LISTEN, MAX_LINK_SIZE};
-use super::params::Params;
 use super::settings::parse_gui_listen;
 
 const MAX_PROFILES: usize = 128;
 const MAX_BOOK_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_RESULT_CHARS: usize = 48;
 
+/// Only the deserializer uses Book<()>. Once validated, each record has
+/// immutable parsed details shared by the UI, editor and core worker.
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Book {
+#[serde(default, deny_unknown_fields, bound(serialize = "", deserialize = "D: Default"))]
+pub struct Book<D = Arc<Details>> {
     pub listen: SocketAddr,
-    pub profiles: Vec<SavedProfile>,
+    pub profiles: Vec<SavedProfile<D>>,
     pub(super) settings: super::settings::Settings,
 }
 
-impl Default for Book {
+impl<D> Default for Book<D> {
     fn default() -> Self {
         Self {
             listen: DEFAULT_LISTEN,
@@ -34,34 +36,13 @@ impl Default for Book {
     }
 }
 
-/// Canonical identity of a saved profile so query parameter ordering, trailing
-/// slashes, or fragment renames do not create duplicate entries.
-fn canonical_key(profile: &SavedProfile) -> String {
-    let params = Params::from_profile(profile);
-    let mut key = format!(
-        "{}|{}|{}|{}",
-        params.uuid.to_ascii_lowercase(),
-        params.host.to_ascii_lowercase(),
-        params.port,
-        params.pin.to_ascii_lowercase()
-    );
-    for (k, v) in &params.query {
-        key.push('|');
-        key.push_str(k);
-        key.push('=');
-        key.push_str(v);
-    }
-    key
-}
-
 impl Book {
     pub fn insert(&mut self, profile: SavedProfile, replace: Option<usize>) -> Result<(), String> {
-        let key = canonical_key(&profile);
         if self
             .profiles
             .iter()
             .enumerate()
-            .any(|(index, existing)| Some(index) != replace && canonical_key(existing) == key)
+            .any(|(index, existing)| Some(index) != replace && existing.same_link(&profile))
         {
             return Err("This link is already saved.".into());
         }
@@ -82,24 +63,42 @@ impl Book {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SavedProfile {
+pub struct SavedProfile<D = Arc<Details>> {
     pub label: String,
     pub link: String,
     pub pin: Option<String>,
     #[serde(default)]
     pub results: [String; 4],
     #[serde(skip)]
-    pub details: Details,
+    pub details: D,
 }
 
-#[derive(Clone, Default)]
 pub struct Details {
     pub endpoint: String,
-    pub sni: String,
+    pub parsed: ShareLink,
     pub security: &'static str,
 }
 
 impl SavedProfile {
+    /// Labels and query order are presentation details. Compare the decoded
+    /// map itself so separators inside values never become extra fields.
+    pub fn same_link(&self, other: &Self) -> bool {
+        let a = &self.details.parsed;
+        let b = &other.details.parsed;
+        a.uuid_text.eq_ignore_ascii_case(&b.uuid_text)
+            && a.host.eq_ignore_ascii_case(&b.host)
+            && a.port == b.port
+            && self.effective_pin() == other.effective_pin()
+            && a.query == b.query
+    }
+
+    pub fn effective_pin(&self) -> Option<[u8; 32]> {
+        match self.details.parsed.security {
+            Security::Tls { pin, .. } => pin,
+            Security::Reality { .. } => None,
+        }
+    }
+
     pub fn new(label: &str, link: &str, pin: &str) -> Result<Self, String> {
         let link = link.trim();
         if link.len() as u64 > MAX_LINK_SIZE {
@@ -107,21 +106,20 @@ impl SavedProfile {
         }
         let pin = pin.trim();
         let pin = (!pin.is_empty()).then(|| pin.to_owned());
-        let profile = Profile::parse(link, pin.as_deref())?;
+        let profile = ShareLink::parse(link, pin.as_deref())?;
         let host = &profile.host;
         let endpoint = if host.parse::<Ipv6Addr>().is_ok() {
             format!("[{host}]:{}", profile.port)
         } else {
             format!("{host}:{}", profile.port)
         };
-        let (sni, security) = match profile.transport {
-            Transport::Reality { sni, vision, .. } => (sni, if vision { "REALITY + Vision" } else { "REALITY" }),
-            Transport::Tls { name, .. } => (name.to_str().into_owned(), "TLS"),
+        let security = match profile.security {
+            Security::Reality { vision: true, .. } => "REALITY + Vision",
+            Security::Reality { .. } => "REALITY",
+            Security::Tls { .. } => "TLS",
         };
         let label = match label.trim() {
-            "" => link.split_once('#').map_or_else(String::new, |(_, fragment)| {
-                percent_decode_str(fragment).decode_utf8_lossy().into_owned()
-            }),
+            "" => percent_decode_str(&profile.fragment).decode_utf8_lossy().into_owned(),
             name => name.to_owned(),
         };
         let label: String = label.trim().chars().filter(|c| !c.is_control()).take(64).collect();
@@ -130,11 +128,11 @@ impl SavedProfile {
             link: link.to_owned(),
             pin,
             results: Default::default(),
-            details: Details {
+            details: Arc::new(Details {
                 endpoint,
-                sni,
+                parsed: profile,
                 security,
-            },
+            }),
         })
     }
 }
@@ -204,7 +202,7 @@ impl Store {
         if text.len() as u64 > MAX_BOOK_SIZE {
             return Err("profile file is too large".into());
         }
-        let book: Book = toml::from_str(&text).map_err(|mut e| {
+        let book: Book<()> = toml::from_str(&text).map_err(|mut e| {
             // Never echo raw source lines (may contain UUIDs/keys).
             e.set_input(None);
             match e.span() {
@@ -215,6 +213,9 @@ impl Store {
                 None => "invalid desktop profile file".into(),
             }
         })?;
+        if book.profiles.len() > MAX_PROFILES {
+            return Err(format!("You can save up to {MAX_PROFILES} profiles."));
+        }
         book.settings.validate()?;
         let mut checked = Book {
             listen: parse_gui_listen(&book.listen.to_string())?,
@@ -291,7 +292,52 @@ mod tests {
         assert_eq!(profile.link, uri);
         assert_eq!(profile.label, "Test server");
         assert_eq!(profile.details.endpoint, "[::1]:443");
-        assert_eq!(profile.details.sni, "server.test");
+        assert_eq!(profile.details.parsed.name.to_str(), "server.test");
         assert_eq!(profile.pin.as_deref(), Some(pin.as_str()));
+    }
+
+    const LINK: &str = "vless://aaaaaaaa-1111-4111-8111-111111111111@server.test:443";
+
+    #[test]
+    fn duplicate_identity_ignores_order_fragment_and_external_pin_spelling() {
+        let pin = "ab".repeat(32);
+        let link = format!("{LINK}?security=tls&alpn=h2&pinnedPeerCertSha256={pin}#first");
+        let other = format!("{LINK}/?alpn=h2&security=tls#second");
+        let mut book = Book::default();
+        book.insert(SavedProfile::new("", &link, "").unwrap(), None).unwrap();
+        let duplicate = SavedProfile::new("", &other, &pin.to_uppercase()).unwrap();
+        assert!(book.insert(duplicate.clone(), None).is_err());
+        book.insert(duplicate, Some(0)).unwrap();
+        assert_eq!(book.profiles.len(), 1);
+        assert!(
+            book.insert(SavedProfile::new("", &other, &"cd".repeat(32)).unwrap(), None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn query_values_with_separators_do_not_collide_with_extra_parameters() {
+        let mut book = Book::default();
+        for query in ["x=one%7Cy%3Dtwo", "x=one&y=two"] {
+            let uri = format!("{LINK}?security=tls&{query}");
+            book.insert(SavedProfile::new("", &uri, &"ab".repeat(32)).unwrap(), None)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn importing_a_full_book_and_rejecting_overflow() {
+        let mut book = Book::default();
+        let started = std::time::Instant::now();
+        for i in 0..=MAX_PROFILES {
+            let link = format!("{LINK}?security=tls&alpn=h2%2Chttp%2F1.1&node={i}#Test%20server");
+            let profile = SavedProfile::new("", &link, &"ab".repeat(32)).unwrap();
+            assert_eq!(book.insert(profile, None).is_ok(), i < MAX_PROFILES);
+        }
+        assert_eq!(book.profiles.len(), MAX_PROFILES);
+        eprintln!(
+            "Importing {MAX_PROFILES} profiles and rejecting overflow took {:?}",
+            started.elapsed()
+        );
     }
 }
