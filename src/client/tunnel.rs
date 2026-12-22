@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -216,7 +217,7 @@ struct Opened {
     vision: bool,
 }
 
-async fn connect_addrs(addrs: Vec<std::net::SocketAddr>, deadline: Instant) -> io::Result<TcpStream> {
+async fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(io::Error::new(
@@ -232,59 +233,49 @@ async fn connect_addrs(addrs: Vec<std::net::SocketAddr>, deadline: Instant) -> i
         crate::net::enable_keepalive(&s);
         Ok(s)
     } else {
-        crate::net::race_connect(addrs, HE_DELAY, remaining).await
+        crate::net::race_connect(addrs.to_vec(), HE_DELAY, remaining).await
     }
 }
 
-async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStream, bool)> {
+async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStream, Option<Arc<[SocketAddr]>>)> {
     let (addrs, from_cache) = profile.resolve_server(deadline).await?;
-    match connect_addrs(addrs, deadline).await {
-        Ok(s) => Ok((s, from_cache)),
-        Err(_) if from_cache && Instant::now() < deadline => {
-            // Cached server IP may have rotated; invalidate and retry once.
-            profile.invalidate_server_dns();
-            let (fresh, _) = profile.resolve_server(deadline).await?;
-            let s = connect_addrs(fresh, deadline).await?;
-            Ok((s, false))
-        }
-        Err(e) => {
-            if from_cache {
-                profile.invalidate_server_dns();
+    match connect_addrs(&addrs, deadline).await {
+        Ok(sock) => Ok((sock, from_cache.then_some(addrs))),
+        Err(error) if from_cache => {
+            // A cached IP may have rotated. Retry the TCP connection once,
+            // sharing the original deadline and any concurrent refresh.
+            profile.invalidate_server_dns(&addrs);
+            if Instant::now() >= deadline {
+                return Err(error);
             }
-            Err(e)
+            let (fresh, _) = profile.resolve_server(deadline).await?;
+            Ok((connect_addrs(&fresh, deadline).await?, None))
         }
+        Err(error) => Err(error),
     }
 }
 
 async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
-    let (mut sock, from_cache) = dial_server(profile, deadline).await?;
-    let res = match &profile.transport {
+    let (mut sock, cached) = dial_server(profile, deadline).await?;
+    let (keys, vision) = match &profile.transport {
         Transport::Reality {
             sni,
             public_key,
             short_id,
             vision,
-        } => {
-            let keys = reality::connect(&mut sock, sni, public_key, short_id, deadline).await?;
-            Ok(Opened {
-                sock,
-                keys,
-                vision: *vision && allow_vision,
-            })
-        }
-        Transport::Tls { name, config } => {
-            let keys = tls_handshake(&mut sock, name.clone(), Arc::clone(config), deadline).await?;
-            Ok(Opened {
-                sock,
-                keys,
-                vision: false,
-            })
-        }
-    };
-    if res.is_err() && from_cache {
-        profile.invalidate_server_dns();
+        } => reality::connect(&mut sock, sni, public_key, short_id, deadline)
+            .await
+            .map(|keys| (keys, *vision && allow_vision)),
+        Transport::Tls { name, config } => tls_handshake(&mut sock, name.clone(), Arc::clone(config), deadline)
+            .await
+            .map(|keys| (keys, false)),
     }
-    res
+    .inspect_err(|_| {
+        if let Some(addrs) = cached {
+            profile.invalidate_server_dns(&addrs);
+        }
+    })?;
+    Ok(Opened { sock, keys, vision })
 }
 
 async fn flush_rustls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
@@ -684,4 +675,34 @@ async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
 
 fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "timed out opening the VLESS tunnel")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_failed_handshake_invalidates_cached_server_addresses() {
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let link =
+            format!("vless://eeeeeeee-1111-4111-8111-111111111111@localhost:{port}/?sni=server.test&security=tls");
+        let profile = Profile::parse(&link, Some(&"cd".repeat(32))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(!profile.resolve_server(deadline).await.unwrap().1);
+        assert!(profile.resolve_server(deadline).await.unwrap().1);
+        let gone = async {
+            let (sock, _) = peer.accept().await.unwrap();
+            drop(sock);
+        };
+        let (result, ()) = timeout_at(deadline, async { tokio::join!(open(&profile, false, deadline), gone) })
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            !profile.resolve_server(deadline).await.unwrap().1,
+            "the next connection must resolve again"
+        );
+    }
 }
