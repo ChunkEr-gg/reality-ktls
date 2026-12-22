@@ -104,6 +104,35 @@ cp "$ARCHIVE" "$2" """
         self.assertNotEqual(self.boot("PASS one\nRESULT: 1 failure(s)\nEXIT=0").returncode, 0)
         self.assertFalse(list(self.directory.glob(".guest-*")))
 
+    def test_paths_round_trip_without_splitting_kernel_arguments(self):
+        cache = self.directory / 'kernel "cache"'
+        cache.mkdir(mode=0o700)
+        self.kernel.parent.rename(cache / self.kernel.parent.name)
+        kernel = cache / self.kernel.parent.name / self.kernel.name
+        code = kernel.read_text().replace('for arg do', r"""for arg do
+    # UML joins argv with spaces before Linux parses the command line.
+    case "$arg" in
+        *' '*|*'"'*) exit 42 ;;
+        RK_BIN=*) test "${arg#RK_BIN=}" -ef "$BIN" || exit 43 ;;
+        RK_CLIENT_BIN=*) test "${arg#RK_CLIENT_BIN=}" -ef "$CLIENT_BIN" || exit 44 ;;
+        RK_XRAY=*) test "${arg#RK_XRAY=}" -ef "$XRAY" || exit 45 ;;
+    esac""")
+        kernel.write_text(code)
+        binaries = {name: str(cache / f"{name} with spaces") for name in ["BIN", "CLIENT_BIN", "XRAY"]}
+        for binary in binaries.values():
+            Path(binary).touch(mode=0o700)
+        result = self.boot(UML_DIR=str(cache), **binaries)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((cache / "guest.log").is_file())
+        self.assertFalse(list(cache.glob(".guest-*")))
+
+    def test_bad_fixture_size_never_reaches_the_kernel(self):
+        for size in ("0", "-1", "hello world", "1+1", "08", "1" * 100):
+            result = self.boot(BIG_MB=size)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("BIG_MB", result.stderr)
+        self.assertFalse((self.directory / "guest.log").exists())
+
     def test_a_late_kernel_failure_cannot_be_a_pass(self):
         self.assertNotEqual(self.boot(status=17).returncode, 0)
 
