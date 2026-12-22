@@ -9,11 +9,25 @@ import socket
 import subprocess
 import sys
 import tempfile
+from unittest.mock import Mock
 
 
 script = Path(__file__).resolve().parent / "e2e/fixtures.sh"
 processes = script.with_name("processes.sh")
 binary = Path(sys.argv[1]).resolve()
+exchange = runpy.run_path(str(script.with_name("tcp_echo.py")))["exchange"]
+# Even a matching response cannot conceal a write error in the sender thread.
+for error in [None, OSError("late write error")]:
+    sock = Mock(spec=socket.socket)
+    sock.sendall.side_effect = [None, None, error]
+    sock.recv.side_effect = [b"\x05\x00", b"\x05\x00\x00\x01" + bytes(6), b"ab", b"c", b""]
+    try:
+        assert exchange(sock, 80, b"abc") is None
+    except OSError as actual:
+        assert actual is error
+    else:
+        assert error is None
+
 check_port = runpy.run_path(str(script.with_name("preflight.py")))["check_port"]
 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
     with socket.socket(socket.AF_INET, kind) as busy:

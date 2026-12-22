@@ -292,8 +292,8 @@ done
 # --- 2. first writes larger than one record --------------------------------------
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
   for size in 3000 12000 70000; do
-    r=$(python3 -I "$HERE/tcp_echo.py" check "$p" 18081 $size 2>&1)
-    [ "$r" = ok ] && pass "$n ${size}-byte first write echoed" || fail "$n ${size}-byte first write: $r"
+    r=$(python3 -I "$HERE/tcp_echo.py" check "$p" 18081 "$size" 2>&1) && [ "$r" = ok ] \
+      && pass "$n ${size}-byte first write echoed" || fail "$n ${size}-byte first write: $r"
   done
 done
 
@@ -347,8 +347,8 @@ vision_spliced && pass "Vision Direct reached: both directions spliced" \
   || fail "Vision Direct: $(vision_echo_sessions | sed -E 's/.*(up=[0-9]+ down=.*)/\1/')"
 # Upload integrity (client -> server direction).
 for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
-  r=$(python3 -I "$HERE/tcp_echo.py" check "$p" 18081 $((32*1048576)) 2>&1)
-  [ "$r" = ok ] && pass "$n 32 MiB echo round trip" || fail "$n 32 MiB echo: $r"
+  r=$(python3 -I "$HERE/tcp_echo.py" check "$p" 18081 $((32*1048576)) 2>&1) && [ "$r" = ok ] \
+    && pass "$n 32 MiB echo round trip" || fail "$n 32 MiB echo: $r"
 done
 
 # --- 4. probes see the cover -------------------------------------------------------
