@@ -65,11 +65,6 @@ pub(super) async fn session(mut local: TcpStream, profile: Rc<Profile>, opts: Cl
     }
 }
 
-/// RFC 9110 §5.6.2 HTTP token character (`tchar`).
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
 fn is_hop_by_hop(name: &str, nominated: &[String]) -> bool {
     name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("keep-alive")
@@ -106,42 +101,18 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
     let head = std::str::from_utf8(&buf[..head_end - 4]).map_err(|_| invalid("non-UTF8 HTTP header"))?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next().ok_or_else(|| invalid("empty HTTP request"))?;
-    if request_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(invalid("invalid control byte in HTTP request line"));
-    }
-    let mut parts = request_line.split(' ');
-    let method = parts.next().ok_or_else(|| invalid("missing HTTP method"))?;
-    let target = parts.next().ok_or_else(|| invalid("missing HTTP target"))?;
-    let version = parts.next().ok_or_else(|| invalid("missing HTTP version"))?;
-    if parts.next().is_some() {
-        return Err(invalid("extra tokens in HTTP request line"));
-    }
-    if method.is_empty() || !method.bytes().all(is_tchar) {
-        return Err(invalid("invalid HTTP method"));
-    }
-    if target.is_empty() || target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(invalid("invalid HTTP request target"));
-    }
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(invalid("unsupported HTTP version"));
-    }
+    let (method, target, version) = crate::http1::request_line(request_line).map_err(invalid)?;
 
     // Validate every header line for both CONNECT and Forward requests, and
     // gather any header names nominated in Connection headers.
     let mut headers: Vec<(&str, &str)> = Vec::new();
     let mut nominated: Vec<String> = Vec::new();
     for line in lines {
-        let (name, value) = line.split_once(':').ok_or_else(|| invalid("malformed HTTP header"))?;
-        if name.is_empty() || !name.bytes().all(is_tchar) {
-            return Err(invalid("invalid HTTP header name"));
-        }
-        if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
-            return Err(invalid("invalid HTTP header value"));
-        }
+        let name = crate::http1::header_name(line.as_bytes()).map_err(invalid)?;
         if name.eq_ignore_ascii_case("connection") {
-            for token in value.split(',') {
+            for token in line[name.len() + 1..].split(',') {
                 let t = token.trim();
-                if !t.is_empty() && t.bytes().all(is_tchar) {
+                if crate::http1::is_token(t) {
                     nominated.push(t.to_ascii_lowercase());
                 }
             }
