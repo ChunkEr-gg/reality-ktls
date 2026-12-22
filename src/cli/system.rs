@@ -139,6 +139,20 @@ fn run_config(cmdline: &[u8]) -> Option<PathBuf> {
     (!opts.help).then_some(opts.config)
 }
 
+fn same_config(proc: &Path, config: &Path, path: &Path) -> bool {
+    // Absolute names are relative to the service root, which need not be
+    // the caller's root. Joining an absolute path directly drops the prefix.
+    let live = match config.strip_prefix("/") {
+        Ok(relative) => proc.join("root").join(relative),
+        Err(_) => proc.join("cwd").join(config),
+    };
+    // Two hard links diverge on an atomic edit. Conversely, a private mount
+    // can expose different files at the same canonical name.
+    matches!((live.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        && matches!((live.metadata(), path.metadata()), (Ok(a), Ok(b))
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 impl Status {
     fn from_properties(text: &str) -> Self {
         let get = |k: &str| {
@@ -163,8 +177,7 @@ impl Status {
         else {
             return false;
         };
-        let live = proc.join("cwd").join(config);
-        matches!((live.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        same_config(&proc, &config, path)
     }
 
     fn confirmation(&self, next: &Self) -> Option<Reload> {
@@ -705,6 +718,26 @@ mod tests {
     }
 
     #[test]
+    fn absolute_config_paths_use_the_service_root() {
+        let dir = crate::test_dir();
+        let proc = dir.path().join("proc");
+        let host = dir.path().join("same-name.toml");
+        let service = proc.join("root").join(host.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+        std::fs::write(&host, "host").unwrap();
+        std::fs::write(&service, "private root").unwrap();
+        assert!(!same_config(&proc, &host, &host));
+        assert!(same_config(&proc, &host, &service));
+
+        // An atomic edit of another hard link would leave the live path unchanged.
+        let other = dir.path().join("another.toml");
+        std::fs::hard_link(&service, &other).unwrap();
+        assert!(!same_config(&proc, &host, &other));
+        std::fs::remove_file(&service).unwrap();
+        assert!(!same_config(&proc, &host, &host));
+    }
+
+    #[test]
     fn live_config_uses_the_services_working_directory_and_resolves_links() {
         use std::io::Read;
 
@@ -729,9 +762,11 @@ mod tests {
         let service = Status::from_properties(&format!("MainPID={}\n", child.id()));
         let matches = service.uses_config(&config);
         let wrong_file = service.uses_config(&other);
+        let absolute = same_config(&PathBuf::from(format!("/proc/{}", child.id())), &config, &config);
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
         assert!(matches);
+        assert!(absolute);
         assert!(!wrong_file);
         assert!(!service.uses_config(&config));
     }
