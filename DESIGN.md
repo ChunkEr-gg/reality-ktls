@@ -245,7 +245,11 @@ stream holds none and busy streams share memory that is still in the cache. So
 does the download of a Mux TCP sub-session. In userspace TLS
 without Vision framing it reads straight into the place the plaintext has on
 the wire and seals it there: one record at a time until a read fills one, then
-up to four at once.
+up to four at once. Four records are a little longer than the largest packet
+(64 KiB). When a read filled one record or more and `FIONREAD` says that more
+is there, the write has `MSG_MORE`, so that their end shares a packet with the next
+write. Only bytes that are certain to follow count: not the end of the stream,
+and on the way in not a next record, which may turn out to be empty.
 
 `Rx` starts with a small buffer and doubles it while reads fill it. It waits
 without a buffer when nothing is buffered. One that has grown is kept for a
