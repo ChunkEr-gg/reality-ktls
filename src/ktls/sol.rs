@@ -216,13 +216,6 @@ pub fn install(sock: &impl AsRawFd, dir: Direction, keys: &DirectionKeys) -> io:
     Ok(())
 }
 
-pub enum KernelRead {
-    /// n plaintext bytes of application data were read into the buffer.
-    Data(usize),
-    /// close_notify alert or TCP FIN.
-    Eof,
-}
-
 /// 8-byte-aligned control buffer sized generously for TLS_GET_RECORD_TYPE cmsg.
 #[repr(C, align(8))]
 struct CmsgBuf([u8; 64]);
@@ -271,46 +264,41 @@ fn recv_with_type(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<u8>, b
     Ok((n as usize, ty, eor))
 }
 
-/// Reads application data from a socket with TLS_RX installed, handling
-/// control records via recvmsg + TLS_GET_RECORD_TYPE: close_notify -> Eof;
-/// any other alert -> error; post-handshake handshake records -> skipped when
+/// Reads application data from a ready socket with TLS_RX installed, or fails
+/// with `WouldBlock`. Returns 0 at the end of the stream. Handles control
+/// records via recvmsg + TLS_GET_RECORD_TYPE: close_notify -> 0; any other
+/// alert -> error; post-handshake handshake records -> skipped when
 /// `allow_tickets` is true and the record contains only NewSessionTickets,
 /// otherwise error (KeyUpdate is not supported once in the kernel).
-pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_tickets: bool) -> io::Result<KernelRead> {
+pub async fn try_read_kernel(sock: &TcpStream, buf: &mut [u8], allow_tickets: bool) -> io::Result<usize> {
     // A control record is delivered into `buf`; an alert needs 2 bytes, and
     // anything shorter could not tell close_notify from truncation.
     if buf.len() < 16 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "read_kernel buffer too small",
+            "kernel TLS read buffer too small",
         ));
     }
     let fd = sock.as_raw_fd();
     loop {
-        turn::next().await;
-        sock.readable().await?;
         let (n, ty, eor) = match sock.try_io(Interest::READABLE, || recv_with_type(fd, buf)) {
             Ok(v) => v,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
         if n == 0 && ty.is_none() {
-            return Ok(KernelRead::Eof);
+            return Ok(0);
         }
         match ty {
             // Legal empty TLS 1.3 application data (e.g. padding-only record): skip.
-            Some(CT_APPLICATION_DATA) if n == 0 => continue,
-            Some(CT_APPLICATION_DATA) => {
-                turn::spend(n / turn::BYTES);
-                return Ok(KernelRead::Data(n));
-            }
+            Some(CT_APPLICATION_DATA) if n == 0 => turn::next().await,
+            Some(CT_APPLICATION_DATA) => return Ok(n),
             None => {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "missing kTLS record type"));
             }
             Some(CT_ALERT) => {
                 return if n == CLOSE_NOTIFY.len() && buf[..n] == CLOSE_NOTIFY {
-                    Ok(KernelRead::Eof)
+                    Ok(0)
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
@@ -320,6 +308,7 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
             }
             Some(CT_HANDSHAKE) if allow_tickets && n > 0 => {
                 if eor && is_session_tickets(&buf[..n]) {
+                    turn::next().await;
                     continue;
                 }
                 if !eor {
@@ -347,6 +336,7 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
                         done = next_eor;
                     }
                     if is_session_tickets(&acc) {
+                        turn::next().await;
                         continue;
                     }
                 }
@@ -363,13 +353,6 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
             }
         }
     }
-}
-
-/// Reads application data from a socket with TLS_RX installed, rejecting all
-/// post-handshake handshake records (server side).
-#[cfg(test)]
-pub async fn read_kernel(sock: &TcpStream, buf: &mut [u8]) -> io::Result<KernelRead> {
-    read_kernel_with_tickets(sock, buf, false).await
 }
 
 fn send_alert(fd: RawFd, alert: &[u8; 2]) -> io::Result<usize> {
@@ -548,7 +531,7 @@ fn splice_raw(fd_in: RawFd, fd_out: RawFd, len: usize, flags: libc::c_uint) -> i
 
 /// Moves bytes from `from` to `to` with splice(2) through a pipe until EOF
 /// on `from`, touching `activity` on progress. Returns bytes moved. Does not
-/// shut down `to`. `from` must not have TLS_RX installed (use read_kernel);
+/// shut down `to`. `from` must not have TLS_RX installed (use try_read_kernel);
 /// `to` may have TLS_TX installed. Pipes come from a thread-local pool and
 /// are returned only when empty.
 pub async fn splice(from: &TcpStream, to: &TcpStream, activity: &Activity) -> io::Result<u64> {
@@ -759,12 +742,6 @@ mod tests {
         let longest = fairness::longest(Rc::clone(&moved), work).await;
         assert_eq!(moved.get(), TOTAL);
         assert!(longest <= 4 * 1024 * 1024, "{longest} bytes in one turn");
-
-        let (sock, mut peer) = pair().await;
-        peer.write_all(b"data").await.unwrap();
-        sock.readable().await.unwrap();
-        let mut buf = [0; 64];
-        assert!(fairness::ends_with_the_budget(read_kernel(&sock, &mut buf)).await);
     }
 
     #[tokio::test]
@@ -776,11 +753,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_kernel_rejects_tiny_buffer() {
+    async fn a_kernel_read_rejects_a_tiny_buffer() {
         let (_c, s) = pair().await;
         let mut b = [0_u8; 4];
         assert_eq!(
-            read_kernel(&s, &mut b).await.err().map(|e| e.kind()),
+            try_read_kernel(&s, &mut b, false).await.err().map(|e| e.kind()),
             Some(io::ErrorKind::InvalidInput)
         );
     }
