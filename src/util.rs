@@ -484,6 +484,48 @@ pub mod turn {
     }
 }
 
+/// Read buffers for the connections of a worker. One is taken when there is
+/// something to read and given back before waiting for more, so that idle
+/// connections hold none and busy ones share memory that is still in the cache.
+pub mod spare {
+    use std::cell::RefCell;
+
+    use crate::tls::record::{MAX_OVERHEAD, MAX_PLAINTEXT};
+
+    /// Full TLS records that fit.
+    pub const RECORDS: usize = 4;
+    const LEN: usize = RECORDS * (MAX_PLAINTEXT + MAX_OVERHEAD);
+    /// Streams whose reader is slow keep theirs while they write, so a worker
+    /// may need more than one; what exceeds this is freed.
+    const KEEP: usize = 4;
+
+    thread_local! {
+        static FREE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn take() -> Vec<u8> {
+        FREE.with_borrow_mut(Vec::pop).unwrap_or_else(|| vec![0; LEN])
+    }
+
+    pub fn give(buf: Vec<u8>) {
+        let kept = FREE.with_borrow_mut(|free| {
+            let room = free.len() < KEEP;
+            if room {
+                free.push(buf);
+            }
+            room
+        });
+        if !kept {
+            super::trim_heap_soon();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn count() -> usize {
+        FREE.with_borrow(Vec::len)
+    }
+}
+
 /// What a worker's connections see of each other.
 #[cfg(test)]
 pub mod fairness {
