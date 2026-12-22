@@ -161,12 +161,6 @@ fn sanitize_result(s: &str) -> String {
         .collect()
 }
 
-fn line_col(text: &str, at: usize) -> (usize, usize) {
-    let before = &text[..text.floor_char_boundary(at.min(text.len()))];
-    let start = before.rfind('\n').map_or(0, |i| i + 1);
-    (before.matches('\n').count() + 1, before[start..].chars().count() + 1)
-}
-
 impl Store {
     pub fn open() -> Result<(Self, Book), String> {
         // An empty or relative HOME would load profiles from the launch directory.
@@ -254,7 +248,7 @@ impl Store {
             e.set_input(None);
             match e.span() {
                 Some(span) => {
-                    let (line, col) = line_col(text, span.start);
+                    let (line, col) = crate::config::line_column(text, span.start);
                     format!("invalid desktop profile file at line {line}, column {col}")
                 }
                 None => "invalid desktop profile file".into(),

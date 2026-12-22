@@ -301,7 +301,7 @@ pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result
 const EXAMPLE_UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
 
 /// 1-based line and column (in characters) of byte `at` in `text`.
-fn line_column(text: &str, at: usize) -> (usize, usize) {
+pub(crate) fn line_column(text: &str, at: usize) -> (usize, usize) {
     let before = &text[..text.floor_char_boundary(at.min(text.len()))];
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     (
@@ -1059,6 +1059,8 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         );
         assert_eq!(line_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_column("é=", 2), (1, 2));
+        assert_eq!(line_column("é=", 1), (1, 1));
+        assert_eq!(line_column("first\r\n🦀", usize::MAX), (2, 2));
     }
 
     #[test]
