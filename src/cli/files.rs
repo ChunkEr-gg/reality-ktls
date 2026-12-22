@@ -1,12 +1,12 @@
-//! Durable configuration updates shared by setup, scripted edits and the menu.
+//! Durable file updates shared by setup, service installation and the menu.
 use std::fs::{self, File, Metadata, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
-use super::system::{self, ACCOUNT, sync_dir};
+use super::system::{self, ACCOUNT};
 use super::term::Res;
 
 fn parent(path: &Path) -> &Path {
@@ -19,29 +19,56 @@ pub fn backup_path(path: &Path) -> PathBuf {
     path.with_added_extension("bak")
 }
 
-/// Prepare the entire replacement on the destination filesystem before
-/// publishing it. Apply group-readable permissions only after changing owner.
-fn stage(path: &Path, bytes: &[u8], original: Option<&Metadata>, mode: u32) -> Res<NamedTempFile> {
-    let show = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut tmp = NamedTempFile::new_in(parent(path)).map_err(show)?;
-    tmp.write_all(bytes).map_err(show)?;
-    let file = tmp.as_file();
-    if let Some(meta) = original {
-        let current = file.metadata().map_err(show)?;
-        if (meta.uid(), meta.gid()) != (current.uid(), current.gid()) {
-            fchown(file, Some(meta.uid()), Some(meta.gid())).map_err(show)?;
-        }
-    } else if system::is_root()
-        && let Some(gid) = system::group_id(ACCOUNT)
-    {
-        fchown(file, None, Some(gid)).map_err(show)?;
+/// fsyncs `path`'s directory, so a rename into it survives a crash. Best
+/// effort where it cannot be done: a directory this user may write but not
+/// read (no fd to sync), or a filesystem that cannot sync one (EINVAL). A
+/// sync that is attempted and fails (EIO) is an error.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    let dir = parent(path);
+    let Ok(d) = std::fs::File::open(dir) else {
+        return Ok(());
+    };
+    match d.sync_all() {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        r => r,
     }
-    file.set_permissions(Permissions::from_mode(mode)).map_err(show)?;
-    file.sync_all().map_err(show)?;
-    Ok(tmp)
 }
 
-fn publish(tmp: NamedTempFile, dest: &Path) -> Res<()> {
+/// Finish the replacement on the destination filesystem before publishing
+/// it. Set the final permissions after writing, then close the file so even
+/// an executable is immediately usable after the rename.
+pub(super) fn stage_file(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Res<TempPath> {
+    let show = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut tmp = NamedTempFile::new_in(parent(path)).map_err(show)?;
+    let file = tmp.as_file_mut();
+    write(file).map_err(show)?;
+    file.set_permissions(Permissions::from_mode(mode)).map_err(show)?;
+    file.sync_all().map_err(show)?;
+    Ok(tmp.into_temp_path())
+}
+
+fn stage(path: &Path, bytes: &[u8], original: Option<&Metadata>, mode: u32) -> Res<TempPath> {
+    stage_file(path, mode, |file| {
+        file.write_all(bytes)?;
+        if let Some(meta) = original {
+            let current = file.metadata()?;
+            if (meta.uid(), meta.gid()) != (current.uid(), current.gid()) {
+                fchown(file, Some(meta.uid()), Some(meta.gid()))?;
+            }
+        } else if system::is_root()
+            && let Some(gid) = system::group_id(ACCOUNT)
+        {
+            fchown(file, None, Some(gid))?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn publish(tmp: TempPath, dest: &Path) -> Res<()> {
     tmp.persist(dest)
         .map_err(|e| format!("{}: {}", dest.display(), e.error))?;
     sync_dir(dest).map_err(|e| format!("{} was replaced but syncing its directory failed: {e}", dest.display()))
@@ -241,6 +268,22 @@ pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_staging_failure_leaves_the_installed_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("installed");
+        fs::write(&path, "previous").unwrap();
+        let error = stage_file(&path, 0o755, |file| {
+            file.write_all(b"incomplete")?;
+            assert_eq!(file.metadata()?.mode() & 0o077, 0);
+            Err(std::io::Error::other("interrupted copy"))
+        })
+        .unwrap_err();
+        assert!(error.contains("interrupted copy"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn setup_cannot_overwrite_an_intervening_change_or_creation() {
