@@ -104,38 +104,29 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         format_explicit: false,
         positional: Vec::new(),
     };
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--" {
-            o.positional.extend(it.cloned());
+    let mut args = cli::Arguments::new(args);
+    while let Some((flag, inline_val)) = args.next() {
+        if flag == "--" && inline_val.is_none() {
+            o.positional.extend(args.remaining());
             break;
         }
-        let (flag, inline_val) = match a.split_once('=') {
-            Some((k, v)) if k.starts_with('-') => (k, Some(v)),
-            _ => (a.as_str(), None),
-        };
-        let mut take_val = |name: &str| -> Result<String, String> {
-            match inline_val {
-                Some(v) => Ok(v.to_owned()),
-                None => it.next().cloned().ok_or_else(|| format!("{name} needs a value")),
-            }
-        };
+        let mut value = || args.value(flag, inline_val);
         match flag {
             "-c" | "--config" => {
-                o.config = PathBuf::from(take_val(flag)?);
+                o.config = PathBuf::from(value()?);
                 o.config_explicit = true;
             }
             "--no-kernel-tls" if inline_val.is_none() => o.no_kernel = true,
             "--ignore-bind-overlap" if inline_val.is_none() => o.ignore_bind_overlap = true,
             "-h" | "--help" if inline_val.is_none() => o.help = true,
-            "--address" => o.address = Some(take_val(flag)?),
-            "--sni" => o.sni = Some(take_val(flag)?),
-            "--port" => o.port = Some(parse_port(&take_val(flag)?)?),
+            "--address" => o.address = Some(value()?.to_owned()),
+            "--sni" => o.sni = Some(value()?.to_owned()),
+            "--port" => o.port = Some(parse_port(value()?)?),
             "--format" => {
-                o.format = take_val(flag)?;
+                o.format = value()?.to_owned();
                 o.format_explicit = true;
             }
-            s if s.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}")),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
             s => o.positional.push(s.to_owned()),
         }
     }
@@ -188,6 +179,20 @@ fn reject_positional(cmd: &str, o: &Opts, hint: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
+fn check_server_options(command: &str, opts: &Opts) -> Result<(), String> {
+    check_allowed(
+        command,
+        opts,
+        AllowedFlags {
+            config: true,
+            no_kernel: command == "run",
+            ignore_bind_overlap: command == "check",
+            ..Default::default()
+        },
+    )?;
+    reject_positional(command, opts, Some("pass the config path with -c <path>"))
+}
+
 fn run_server(service: impl Future<Output = Result<(), String>>) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -218,17 +223,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
     }
     match command.as_str() {
         "run" | "check" => {
-            check_allowed(
-                command,
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    no_kernel: command == "run",
-                    ignore_bind_overlap: command == "check",
-                    ..Default::default()
-                },
-            )?;
-            reject_positional(command, &opts, Some("pass the config path with -c <path>"))?;
+            check_server_options(command, &opts)?;
             let activated = net::activated_listeners().map_err(|e| format!("socket activation: {e}"))?;
             let addresses = activated
                 .as_ref()
@@ -461,6 +456,31 @@ mod tests {
         drop(release);
         thread.join().unwrap();
         result.expect("runtime waited on a blocking lookup").unwrap();
+    }
+
+    #[test]
+    fn value_options_are_unambiguous_before_opening_inputs() {
+        for argv in [
+            &["-c", "--help"][..],
+            &["--config="],
+            &["-c", "one", "--config=two"],
+            &["--address=a", "--address", "b"],
+            &["--sni", "--port", "493"],
+            &["--format", "uri", "--format=xray"],
+            &["--port=1", "--port=2"],
+        ] {
+            let args = argv.iter().copied().map(String::from).collect::<Vec<_>>();
+            assert!(parse_opts(&args).is_err(), "{argv:?}");
+        }
+        let opts = parse_opts(&["--config=--help".into(), "--".into(), "--user=name".into(), "-c".into()]).unwrap();
+        assert_eq!(opts.config, PathBuf::from("--help"));
+        assert_eq!(opts.positional, ["--user=name", "-c"]);
+        assert!(
+            !parse_opts(&["--typo=private-value".into()])
+                .err()
+                .unwrap()
+                .contains("private-value")
+        );
     }
 
     #[test]

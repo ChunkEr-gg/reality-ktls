@@ -334,8 +334,8 @@ uuid = "{uuid}"
         fresh_link = work / "replacement-profile"
         fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
         with closed_pipe() as pipe:
-            fresh_client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",
-                                 "--link-file", fresh_link, "--tls-pin", pin, cwd=work, stderr=pipe)
+            fresh_client = start(stack, client_binary, "client", f"--listen=127.0.0.1:{fresh_socks}",
+                                 f"--link-file={fresh_link}", f"--tls-pin={pin}", cwd=work, stderr=pipe)
         wait_port(fresh_client, fresh_socks)
         fresh_request = [f"127.0.0.1:{fresh_socks}" if arg == f"127.0.0.1:{socks}" else arg for arg in request]
         assert subprocess.check_output(fresh_request) == b"standalone round trip"

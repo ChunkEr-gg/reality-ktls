@@ -176,6 +176,10 @@ reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 reality-ktls reload -c /etc/reality-ktls/config.toml
 ```
 
+Options that take a value accept either `--option value` or `--option=value`.
+Supply each once. For a filename starting with a dash, use `--config=-name` or
+`--link-file=-name`. A single `-` still selects stdin for the client link.
+
 - **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml). `public_address`
   is the address (a host or IP, no port: links use the listen port) that `share` puts in
   links when `--address` is not given.

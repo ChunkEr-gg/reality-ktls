@@ -135,7 +135,8 @@ fn run_config(cmdline: &[u8]) -> Option<PathBuf> {
         return None;
     }
     let opts = crate::parse_opts(&argv.map(String::from).collect::<Vec<_>>()).ok()?;
-    opts.positional.is_empty().then_some(opts.config)
+    crate::check_server_options("run", &opts).ok()?;
+    (!opts.help).then_some(opts.config)
 }
 
 impl Status {
@@ -693,6 +694,11 @@ mod tests {
             b"rk\0run\0-c\0",
             b"rk\0run\0--config=\xff\0",
             b"rk\0run\0extra\0",
+            b"rk\0run\0--help\0",
+            b"rk\0run\0--ignore-bind-overlap\0",
+            b"rk\0run\0--config=first\0-c\0second\0",
+            b"rk\0run\0-c\0--no-kernel-tls\0",
+            b"rk\0run\0--port=9999\0",
         ] {
             assert_eq!(run_config(bad), None);
         }
