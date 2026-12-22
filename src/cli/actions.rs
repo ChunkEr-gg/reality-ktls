@@ -3,6 +3,7 @@
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 
 use super::doc::Doc;
 use super::files;
@@ -493,8 +494,7 @@ fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res
         t.note("It was validated by hand, which `certbot renew` cannot repeat;");
         t.note("certbot will ask for the challenge again.");
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    system::run_foreground_checked("certbot", &refs)
+    system::run_foreground_checked(Command::new("certbot").args(args))
 }
 
 fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> Res<String> {
@@ -579,7 +579,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         if system::run("certbot", &["--version"]).is_ok_and(|v| system::certbot_has_key_type(&v)) {
             args.extend(["--key-type", "ecdsa"]);
         }
-        system::run_foreground_checked("certbot", &args)?;
+        system::run_foreground_checked(Command::new("certbot").args(args))?;
         if !live.exists() {
             return Err("certbot did not produce a certificate".into());
         }
