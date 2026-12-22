@@ -86,10 +86,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .ok_or("--idle-timeout must be 1..=86400 seconds")?;
                 opts.idle_timeout = Duration::from_secs(s);
             }
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
+            "--help" | "-h" => return crate::cli::print_line(USAGE),
             other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
         }
     }
@@ -115,9 +112,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         listen,
         http_listen,
         |event| match event {
-            Event::Listening(addr) => eprintln!("SOCKS5 listening on {addr}"),
-            Event::HttpListening(addr) => eprintln!("HTTP proxy listening on {addr}"),
-            Event::SessionError(error) => eprintln!("{error}"),
+            Event::Listening(addr) => crate::util::diagnostic(format_args!("SOCKS5 listening on {addr}")),
+            Event::HttpListening(addr) => crate::util::diagnostic(format_args!("HTTP proxy listening on {addr}")),
+            Event::SessionError(error) => crate::util::diagnostic(error),
         },
         shutdown_signal(),
     )

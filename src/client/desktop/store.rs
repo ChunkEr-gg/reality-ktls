@@ -326,7 +326,9 @@ impl Store {
             // The rename already committed. Report a durability warning while
             // keeping the in-memory book consistent with the visible file.
             if let Err(e) = directory.sync_all() {
-                eprintln!("Profiles saved, but syncing the profile directory failed: {e}");
+                crate::util::diagnostic(format_args!(
+                    "Profiles saved, but syncing the profile directory failed: {e}"
+                ));
             }
             Ok::<_, io::Error>(())
         })();

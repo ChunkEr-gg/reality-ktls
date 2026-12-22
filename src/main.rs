@@ -56,7 +56,7 @@ fn main() -> ExitCode {
     match args.and_then(|args| real_main(&args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            util::diagnostic(format_args!("error: {e}"));
             ExitCode::FAILURE
         }
     }
@@ -203,8 +203,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
         if cli::stdin_is_tty() {
             return cli::menu(&PathBuf::from("/etc/reality-ktls/config.toml"));
         }
-        println!("{USAGE}");
-        return Ok(());
+        return cli::print_line(USAGE);
     };
     if command == "client" {
         #[cfg(feature = "client")]
@@ -214,8 +213,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
     }
     let opts = parse_opts(&args[1..])?;
     if opts.help {
-        println!("{USAGE}");
-        return Ok(());
+        return cli::print_line(USAGE);
     }
     match command.as_str() {
         "run" | "check" => {
@@ -253,8 +251,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                     std::net::TcpListener::bind(addr).map_err(|e| format!("metrics_listen {addr}: {e}"))?;
                 }
                 server::preflight(&config)?;
-                println!("configuration OK");
-                return Ok(());
+                return cli::print_line("configuration OK");
             }
             run_server(server::serve(
                 opts.config,
@@ -311,10 +308,10 @@ fn real_main(args: &[String]) -> Result<(), String> {
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_listen,
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            eprintln!(
+                            util::diagnostic(format_args!(
                                 "warning: cannot read {} ({e}); assuming [::]:443 for self-loop check",
                                 opts.config.display()
-                            );
+                            ));
                             default_listen
                         }
                         Err(e) => return Err(format!("{}: {e}", opts.config.display())),
@@ -334,11 +331,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 addrs: &addrs,
                 listen: &listen,
             };
-            if check_cover::run(&targets, &own) {
-                Ok(())
-            } else {
-                Err("check-cover: some checks failed".into())
-            }
+            check_cover::run(&targets, &own)
         }
         "share" => {
             check_allowed(
@@ -369,10 +362,10 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 },
             )?;
             for n in &links.notes {
-                eprintln!("share: {n}");
+                util::diagnostic(format_args!("share: {n}"));
             }
             for (_, l) in &links.lines {
-                println!("{l}");
+                cli::print_line(l)?;
             }
             Ok(())
         }
@@ -386,13 +379,9 @@ fn real_main(args: &[String]) -> Result<(), String> {
         "version" | "--version" | "-V" => {
             check_allowed("version", &opts, AllowedFlags::default())?;
             reject_positional("version", &opts, None)?;
-            println!("reality-ktls {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            cli::print_line(concat!("reality-ktls ", env!("CARGO_PKG_VERSION")))
         }
-        "help" | "--help" | "-h" => {
-            println!("{USAGE}");
-            Ok(())
-        }
+        "help" | "--help" | "-h" => cli::print_line(USAGE),
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
 }
@@ -420,20 +409,19 @@ fn generate(what: Option<&str>) -> Result<(), String> {
     match what {
         Some("x25519") => {
             let (private, public) = crypto::generate_x25519();
-            println!(
+            cli::print_line(format_args!(
                 "private_key = \"{}\"   # server config",
                 util::base64url_encode(&private)
-            );
-            println!(
+            ))?;
+            cli::print_line(format_args!(
                 "public_key  = \"{}\"   # clients (pbk)",
                 util::base64url_encode(&public)
-            );
+            ))
         }
-        Some("uuid") => println!("{}", util::format_uuid(&util::random_uuid())),
-        Some("short-id") => println!("{}", util::hex(&util::random_bytes::<8>())),
-        _ => return Err("generate: x25519 | uuid | short-id".into()),
+        Some("uuid") => cli::print_line(util::format_uuid(&util::random_uuid())),
+        Some("short-id") => cli::print_line(util::hex(&util::random_bytes::<8>())),
+        _ => Err("generate: x25519 | uuid | short-id".into()),
     }
-    Ok(())
 }
 
 /// Isolate fixtures even when a developer runs the suite with a permissive umask.
