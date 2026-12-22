@@ -14,6 +14,22 @@ python3 -I "$here/preflight.py" "${@:3}" || exit 2
 mkdir -p www cover nginx-tmp
 work=$(mktemp -d .fixtures-XXXXXXXX)
 trap 'rm -rf -- "${work:?}"' EXIT
+# Stage replacements before rotating the identity. A failed download
+# fixture must not leave the previous config paired with different keys.
+payload=www/big.bin
+if [[ -L $payload || ! -f $payload || ! -O $payload || $(stat -c %h:%s "$payload") != "1:$bytes" ]]; then
+  read -r blocks block_size < <(stat -f -c '%a %S' .)
+  if (( (bytes - 1) / block_size >= blocks )); then
+    echo "BIG_MB requires $bytes bytes, more than available in $PWD" >&2
+    exit 2
+  fi
+  payload="$work/big.bin"
+  head -c "$bytes" /dev/urandom > "$payload"
+fi
+sha256sum "$payload" | cut -d' ' -f1 > "$work/big.sha256"
+echo "COVER-SITE-OK" > "$work/index.html"
+echo "hello from the reality-ktls e2e target" > "$work/small.txt"
+
 certificate() {
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$work/$1" -out "$work/$2" -days 30 -subj "/CN=$3" -addext "subjectAltName=DNS:$3" \
@@ -22,17 +38,13 @@ certificate() {
 certificate key.pem cert.pem test.vless.local
 certificate cover.key cover.pem cover.test
 "$bin" generate x25519 > "$work/x25519"
+
+mv -fT -- "$work/index.html" cover/index.html
+mv -fT -- "$work/small.txt" www/small.txt
+if [[ $payload != www/big.bin ]]; then
+  mv -fT -- "$payload" www/big.bin
+fi
+mv -fT -- "$work/big.sha256" www/big.sha256
 for file in key.pem cert.pem cover.key cover.pem x25519; do
   mv -fT -- "$work/$file" "$file"
 done
-
-echo "COVER-SITE-OK" > "$work/index.html"
-echo "hello from the reality-ktls e2e target" > "$work/small.txt"
-mv -fT -- "$work/index.html" cover/index.html
-mv -fT -- "$work/small.txt" www/small.txt
-if [[ -L www/big.bin || ! -f www/big.bin || ! -O www/big.bin || $(stat -c %h:%s www/big.bin) != "1:$bytes" ]]; then
-  head -c "$bytes" /dev/urandom > "$work/big.bin"
-  mv -fT -- "$work/big.bin" www/big.bin
-fi
-sha256sum www/big.bin | cut -d' ' -f1 > "$work/big.sha256"
-mv -fT -- "$work/big.sha256" www/big.sha256

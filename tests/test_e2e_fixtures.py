@@ -47,6 +47,30 @@ with tempfile.TemporaryDirectory(prefix="e2e fixtures ") as directory:
         result = subprocess.run([script, binary, invalid], cwd=root, capture_output=True)
         assert result.returncode == 2 and b"BIG_MB" in result.stderr, invalid
     assert not list(root.glob(".fixtures-*"))
+    # Replace free-space accounting and payload generation so these failure
+    # cases use neither a large file nor an actual full filesystem.
+    tools = root / "tools"
+    tools.mkdir()
+    env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+    stat = tools / "stat"
+    stat.write_text("""#!/bin/sh
+if [ "$1" = -f ]; then echo '1 4096'; else exec /usr/bin/stat "$@"; fi
+""")
+    stat.chmod(0o700)
+    head = tools / "head"
+    head.write_text("#!/bin/sh\necho 'simulated write failure' >&2\nexit 1\n")
+    head.chmod(0o700)
+    # Reusing an existing payload does not need its size in spare space.
+    subprocess.run([script, binary, "1"], cwd=root, env=env, check=True)
+    keys = [root / name for name in ("key.pem", "cert.pem", "cover.key", "cover.pem", "x25519")]
+    fixtures = {p: p.read_bytes() for p in [*keys, payload, checksum]}
+    for message in (b"available", b"simulated write failure"):
+        result = subprocess.run([script, binary, "2"], cwd=root, env=env, capture_output=True, timeout=5)
+        assert result.returncode and message in result.stderr, result
+        assert all(p.read_bytes() == original for p, original in fixtures.items())
+        assert not list(root.glob(".fixtures-*"))
+        stat.unlink(missing_ok=True)
+
     marker = root / "keep"
     marker.write_bytes(b"keep")
     for path in [root / "cover/index.html", root / "www/small.txt"]:
