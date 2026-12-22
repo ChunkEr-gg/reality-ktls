@@ -455,6 +455,35 @@ impl PlainWrite for CappedTx {
 }
 
 #[tokio::test]
+async fn plain_udp_replies_that_wait_together_leave_together() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ctx = test_ctx();
+    let (up_tx, up_rx) = unbounded_channel();
+    let (down_tx, mut down_rx) = unbounded_channel();
+    let mut rx = MockRx { rx: up_rx, cur: vec![] };
+    let mut tx = MockTx(down_tx);
+    let script = async {
+        up_tx.send(vec![0, 1, 1]).unwrap();
+        let (_, peer) = server.recv_from(&mut [0; 8]).await.unwrap();
+        // The relay runs again only once all of them are there.
+        server.try_send_to(b"one", peer).unwrap();
+        stranger.try_send_to(b"stray", peer).unwrap();
+        server.try_send_to(b"", peer).unwrap();
+        server.try_send_to(b"three", peer).unwrap();
+        assert_eq!(down_rx.recv().await.unwrap(), b"\0\x03one\0\0\0\x05three");
+        drop(up_tx);
+    };
+    let destination = v4(server.local_addr().unwrap().port());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(serve_udp(&ctx, &mut rx, &mut tx, destination), script);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn plain_udp_splits_large_replies_without_changing_datagram_boundaries() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ctx = test_ctx();

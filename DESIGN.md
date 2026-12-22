@@ -300,7 +300,8 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   single sends for sizes the kernel refuses. `DualUdp::recv_batch` takes up to 32
   waiting datagrams per `recvmmsg` into a buffer owned by the worker thread. Replies for
   one sub-session share a queued message up to 8192 bytes, the size one datagram may
-  already have, so the queue's limit in bytes does not grow.
+  already have, so the queue's limit in bytes does not grow. Plain VLESS UDP reads the
+  same way and writes the replies of one batch together.
 - UDP replies larger than 8192 bytes (Xray's `buf.Size`) are dropped. Xray's client
   rejects a larger packet frame with an error that ends its whole Mux connection. The
   writer's chunk size is not the limit: frames are split across chunks.

@@ -433,7 +433,7 @@ where
 
 /// An unconnected dual-stack UDP socket bound to [::]:0 (falls back to
 /// 0.0.0.0:0 when IPv6 is unavailable). Sends to IPv4 destinations use
-/// v4-mapped addresses transparently; `recv_from` results are un-mapped.
+/// v4-mapped addresses transparently; `recv_batch` gives sources un-mapped.
 pub struct DualUdp {
     pub sock: UdpSocket,
     pub v6: bool,
@@ -441,9 +441,6 @@ pub struct DualUdp {
     gso_limit: AtomicUsize,
 }
 
-/// Largest datagram `recv_batch` hands over whole. A larger one arrives cut to
-/// one byte more, which tells it apart.
-pub const RECV_MAX: usize = 8192;
 /// Most datagrams one `recv_batch` returns.
 const RECV_BATCH: usize = 32;
 /// Most datagrams one GSO send may carry (`UDP_MAX_SEGMENTS`).
@@ -587,9 +584,10 @@ impl DualUdp {
 
     /// Waits for datagrams and gives `take` all that are there, up to
     /// `RECV_BATCH`. The buffer belongs to the thread, so an idle socket costs
-    /// no memory; `take` must not call this again.
+    /// no memory, and its slots take any datagram: what small ones leave
+    /// untouched is never allocated. `take` must not call this again.
     pub async fn recv_batch<T>(&self, mut take: impl FnMut(&[(&[u8], SocketAddr)]) -> T) -> io::Result<T> {
-        const SLOT: usize = RECV_MAX + 1;
+        const SLOT: usize = 64 * 1024;
         thread_local! {
             static SLOTS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
@@ -642,18 +640,6 @@ impl DualUdp {
                 done => return done,
             }
         }
-    }
-
-    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (n, from) = self.sock.recv_from(buf).await?;
-        let from = match from {
-            SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
-                Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
-                None => from,
-            },
-            v4 => v4,
-        };
-        Ok((n, from))
     }
 }
 
@@ -1317,10 +1303,11 @@ mod tests {
         let (n, from) = peer.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ping");
         peer.send_to(b"pong", from).await.unwrap();
-        let (n, src) = a.recv_from(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"pong");
-        assert_eq!(src, peer_addr);
-        assert!(src.is_ipv4());
+        let take = |batch: &[(&[u8], SocketAddr)]| {
+            assert_eq!(batch, [(&b"pong"[..], peer_addr)]);
+            assert!(batch[0].1.is_ipv4());
+        };
+        a.recv_batch(take).await.unwrap();
     }
 
     #[test]
@@ -1402,7 +1389,7 @@ mod tests {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let from = peer.local_addr().unwrap();
         for i in 0..40_u8 {
-            let len = if i == 3 { RECV_MAX + 500 } else { usize::from(i) };
+            let len = if i == 3 { 65_507 } else { usize::from(i) };
             peer.send_to(&vec![i; len], to).await.unwrap();
         }
         let mut batches = Vec::new();
@@ -1410,7 +1397,7 @@ mod tests {
         while next < 40 {
             let batch = sock.recv_batch(|batch| {
                 for &(data, src) in batch {
-                    let len = if next == 3 { RECV_MAX + 1 } else { usize::from(next) };
+                    let len = if next == 3 { 65_507 } else { usize::from(next) };
                     assert!(data == vec![next; len], "datagram {next}: {} bytes", data.len());
                     assert_eq!(src, from);
                     next += 1;
