@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{io, mem};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -55,45 +55,76 @@ pub(super) async fn session(
     }
 }
 
-async fn negotiate(local: &mut TcpStream) -> io::Result<Option<(u8, Destination)>> {
-    let mut greeting = [0; 2];
-    match local.read_exact(&mut greeting).await {
-        Ok(_) => {}
+/// Read at least the fixed header and up to the shortest valid message.
+/// This saves a read for a coalesced greeting or domain length without
+/// consuming any bytes that belong to the next message or the tunnel.
+async fn read_prefix(sock: &mut (impl AsyncRead + Unpin), buf: &mut [u8], header: usize) -> io::Result<usize> {
+    let mut n = 0;
+    while n < header {
+        let read = sock.read(&mut buf[n..]).await?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        n += read;
+    }
+    Ok(n)
+}
+
+async fn negotiate(local: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<Option<(u8, Destination)>> {
+    // The longest request carries a 255-byte domain name.
+    let mut buf = [0; 4 + 1 + 255 + 2];
+    let n = match read_prefix(local, &mut buf[..3], 2).await {
+        Ok(n) => n,
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
-    }
-    if greeting[0] != 5 {
+    };
+    if buf[0] != 5 {
         return Ok(None);
     }
-    let mut methods = [0; 255];
-    local.read_exact(&mut methods[..usize::from(greeting[1])]).await?;
-    if !methods[..usize::from(greeting[1])].contains(&0) {
+    let end = 2 + usize::from(buf[1]);
+    if n < end {
+        local.read_exact(&mut buf[n..end]).await?;
+    }
+    if !buf[2..end].contains(&0) {
         local.write_all(&[5, 255]).await?;
         return Ok(None);
     }
     local.write_all(&[5, 0]).await?;
-    let mut header = [0; 4];
-    local.read_exact(&mut header).await?;
-    if header[0] != 5 || header[2] != 0 {
+
+    // Four header bytes, length, at least one domain byte, and port.
+    let mut n = read_prefix(local, &mut buf[..8], 4).await?;
+    if buf[0] != 5 || buf[2] != 0 {
         reply(local, 1, None).await?;
         return Ok(None);
     }
-    let command = header[1];
+    let command = buf[1];
     if !matches!(command, 1 | 3) {
         reply(local, 7, None).await?;
         return Ok(None);
     }
-    let dest = match read_destination(local, header[3]).await {
-        Ok(dest) => dest,
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+    let end = match buf[3] {
+        1 => 4 + 4 + 2,
+        4 => 4 + 16 + 2,
+        3 => {
+            if n == 4 {
+                buf[4] = local.read_u8().await?;
+                n += 1;
+            }
+            if buf[4] == 0 {
+                reply(local, 1, None).await?;
+                return Ok(None);
+            }
+            5 + usize::from(buf[4]) + 2
+        }
+        _ => {
             reply(local, 8, None).await?;
             return Ok(None);
         }
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            reply(local, 1, None).await?;
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
+    };
+    local.read_exact(&mut buf[n..end]).await?;
+    let Some((dest, _)) = parse_destination(&buf[3..end]) else {
+        reply(local, 1, None).await?;
+        return Ok(None);
     };
     if command == 1 && dest.1 == 0 {
         reply(local, 1, None).await?;
@@ -102,48 +133,7 @@ async fn negotiate(local: &mut TcpStream) -> io::Result<Option<(u8, Destination)
     Ok(Some((command, dest)))
 }
 
-async fn read_destination(sock: &mut TcpStream, atyp: u8) -> io::Result<Destination> {
-    match atyp {
-        1 => {
-            let mut b = [0u8; 6];
-            sock.read_exact(&mut b).await?;
-            let ip = Ipv4Addr::from([b[0], b[1], b[2], b[3]]);
-            let port = u16::from_be_bytes([b[4], b[5]]);
-            Ok((Address::V4(ip), port))
-        }
-        4 => {
-            let mut b = [0u8; 18];
-            sock.read_exact(&mut b).await?;
-            let ip_bytes: [u8; 16] = b[..16].try_into().expect("16 bytes");
-            let port = u16::from_be_bytes([b[16], b[17]]);
-            Ok((Address::V6(Ipv6Addr::from(ip_bytes)), port))
-        }
-        3 => {
-            let len = usize::from(sock.read_u8().await?);
-            if len == 0 {
-                return Err(bad_address());
-            }
-            let mut buf = [0u8; 257];
-            sock.read_exact(&mut buf[..len + 2]).await?;
-            let host = &buf[..len];
-            if !host
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            {
-                return Err(bad_address());
-            }
-            let name = std::str::from_utf8(host).expect("validated ASCII address").to_owned();
-            let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
-            Ok((Address::Domain(name), port))
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unsupported SOCKS5 address type",
-        )),
-    }
-}
-
-/// Zero-copy parser for the destination inside a SOCKS5 UDP datagram.
+/// Parse a SOCKS5 destination starting at ATYP.
 fn parse_destination(buf: &[u8]) -> Option<(Destination, usize)> {
     let &atyp = buf.first()?;
     match atyp {
@@ -180,17 +170,15 @@ fn parse_destination(buf: &[u8]) -> Option<(Destination, usize)> {
     }
 }
 
-fn bad_address() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 destination address")
-}
-
-pub async fn reply(sock: &mut TcpStream, status: u8, bound: Option<SocketAddr>) -> io::Result<()> {
+pub async fn reply(sock: &mut (impl AsyncWrite + Unpin), status: u8, bound: Option<SocketAddr>) -> io::Result<()> {
+    let Some(bound) = bound else {
+        return sock.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    };
     let mut bytes = Vec::with_capacity(22);
     bytes.extend_from_slice(&[5, status, 0]);
     let (address, port) = match bound {
-        Some(SocketAddr::V4(a)) => (Address::V4(*a.ip()), a.port()),
-        Some(SocketAddr::V6(a)) => (Address::V6(*a.ip()), a.port()),
-        None => (Address::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V4(a) => (Address::V4(*a.ip()), a.port()),
+        SocketAddr::V6(a) => (Address::V6(*a.ip()), a.port()),
     };
     encode_destination(&mut bytes, &address, port);
     sock.write_all(&bytes).await
@@ -249,7 +237,11 @@ impl Answers {
     }
 
     pub async fn send(&mut self) {
-        self.socket.send_all(&self.list(), self.app).await;
+        match self.ends.len() {
+            0 => return,
+            1 => self.socket.send_all(&[self.datagrams.as_slice()], self.app).await,
+            _ => self.socket.send_all(&self.list(), self.app).await,
+        }
         self.datagrams.clear();
         self.ends.clear();
     }
@@ -450,6 +442,55 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn negotiation_keeps_the_payload_at_every_read_boundary() {
+        for (command, addr, port) in [
+            (1, Address::V4(Ipv4Addr::LOCALHOST), 443),
+            (3, Address::V6(Ipv6Addr::UNSPECIFIED), 0),
+            (1, Address::Domain("a".into()), 80),
+            (1, Address::Domain("a".repeat(255)), 65535),
+        ] {
+            let mut wire = vec![5, 2, 2, 0, 5, command, 0];
+            encode_destination(&mut wire, &addr, port);
+            let end = wire.len();
+            wire.extend_from_slice(b"application");
+            for split in 0..=end {
+                let input = wire[..split].chain(&wire[split..]);
+                let mut socket = tokio::io::join(input, Vec::new());
+                assert_eq!(
+                    negotiate(&mut socket).await.unwrap(),
+                    Some((command, (addr.clone(), port)))
+                );
+                assert_eq!(socket.writer(), &[5, 0]);
+                let mut payload = Vec::new();
+                socket.read_to_end(&mut payload).await.unwrap();
+                assert_eq!(payload, b"application");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_need_no_extra_address_bytes() {
+        for (request, status) in [
+            (&[5, 2, 0, 1][..], 7),
+            (&[5, 1, 1, 1], 1),
+            (&[5, 1, 0, 9], 8),
+            (&[5, 1, 0, 3, 0], 1),
+            (&[5, 1, 0, 3, 1, b'/', 0, 80], 1),
+            (&[5, 1, 0, 1, 127, 0, 0, 1, 0, 0], 1),
+        ] {
+            let wire = [&[5, 1, 0][..], request].concat();
+            let mut socket = tokio::io::join(&wire[..], Vec::new());
+            assert!(negotiate(&mut socket).await.unwrap().is_none());
+            assert_eq!(socket.writer(), &[5, 0, 5, status, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        for wire in [&[5, 0][..], &[5, 1, 2]] {
+            let mut socket = tokio::io::join(wire, Vec::new());
+            assert!(negotiate(&mut socket).await.unwrap().is_none());
+            assert_eq!(socket.writer(), &[5, 255]);
+        }
+    }
 
     #[test]
     fn a_relay_serves_whole_requests_of_one_source() {
