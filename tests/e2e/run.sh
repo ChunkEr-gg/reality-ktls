@@ -135,6 +135,13 @@ xray_client() { # name socks-port outbound-json [env...]
   env "$@" "$XRAY" run -c "xray-$name.json" > "xray-$name.log" 2>&1 &
   wait_port "$port" || exit 2
 }
+# Comparing a command substitution alone loses the sender's exit status,
+# including a transfer that fails after delivering the expected bytes.
+small=$(cat www/small.txt) || exit 2
+expect_small() {
+  local body
+  body=$("$@") && [ "$body" = "$small" ]
+}
 C() { curl --disable -sS --max-time 600 --noproxy '' --socks5-hostname "127.0.0.1:$1" "${@:2}"; }
 count() { grep -c "$1" server.log; }
 tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError|TlsRxNoPadViolation/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
@@ -222,24 +229,26 @@ native_client no-vision 11102 native-no-vision.link || exit 2
 native_client wrong-id 11103 native-wrong-id.link || exit 2
 native_client wrong-pin 11104 native-tls.link --tls-pin "$(printf '%064d' 0)" || exit 2
 native_client xudp 11106 native-reality.link --xudp || exit 2
-want=$(cat www/small.txt)
 for m in reality:11100 tls:11101 no-vision:11102; do n=${m%%:*} p=${m##*:}
-  [ "$(C "$p" http://localhost:18080/small.txt)" = "$want" ] \
+  expect_small C "$p" http://localhost:18080/small.txt \
     && pass "native $n domain TCP" || fail "native $n domain TCP"
   python3 -I "$HERE/tcp_echo.py" check "$p" 18081 70000 \
     && pass "native $n large TCP first write" || fail "native $n large TCP first write"
   UDP_SIZES=0,1400,16384,33001 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
     && pass "native $n plain UDP" || fail "native $n plain UDP: $(tail -2 "native-udp-$n.log")"
 done
-[ "$(curl --disable -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt)" = "$want" ] \
+expect_small curl --disable -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt \
   && pass "native HTTP proxy forward" || fail "native HTTP proxy forward"
-[ "$(curl --disable -sS -k --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 https://127.0.0.1:18446/small.txt)" = "$want" ] \
+expect_small curl --disable -sS -k --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 https://127.0.0.1:18446/small.txt \
   && pass "native HTTP proxy CONNECT" || fail "native HTTP proxy CONNECT"
 UDP_SIZES=1,512,1400,7000 python3 -I "$HERE/udp.py" client 11106 15353 > native-xudp.log 2>&1 \
   && pass "native REALITY XUDP" || fail "native REALITY XUDP: $(tail -2 native-xudp.log)"
-want=$(cat www/big.sha256)
-got=$(C 11100 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1)
-[ "$got" = "$want" ] && pass "native Vision HTTPS download integrity" || fail "native Vision HTTPS download integrity"
+want=$(cat www/big.sha256) || exit 2
+if got=$(C 11100 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1) && [ "$got" = "$want" ]; then
+  pass "native Vision HTTPS download integrity"
+else
+  fail "native Vision HTTPS download integrity"
+fi
 for _ in $(seq 1 30); do
   grep -q "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true" server.log && break
   sleep 0.1
@@ -263,7 +272,7 @@ if [ "$NATIVE_ONLY" = 1 ]; then
     fi
     check_kernel
   fi
-  body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
+  body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/) || exit 2
   [ "$body" = "COVER-SITE-OK" ] && pass "HTTPS probe with REALITY SNI gets the cover site" || fail "cover via REALITY SNI: '$body'"
   "$BIN" check-cover 127.0.0.1:$COVER_PORT --sni cover.test > check-cover.out 2>&1; rc=$?
   [ $rc != 0 ] && grep -qi "TLS 1.3" check-cover.out && grep -qi "h2" check-cover.out \
@@ -283,10 +292,9 @@ xray_client ktls    11081 "$(ktls_out k $PORT $KUUID '')" || exit 2
 xray_client reality-novision 11091 "$(reality_out r $PORT $RUUID "$PUB" $SID '')" || exit 2
 
 # --- 1. small file over IP and domain destinations --------------------------------
-want=$(cat www/small.txt)
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
-  [ "$(C "$p" http://127.0.0.1:18080/small.txt)" = "$want" ] && pass "$n small file (IPv4 dest)" || fail "$n small file (IPv4)"
-  [ "$(C "$p" http://localhost:18080/small.txt)" = "$want" ] && pass "$n small file (domain dest)" || fail "$n small file (domain)"
+  expect_small C "$p" http://127.0.0.1:18080/small.txt && pass "$n small file (IPv4 dest)" || fail "$n small file (IPv4)"
+  expect_small C "$p" http://localhost:18080/small.txt && pass "$n small file (domain dest)" || fail "$n small file (domain)"
 done
 
 # --- 2. first writes larger than one record --------------------------------------
@@ -298,7 +306,7 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
 done
 
 # --- 3. big download integrity + timing -----------------------------------------
-want=$(cat www/big.sha256); mib=$(( $(stat -c %s www/big.bin) / 1048576 ))
+mib=$(( $(stat -c %s www/big.bin) / 1048576 ))
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
   if [ "$EXPECT_KTLS" = 1 ] && [ "$n" = ktls ]; then snapshot_kernel; fi
   t0=$(date +%s.%N)
@@ -319,9 +327,8 @@ done
 # and echo it on the same connection so both directions can exercise splice.
 # The fixture sends and acknowledges a small TLS application record before
 # the bulk upload so Xray can see a complete record before it switches modes.
-head -c $((8*1048576)) /dev/urandom > vision-echo.bin
-echo_bytes=$(stat -c %s vision-echo.bin)
-want_echo=$(sha256sum vision-echo.bin | cut -d' ' -f1)
+echo_bytes=$(stat -c %s vision-echo.bin) || exit 2
+want_echo=$(sha256sum vision-echo.bin | cut -d' ' -f1) || exit 2
 first_line=$(( $(wc -l < server.log) + 1 ))
 if got_echo=$(python3 -I "$HERE/https_echo.py" check 11080 18447 cert.pem vision-echo.bin) && [ "$got_echo" = "$want_echo" ]; then
   pass "Vision HTTPS upload and response sha256 ok"
@@ -353,11 +360,11 @@ for m in reality:11080 ktls:11081; do n=${m%%:*} p=${m##*:}
 done
 
 # --- 4. probes see the cover -------------------------------------------------------
-body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
+body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/) || exit 2
 [ "$body" = "COVER-SITE-OK" ] && pass "HTTPS probe with REALITY SNI gets the cover site" || fail "cover via REALITY SNI: '$body'"
 subj=$(echo | openssl s_client -connect 127.0.0.1:$PORT -servername cover.test 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
 [ "$subj" = "$(openssl x509 -in cover.pem -noout -subject)" ] && pass "TLS probe gets the cover certificate" || fail "cover cert: '$subj'"
-body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve other.example:$PORT:127.0.0.1 https://other.example:$PORT/)
+body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve other.example:$PORT:127.0.0.1 https://other.example:$PORT/) || exit 2
 [ "$body" = "COVER-SITE-OK" ] && pass "unknown SNI goes to the cover" || fail "unknown SNI: '$body'"
 # The reply through the server must be the cover's own (nginx's "plain HTTP
 # request was sent to HTTPS port" page), not just any answer: the local decoy
@@ -367,7 +374,7 @@ direct=$(plain_get $COVER_PORT); r=$(plain_get $PORT)
 [ -n "$r" ] && [ "$r" = "$direct" ] && echo "$r" | grep -q 'plain HTTP request was sent to HTTPS port' \
   && pass "plain HTTP to the port is spliced to the cover ($(echo "$r" | head -1))" \
   || fail "plain HTTP probe: '$(echo "$r" | head -1)' vs the cover's '$(echo "$direct" | head -1)'"
-r=$(curl --disable -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_version}' --http2 -k --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/ 2>&1)
+r=$(curl --disable -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_version}' --http2 -k --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/ 2>&1) || exit 2
 [ "$r" = 2 ] && pass "cover negotiates h2 through the REALITY port" || fail "cover h2: $r"
 
 # --- 5. REALITY negatives ----------------------------------------------------------
@@ -394,8 +401,8 @@ server_toml 18473 60000 0 > server-window.toml || exit 2
 "$BIN" run -c server-window.toml "${server_args[@]}" > server-window.log 2>&1 &
 wait_port 18473 || exit 2
 xray_client ctl-window 11090 "$(reality_out r 18473 $RUUID "$PUB" $SID xtls-rprx-vision)"
-[ "$(C 11090 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "control: no skew, 60 s window accepts" || fail "control window"
-r=$(curl --disable -sS -k --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code} %header{server}' --resolve test.vless.local:18473:127.0.0.1 https://test.vless.local:18473/x)
+expect_small C 11090 http://127.0.0.1:18080/small.txt && pass "control: no skew, 60 s window accepts" || fail "control window"
+r=$(curl --disable -sS -k --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code} %header{server}' --resolve test.vless.local:18473:127.0.0.1 https://test.vless.local:18473/x) || exit 2
 [ "$r" = "404 nginx" ] && pass "kTLS without fallback answers like nginx ($r)" || fail "built-in 404: '$r'"
 
 # --- 6. kTLS negatives go to the fallback --------------------------------------------
@@ -403,12 +410,12 @@ ktls_negative() { # name port outbound reason
   xray_client "$1" "$2" "$3"
   local before; before=$(count "ktls_fallback reason=$4")
   got=$(C "$2" --max-time 15 http://127.0.0.1:18080/small.txt 2>&1); sleep 0.5
-  [ "$got" != "$(cat www/small.txt)" ] && [ "$(count "ktls_fallback reason=$4")" -gt "$before" ] && pass "$1: refused, sent to fallback ($4)" || fail "$1: got '$got'"
+  [ "$got" != "$small" ] && [ "$(count "ktls_fallback reason=$4")" -gt "$before" ] && pass "$1: refused, sent to fallback ($4)" || fail "$1: got '$got'"
 }
 ktls_negative ktls-wrong-uuid 11086 "$(ktls_out k $PORT 22222222-2222-4222-8222-222222222222 '')" unknown_user
 ktls_negative ktls-vision-flow 11087 "$(ktls_out k $PORT $KUUID xtls-rprx-vision)" vision_on_ktls
-body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve test.vless.local:$PORT:127.0.0.1 https://test.vless.local:$PORT/small.txt)
-[ "$body" = "$(cat www/small.txt)" ] && pass "plain HTTPS to the kTLS domain is served by the fallback" || fail "ktls https probe: '$body'"
+body=$(curl --disable -sS -k --noproxy '*' --max-time 10 --resolve test.vless.local:$PORT:127.0.0.1 https://test.vless.local:$PORT/small.txt) || exit 2
+[ "$body" = "$small" ] && pass "plain HTTPS to the kTLS domain is served by the fallback" || fail "ktls https probe: '$body'"
 short_probe() { # name bytes-python-expr reason
   local before; before=$(count "ktls_fallback reason=$3")
   python3 -c '
@@ -444,8 +451,8 @@ grep -qE "session path=ktls user=bob command=udp vision=false secs=[0-9.]+ up=[1
 # fails to swap the new Shared still logs "reloaded" and still serves alice, so
 # only a new credential can tell the two apart.
 sed -i '1i log_file = "server-file.log"' server.toml || exit 2
-rm -f -- server-file.log
-cat >> server.toml <<EOF
+rm -f -- server-file.log || exit 2
+cat >> server.toml <<EOF || exit 2
 
 [[users]]
 name = "carol"
@@ -458,9 +465,9 @@ for _ in $(seq 1 100); do
 done
 grep -q "reloaded" server.log server-file.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
 xray_client ktls-carol 11092 "$(ktls_out k $PORT $CUUID '')"
-[ "$(C 11092 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] \
+expect_small C 11092 http://127.0.0.1:18080/small.txt \
   && pass "user added by the reload is served" || fail "reload did not install the new generation"
-[ "$(C 11080 http://127.0.0.1:18080/small.txt)" = "$(cat www/small.txt)" ] && pass "serving after reload" || fail "after reload"
+expect_small C 11080 http://127.0.0.1:18080/small.txt && pass "serving after reload" || fail "after reload"
 sleep 0.3
 [ "$(stat -c %a server-file.log 2>/dev/null)" = 600 ] && pass "log_file created by the reload, mode 0600" || fail "log_file: $(ls -l server-file.log* 2>&1)"
 grep -qE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\.[0-9]+)?Z .*session path=ktls user=carol command=tcp .*up=[1-9][0-9]* down=[1-9][0-9]* detail=ok" server-file.log \
@@ -475,7 +482,7 @@ done
 sleep 0.3
 n=$(( $(LOGS | grep -c "error=dial: blocked by rule") - blocked0 ))
 [ "$n" = 4 ] && pass "block rules refuse domain, subdomain, port and IP before dialling" || fail "block rules: $n of 4 refused"
-[ "$(C 11081 http://127.0.0.1:18082/small.txt)" = "$(cat www/small.txt)" ] && grep -q "^CONNECT 127.0.0.1:18082$" socks5.log \
+expect_small C 11081 http://127.0.0.1:18082/small.txt && grep -q "^CONNECT 127.0.0.1:18082$" socks5.log \
   && pass "via_proxy destination went through the authenticated SOCKS5 upstream" || fail "proxy: $(cat socks5.log)"
 grep -q "18080" socks5.log && fail "a direct destination went through the proxy" || pass "other destinations stay direct"
 bt=$(python3 -I - 11081 18081 <<'PY'
