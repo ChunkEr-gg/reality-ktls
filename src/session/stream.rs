@@ -767,6 +767,7 @@ impl<'a> Tx<'a> {
         }
         // Empty while there is nothing to send.
         let mut buf = Vec::new();
+        let mut records = 1;
         while !self.bypasses_userspace() {
             let mut waiting = pin!(turn::readable(from));
             match turn::at_once(&mut waiting).await {
@@ -786,13 +787,15 @@ impl<'a> Tx<'a> {
             let read = if framed || matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
                 from.try_read(&mut buf[..self.max_read_chunk()]).map(|n| (n, 0))
             } else {
-                self.read_records(from, &mut buf)
+                self.read_records(from, &mut buf, records)
             };
             let (n, wire) = match read {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 read => read?,
             };
             turn::spend(n / turn::BYTES);
+            // Reading into several places costs small messages more.
+            records = if n < MAX_PLAINTEXT { 1 } else { spare::RECORDS };
             if n == 0 {
                 spare::give(buf);
                 self.close().await?;
@@ -812,12 +815,12 @@ impl<'a> Tx<'a> {
         Ok(false)
     }
 
-    /// Reads into the places the plaintext has in a row of records, and seals
-    /// them there: nothing is copied. Returns the bytes read and the length of
-    /// the records.
-    fn read_records(&mut self, from: &TcpStream, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+    /// Reads into the places the plaintext has in a row of up to `records`
+    /// records, and seals them there: nothing is copied. Returns the bytes read
+    /// and the length of the records.
+    fn read_records(&mut self, from: &TcpStream, buf: &mut [u8], records: usize) -> io::Result<(usize, usize)> {
         self.ensure_sealer()?;
-        let count = self.max_read_chunk() / MAX_PLAINTEXT;
+        let records = records.min(self.max_read_chunk() / MAX_PLAINTEXT);
         let TxMode::Soft(sealer) = &mut self.mode else {
             unreachable!();
         };
@@ -830,7 +833,11 @@ impl<'a> Tx<'a> {
         for (place, record) in places.iter_mut().zip(buf.chunks_exact_mut(size)) {
             *place = IoSliceMut::new(&mut record[lead..][..MAX_PLAINTEXT][std::mem::take(&mut taken)..]);
         }
-        let n = from.try_read_vectored(&mut places[..count])?;
+        let n = if records == 1 {
+            from.try_read(&mut places[0])?
+        } else {
+            from.try_read_vectored(&mut places[..records])?
+        };
         if n == 0 {
             return Ok((0, 0));
         }
@@ -1467,36 +1474,68 @@ mod tests {
         }
     }
 
+    /// A socket with all of `data` in its receive buffer, and its peer.
+    async fn holding(data: &[u8]) -> (TcpStream, TcpStream) {
+        // Room for all of it, whatever the system's default is.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_recv_buffer_size(2 * data.len() as u32).unwrap();
+        let sock = sock.connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.write_all(data).await.unwrap();
+        let mut buf = vec![0; data.len()];
+        let all_there = async {
+            while sock.peek(&mut buf).await.unwrap() < data.len() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), all_there).await.unwrap();
+        (sock, peer)
+    }
+
     #[tokio::test]
     async fn one_read_fills_records_from_the_first_on() {
         let data: Vec<u8> = (0..MAX_PLAINTEXT + 100).map(|i| (i % 251) as u8).collect();
         for prefix in [&[][..], &[0; 2]] {
-            let (sock, _peer) = socket_pair().await;
-            // Room for all of it, whatever the system's default is.
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let from = tokio::net::TcpSocket::new_v4().unwrap();
-            from.set_recv_buffer_size(4 * MAX_PLAINTEXT as u32).unwrap();
-            let from = from.connect(listener.local_addr().unwrap()).await.unwrap();
-            let (mut origin, _) = listener.accept().await.unwrap();
+            let ((sock, _peer), (from, _origin)) = (socket_pair().await, holding(&data).await);
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
             let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
             if let Ok(prefix) = prefix.try_into() {
                 tx.set_prefix(prefix);
             }
-            origin.write_all(&data).await.unwrap();
             let mut buf = spare::take();
-            let all_there = async {
-                while from.peek(&mut buf).await.unwrap() < data.len() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            };
-            timeout(Duration::from_secs(5), all_there).await.unwrap();
-            let (n, wire) = tx.read_records(&from, &mut buf).unwrap();
+            let (n, wire) = tx.read_records(&from, &mut buf, spare::RECORDS).unwrap();
             assert_eq!(n, data.len());
             let (got, lens) = opened(buf[..wire].to_vec());
             assert!(got == [prefix, &data].concat());
             assert_eq!(lens, [MAX_PLAINTEXT, 100 + prefix.len()]);
         }
+    }
+
+    #[tokio::test]
+    async fn reads_go_past_one_record_once_one_is_filled() {
+        let data = vec![1; 3 * MAX_PLAINTEXT];
+        let ((sock, peer), (from, mut origin)) = (socket_pair().await, holding(&data).await);
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let reads = RefCell::new(Vec::new());
+        let mut sending = pin!(tx.send_from(&from, |n| reads.borrow_mut().push(n)));
+        let drain = tokio::spawn(async move { tokio::io::copy(&mut { peer }, &mut tokio::io::sink()).await });
+        let short = async {
+            while reads.borrow().iter().sum::<usize>() < data.len() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            origin.write_all(&[1; 10]).await.unwrap();
+            while reads.borrow().last() != Some(&10) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            r = &mut sending => panic!("ended early: {r:?}"),
+            r = timeout(Duration::from_secs(5), short) => r.unwrap(),
+        }
+        assert_eq!(*reads.borrow(), [MAX_PLAINTEXT, 2 * MAX_PLAINTEXT, 10]);
+        drain.abort();
     }
 
     #[tokio::test]

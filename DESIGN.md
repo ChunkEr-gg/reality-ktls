@@ -243,8 +243,9 @@ records. The VLESS response header shares the first frame's record.
 when there is something to read and gives it back before it waits, so an idle
 stream holds none and busy streams share memory that is still in the cache. So
 does the download of a Mux TCP sub-session. In userspace TLS
-without Vision framing it reads up to four records at once, straight into the
-places their plaintext has on the wire, and seals them there.
+without Vision framing it reads straight into the place the plaintext has on
+the wire and seals it there: one record at a time until a read fills one, then
+up to four at once.
 
 `Rx` starts with a small buffer and doubles it while reads fill it. It waits
 without a buffer when nothing is buffered. One that has grown is kept for a
