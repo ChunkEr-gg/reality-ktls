@@ -744,6 +744,40 @@ async fn a_fresh_upload_on_an_old_session_is_not_taken_for_a_stall() {
     drop(dns);
 }
 
+/// A slow dial can keep a session open past its idle timeout. The next
+/// backlog check must not pause unrelated streams on the same session.
+#[tokio::test(start_paused = true)]
+async fn draining_an_idle_upload_does_not_pause_other_streams() {
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tail = format!(
+        "[dns]\nservers = [\"{}\"]\ntimeout_ms = 30000\n",
+        dns.local_addr().unwrap()
+    );
+    let ctx = test_ctx_with(5, &tail);
+    run_mux(&ctx, |up, mut out| async move {
+        up.send(frame(
+            1,
+            STATUS_NEW,
+            OPT_DATA,
+            Some((NET_TCP, Address::Domain("waiting.example".into()), 443)),
+            &[],
+            Some(b"pending"),
+        ))
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        up.send(frame(2, STATUS_KEEP, 0, None, &[], None)).unwrap();
+        let reply = tokio::time::timeout(Duration::from_millis(100), out.next())
+            .await
+            .expect("the idle recheck delayed the other stream");
+        assert_eq!((reply.id, reply.status), (2, STATUS_END));
+        // Replacing the waiting ID cancels its dial.
+        up.send(frame(1, STATUS_NEW, 0, Some((NET_UDP, v4(1).0, 1)), &[], None))
+            .unwrap();
+        up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
+    })
+    .await;
+}
+
 /// With nothing queued, a silent client's session still ends at the idle
 /// timeout.
 #[tokio::test]
