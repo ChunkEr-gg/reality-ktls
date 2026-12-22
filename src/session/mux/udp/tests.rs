@@ -295,7 +295,7 @@ async fn the_hub_batches_per_sub_session() {
         std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
     );
     let (a_tx, mut a_rx) = mpsc::channel(1);
-    let (b_tx, mut b_rx) = mpsc::channel(SUB_QUEUE);
+    let (b_tx, mut b_rx) = mpsc::channel(REPLY_QUEUE);
     hub.route(a.local_addr().unwrap(), 1, a_tx.clone());
     hub.route(b.local_addr().unwrap(), 2, b_tx);
     a_tx.try_send(b"full".to_vec()).unwrap();
@@ -327,7 +327,7 @@ async fn an_idle_udp_sub_session_holds_no_budget() {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (addr, port) = v4(peer.local_addr().unwrap().port());
     let queued = Arc::new(AtomicUsize::new(0));
-    let (tx, rx) = mpsc::channel(SUB_QUEUE);
+    let (tx, rx) = mpsc::channel(UPLINK_QUEUE);
     let (dl_tx, _dl_rx) = mpsc::channel(DOWN_QUEUE);
     let lease = open_udp(&ctx, None).unwrap();
     let (_end, closed) = oneshot::channel();

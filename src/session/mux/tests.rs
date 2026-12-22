@@ -1077,3 +1077,31 @@ async fn a_burst_to_two_peers_arrives_in_order_without_the_blocked_part() {
     })
     .await;
 }
+
+/// One read can bring hundreds of small datagrams before their sub-session
+/// gets to run. The backlog is limited in bytes, so none of them is lost.
+#[tokio::test]
+async fn small_datagrams_of_one_read_all_arrive() {
+    let ctx = test_ctx();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (addr, port) = v4(peer.local_addr().unwrap().port());
+    run_mux(&ctx, |up, _out| async move {
+        let mut wire = Vec::new();
+        for i in 0..200_u8 {
+            let status = if i == 0 { STATUS_NEW } else { STATUS_KEEP };
+            let dest = Some((NET_UDP, addr.clone(), port));
+            wire.extend(frame(1, status, OPT_DATA, dest, &[], Some(&[i; 60])));
+        }
+        up.send(wire).unwrap();
+        for i in 0..200_u8 {
+            let mut buf = [0; 100];
+            let n = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("datagram {i} is missing"))
+                .unwrap();
+            assert_eq!(buf[..n], [i; 60]);
+        }
+        up.send(frame(1, STATUS_END, 0, None, &[], None)).unwrap();
+    })
+    .await;
+}

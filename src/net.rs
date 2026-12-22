@@ -444,7 +444,7 @@ pub struct DualUdp {
 /// Most datagrams one `recv_batch` returns.
 const RECV_BATCH: usize = 32;
 /// Most datagrams one GSO send may carry (`UDP_MAX_SEGMENTS`).
-const GSO_MAX: usize = 64;
+pub const GSO_MAX: usize = 64;
 /// Most payload one GSO send may carry: the IPv4 limit for the whole packet.
 const GSO_BYTES: usize = 65_507;
 

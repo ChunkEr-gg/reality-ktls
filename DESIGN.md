@@ -271,9 +271,11 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   Multiple concurrent session ids (0..=65535) must work, up to `MAX_SUBS` (1024) per
   session and, process-wide, half the `RLIMIT_NOFILE` soft limit; a New
   past either is answered `End|Error` and logged `mux_subs_exhausted`. UDP never waits on
-  a destination: datagrams are dropped when the queue is full, larger than 8192 bytes, or
-  past the session's 1 MiB UDP backlog. The budget counts the queue entry, payload
-  allocation and destination name until the datagram is sent or dropped.
+  a destination: datagrams are dropped when larger than 8192 bytes, past the session's
+  1 MiB UDP backlog, or past 1024 for one sub-session. The backlog counts the queue
+  entry, payload allocation and destination name until the datagram is sent or dropped.
+  One read from the client can bring hundreds of small datagrams before a sub-session
+  gets to run, so the count must not be the usual limit.
   On End, stop forwarding replies and drain the accepted datagrams before releasing
   the lease. For both TCP and UDP, data on End uses the same queue limits as Keep.
   The downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
