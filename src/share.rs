@@ -5,6 +5,9 @@ use std::fmt::Write as _;
 use crate::config::{Config, User};
 use crate::{crypto, util};
 
+/// Maximum input size for the native client's link file and desktop importer.
+pub const MAX_LINK_SIZE: u64 = 16 * 1024;
+
 fn percent(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -87,16 +90,8 @@ pub fn find_user<'a>(config: &'a Config, name: &str) -> Result<&'a User, String>
 }
 
 enum Target {
-    Ktls {
-        host: String,
-        sni: String,
-        alpn: Vec<String>,
-    },
-    Reality {
-        host: String,
-        sni: String,
-        pbk: String,
-    },
+    Ktls { host: String, sni: String, alpn: String },
+    Reality { host: String, sni: String, pbk: String },
 }
 
 /// One export shares endpoint selection and the server public key across all users.
@@ -170,12 +165,27 @@ pub fn prepare(config: &Config, o: &Opts) -> Result<Export, String> {
             concrete.clone()
         };
         match sni {
+            // A URI is decoded before splitting the comma-separated list.
+            // Even an escaped comma would silently change one protocol into two.
+            Some(_) if o.format == "uri" && k.alpn.iter().any(|a| a.contains(&b',')) => {
+                notes.push(
+                    "skipping the ktls link because a ktls.alpn entry contains a comma (use --format xray)".into(),
+                );
+            }
             Some(sni) => {
                 let host = address
                     .clone()
                     .or_else(|| concrete.clone())
                     .unwrap_or_else(|| sni.clone());
-                let alpn: Vec<String> = k.alpn.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+                let protocols = k.alpn.iter().map(|a| String::from_utf8_lossy(a));
+                let alpn = if o.format == "xray" {
+                    protocols
+                        .map(|a| format!("\"{}\"", json(&a)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    percent(&protocols.collect::<Vec<_>>().join(","))
+                };
                 targets.push(Target::Ktls { host, sni, alpn });
             }
             None => notes.push("skipping the ktls link; ktls.domains are all wildcards (pass --sni)".into()),
@@ -205,8 +215,7 @@ pub fn prepare(config: &Config, o: &Opts) -> Result<Export, String> {
         const NEEDS_ADDRESS: &str = "REALITY needs the server's address (--address, or public_address in the config)";
         match (sni, address.clone()) {
             // A kTLS link can dial its domain, so it is still worth printing.
-            (Some(_), None) if !targets.is_empty() => notes.push(format!("skipping the reality link; {NEEDS_ADDRESS}")),
-            (Some(_), None) => return Err(format!("share: {NEEDS_ADDRESS}")),
+            (Some(_), None) => notes.push(format!("skipping the reality link; {NEEDS_ADDRESS}")),
             (Some(sni), Some(host)) => {
                 targets.push(Target::Reality { host, sni, pbk });
             }
@@ -221,7 +230,7 @@ pub fn prepare(config: &Config, o: &Opts) -> Result<Export, String> {
         }
     }
     if targets.is_empty() {
-        return Err("share: no usable server name; pass --sni with a concrete name".into());
+        return Err(format!("share: {}", notes.join(". ")));
     }
     Ok(Export {
         targets,
@@ -245,17 +254,14 @@ impl Export {
                             r#"{{"tag":"ktls","protocol":"vless","settings":{{"vnext":[{{"address":"{}","port":{port},"users":[{{"id":"{uuid}","encryption":"none","flow":""}}]}}]}},"streamSettings":{{"network":"tcp","security":"tls","tlsSettings":{{"serverName":"{}","fingerprint":"chrome","alpn":[{}]}}}}}}"#,
                             json(host),
                             json(sni),
-                            alpn.iter()
-                                .map(|a| format!("\"{}\"", json(a)))
-                                .collect::<Vec<_>>()
-                                .join(",")
+                            alpn
                         )
                     } else {
                         let addr = authority(host, port);
                         format!(
                             "vless://{uuid}@{addr}?encryption=none&security=tls&sni={}&fp=chrome&alpn={}&type=tcp#{}",
                             percent(sni),
-                            percent(&alpn.join(",")),
+                            alpn,
                             percent(&format!("{name}-ktls"))
                         )
                     };
@@ -281,10 +287,19 @@ impl Export {
                 }
             }
         }
-        Links {
-            lines,
-            notes: self.notes.clone(),
+        let mut notes = self.notes.clone();
+        if !self.xray {
+            for (label, line) in &lines {
+                // The file produced by redirecting stdout includes a newline.
+                if line.len() as u64 >= MAX_LINK_SIZE {
+                    notes.push(format!(
+                        "the {label} link with its newline exceeds the native client's {} KiB file limit",
+                        MAX_LINK_SIZE / 1024
+                    ));
+                }
+            }
         }
+        Links { lines, notes }
     }
 }
 
@@ -319,9 +334,8 @@ mod tests {
         assert_eq!(authority("vpn.example.org", 443), "vpn.example.org:443");
     }
 
-    #[test]
-    fn both_exports_keep_user_credentials_separate_on_both_transports() {
-        let config = crate::config::parse(
+    fn dual_config() -> Config {
+        crate::config::parse(
             r#"
 public_address = "2001:db8::1"
 [ktls]
@@ -343,7 +357,62 @@ short_id = "fedcba0987654321"
 "#,
             std::path::Path::new("/"),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn alpn_with_an_embedded_comma_requires_json_but_keeps_other_links() {
+        let mut config = dual_config();
+        config.ktls.as_mut().unwrap().alpn = vec![b"one,two".to_vec(), b"http/1.1".to_vec()];
+        let mut opts = Opts {
+            address: None,
+            sni: None,
+            port: None,
+            format: "uri",
+        };
+        let shared = links(&config, "alice", &opts).unwrap();
+        assert_eq!(shared.lines.len(), 1);
+        assert_eq!(shared.lines[0].0, "reality");
+        assert!(shared.notes[0].contains("--format xray"));
+        opts.sni = Some("vpn.example.org");
+        let error = links(&config, "alice", &opts).err().unwrap();
+        assert!(
+            error.contains("ktls.alpn") && error.contains("--format xray"),
+            "{error}"
+        );
+        opts.format = "xray";
+        let shared = links(&config, "alice", &opts).unwrap();
+        assert!(shared.lines[0].1.contains(r#""alpn":["one,two","http/1.1"]"#));
+        assert!(shared.notes.is_empty());
+    }
+
+    #[test]
+    fn long_links_warn_when_the_native_link_file_would_not_fit() {
+        let mut config = dual_config();
+        let opts = Opts {
+            address: None,
+            sni: Some("vpn.example.org"),
+            port: None,
+            format: "uri",
+        };
+        let original = links(&config, "alice", &opts).unwrap().lines[0].1.len();
+        let user = &mut config.users[0];
+        user.name.push_str(&"a".repeat(16 * 1024 - original - 1));
+        let name = user.name.clone();
+        let near = links(&config, &name, &opts).unwrap();
+        assert_eq!(near.lines[0].1.len() + 1, 16 * 1024);
+        assert!(near.notes.is_empty());
+        config.users[0].name.push('x');
+        let too_long = links(&config, &(name + "x"), &opts).unwrap();
+        assert_eq!(too_long.lines[0].1.len(), 16 * 1024);
+        assert!(too_long.notes.iter().any(|note| note.contains("16 KiB")));
+        let opts = Opts { format: "xray", ..opts };
+        assert!(links(&config, &config.users[0].name, &opts).unwrap().notes.is_empty());
+    }
+
+    #[test]
+    fn both_exports_keep_user_credentials_separate_on_both_transports() {
+        let config = dual_config();
         for format in ["uri", "xray"] {
             let opts = Opts {
                 address: None,

@@ -20,9 +20,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use crate::ktls::sol::KernelCaps;
+use crate::share::MAX_LINK_SIZE;
 
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1080));
-const MAX_LINK_SIZE: u64 = 16 * 1024;
 const MAX_CONNECTIONS_CAP: usize = 65_536;
 
 const USAGE: &str = "reality-ktls client --link-file FILE [OPTIONS]\n\
@@ -287,6 +287,7 @@ mod tests {
 domains = ["server.test"]
 cert = "cert.pem"
 key = "key.pem"
+alpn = ["test+one", "http/1.1", "test%2Cone", "a&b=c"]
 [[users]]
 name = "alice"
 uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
@@ -324,6 +325,10 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             assert_eq!(parsed.host, host);
             assert_eq!(parsed.port, 8443);
             assert_eq!(parsed.name.to_str(), "server.test");
+            let profile::Security::Tls { alpn, .. } = parsed.security else {
+                panic!("expected TLS");
+            };
+            assert_eq!(alpn, ["test+one", "http/1.1", "test%2Cone", "a&b=c"]);
         }
     }
 
