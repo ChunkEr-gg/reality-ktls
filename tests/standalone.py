@@ -109,6 +109,7 @@ os.execv(sys.argv[2], sys.argv[2:])
             stop(proc)
     def manage(*args):
         return subprocess.check_output([binary, *args, "-c", config], cwd=work, env={"PATH": "", "HOME": str(work)})
+    assert b"No active systemd service" in manage("reload")
     manage("user", "add", "temporary-user")
     assert b"temporary-user" in manage("user", "list")
     assert b":19443?" in manage("share", "temporary-user", "--port", "19443", "--address", "127.0.0.1")

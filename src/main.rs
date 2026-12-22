@@ -30,6 +30,7 @@ USAGE:
   reality-ktls menu  [-c CONFIG]           manage users, the service and settings
   reality-ktls user  [-c CONFIG] list | add NAME [UUID] | remove NAME
   reality-ktls run   [-c CONFIG] [--no-kernel-tls]
+  reality-ktls reload [-c CONFIG]         reload the matching running service
   reality-ktls check [-c CONFIG] [--ignore-bind-overlap]
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
@@ -243,40 +244,29 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             runtime.block_on(server::serve(opts.config.clone(), config, opts.no_kernel, activated))
         }
-        "setup" => {
+        "setup" | "menu" | "reload" | "user" | "users" => {
+            let cmd = match command.as_str() {
+                "users" => "user",
+                other => other,
+            };
             check_allowed(
-                "setup",
+                cmd,
                 &opts,
                 AllowedFlags {
                     config: true,
                     ..Default::default()
                 },
             )?;
-            reject_positional("setup", &opts, Some("pass the config path with -c <path>"))?;
-            cli::setup(&opts.config)
-        }
-        "menu" => {
-            check_allowed(
-                "menu",
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    ..Default::default()
-                },
-            )?;
-            reject_positional("menu", &opts, Some("pass the config path with -c <path>"))?;
-            cli::menu(&opts.config)
-        }
-        "user" | "users" => {
-            check_allowed(
-                "user",
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    ..Default::default()
-                },
-            )?;
-            cli::user(&opts.config, &opts.positional)
+            if cmd == "user" {
+                return cli::user(&opts.config, &opts.positional);
+            }
+            reject_positional(cmd, &opts, Some("pass the config path with -c <path>"))?;
+            match cmd {
+                "setup" => cli::setup(&opts.config),
+                "menu" => cli::menu(&opts.config),
+                "reload" => cli::reload(&opts.config),
+                _ => unreachable!(),
+            }
         }
         "check-cover" => {
             check_allowed(
@@ -424,4 +414,23 @@ fn generate(what: Option<&str>) -> Result<(), String> {
         _ => return Err("generate: x25519 | uuid | short-id".into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_commands_reject_unrelated_flags_and_stray_paths() {
+        for cmd in ["menu", "setup", "reload"] {
+            let invalid = |arg: &str| real_main(&[cmd.into(), arg.into()]).unwrap_err();
+            assert!(invalid("--no-kernel-tls").contains("is not used by"), "{cmd}");
+            assert!(invalid("--ignore-bind-overlap").contains("is not used by"), "{cmd}");
+            assert!(invalid("config.toml").contains("pass the config path with -c"), "{cmd}");
+        }
+        for cmd in ["user", "users"] {
+            let err = real_main(&[cmd.into(), "--format".into(), "uri".into()]).unwrap_err();
+            assert!(err.starts_with("user: --format"), "{err}");
+        }
+    }
 }

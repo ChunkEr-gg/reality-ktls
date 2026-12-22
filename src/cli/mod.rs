@@ -72,6 +72,11 @@ fn show_cover_report<R: BufRead, W: Write>(t: &mut Term<R, W>, lines: &[Line]) -
     !failed
 }
 
+/// Noninteractive reload for scripts and the certificate renewal hook.
+pub fn reload(config_path: &Path) -> Res<()> {
+    actions::reload(&mut term::std_term(), config_path)
+}
+
 /// `reality-ktls user list | add NAME [UUID] | remove NAME`, for scripts.
 /// A running service is reloaded after a change when this runs as root.
 pub fn user(config_path: &Path, args: &[String]) -> Res<()> {

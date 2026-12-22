@@ -897,6 +897,30 @@ mod tests {
     }
 
     #[test]
+    fn the_renewal_hook_asks_the_binary_to_reload_only_the_checked_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let live = dir.path().join("vpn.example.org");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        std::fs::write(live.join("fullchain.pem"), "renewed cert").unwrap();
+        std::fs::write(live.join("privkey.pem"), "renewed key").unwrap();
+        let bin = dir.path().join("service helper");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$DEST/actions\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("operator's file.toml");
+        let hook = hook_for("vpn.example.org", &config, &bin).unwrap();
+        let out = run_hook(&hook, &dest, &live);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let actions = std::fs::read_to_string(dest.join("actions")).unwrap();
+        let name = config.to_str().unwrap();
+        assert_eq!(
+            actions.lines().collect::<Vec<_>>(),
+            ["check", "--ignore-bind-overlap", "-c", name, "reload", "-c", name,]
+        );
+    }
+
+    #[test]
     fn the_hook_rolls_back_a_failed_second_rename_and_preserves_linked_originals() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("certificate directory");
