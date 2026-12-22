@@ -716,17 +716,12 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     let mut bt = BtFilter::new(outbound.block_bittorrent());
 
     let up = async {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut start = 0usize;
-        loop {
-            {
-                let Some(chunk) = rx.read_chunk().await? else {
-                    return Ok::<(), io::Error>(());
-                };
-                ctx.activity.touch();
-                ctx.count_up(chunk.len());
-                buf.extend_from_slice(chunk);
-            }
+        let mut pending = super::Fragments::default();
+        while let Some(chunk) = rx.read_chunk().await? {
+            ctx.activity.touch();
+            ctx.count_up(chunk.len());
+            let buf = pending.join(chunk);
+            let mut start = 0;
             let mut datagrams: Vec<&[u8]> = Vec::new();
             while buf.len() - start >= 2 {
                 let len = u16::from_be_bytes([buf[start], buf[start + 1]]) as usize;
@@ -740,14 +735,9 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                 start += 2 + len;
             }
             sock.send_all(&datagrams, target).await;
-            if start == buf.len() {
-                buf.clear();
-                start = 0;
-            } else if start >= 64 * 1024 {
-                buf.drain(..start);
-                start = 0;
-            }
+            pending.consumed(chunk, start);
         }
+        Ok::<(), io::Error>(())
     };
     let down = async {
         loop {
