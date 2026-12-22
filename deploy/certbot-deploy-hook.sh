@@ -84,11 +84,10 @@ done
 rollback=yes
 mv -fT -- "$work/fullchain.pem.new" "$DEST/fullchain.pem"
 mv -fT -- "$work/privkey.pem.new" "$DEST/privkey.pem"
-if ! "$BIN" check --ignore-bind-overlap -c "$CONFIG"; then
+if ! "$BIN" check --ignore-bind-overlap -c "$CONFIG" 9<&-; then
   echo "reality-ktls: check failed with the new certificate. Restoring previous files." >&2
   exit 1
 fi
 rollback=no
-if systemctl cat reality-ktls >/dev/null 2>&1; then
-  systemctl try-reload-or-restart reality-ktls
-fi
+# The service may be running a different configuration on this host.
+"$BIN" reload -c "$CONFIG" 9<&-

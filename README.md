@@ -146,6 +146,9 @@ After an edit, the menu and root-run user command check the active service's
 arguments in `/proc` before applying the change. If the running configuration
 cannot be matched, the file stays saved and the service is left alone.
 
+The renewal hook and scripts can use `reality-ktls reload -c CONFIG` to request
+a reload of the matching active service. If there is no such service, the
+command explains why it skipped the reload and leaves other services alone.
 The server reports each reload through systemd's `StatusText`. A rejected reload
 keeps the previous configuration. If only the log file failed to open, the
 new configuration runs with the old log sink. When the result cannot be
@@ -161,6 +164,7 @@ reality-ktls check -c /etc/reality-ktls/config.toml [--ignore-bind-overlap]
 reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
 reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--port PORT] [--format xray]
 reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
+reality-ktls reload -c /etc/reality-ktls/config.toml
 ```
 
 - **Config:** see [`deploy/config.example.toml`](deploy/config.example.toml). `public_address`
