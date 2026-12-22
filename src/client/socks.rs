@@ -297,16 +297,13 @@ async fn associate(
         let Some((dest, consumed)) = parse_destination(payload) else {
             continue;
         };
-        if dest.1 == 0 {
+        let data = &payload[consumed..];
+        if dest.1 == 0 || (opts.xudp && data.len() > tunnel::MAX_XUDP_PAYLOAD) {
             continue;
         }
         client = Some(source);
-        let data = &payload[consumed..];
 
         if opts.xudp {
-            if data.len() > tunnel::MAX_XUDP_PAYLOAD {
-                continue;
-            }
             if let Some(tx) = &xudp_tx {
                 match tx.try_reserve() {
                     Ok(permit) => {
