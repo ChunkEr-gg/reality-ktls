@@ -29,7 +29,20 @@ fn canonical_fp(raw: Option<&String>) -> &str {
         .unwrap_or("chrome")
 }
 
-fn config(profile: &SavedProfile, hosts: &[IpAddr], listen: SocketAddr, settings: &Settings) -> Result<Value, String> {
+fn config(
+    profile: &SavedProfile,
+    hosts: impl IntoIterator<Item = IpAddr>,
+    listen: SocketAddr,
+    settings: &Settings,
+) -> Result<Value, String> {
+    // Keep resolver order. Repeated answers need not be adjacent, and a
+    // mapped IPv4 address is the same endpoint as its IPv4 spelling.
+    let mut seen = BTreeSet::new();
+    let hosts: Vec<_> = hosts
+        .into_iter()
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| seen.insert(*ip))
+        .collect();
     let first = hosts.first().ok_or("Server DNS returned no addresses")?;
     let parsed = &profile.details.parsed;
     let mut tls = json!({"enabled":true,"server_name":parsed.name.to_str(),"min_version":"1.3"});
@@ -208,9 +221,8 @@ async fn run_core(
             result.map_err(|_| "Server DNS lookup timed out")?.map_err(|e| format!("Server DNS lookup: {e}"))?
         }
     };
-    let mut hosts: Vec<_> = resolved.map(|addr| addr.ip()).collect();
-    hosts.dedup();
-    let payload = serde_json::to_vec(&config(&profile, &hosts, listen, &settings)?).map_err(|e| e.to_string())?;
+    let hosts = resolved.map(|addr| addr.ip());
+    let payload = serde_json::to_vec(&config(&profile, hosts, listen, &settings)?).map_err(|e| e.to_string())?;
     let child = spawn_core(binary)?;
     supervise(child, &payload, listen, cancel, emit).await
 }
@@ -358,7 +370,7 @@ mod tests {
         let key = util::base64url_encode(&[42; 32]);
         let uri = format!("{base}reality&pbk={key}&sid=AB01&fp=firefox&flow=xtls-rprx-vision-udp443#Node");
         let profile = SavedProfile::new("", &uri, "").unwrap();
-        let cfg = config(&profile, &addresses, listen, &Settings::default()).unwrap();
+        let cfg = config(&profile, addresses, listen, &Settings::default()).unwrap();
         let outbound = &cfg["outbounds"][0];
         assert_eq!(outbound["server"], host);
         assert!(outbound.get("domain_resolver").is_none());
@@ -374,7 +386,7 @@ mod tests {
 
         let uri = format!("{base}tls&alpn=h2%2Chttp%2F1.1&pinnedPeerCertSha256=bad");
         let profile = SavedProfile::new("", &uri, &"AB".repeat(32)).unwrap();
-        let cfg = config(&profile, &addresses, listen, &Settings::default()).unwrap();
+        let cfg = config(&profile, addresses, listen, &Settings::default()).unwrap();
         let tls = &cfg["outbounds"][0]["tls"];
         assert_eq!(tls["certificate_leaf_sha256"], "ab".repeat(32));
         assert_eq!(tls["alpn"], json!(["h2", "http/1.1"]));
@@ -396,7 +408,7 @@ mod tests {
         settings.validate().unwrap();
         let cfg = config(
             &profile,
-            &["192.0.2.10".parse().unwrap()],
+            ["192.0.2.10".parse().unwrap()],
             "127.0.0.1:0".parse().unwrap(),
             &settings,
         )
@@ -418,11 +430,15 @@ mod tests {
             resolve_domains: true,
             ..Settings::default()
         };
-        assert!(config(&profile, &[], listen, &settings).is_err());
+        assert!(config(&profile, [], listen, &settings).is_err());
         let v4 = "192.0.2.10".parse().unwrap();
         let v6 = "2001:db8::1".parse().unwrap();
+        let mapped = "::ffff:192.0.2.10".parse().unwrap();
+        let cfg = config(&profile, [mapped, v4], listen, &settings).unwrap();
+        assert_eq!(cfg["outbounds"][0]["server"], "192.0.2.10");
+        assert!(cfg["outbounds"][0].get("domain_resolver").is_none());
         for (hosts, strategy) in [([v4, v6], "prefer_ipv4"), ([v6, v4], "prefer_ipv6")] {
-            let cfg = config(&profile, &hosts, listen, &settings).unwrap();
+            let cfg = config(&profile, [hosts[0], hosts[1], hosts[0], mapped], listen, &settings).unwrap();
             let proxy = &cfg["outbounds"][0];
             assert_eq!(proxy["server"], "edge.test");
             assert_eq!(proxy["tls"]["server_name"], "tls.test");
