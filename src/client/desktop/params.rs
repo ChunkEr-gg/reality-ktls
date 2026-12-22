@@ -14,30 +14,17 @@ pub(super) struct Params {
 
 impl Params {
     pub fn from_profile(profile: &SavedProfile) -> Self {
-        // Stored links have passed Profile::parse on load and import.
-        let (link, fragment) = profile.link.split_once('#').unwrap_or((&profile.link, ""));
-        let without_scheme = link.strip_prefix("vless://").unwrap_or(link);
-        let (authority, query) = without_scheme.split_once('?').unwrap();
-        let authority = authority.strip_suffix('/').unwrap_or(authority);
-        let (uuid, address) = authority.split_once('@').unwrap();
-        let (host, port) = crate::config::split_host_port(address).unwrap();
-        let mut query: BTreeMap<_, _> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
-        let pin = profile
-            .pin
-            .clone()
-            .or_else(|| query.get("pinnedPeerCertSha256").filter(|v| !v.is_empty()).cloned())
-            .unwrap_or_default();
-        query.remove("pinnedPeerCertSha256");
-        if query.get("sni").is_none_or(|s| s.trim().is_empty()) && !profile.details.sni.is_empty() {
-            query.insert("sni".into(), profile.details.sni.clone());
-        }
+        let parsed = &profile.details.parsed;
         Self {
-            host: host.into(),
-            port: port.to_string(),
-            uuid: uuid.into(),
-            query,
-            pin,
-            fragment: fragment.into(),
+            host: parsed.host.clone(),
+            port: parsed.port.to_string(),
+            uuid: parsed.uuid_text.clone(),
+            query: parsed.query.clone(),
+            pin: profile
+                .effective_pin()
+                .map(|pin| crate::util::hex(&pin))
+                .unwrap_or_default(),
+            fragment: parsed.fragment.clone(),
         }
     }
 
@@ -64,14 +51,18 @@ impl Params {
         let reality = self.query.get("security").is_some_and(|s| s == "reality");
         let mut query = form_urlencoded::Serializer::new(String::new());
         for (k, v) in &self.query {
-            let v = v.trim();
-            if v.is_empty()
-                || (reality && k == "alpn")
-                || (!reality && matches!(k.as_str(), "pbk" | "sid" | "flow" | "fp"))
-            {
+            if (reality && k == "alpn") || (!reality && matches!(k.as_str(), "pbk" | "sid" | "flow")) {
                 continue;
             }
-            query.append_pair(k, v);
+            // Normalize fields this form owns and keep extension values verbatim.
+            if matches!(k.as_str(), "sni" | "alpn" | "pbk" | "sid" | "flow") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    query.append_pair(k, v);
+                }
+            } else {
+                query.append_pair(k, v);
+            }
         }
         Ok(format!(
             "vless://{}@{authority}:{port}?{}#{}",
@@ -136,6 +127,24 @@ fn field(ui: &mut Ui, name: &str, value: &mut String, secret: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_preserves_an_ipv6_authority_and_opaque_extensions() {
+        let link = format!(
+            "vless://eeeeeeee-1111-4111-8111-111111111111@[::1]:443/?security=tls&sni=server.test&extra=%20a%3Db%7C%20&empty=&pinnedPeerCertSha256={}#Test%20%23one",
+            "AB".repeat(32),
+        );
+        let profile = SavedProfile::new("", &link, "").unwrap();
+        let params = Params::from_profile(&profile);
+        let edited = params.link().unwrap();
+        assert!(edited.contains("@[::1]:443?"));
+        assert!(edited.ends_with("#Test%20%23one"));
+        assert!(!edited.contains("pinnedPeerCertSha256"));
+        let updated = SavedProfile::new("", &edited, &params.pin).unwrap();
+        assert_eq!(updated.details.parsed.query, profile.details.parsed.query);
+        assert_eq!(updated.effective_pin(), profile.effective_pin());
+        assert_eq!(updated.label, "Test #one");
+    }
 
     #[test]
     fn preserves_leading_e_uuid_trailing_slash_and_strips_alpn_for_reality() {

@@ -353,7 +353,7 @@ impl Desktop {
         // Detail rows stay above the actions when the window is shortened.
         detail(&mut top, "Server", &profile.details.endpoint);
         top.add_space(13.0);
-        detail(&mut top, "Server name", &profile.details.sni);
+        detail(&mut top, "Server name", &profile.details.parsed.name.to_str());
 
         if top
             .add_enabled(listening, button("Connection tests", ButtonStyle::OnDark))
@@ -535,8 +535,7 @@ impl Desktop {
             let mut profile = SavedProfile::new(&form.label, &link, pin)?;
             let mut book = self.book.clone();
             if let Some(existing) = book.profiles.get(index)
-                && existing.link == profile.link
-                && existing.pin == profile.pin
+                && existing.same_link(&profile)
             {
                 profile.results = existing.results.clone();
             }
