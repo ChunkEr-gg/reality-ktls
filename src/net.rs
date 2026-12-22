@@ -730,14 +730,14 @@ pub enum Reload {
 }
 
 impl Reload {
-    pub fn notify(self, sequence: u64) {
+    pub fn message(self, sequence: u64) -> String {
         let outcome = match self {
             Self::Ready => "ready",
             Self::Applied => "applied",
             Self::Rejected => "rejected",
             Self::LogFileFailed => "log-file-failed",
         };
-        sd_notify(&format!("READY=1\nSTATUS=Config reload {sequence} {outcome}"));
+        format!("READY=1\nSTATUS=Config reload {sequence} {outcome}")
     }
 
     pub fn parse(text: &str) -> Option<(u64, Self)> {
@@ -754,21 +754,22 @@ impl Reload {
     }
 }
 
-fn sd_notify_to(target: &str, state: &str) -> io::Result<()> {
+fn sd_notify_to(target: &std::ffi::OsStr, state: &str) -> io::Result<()> {
     use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
-    if !target.starts_with('/') && !target.starts_with('@') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "NOTIFY_SOCKET must start with / or @",
-        ));
-    }
+    let addr = match target.as_bytes() {
+        [b'@', name @ ..] if !name.is_empty() => UnixAddr::from_abstract_name(name)?,
+        [b'/', ..] => UnixAddr::from_pathname(target)?,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NOTIFY_SOCKET must be an absolute path or a nonempty abstract name",
+            ));
+        }
+    };
     let sock = UnixDatagram::unbound()?;
     sock.set_nonblocking(true)?;
-    let addr = match target.strip_prefix('@') {
-        Some(name) => UnixAddr::from_abstract_name(name.as_bytes())?,
-        None => UnixAddr::from_pathname(target)?,
-    };
     sock.send_to_addr(state.as_bytes(), &addr)?;
     Ok(())
 }
@@ -776,7 +777,7 @@ fn sd_notify_to(target: &str, state: &str) -> io::Result<()> {
 /// sd_notify(3) over $NOTIFY_SOCKET (datagram, abstract namespace aware).
 /// No-op when unset.
 pub fn sd_notify(state: &str) {
-    if let Ok(target) = std::env::var("NOTIFY_SOCKET")
+    if let Some(target) = std::env::var_os("NOTIFY_SOCKET")
         && !target.is_empty()
     {
         let _ = sd_notify_to(&target, state);
@@ -1198,7 +1199,7 @@ mod tests {
         let path = format!("/proc/self/fd/{}/notify", handle.as_raw_fd());
         let rx = UnixDatagram::bind(&path).unwrap();
         rx.set_nonblocking(true).unwrap();
-        sd_notify_to(&path, "READY=1").unwrap();
+        sd_notify_to(path.as_ref(), "READY=1").unwrap();
         let mut buf = [0u8; 64];
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"READY=1");
@@ -1208,15 +1209,15 @@ mod tests {
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
         let rx = UnixDatagram::bind_addr(&addr).unwrap();
         rx.set_nonblocking(true).unwrap();
-        sd_notify_to(&format!("@{name}"), "STATUS=hi").unwrap();
+        sd_notify_to(format!("@{name}").as_ref(), "STATUS=hi").unwrap();
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"STATUS=hi");
     }
 
     #[test]
-    fn sd_notify_noop_without_socket() {
-        // Must not panic whatever the environment holds.
-        sd_notify("READY=1");
-        assert!(sd_notify_to("/nonexistent/dir/sock", "X=1").is_err());
+    fn sd_notify_rejects_unusable_addresses() {
+        for bad in ["", "@", "relative/name", "/nonexistent/dir/sock"] {
+            assert!(sd_notify_to(bad.as_ref(), "X=1").is_err());
+        }
     }
 }

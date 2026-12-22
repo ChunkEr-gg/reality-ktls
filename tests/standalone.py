@@ -213,7 +213,8 @@ uuid = "{uuid}"
     link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
     with contextlib.ExitStack() as stack:
         notify = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
-        notify.bind(str(work / "notify"))
+        # Linux paths are byte strings, including the manager's socket.
+        notify.bind(os.fsencode(work) + b"/notify-\xff")
         notify.settimeout(5)
         server = start(stack, binary, "run", "-c", config, "--no-kernel-tls", cwd=work,
                        NOTIFY_SOCKET=notify.getsockname())

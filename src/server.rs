@@ -307,6 +307,7 @@ pub async fn serve(
     config: Config,
     no_kernel: bool,
     activated: Option<Vec<std::net::TcpListener>>,
+    notify: impl Fn(&str),
 ) -> Result<(), String> {
     crate::util::set_log_level(config.log_level);
     crate::util::set_log_file(config.log_file.as_ref())?;
@@ -385,7 +386,7 @@ pub async fn serve(
     }
     drop(workers);
     let mut reload_sequence = 0_u64;
-    net::Reload::Ready.notify(reload_sequence);
+    notify(&net::Reload::Ready.message(reload_sequence));
     let outcome = loop {
         tokio::select! {
             end = tasks.join_next() => match end {
@@ -395,7 +396,7 @@ pub async fn serve(
                 _ => break Err("background task ended unexpectedly".into()),
             },
             _ = hup.recv() => {
-                net::sd_notify("RELOADING=1");
+                notify("RELOADING=1");
                 let previous = current.read().ok().map(|s| Arc::clone(&s));
                 let outcome = match crate::config::snapshot(&config_path, Some(&active_addresses)).and_then(|(_, mut c)| {
                     if c.metrics_listen != metrics_listen {
@@ -439,13 +440,13 @@ pub async fn serve(
                     }
                 };
                 reload_sequence += 1;
-                outcome.notify(reload_sequence);
+                notify(&outcome.message(reload_sequence));
             }
             _ = term.recv() => break Ok(()),
             _ = int.recv() => break Ok(()),
         }
     };
-    net::sd_notify("STOPPING=1");
+    notify("STOPPING=1");
     crate::log!(2, "stopping");
     tasks.shutdown().await;
     outcome.and(threads.shutdown().await)
@@ -892,9 +893,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut config = test_config();
         config.metrics_listen = Some(occupied.local_addr().unwrap());
-        let error = serve("unused".into(), config, true, Some(vec![listener]))
-            .await
-            .unwrap_err();
+        let error = serve("unused".into(), config, true, Some(vec![listener]), |state| {
+            panic!("failed startup notified the service manager: {state}");
+        })
+        .await
+        .unwrap_err();
         assert!(error.contains("metrics_listen"), "{error}");
         std::net::TcpListener::bind(addr).expect("accept task still owns the proxy listener");
     }
@@ -909,11 +912,23 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut config = test_config();
         config.reality.as_mut().unwrap().covers = vec![cover.local_addr().unwrap().to_string()];
-        let server = tokio::spawn(serve("unused".into(), config, true, Some(vec![listener])));
+        let (notify, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(serve(
+            "unused".into(),
+            config,
+            true,
+            Some(vec![listener]),
+            move |state| {
+                notify.send(state.to_owned()).unwrap();
+            },
+        ));
+        let ready = timeout(Duration::from_secs(2), messages.recv()).await.unwrap().unwrap();
+        assert_eq!(ready, "READY=1\nSTATUS=Config reload 0 ready");
         let (mut probe, _) = timeout(Duration::from_secs(5), cover.accept()).await.unwrap().unwrap();
         timeout(Duration::from_secs(2), probe.read_u8()).await.unwrap().unwrap();
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(messages.recv().await, None);
 
         // The probe has a 10s handshake timeout. Cancelling the owning
         // server must close its socket without waiting for that deadline.
