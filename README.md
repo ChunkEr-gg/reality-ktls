@@ -239,6 +239,10 @@ SOCKS5 address to the application that should use it. The desktop app supports
 REALITY and TLS profiles, including an optional TLS certificate pin. **Activity**
 shows core logs and live upload/download rates. Use **Edit profile** in the profile menu to change connection fields. **Settings** controls startup, connection timeout, routing exceptions and DNS. Closing the window stops the proxy.
 
+At startup, the desktop app resolves the server name before it enables any
+TUN routes. If several addresses are available, the core can try another
+address when the first one fails. Restart the proxy to refresh this list.
+
 While the proxy is listening, open **Connection tests** to measure HTTPS latency,
 download a 5 MB speed sample, check an HTTP(S) URL’s status, or look up the exit
 country code. These checks use the system `curl` executable and send hostnames

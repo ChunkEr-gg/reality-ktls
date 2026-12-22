@@ -1,5 +1,5 @@
 //! Generate configuration for the pinned desktop build of sing-box.
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,8 @@ fn canonical_fp(raw: Option<&String>) -> &str {
         .unwrap_or("chrome")
 }
 
-fn config(profile: &SavedProfile, host: &str, listen: SocketAddr, settings: &Settings) -> Value {
+fn config(profile: &SavedProfile, hosts: &[IpAddr], listen: SocketAddr, settings: &Settings) -> Result<Value, String> {
+    let first = hosts.first().ok_or("Server DNS returned no addresses")?;
     let parsed = &profile.details.parsed;
     let mut tls = json!({"enabled":true,"server_name":parsed.name.to_str(),"min_version":"1.3"});
     let mut flow = "";
@@ -83,26 +84,39 @@ fn config(profile: &SavedProfile, host: &str, listen: SocketAddr, settings: &Set
     if settings.bypass_lan {
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
     }
-    json!({
+    let mut proxy = json!({
+        "type":"vless",
+        "tag":"proxy",
+        "server":first,
+        "server_port":parsed.port,
+        "uuid":util::format_uuid(&parsed.uuid),
+        "flow":flow,
+        "packet_encoding":"xudp",
+        "connect_timeout":format!("{}s",settings.timeout),
+        "tls":tls
+    });
+    if hosts.len() > 1 {
+        // Resolve the server before TUN starts. Give only the proxy dialer
+        // this fixed answer so it can retry addresses without resolving its
+        // own transport through the tunnel.
+        dns_servers.push(json!({
+            "type":"hosts",
+            "tag":"server-addresses",
+            "predefined":{(parsed.host.as_str()):hosts}
+        }));
+        proxy["server"] = json!(parsed.host);
+        proxy["domain_resolver"] = json!({
+            "server":"server-addresses",
+            "strategy":if first.is_ipv6() {"prefer_ipv6"} else {"prefer_ipv4"}
+        });
+    }
+    Ok(json!({
         "log":{"level":if settings.log_connections {"info"} else {"warn"}},
         "dns":{"servers":dns_servers,"rules":dns_rules,"final":"tunnel-dns","reverse_mapping":true},
         "inbounds":inbounds,
-        "outbounds":[
-            {
-                "type":"vless",
-                "tag":"proxy",
-                "server":host,
-                "server_port":parsed.port,
-                "uuid":util::format_uuid(&parsed.uuid),
-                "flow":flow,
-                "packet_encoding":"xudp",
-                "connect_timeout":format!("{}s",settings.timeout),
-                "tls":tls
-            },
-            {"type":"direct","tag":"direct","domain_resolver":direct_resolver}
-        ],
+        "outbounds":[proxy, {"type":"direct","tag":"direct","domain_resolver":direct_resolver}],
         "route":{"auto_detect_interface":settings.tun,"rules":rules,"final":"proxy"}
-    })
+    }))
 }
 
 async fn read_line_lossy<R: AsyncRead + Unpin>(
@@ -175,13 +189,17 @@ async fn run_core(
     emit: impl Fn(Event),
 ) -> Result<(), String> {
     let parsed = &profile.details.parsed;
-    let host = tokio::select! {
+    let lookup = tokio::net::lookup_host((parsed.host.as_str(), parsed.port));
+    let resolved = tokio::select! {
+        biased;
         _ = &mut cancel => return Ok(()),
-        result = tokio::time::timeout(Duration::from_secs(settings.timeout.into()),tokio::net::lookup_host((parsed.host.as_str(),parsed.port))) =>
-            result.map_err(|_|"Server DNS lookup timed out")?.map_err(|e|format!("Server DNS lookup: {e}"))?.next().ok_or("Server DNS returned no addresses")?.ip(),
+        result = tokio::time::timeout(Duration::from_secs(settings.timeout.into()), lookup) => {
+            result.map_err(|_| "Server DNS lookup timed out")?.map_err(|e| format!("Server DNS lookup: {e}"))?
+        }
     };
-    let payload =
-        serde_json::to_vec(&config(&profile, &host.to_string(), listen, &settings)).map_err(|e| e.to_string())?;
+    let mut hosts: Vec<_> = resolved.map(|addr| addr.ip()).collect();
+    hosts.dedup();
+    let payload = serde_json::to_vec(&config(&profile, &hosts, listen, &settings)?).map_err(|e| e.to_string())?;
     let child = Command::new(binary)
         .args(["run", "--disable-color", "-c", "stdin"])
         .env("RK_DESKTOP_EVENTS", "1")
@@ -317,13 +335,15 @@ mod tests {
         let uuid = "eeeeeeee-1111-4111-8111-111111111111";
         let listen = "127.0.0.1:0".parse().unwrap();
         let host = "127.0.0.1";
+        let addresses = [host.parse().unwrap()];
         let base = format!("vless://{uuid}@edge.test:8443?security=");
         let key = util::base64url_encode(&[42; 32]);
         let uri = format!("{base}reality&pbk={key}&sid=AB01&fp=firefox&flow=xtls-rprx-vision-udp443#Node");
         let profile = SavedProfile::new("", &uri, "").unwrap();
-        let cfg = config(&profile, host, listen, &Settings::default());
+        let cfg = config(&profile, &addresses, listen, &Settings::default()).unwrap();
         let outbound = &cfg["outbounds"][0];
         assert_eq!(outbound["server"], host);
+        assert!(outbound.get("domain_resolver").is_none());
         assert_eq!(outbound["server_port"], 8443);
         assert_eq!(outbound["uuid"], uuid);
         assert_eq!(outbound["flow"], "xtls-rprx-vision");
@@ -336,11 +356,44 @@ mod tests {
 
         let uri = format!("{base}tls&alpn=h2%2Chttp%2F1.1&pinnedPeerCertSha256=bad");
         let profile = SavedProfile::new("", &uri, &"AB".repeat(32)).unwrap();
-        let cfg = config(&profile, host, listen, &Settings::default());
+        let cfg = config(&profile, &addresses, listen, &Settings::default()).unwrap();
         let tls = &cfg["outbounds"][0]["tls"];
         assert_eq!(tls["certificate_leaf_sha256"], "ab".repeat(32));
         assert_eq!(tls["alpn"], json!(["h2", "http/1.1"]));
         assert!(tls.get("reality").is_none());
+    }
+
+    #[test]
+    fn only_server_dials_use_the_startup_addresses() {
+        let link = "vless://eeeeeeee-1111-4111-8111-111111111111@edge.test:443?security=tls&sni=tls.test";
+        let profile = SavedProfile::new("", link, "").unwrap();
+        let listen = "127.0.0.1:1080".parse().unwrap();
+        let settings = Settings {
+            tun: true,
+            direct_domains: "direct.test".into(),
+            resolve_domains: true,
+            ..Settings::default()
+        };
+        assert!(config(&profile, &[], listen, &settings).is_err());
+        let v4 = "192.0.2.10".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+        for (hosts, strategy) in [([v4, v6], "prefer_ipv4"), ([v6, v4], "prefer_ipv6")] {
+            let cfg = config(&profile, &hosts, listen, &settings).unwrap();
+            let proxy = &cfg["outbounds"][0];
+            assert_eq!(proxy["server"], "edge.test");
+            assert_eq!(proxy["tls"]["server_name"], "tls.test");
+            assert_eq!(proxy["domain_resolver"]["strategy"], strategy);
+            let fixed = cfg["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["tag"] == proxy["domain_resolver"]["server"])
+                .unwrap();
+            assert_eq!(fixed["type"], "hosts");
+            assert_eq!(fixed["predefined"]["edge.test"], json!(hosts));
+            assert_eq!(cfg["dns"]["final"], "tunnel-dns");
+            assert_eq!(cfg["outbounds"][1]["domain_resolver"], "local-dns");
+        }
     }
 
     fn core_command(script: &str) -> Command {
