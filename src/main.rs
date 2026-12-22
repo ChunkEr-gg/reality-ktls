@@ -45,8 +45,15 @@ in a terminal, the menu opens (or setup, when there is no config yet).
 The client command requires the client feature, enabled by default.";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match real_main(&args) {
+    let args = std::env::args_os()
+        .enumerate()
+        .skip(1)
+        .map(|(index, arg)| {
+            arg.into_string()
+                .map_err(|_| format!("argument {index} must be valid UTF-8"))
+        })
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(|args| real_main(&args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
