@@ -393,11 +393,46 @@ pub(super) struct UdpSub {
 
 impl UdpSub {
     pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: &[u8]) {
-        // An oversize datagram or full channel needs no owned payload.
-        if data.len() > MAX_UDP_PAYLOAD {
+        if !Self::fits(queued, data) {
             return;
         }
         let Ok(slot) = self.tx.try_reserve() else { return };
+        self.send(slot, queued, dest, data);
+    }
+
+    /// Following Keeps for the same live sub-session need only one lookup
+    /// and one channel reservation. Leave other IDs, control frames and
+    /// incomplete or malformed input for the main decoder.
+    pub(super) fn enqueue_keeps(&self, queued: &Arc<AtomicUsize>, id: u16, rest: &mut &[u8]) {
+        let Ok(mut slots) = self.tx.try_reserve_many(GSO_MAX) else {
+            return;
+        };
+        while let Ok(Some((frame, n))) = codec::parse_request(rest) {
+            if frame.id != id || frame.status != codec::STATUS_KEEP {
+                break;
+            }
+            if !frame.data.is_empty() && Self::fits(queued, frame.data) {
+                let Some(slot) = slots.next() else { break };
+                self.send(slot, queued, frame.dest, frame.data);
+            }
+            *rest = &rest[n..];
+        }
+    }
+
+    /// Reject a full backlog before copying. The final charge includes
+    /// any domain allocation and the actual capacity of the copied data.
+    fn fits(queued: &AtomicUsize, data: &[u8]) -> bool {
+        data.len() <= MAX_UDP_PAYLOAD
+            && queued.load(Ordering::Relaxed) + mem::size_of::<Datagram>() + data.len() <= MAX_UDP_BACKLOG
+    }
+
+    fn send(
+        &self,
+        slot: mpsc::Permit<'_, Datagram>,
+        queued: &Arc<AtomicUsize>,
+        dest: Option<(Address, u16)>,
+        data: &[u8],
+    ) {
         let address = &dest.as_ref().unwrap_or(&self.dest).0;
         let data = data.to_vec();
         if let Some(c) = UdpCharge::take(queued, address, &data) {

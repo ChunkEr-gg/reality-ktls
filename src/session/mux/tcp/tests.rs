@@ -1,12 +1,15 @@
 use super::super::tests::{MockTx, empty_state, test_ctx, test_ctx_with, v4};
 use super::super::{
-    DOWN_BYTES, Frame, Msg, NET_TCP, OPT_DATA, SMALL_FRAME, STATUS_END, STATUS_KEEP, STATUS_NEW, dispatch, downlink,
-    parse_frame,
+    DOWN_BYTES, Frame, Msg, NET_TCP, OPT_DATA, SMALL_FRAME, STATUS_END, STATUS_KEEP, STATUS_NEW, downlink, parse_frame,
 };
 use super::*;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::unbounded_channel;
+
+async fn dispatch(ctx: &super::super::Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, frame: Frame) {
+    super::super::dispatch(ctx, st, dl_tx, frame, &mut &[][..]).await;
+}
 
 /// Long enough ago to count as stalled.
 fn stale() -> u64 {
