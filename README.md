@@ -301,6 +301,12 @@ The client listens on `127.0.0.1:1080` by default. Options:
 - `--tls-pin SHA256`: 64-hex leaf certificate SHA-256 fingerprint for TLS links.
 - `--xudp` multiplexes SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram). Without it, each destination gets a separate plain VLESS UDP tunnel. One live tunnel shares the UDP association's connection slot. Each additional tunnel uses one slot from `--max-connections` until it closes.
 - `--no-kernel-tls`: keep TLS in userspace even when kernel `SOL_TLS` is available.
+- `--spare-tunnels N`: most tunnels to open ahead of use (0..=256, default 16). A new
+  connection that finds a spare skips the TCP and TLS handshakes to the server. The
+  client opens as many as its busiest second of the last half minute needed, closes
+  them after 3 s unused, keeps one warm for that half minute, and holds none while
+  idle. Unused spares are extra handshakes the server and the cover see; 0 turns this
+  off.
 - `--max-connections N`, `--connect-timeout SECS`, `--idle-timeout SECS`: bound local concurrency (1..=65536, default 1024), handshake deadline (default 15 s) and idle TCP tunnel lifetime (default 300 s).
 
 Configure applications to resolve destination names through SOCKS5 (or HTTP `CONNECT`) so that the backend performs the DNS lookup. SOCKS5 supports TCP CONNECT and UDP ASSOCIATE. TCP can use Vision on REALITY, including Direct splice for compatible inner TLS sessions, and kernel TLS when available. The backend sends its TCP response header with the destination's first bytes, so a destination dial failure closes the stream after the SOCKS5 CONNECT reply.
@@ -338,6 +344,9 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
   `client_hello_timeout_ms`). A connection waits up to `handshake_timeout_ms` for a
   slot before it is reset. Once admitted, the handshake has its own
   `handshake_timeout_ms` deadline. Waiting connections count toward `max_connections`.
+  Each user may start `reality.handshake_burst` REALITY handshakes at once (default 512),
+  refilled at `reality.handshake_rate` per second (default 128); past that a client is
+  relayed to the cover like any stranger.
   Relays to the cover (probes, unknown SNIs, failed authentication) may use at most half
   of `max_connections`; past that they are reset without dialling the cover.
 - **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with

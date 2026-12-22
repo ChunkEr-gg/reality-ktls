@@ -35,7 +35,7 @@ USAGE:
   reality-ktls check [-c CONFIG] [--ignore-bind-overlap]
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
-  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
+  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--spare-tunnels N] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
   reality-ktls client gui                desktop client (requires the desktop feature)
   reality-ktls generate x25519 | uuid | short-id
   reality-ktls version

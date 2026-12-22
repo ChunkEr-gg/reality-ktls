@@ -3,6 +3,7 @@
 #[cfg(feature = "desktop")]
 mod desktop;
 mod http;
+mod pool;
 mod profile;
 mod reality;
 mod socks;
@@ -15,6 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pool::Dialer;
 use profile::{ClientOptions, Profile};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -24,6 +26,7 @@ use crate::share::MAX_LINK_SIZE;
 
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1080));
 const MAX_CONNECTIONS_CAP: usize = 65_536;
+const MAX_SPARE_TUNNELS: usize = 256;
 
 const USAGE: &str = "reality-ktls client --link-file FILE [OPTIONS]\n\
 FILE contains one vless:// link from reality-ktls share. Use - to read from stdin.\n\
@@ -34,6 +37,7 @@ OPTIONS:\n\
   --tls-pin SHA256             64-hex leaf certificate pin for TLS links\n\
   --no-kernel-tls              keep TLS in userspace even when SOL_TLS is available\n\
   --xudp                       multiplex SOCKS5 UDP over full-cone XUDP (<= 8192 B/pkt)\n\
+  --spare-tunnels N            most tunnels to open ahead of use, 0 = none (default 16)\n\
   --max-connections N          concurrent local connections (default 1024)\n\
   --connect-timeout SECS       server connect + handshake timeout (default 15)\n\
   --idle-timeout SECS          idle TCP tunnel timeout (default 300)\n\n\
@@ -69,6 +73,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .filter(|&n| (1..=MAX_CONNECTIONS_CAP).contains(&n))
                     .ok_or("--max-connections must be 1..=65536")?;
                 opts.max_connections = n;
+            }
+            "--spare-tunnels" => {
+                opts.spare_tunnels = value()?
+                    .parse()
+                    .ok()
+                    .filter(|n| (0..=MAX_SPARE_TUNNELS).contains(n))
+                    .ok_or("--spare-tunnels must be 0..=256")?;
             }
             "--connect-timeout" => {
                 let s: u64 = value()?
@@ -164,7 +175,7 @@ enum Protocol {
 
 #[derive(Clone)]
 struct LocalProxy {
-    profile: Rc<Profile>,
+    dialer: Rc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: Reporter,
@@ -205,9 +216,9 @@ impl LocalProxy {
                 crate::net::tune_stream(&sock);
                 let result = match protocol {
                     Protocol::Socks => {
-                        socks::session(sock, peer, proxy.profile, proxy.opts, proxy.limit, &proxy.report).await
+                        socks::session(sock, peer, proxy.dialer, proxy.opts, proxy.limit, &proxy.report).await
                     }
-                    Protocol::Http => http::session(sock, proxy.profile, proxy.opts).await,
+                    Protocol::Http => http::session(sock, proxy.dialer, proxy.opts).await,
                 };
                 if let Err(e) = result {
                     (proxy.report)(Event::SessionError(format!("{label} session: {e}")));
@@ -240,7 +251,7 @@ fn run_proxy(
             report(Event::HttpListening(hl.local_addr()?));
         }
         let proxy = LocalProxy {
-            profile: Rc::new(profile),
+            dialer: Dialer::new(profile, &opts),
             opts,
             report: Rc::new(report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
@@ -450,11 +461,13 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let link = format!("vless://11111111-1111-4111-8111-111111111111@{addr}?security=tls&sni=server.test");
         let opts = ClientOptions {
             max_connections: 2,
+            // Every connection the server sees is a tunnel in use.
+            spare_tunnels: 0,
             ..ClientOptions::default()
         };
         let profile = Profile::parse(&link, Some(&"ab".repeat(32))).unwrap();
         let proxy = LocalProxy {
-            profile: Rc::new(profile),
+            dialer: Dialer::new(profile, &opts),
             opts,
             limit: Arc::new(Semaphore::new(opts.max_connections)),
             report: Rc::new(|_| {}),
@@ -545,6 +558,18 @@ uuid = "{uuid}"
             result = tokio::time::timeout(Duration::from_secs(30), test(addr, link, pin)) => {
                 result.expect("client test timed out");
             }
+        }
+    }
+
+    #[test]
+    fn spare_tunnels_option_is_bounded() {
+        let run = |n: &str| run(&["--spare-tunnels".into(), n.into()]).unwrap_err();
+        for bad in ["-1", "257", "many"] {
+            assert_eq!(run(bad), "--spare-tunnels must be 0..=256");
+        }
+        // Accepted, so the next complaint is about the missing link file.
+        for good in ["0", "256"] {
+            assert_eq!(run(good), USAGE);
         }
     }
 
