@@ -506,6 +506,22 @@ impl DualUdp {
         Self::from_std(sock, ip.is_ipv6())
     }
 
+    /// Has the kernel hold more datagrams while the worker is busy: its
+    /// default is full after about 90, which is 1 ms at 1 Gbit/s. Only for a
+    /// socket whose reader waits for nothing else. Where it waits for a slow
+    /// client, a deep queue is a long delay. The system's `rmem_max` applies.
+    pub fn expect_bursts(&self) {
+        // The kernel doubles what is set, to cover its own bookkeeping.
+        const DEEP: i32 = 512 * 1024;
+        if self.receive_buffer() < 2 * DEEP {
+            let _ = setsockopt_int(self.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, DEEP);
+        }
+    }
+
+    pub fn receive_buffer(&self) -> i32 {
+        getsockopt_i32(self.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap_or(0)
+    }
+
     fn from_std(sock: std::net::UdpSocket, v6: bool) -> io::Result<Self> {
         let sock = UdpSocket::from_std(sock)?;
         let gso_limit = AtomicUsize::new(if gso_known(&sock) { usize::MAX } else { 0 });
@@ -1396,6 +1412,30 @@ mod tests {
             limit,
             "the refused sizes are not tried again"
         );
+    }
+
+    /// More than fits in the default buffer, less than the default limit
+    /// (`rmem_max`) allows.
+    #[tokio::test]
+    async fn a_burst_waits_for_a_busy_worker() {
+        const BURST: usize = 150;
+        let sock = DualUdp::bind().unwrap();
+        sock.expect_bursts();
+        let deep = sock.receive_buffer();
+        if deep < 2 * 212_992 {
+            eprintln!("skipped: this system allows {deep} bytes");
+            return;
+        }
+        let to = SocketAddr::from(([127, 0, 0, 1], sock.sock.local_addr().unwrap().port()));
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..BURST {
+            peer.send_to(&[7; 1200], to).unwrap();
+        }
+        let mut got = 0;
+        while got < BURST {
+            let more = tokio::time::timeout(Duration::from_secs(2), sock.recv_batch(|batch| batch.len()));
+            got += more.await.unwrap_or_else(|_| panic!("only {got} arrived")).unwrap();
+        }
     }
 
     #[tokio::test]

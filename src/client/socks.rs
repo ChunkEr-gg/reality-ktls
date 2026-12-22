@@ -359,6 +359,7 @@ async fn associate(
             return Err(e);
         }
     };
+    socket.expect_bursts();
     reply(&mut control, 0, Some(socket.sock.local_addr()?)).await?;
     let mut app = App {
         ip: peer.ip(),

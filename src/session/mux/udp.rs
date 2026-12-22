@@ -129,6 +129,7 @@ struct UdpHub {
 
 impl UdpHub {
     fn start(sock: Arc<DualUdp>) -> Arc<Self> {
+        sock.expect_bursts();
         let routes = Arc::new(Mutex::new(Routes {
             by_peer: HashMap::new(),
             default: None,
