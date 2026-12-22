@@ -1,4 +1,4 @@
-//! OWNER: lead. The two directions of a client connection after its TLS
+//! The two directions of a client connection after its TLS
 //! handshake. Each direction is independently in one of three modes:
 //!
 //! - `Soft`: our userspace record layer (`tls/record.rs`);
@@ -611,6 +611,9 @@ pub struct Tx<'a> {
     traffic: &'a RefCell<TrafficState>,
     activity: Option<&'a Activity>,
     kernel_ok: bool,
+    /// While set, TX stays in userspace even if the kernel could take over
+    /// (the unframed VLESS request header is written before Vision is attached).
+    kernel_hold: bool,
     closed: bool,
 }
 
@@ -632,6 +635,7 @@ impl<'a> Tx<'a> {
             traffic,
             activity: Some(activity),
             kernel_ok,
+            kernel_hold: false,
             closed: false,
         })
     }
@@ -652,13 +656,27 @@ impl<'a> Tx<'a> {
         self.vision = Some(VisionEncoder::new(uuid));
     }
 
+    /// Keeps TX in userspace until `release_kernel`, so a VLESS request header
+    /// sent before `set_vision` does not hand the socket to `TLS_TX` prematurely.
+    #[cfg(feature = "client")]
+    pub fn hold_kernel(&mut self) {
+        self.kernel_hold = true;
+    }
+
+    #[cfg(feature = "client")]
+    pub fn release_kernel(&mut self) {
+        self.kernel_hold = false;
+    }
+
     pub fn set_prefix(&mut self, prefix: [u8; 2]) {
         self.prefix = Some(prefix);
     }
 
     /// Splice-able: the outer TLS is gone (Raw) or in the kernel.
     pub fn bypasses_userspace(&self) -> bool {
-        matches!(self.mode, TxMode::Raw | TxMode::Kernel) && self.prefix.is_none()
+        matches!(self.mode, TxMode::Raw | TxMode::Kernel)
+            && self.prefix.is_none()
+            && !self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed)
     }
 
     /// Splice and shutdown no longer need a userspace record buffer.
@@ -696,7 +714,7 @@ impl<'a> Tx<'a> {
     }
 
     fn try_kernel(&mut self) {
-        if !self.kernel_ok || self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
+        if !self.kernel_ok || self.kernel_hold || self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
             return;
         }
         let keys = match &self.mode {
@@ -958,5 +976,33 @@ impl PlainWrite for Tx<'_> {
         }
         shutdown_write(self.sock);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+    use crate::crypto::Hash;
+    use crate::tls::record::Aead;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tx_hold_kernel_keeps_userspace_for_vision_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _server) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let keys = DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7u8; 32]);
+        let traffic = RefCell::new(TrafficState::new());
+        let activity = Activity::new();
+        let mut tx = Tx::new(&client, keys, true, &traffic, &activity).unwrap();
+        tx.hold_kernel();
+        tx.write_chunk(b"vless-request-header").await.unwrap();
+        // Holding prevents try_kernel() from running (neither installing TLS_TX
+        // nor clearing kernel_ok on hosts without kTLS).
+        assert!(!tx.is_kernel());
+        assert!(tx.kernel_ok);
+        tx.set_vision([0x11; 16]);
+        tx.release_kernel();
+        assert!(!tx.bypasses_userspace());
     }
 }
