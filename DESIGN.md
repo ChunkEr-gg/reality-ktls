@@ -191,7 +191,9 @@ the monitor listens on TCP.
 `outbound::Outbound` resolves names through the shared DNS resolver and races
 vetted addresses under the configured connect deadline. It interleaves
 address families, staggers launches by at most 250 ms, and allows up to four
-pending attempts. The first success wins.
+pending attempts. The first success wins. When racing targets via SOCKS5,
+all proxy address races share the same four slots for the request. Each slot
+covers TCP connect through completion of the SOCKS5 exchange.
 
 The server binds configured addresses or uses the sockets supplied by
 `LISTEN_FDS` and `LISTEN_PID` starting at descriptor 3. No `TCP_DEFER_ACCEPT` (it delays silent

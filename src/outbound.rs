@@ -348,7 +348,7 @@ impl Outbound {
                 };
                 let deadline = Instant::now() + self.cfg.connect_timeout;
                 let proxy_addrs = resolve_proxy_addrs(proxy, Some(&self.resolver), deadline).await?;
-                socks5_connect_resolved(Arc::new(proxy.clone()), Arc::from(proxy_addrs), &targets, deadline).await
+                socks5_connect_resolved(Arc::new(proxy.clone()), proxy_addrs, &targets, deadline).await
             }
         }
     }
@@ -434,35 +434,61 @@ async fn resolve_proxy_addrs(
 #[cfg(test)]
 async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let proxy_addrs = resolve_proxy_addrs(proxy, None, deadline).await?;
-    socks5_connect_resolved(Arc::new(proxy.clone()), Arc::from(proxy_addrs), targets, deadline).await
+    socks5_connect_resolved(Arc::new(proxy.clone()), proxy_addrs, targets, deadline).await
 }
 
 async fn socks5_connect_resolved(
     proxy: Arc<Proxy>,
-    proxy_addrs: Arc<[SocketAddr]>,
+    proxy_addrs: Vec<SocketAddr>,
     targets: &[SocketAddr],
     deadline: Instant,
 ) -> io::Result<TcpStream> {
+    race_proxy(proxy, proxy_addrs, targets, deadline, TcpStream::connect).await
+}
+
+async fn race_proxy<F, C>(
+    proxy: Arc<Proxy>,
+    proxy_addrs: Vec<SocketAddr>,
+    targets: &[SocketAddr],
+    deadline: Instant,
+    connect: C,
+) -> io::Result<TcpStream>
+where
+    C: Fn(SocketAddr) -> F + Clone + Send + 'static,
+    F: Future<Output = io::Result<TcpStream>> + Send + 'static,
+{
+    let addrs: Arc<[SocketAddr]> = net::interleave(proxy_addrs).into();
+    // Each target races the proxy's addresses. A separate per-target budget
+    // would multiply the number of pending sockets by the number of targets.
+    let slots = Arc::new(tokio::sync::Semaphore::new(net::MAX_PARALLEL_DIALS));
     net::race_addresses(targets, deadline, Duration::MAX, |target| {
         let proxy = Arc::clone(&proxy);
-        let proxy_addrs = Arc::clone(&proxy_addrs);
-        async move { socks5_connect(&proxy, &proxy_addrs, target, deadline).await }
+        let addrs = Arc::clone(&addrs);
+        let connect = connect.clone();
+        let slots = Arc::clone(&slots);
+        async move {
+            // The winning socket still occupies its slot during the SOCKS5
+            // exchange. Dropped and cancelled attempts release theirs.
+            let (stream, _slot) = net::race_addresses(&addrs, deadline, HE_DELAY, move |addr| {
+                let slots = Arc::clone(&slots);
+                let connect = connect.clone();
+                async move {
+                    let slot = slots.acquire_owned().await.map_err(io::Error::other)?;
+                    let stream = connect(addr).await?;
+                    Ok((stream, slot))
+                }
+            })
+            .await?;
+            net::tune_stream(&stream);
+            net::enable_keepalive(&stream);
+            socks5_connect(&proxy, stream, target).await
+        }
     })
     .await
 }
 
-/// SOCKS5 CONNECT to `target` through `proxy`. The caller bounds the time.
-async fn socks5_connect(
-    proxy: &Proxy,
-    proxy_addrs: &[SocketAddr],
-    target: SocketAddr,
-    deadline: Instant,
-) -> io::Result<TcpStream> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    let mut s = net::race_connect(proxy_addrs.to_vec(), HE_DELAY, remaining).await?;
+/// SOCKS5 CONNECT to a vetted target on an already connected proxy socket.
+async fn socks5_connect(proxy: &Proxy, mut s: TcpStream, target: SocketAddr) -> io::Result<TcpStream> {
     let methods: &[u8] = if proxy.auth.is_some() {
         // Never offer NO AUTH (0x00) when credentials are configured, so a
         // proxy cannot silently downgrade authentication.
@@ -951,6 +977,60 @@ mod tests {
         let mut b = [0u8; 1];
         s.read_exact(&mut b).await.unwrap();
         assert_eq!(b, [3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_and_target_address_races_share_one_dial_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Counts {
+            live: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        struct Attempt(Arc<Counts>);
+        impl Drop for Attempt {
+            fn drop(&mut self) {
+                self.0.live.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        // Repeat with the first TCP connection already established while
+        // the proxy withholds its greeting. That socket still costs a slot.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (socket, _peer) =
+            tokio::try_join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept()).unwrap();
+        for (first, occupied) in [(None, 0), (Some(socket), 1)] {
+            let counts = Arc::new(Counts::default());
+            let first_socket = Arc::new(std::sync::Mutex::new(first));
+            let dial = {
+                let counts = counts.clone();
+                move |_| {
+                    let counts = counts.clone();
+                    let connected = first_socket.lock().unwrap().take();
+                    async move {
+                        if let Some(socket) = connected {
+                            return Ok(socket);
+                        }
+                        let _attempt = Attempt(counts.clone());
+                        let live = counts.live.fetch_add(1, Ordering::Relaxed) + 1;
+                        counts.peak.fetch_max(live, Ordering::Relaxed);
+                        std::future::pending().await
+                    }
+                }
+            };
+            let proxy = Arc::new(Proxy {
+                addr: "proxy.test:1080".into(),
+                auth: None,
+            });
+            let proxies = (1..=4).map(|n| SocketAddr::from(([192, 0, 2, n], 1080))).collect();
+            let targets: Vec<_> = (1..=4).map(|n| SocketAddr::from(([192, 0, 2, n], 443))).collect();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let result = race_proxy(proxy, proxies, &targets, deadline, dial).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            tokio::task::yield_now().await;
+            assert_eq!(counts.peak.load(Ordering::Relaxed), net::MAX_PARALLEL_DIALS - occupied);
+            assert_eq!(counts.live.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// A CONNECT the proxy never answers takes only its share of the time.
