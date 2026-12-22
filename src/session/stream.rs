@@ -57,7 +57,7 @@ pub async fn write_all(sock: &TcpStream, data: &[u8]) -> io::Result<()> {
 
 /// `write_all`, reporting each write's bytes as they go, so a write that
 /// fails part-way still accounts for what was sent.
-pub async fn write_all_counted(sock: &TcpStream, mut data: &[u8], sent: impl Fn(u64)) -> io::Result<()> {
+pub async fn write_all_counted(sock: &TcpStream, mut data: &[u8], mut sent: impl FnMut(u64)) -> io::Result<()> {
     while !data.is_empty() {
         sock.writable().await?;
         match sock.try_write(data) {
@@ -758,9 +758,9 @@ impl<'a> Tx<'a> {
         }
     }
 
-    /// Sends what arrives on `from`, reporting each chunk to `sent`, until it
-    /// ends or the caller may splice the rest. Whether it ended; the stream is
-    /// closed then.
+    /// Sends what arrives on `from`, reporting to `sent` how much went out,
+    /// until it ends or the caller may splice the rest. Whether it ended; the
+    /// stream is closed then.
     pub async fn send_from(&mut self, from: &TcpStream, sent: impl Fn(usize)) -> io::Result<bool> {
         if self.bypasses_userspace() {
             return Ok(false);
@@ -802,12 +802,20 @@ impl<'a> Tx<'a> {
                 return Ok(true);
             }
             if wire > 0 {
-                self.write_wire(&buf[..wire]).await?;
+                // As it goes, not at the end: the caller may be dropped with
+                // several records on their way.
+                let mut left = n;
+                self.write_wire(&buf[..wire], |written| {
+                    let part = left.min(written);
+                    left -= part;
+                    sent(part);
+                })
+                .await?;
                 self.try_kernel();
             } else {
                 self.write_chunk(&buf[..n]).await?;
+                sent(n);
             }
-            sent(n);
         }
         if !buf.is_empty() {
             spare::give(buf);
@@ -919,14 +927,15 @@ impl<'a> Tx<'a> {
 
     async fn flush(&mut self) -> io::Result<()> {
         if !self.out.is_empty() {
-            self.write_wire(&self.out).await?;
+            self.write_wire(&self.out, |_| {}).await?;
             self.out.clear();
         }
         Ok(())
     }
 
-    async fn write_wire(&self, data: &[u8]) -> io::Result<()> {
-        write_all_counted(self.sock, data, |_| {
+    async fn write_wire(&self, data: &[u8], mut sent: impl FnMut(usize)) -> io::Result<()> {
+        write_all_counted(self.sock, data, |n| {
+            sent(n as usize);
             if let Some(a) = self.activity {
                 a.touch();
             }
@@ -1138,7 +1147,7 @@ mod tests {
     use crate::crypto::Hash;
     use crate::tls::record::Aead;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
     use tokio::time::timeout;
 
     use crate::util::fairness;
@@ -1474,14 +1483,21 @@ mod tests {
         }
     }
 
+    /// A connection whose buffer sizes do not depend on the system's defaults.
+    async fn tuned_pair(ours: impl Fn(&TcpSocket), theirs: impl Fn(&TcpSocket)) -> (TcpStream, TcpStream) {
+        let (sock, listener) = (TcpSocket::new_v4().unwrap(), TcpSocket::new_v4().unwrap());
+        ours(&sock);
+        theirs(&listener);
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let sock = sock.connect(listener.local_addr().unwrap()).await.unwrap();
+        (sock, listener.accept().await.unwrap().0)
+    }
+
     /// A socket with all of `data` in its receive buffer, and its peer.
     async fn holding(data: &[u8]) -> (TcpStream, TcpStream) {
-        // Room for all of it, whatever the system's default is.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sock = tokio::net::TcpSocket::new_v4().unwrap();
-        sock.set_recv_buffer_size(2 * data.len() as u32).unwrap();
-        let sock = sock.connect(listener.local_addr().unwrap()).await.unwrap();
-        let (mut peer, _) = listener.accept().await.unwrap();
+        let room = 2 * data.len() as u32;
+        let (sock, mut peer) = tuned_pair(|s| s.set_recv_buffer_size(room).unwrap(), |_| {}).await;
         peer.write_all(data).await.unwrap();
         let mut buf = vec![0; data.len()];
         let all_there = async {
@@ -1515,7 +1531,10 @@ mod tests {
     #[tokio::test]
     async fn reads_go_past_one_record_once_one_is_filled() {
         let data = vec![1; 3 * MAX_PLAINTEXT];
-        let ((sock, peer), (from, mut origin)) = (socket_pair().await, holding(&data).await);
+        let (from, mut origin) = holding(&data).await;
+        // What is read at once is also written at once.
+        let room = 2 * data.len() as u32;
+        let (sock, peer) = tuned_pair(|s| s.set_send_buffer_size(room).unwrap(), |_| {}).await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
         let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
         let reads = RefCell::new(Vec::new());
@@ -1536,6 +1555,37 @@ mod tests {
         }
         assert_eq!(*reads.borrow(), [MAX_PLAINTEXT, 2 * MAX_PLAINTEXT, 10]);
         drain.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_batch_counts_what_arrived() {
+        // Too much for the buffers in between: the sender is still busy with a
+        // batch when the peer has read some of its records.
+        let data = vec![7; 6 * MAX_PLAINTEXT - 2];
+        let (from, _origin) = holding(&data).await;
+        let small = 4096;
+        let (sock, mut peer) = tuned_pair(
+            |s| s.set_send_buffer_size(small).unwrap(),
+            |s| s.set_recv_buffer_size(small).unwrap(),
+        )
+        .await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        tx.set_prefix([0; 2]);
+        let sent = Cell::new(0);
+        let mut wire = vec![0; 3 * (MAX_PLAINTEXT + 22)];
+        let receive = tokio::io::AsyncReadExt::read_exact(&mut peer, &mut wire);
+        tokio::select! {
+            r = tx.send_from(&from, |n| sent.set(sent.get() + n)) => panic!("ended early: {r:?}"),
+            r = timeout(Duration::from_secs(5), receive) => r.unwrap().unwrap(),
+        };
+        let arrived = opened(wire).0.len() - 2;
+        assert_eq!(arrived, 3 * MAX_PLAINTEXT - 2);
+        let sent = sent.get();
+        assert!(
+            (arrived..data.len()).contains(&sent),
+            "{arrived} bytes arrived, {sent} counted"
+        );
     }
 
     #[tokio::test]
