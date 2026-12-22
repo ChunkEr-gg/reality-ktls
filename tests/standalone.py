@@ -112,6 +112,17 @@ os.execv(sys.argv[2], sys.argv[2:])
     manage("user", "add", "temporary-user")
     assert b"temporary-user" in manage("user", "list")
     assert b":19443?" in manage("share", "temporary-user", "--port", "19443", "--address", "127.0.0.1")
+    explicit = "6e267d31-ac15-40f1-a894-ed4e69710603"
+    assert explicit.encode() in manage("user", "add", "explicit-user", explicit)
+    assert f"explicit-user\t{explicit}".encode() in manage("user", "list")
+    saved = config.read_bytes()
+    for invalid in [("temporary-user",), ("explicit-user", explicit), ("unused", "bad-uuid"),
+                    ("unused", explicit), ("unused", explicit, "extra")]:
+        result = subprocess.run([binary, "user", "add", *invalid, "-c", config], cwd=work,
+                                env={"PATH": "", "HOME": str(work)}, capture_output=True)
+        assert result.returncode != 0 and result.stderr, invalid
+        assert config.read_bytes() == saved
+    manage("user", "remove", "explicit-user")
     manage("user", "remove", "temporary-user")
     assert b"temporary-user" not in manage("user", "list")
     print("Socket activation validated and served the inherited listener and independent monitor.")

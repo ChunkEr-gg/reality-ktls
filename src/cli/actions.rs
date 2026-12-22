@@ -14,27 +14,41 @@ const CERTBOT_HOOK: &str = include_str!("../../deploy/certbot-deploy-hook.sh");
 pub const HOOK_PATH: &str = "/etc/letsencrypt/renewal-hooks/deploy/reality-ktls.sh";
 const CERT_DIR: &str = "/etc/reality-ktls";
 
-/// Prints a user's links, coloured and labelled.
-pub fn print_links<R: BufRead, W: Write>(t: &mut Term<R, W>, config: &Config, name: &str, address: Option<&str>) {
+/// Print one user's links, or everyone's in configuration order.
+pub fn print_links<R: BufRead, W: Write>(
+    t: &mut Term<R, W>,
+    config: &Config,
+    name: Option<&str>,
+    address: Option<&str>,
+) {
     let opts = crate::share::Opts {
         address,
         sni: None,
         port: None,
         format: "uri",
     };
-    match crate::share::links(config, name, &opts) {
-        Ok(links) => {
-            for n in &links.notes {
-                t.warn(n);
-            }
-            for (label, link) in &links.lines {
-                let head = t.paint(Color::Bold, &format!("{name} ({label})"));
-                t.say(&head);
-                let link = t.paint(Color::Green, link);
-                t.say(&format!("  {link}"));
-            }
+    let users = match name {
+        Some(name) => match crate::share::find_user(config, name) {
+            Ok(user) => std::slice::from_ref(user),
+            Err(e) => return t.err(&e),
+        },
+        None => &config.users,
+    };
+    let export = match crate::share::prepare(config, &opts) {
+        Ok(export) => export,
+        Err(e) => return t.err(&e),
+    };
+    for user in users {
+        let links = export.for_user(user);
+        for n in &links.notes {
+            t.warn(n);
         }
-        Err(e) => t.err(&e),
+        for (label, link) in &links.lines {
+            let head = t.paint(Color::Bold, &format!("{} ({label})", user.name));
+            t.say(&head);
+            let link = t.paint(Color::Green, link);
+            t.say(&format!("  {link}"));
+        }
     }
 }
 

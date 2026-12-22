@@ -481,9 +481,7 @@ pub fn command(config_path: &Path) -> Res<()> {
     }
 
     t.heading("Share links");
-    for (name, _) in &answers.users {
-        actions::print_links(&mut t, &config, name, None);
-    }
+    actions::print_links(&mut t, &config, None, None);
     t.blank();
     t.say(&format!(
         "Manage users and the service any time with {}.",

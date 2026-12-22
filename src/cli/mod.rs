@@ -74,21 +74,15 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     }
     let mut d = doc::Doc::new(&text)?;
     let action = match args.as_slice() {
-        ["add", name] => {
+        ["add", name] | ["add", name, _] => {
             valid_user_name(name)?;
             if exists(name) {
                 return Err(format!("user `{name}` already exists"));
             }
-            let uuid = crate::util::random_uuid();
-            d.add_user(name, &crate::util::format_uuid(&uuid))?;
-            ("add", *name)
-        }
-        ["add", name, uuid] => {
-            valid_user_name(name)?;
-            if exists(name) {
-                return Err(format!("user `{name}` already exists"));
-            }
-            let uuid = crate::util::parse_uuid(uuid).ok_or(format!("`{uuid}` is not a UUID"))?;
+            let uuid = match args.get(2) {
+                Some(uuid) => crate::util::parse_uuid(uuid).ok_or_else(|| format!("`{uuid}` is not a UUID"))?,
+                None => crate::util::random_uuid(),
+            };
             d.add_user(name, &crate::util::format_uuid(&uuid))?;
             ("add", *name)
         }
@@ -105,7 +99,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     crate::server::preflight(&new)?;
     files::edit(config_path, d.source(), &proposed)?;
     if action.0 == "add" {
-        actions::print_links(&mut t, &new, action.1, None);
+        actions::print_links(&mut t, &new, Some(action.1), None);
     } else {
         t.ok(&format!("removed {}", action.1));
     }
