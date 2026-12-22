@@ -448,7 +448,7 @@ uuid = "{uuid}"
         std::fs::write(&cfg_path, &toml_text).unwrap();
         tokio::select! {
             biased;
-            result = crate::server::serve(cfg_path, cfg, true, Some(vec![std_listener])) => {
+            result = crate::server::serve(cfg_path, cfg, true, Some(vec![std_listener]), |_| {}) => {
                 panic!("test server stopped unexpectedly: {result:?}");
             }
             result = tokio::time::timeout(Duration::from_secs(30), test(addr, link, pin)) => {

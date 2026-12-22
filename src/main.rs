@@ -256,7 +256,13 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 println!("configuration OK");
                 return Ok(());
             }
-            run_server(server::serve(opts.config, config, opts.no_kernel, activated))
+            run_server(server::serve(
+                opts.config,
+                config,
+                opts.no_kernel,
+                activated,
+                net::sd_notify,
+            ))
         }
         "setup" | "menu" | "reload" | "user" | "users" => {
             let cmd = match command.as_str() {
