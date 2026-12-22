@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::profile::{Security, ShareLink};
 use super::super::{DEFAULT_LISTEN, MAX_LINK_SIZE};
-use super::settings::parse_gui_listen;
+use super::settings::validate_listen;
 
 const MAX_PROFILES: usize = 128;
 const MAX_BOOK_SIZE: u64 = 4 * 1024 * 1024;
@@ -259,7 +259,7 @@ impl Store {
         }
         book.settings.validate()?;
         let mut checked = Book {
-            listen: parse_gui_listen(&book.listen.to_string())?,
+            listen: validate_listen(book.listen)?,
             settings: book.settings,
             profiles: Vec::new(),
         };
@@ -360,6 +360,23 @@ mod tests {
             assert!(Store::open_at(dir.path().into()).is_err());
             assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o644);
         }
+    }
+
+    #[test]
+    fn saved_settings_obey_the_same_listener_and_routing_rules_as_the_form() {
+        for invalid in [
+            "listen = '0.0.0.0:1080'",
+            "listen = '[::]:1080'",
+            "[settings]\ntimeout = 0",
+            "[settings]\ntimeout = 121",
+            "[settings]\ndirect_domains = 'good.test bad/name'",
+            "[settings]\ndns = 'resolver.test'",
+        ] {
+            assert!(Store::decode(invalid).is_err(), "{invalid}");
+        }
+        let book = Store::decode("listen = '[::1]:0'\n[settings]\ntimeout = 120\ndns = '::1'").unwrap();
+        assert_eq!(book.listen, "[::1]:0".parse().unwrap());
+        assert_eq!(book.settings.timeout, 120);
     }
 
     #[test]
