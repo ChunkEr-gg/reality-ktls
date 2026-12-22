@@ -1,4 +1,4 @@
-//! OWNER: lead. Where kTLS-domain connections that are not VLESS go: the
+//! Where kTLS-domain connections that are not VLESS go: the
 //! operator's web server (chosen by ALPN, optionally with PROXY v2), or a
 //! built-in responder that answers like a default nginx.
 

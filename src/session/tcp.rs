@@ -1,4 +1,4 @@
-//! OWNER: lead. Bidirectional relay between a client session and one TCP
+//! Bidirectional relay between a client session and one TCP
 //! destination. Each direction drops to splice(2) once its outer TLS is gone
 //! (Vision Direct) or in the kernel.
 
