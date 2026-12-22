@@ -44,8 +44,9 @@ pub type Res<T> = Result<T, String>;
 
 pub struct Term<R, W> {
     input: R,
-    pub out: W,
+    out: W,
     color: bool,
+    output_error: Option<io::Error>,
 }
 
 pub type StdTerm = Term<io::StdinLock<'static>, io::Stdout>;
@@ -60,7 +61,12 @@ fn eof() -> String {
 
 impl<R: BufRead, W: Write> Term<R, W> {
     pub fn new(input: R, out: W, color: bool) -> Self {
-        Self { input, out, color }
+        Self {
+            input,
+            out,
+            color,
+            output_error: None,
+        }
     }
 
     pub fn paint(&self, c: Color, s: &str) -> String {
@@ -71,8 +77,26 @@ impl<R: BufRead, W: Write> Term<R, W> {
         }
     }
 
+    // Keep the first error until we reach a prompt or finish a command.
+    // A failed status line must not interrupt a save or service reload.
+    fn write(&mut self, args: std::fmt::Arguments<'_>) {
+        if self.output_error.is_none() {
+            self.output_error = self.out.write_fmt(args).err();
+        }
+    }
+
+    pub fn flush(&mut self) -> Res<()> {
+        if self.output_error.is_none() {
+            self.output_error = self.out.flush().err();
+        }
+        match &self.output_error {
+            Some(e) => Err(format!("writing output: {e}")),
+            None => Ok(()),
+        }
+    }
+
     pub fn say(&mut self, s: &str) {
-        let _ = writeln!(self.out, "{s}");
+        self.write(format_args!("{s}\n"));
     }
 
     pub fn blank(&mut self) {
@@ -122,40 +146,38 @@ impl<R: BufRead, W: Write> Term<R, W> {
         self.say(&bottom);
     }
 
-    /// One line of input without its newline. End of input and a read error
-    /// (not UTF-8, the terminal gone) are reported apart, so a bad byte is not
-    /// mistaken for the user closing the session.
-    fn read_line(&mut self) -> Res<String> {
-        let _ = self.out.flush();
+    /// Only consume input after the question and its context were written.
+    fn read_line(&mut self) -> Res<Option<String>> {
+        self.flush()?;
         let mut s = String::new();
         loop {
             match self.input.read_line(&mut s) {
-                Ok(0) => return Err(eof()),
-                Ok(_) => return Ok(s.trim_end_matches(['\n', '\r']).to_owned()),
+                Ok(0) => return Ok(None),
+                Ok(_) => return Ok(Some(s.trim().to_owned())),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("reading input: {e}")),
             }
         }
     }
 
-    fn prompt(&mut self, q: &str, default: Option<&str>) {
+    /// EOF can close a menu normally. An unreadable answer is an error.
+    pub fn prompt(&mut self, q: &str, default: Option<&str>) -> Res<Option<String>> {
         let mark = self.paint(Color::Cyan, "?");
         let d = match default {
             Some(d) if !d.is_empty() => self.paint(Color::Dim, &format!(" [{d}]")),
             _ => String::new(),
         };
-        let _ = write!(self.out, "{mark} {q}{d}: ");
+        self.write(format_args!("{mark} {q}{d}: "));
+        self.read_line()
     }
 
     /// A free-text answer; empty input takes `default`.
     pub fn ask(&mut self, q: &str, default: Option<&str>) -> Res<String> {
-        self.prompt(q, default);
-        let s = self.read_line()?;
-        let s = s.trim();
+        let s = self.prompt(q, default)?.ok_or_else(eof)?;
         Ok(if s.is_empty() {
             default.unwrap_or("").to_owned()
         } else {
-            s.to_owned()
+            s
         })
     }
 
@@ -178,9 +200,8 @@ impl<R: BufRead, W: Write> Term<R, W> {
     pub fn confirm(&mut self, q: &str, default: bool) -> Res<bool> {
         let d = if default { "Y/n" } else { "y/N" };
         loop {
-            self.prompt(q, Some(d));
-            let s = self.read_line()?;
-            match s.trim().to_ascii_lowercase().as_str() {
+            let s = self.prompt(q, Some(d))?.ok_or_else(eof)?;
+            match s.to_ascii_lowercase().as_str() {
                 "" => return Ok(default),
                 "y" | "yes" => return Ok(true),
                 "n" | "no" => return Ok(false),
@@ -203,10 +224,10 @@ impl<R: BufRead, W: Write> Term<R, W> {
         })
     }
 
-    pub fn pause(&mut self) {
+    pub fn pause(&mut self) -> Res<()> {
         let s = self.paint(Color::Dim, "Press Enter to continue");
-        let _ = write!(self.out, "{s}");
-        let _ = self.read_line();
+        self.write(format_args!("{s}"));
+        self.read_line().map(drop)
     }
 }
 
@@ -233,6 +254,36 @@ pub mod tests {
         let out = output(&t);
         assert!(out.contains("answer y or n"), "{out}");
         assert!(out.contains("enter a number from 1 to 2"), "{out}");
+    }
+
+    #[test]
+    fn failed_output_stops_before_reading_any_answer() {
+        struct BrokenOutput {
+            on_flush: bool,
+        }
+        impl Write for BrokenOutput {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.on_flush {
+                    Ok(bytes.len())
+                } else {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.on_flush {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for on_flush in [false, true] {
+            let mut t = Term::new(io::Cursor::new(b"yes\n"), BrokenOutput { on_flush }, false);
+            t.say("Preview");
+            assert!(t.confirm("Proceed?", false).unwrap_err().starts_with("writing output:"));
+            assert!(t.ask("Next", None).is_err());
+            assert_eq!(t.input.position(), 0);
+        }
     }
 
     #[test]

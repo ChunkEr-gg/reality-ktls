@@ -492,7 +492,7 @@ pub fn command(config_path: &Path) -> Res<()> {
         "Manage users and the service any time with {}.",
         t.paint(Color::Bold, "reality-ktls menu")
     ));
-    Ok(())
+    t.flush().map_err(|e| format!("configuration saved, {e}"))
 }
 
 #[cfg(test)]
