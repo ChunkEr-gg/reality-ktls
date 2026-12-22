@@ -208,6 +208,11 @@ fn route(shared: &Shared, hello: &ClientHello) -> Route {
 
 pub type Current = Arc<RwLock<Arc<Shared>>>;
 
+/// The settings in force now.
+pub fn latest(current: &Current) -> Arc<Shared> {
+    Arc::clone(&current.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
 /// Admission control: one limit for the life of the process, resized in place
 /// on reload.
 ///
@@ -359,7 +364,8 @@ pub async fn serve(
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    let (workers, threads) = spawn_workers(&handshakes, &covers).await?;
+    let current: Current = Arc::new(RwLock::new(Arc::clone(&shared)));
+    let (workers, threads) = spawn_workers(&current, &handshakes, &covers).await?;
     let workers = Arc::new(workers);
 
     // Dropping the server future also cancels all listener and maintenance
@@ -393,7 +399,7 @@ pub async fn serve(
         }
     });
     log_ready(&shared, no_kernel);
-    let current: Current = Arc::new(RwLock::new(shared));
+    drop(shared);
     for (listener, addr) in registered.into_iter().zip(&active_addresses) {
         crate::log!(2, "listening", addr = addr);
         tasks.spawn(accept_loop(
@@ -637,7 +643,11 @@ async fn spawn_worker(
 
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
-async fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<(Workers, WorkerThreads), String> {
+async fn spawn_workers(
+    current: &Current,
+    handshakes: &Arc<Limiter>,
+    covers: &Arc<Limiter>,
+) -> Result<(Workers, WorkerThreads), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let (stop, stopped) = tokio::sync::watch::channel(());
     let mut handles = Vec::with_capacity(n);
@@ -647,6 +657,7 @@ async fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Resu
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(WORKER_QUEUE_CAPACITY);
         let load = Arc::new(AtomicUsize::new(0));
         let worker_load = Arc::clone(&load);
+        let current = Arc::clone(current);
         let handshakes = Arc::clone(handshakes);
         let covers = Arc::clone(covers);
         let mut stop_rx = stopped.clone();
@@ -660,11 +671,12 @@ async fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Resu
                     };
                     worker_load.fetch_add(1, Ordering::Relaxed);
                     let guard = ActiveGuard(Arc::clone(&worker_load));
+                    let current = Arc::clone(&current);
                     let handshakes = Arc::clone(&handshakes);
                     let covers = Arc::clone(&covers);
                     tokio::task::spawn_local(async move {
                         let _active = guard;
-                        handle(job.shared, sock, job.peer, &handshakes, &covers).await;
+                        handle(job.shared, &current, sock, job.peer, &handshakes, &covers).await;
                         drop(job.permit);
                     });
                 }
@@ -777,10 +789,7 @@ async fn accept_loop(
             }
         };
         let permit = limiter.admit().await;
-        let shared = match current.read() {
-            Ok(s) => Arc::clone(&s),
-            Err(_) => continue,
-        };
+        let shared = latest(&current);
         workers.dispatch(
             Job {
                 sock,
@@ -808,6 +817,7 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
 
 async fn handle(
     shared: Arc<Shared>,
+    current: &Current,
     mut sock: TcpStream,
     peer: SocketAddr,
     handshakes: &Arc<Limiter>,
@@ -833,7 +843,7 @@ async fn handle(
             // with; don't carry it through the session.
             drop(hello);
             match result {
-                Ok(est) => run::run_ktls(Arc::clone(&shared), sock, est, peer, local).await,
+                Ok(est) => run::run_ktls(shared, current, sock, est, peer, local).await,
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
             }
         }
@@ -852,8 +862,9 @@ async fn handle(
             .await;
             drop(slot);
             drop(hello);
+            drop(r);
             match outcome {
-                Outcome::Established(est) => run::run_reality(Arc::clone(&shared), sock, est).await,
+                Outcome::Established(est) => run::run_reality(shared, current, sock, est).await,
                 Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
                     Some(slot) => splice_cover(&shared, sock, cover, slot).await,
                     None => {
@@ -1090,7 +1101,11 @@ mod tests {
 
     #[tokio::test]
     async fn workers_release_their_state_when_dispatch_stops() {
-        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).await.unwrap();
+        let shared = Shared::build(test_config(), true, None).unwrap();
+        let current: Current = Arc::new(RwLock::new(Arc::new(shared)));
+        let (workers, threads) = spawn_workers(&current, &Limiter::new(1), &Limiter::new(1))
+            .await
+            .unwrap();
         let active: Vec<_> = workers.active.iter().map(Arc::downgrade).collect();
         assert!(!active.is_empty());
         drop(workers);
@@ -1107,7 +1122,11 @@ mod tests {
     #[tokio::test]
     async fn stopping_workers_releases_sessions_even_if_a_dispatcher_is_still_live() {
         use tokio::io::AsyncReadExt;
-        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).await.unwrap();
+        let shared = Arc::new(Shared::build(test_config(), true, None).unwrap());
+        let current: Current = Arc::new(RwLock::new(Arc::clone(&shared)));
+        let (workers, threads) = spawn_workers(&current, &Limiter::new(1), &Limiter::new(1))
+            .await
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (sock, peer) = listener.accept().await.unwrap();
@@ -1115,7 +1134,7 @@ mod tests {
         let job = Job {
             sock: sock.into_std().unwrap(),
             peer,
-            shared: Arc::new(Shared::build(test_config(), true, None).unwrap()),
+            shared,
             permit: limiter.admit().await,
         };
         workers.dispatch(job, &mut 0);
