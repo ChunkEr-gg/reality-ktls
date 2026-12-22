@@ -1,7 +1,7 @@
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -140,6 +140,15 @@ impl SavedProfile {
 pub struct Store {
     path: PathBuf,
     lock: File,
+    // Detect edits by tools that do not participate in the window lock.
+    // Keep a digest instead of retaining another copy of the credentials.
+    saved: Option<Vec<u8>>,
+}
+
+fn fingerprint(text: &str) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .to_vec()
 }
 
 fn sanitize_result(s: &str) -> String {
@@ -172,42 +181,70 @@ impl Store {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| format!("Could not create the profile directory: {e}"))?;
-        // Tighten permissions even if the directory pre-existed with wider mode.
-        let _ = std::fs::set_permissions(&dir, Permissions::from_mode(0o700));
+        // A linked directory can be managed by a separate dotfile tool.
+        // Tighten our own directory, leaving the link's target permissions alone.
+        if !dir.is_symlink() {
+            std::fs::set_permissions(&dir, Permissions::from_mode(0o700))
+                .map_err(|e| format!("Could not make the profile directory private: {e}"))?;
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(dir.join("client.lock"))
             .map_err(|e| format!("Could not open the profile lock: {e}"))?;
-        let _ = lock.set_permissions(Permissions::from_mode(0o600));
+        let meta = lock
+            .metadata()
+            .map_err(|e| format!("Could not inspect the profile lock: {e}"))?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err("The profile lock must be a regular file with a single link.".into());
+        }
+        lock.set_permissions(Permissions::from_mode(0o600))
+            .map_err(|e| format!("Could not make the profile lock private: {e}"))?;
         lock.try_lock()
             .map_err(|e| format!("Could not lock the profile store. Check for another open client window. {e}"))?;
-        let store = Self {
+        let mut store = Self {
             path: dir.join("client.toml"),
             lock,
+            saved: None,
         };
-        let book = Self::load(&store.path).map_err(|e| format!("{}: {e}", store.path.display()))?;
+        let error = |e| format!("{}: {e}", store.path.display());
+        let source = Self::read(&store.path).map_err(|e| error(e.to_string()))?;
+        let book = match source {
+            Some(text) => {
+                store.saved = Some(fingerprint(&text));
+                Self::decode(&text).map_err(error)?
+            }
+            None => Book::default(),
+        };
         Ok((store, book))
     }
 
-    fn load(path: &std::path::Path) -> Result<Book, String> {
-        let file = match File::open(path) {
+    fn read(path: &std::path::Path) -> io::Result<Option<String>> {
+        let file = match File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Book::default()),
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
+            Err(e) => return Err(e),
         };
-        let text = io::read_to_string(file.take(MAX_BOOK_SIZE + 1)).map_err(|e| e.to_string())?;
-        if text.len() as u64 > MAX_BOOK_SIZE {
-            return Err("profile file is too large".into());
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("expected a regular profile file"));
         }
-        let book: Book<()> = toml::from_str(&text).map_err(|mut e| {
+        let text = io::read_to_string(file.take(MAX_BOOK_SIZE + 1))?;
+        if text.len() as u64 > MAX_BOOK_SIZE {
+            return Err(io::Error::other("profile file is too large"));
+        }
+        Ok(Some(text))
+    }
+
+    fn decode(text: &str) -> Result<Book, String> {
+        let book: Book<()> = toml::from_str(text).map_err(|mut e| {
             // Never echo raw source lines (may contain UUIDs/keys).
             e.set_input(None);
             match e.span() {
                 Some(span) => {
-                    let (line, col) = line_col(&text, span.start);
+                    let (line, col) = line_col(text, span.start);
                     format!("invalid desktop profile file at line {line}, column {col}")
                 }
                 None => "invalid desktop profile file".into(),
@@ -235,7 +272,7 @@ impl Store {
         Ok(checked)
     }
 
-    pub fn save(&self, book: &Book) -> Result<(), String> {
+    pub fn save(&mut self, book: &Book) -> Result<(), String> {
         let encoded = toml::to_string(book).map_err(|_| "Could not encode the profile store.")?;
         if encoded.len() as u64 > MAX_BOOK_SIZE {
             return Err("The profile store is too large.".into());
@@ -246,9 +283,22 @@ impl Store {
             temp.as_file().set_permissions(Permissions::from_mode(0o600))?;
             temp.write_all(encoded.as_bytes())?;
             temp.as_file().sync_all()?;
+            let directory = File::open(dir)?;
+            let held = self.lock.metadata()?;
+            let current = dir.join("client.lock").symlink_metadata()?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino())
+                || Self::read(&self.path)?.as_deref().map(fingerprint) != self.saved
+            {
+                return Err(io::Error::other(
+                    "Profile files changed outside the app. Reopen the app before saving.",
+                ));
+            }
             temp.persist(&self.path).map_err(|e| e.error)?;
-            if let Ok(d) = File::open(dir) {
-                let _ = d.sync_all();
+            self.saved = Some(fingerprint(&encoded));
+            // The rename already committed. Report a durability warning while
+            // keeping the in-memory book consistent with the visible file.
+            if let Err(e) = directory.sync_all() {
+                eprintln!("Profiles saved, but syncing the profile directory failed: {e}");
             }
             Ok::<_, io::Error>(())
         })();
@@ -271,9 +321,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_lock_never_changes_the_permissions_of_another_file() {
+        for symlink in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("other");
+            let lock = dir.path().join("client.lock");
+            std::fs::write(&target, b"unrelated").unwrap();
+            std::fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+            if symlink {
+                std::os::unix::fs::symlink(&target, &lock).unwrap();
+            } else {
+                std::fs::hard_link(&target, &lock).unwrap();
+            }
+            assert!(Store::open_at(dir.path().into()).is_err());
+            assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+        }
+    }
+
+    #[test]
+    fn the_profile_store_only_reads_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.path().join("client.toml")).unwrap();
+        assert!(Store::open_at(dir.path().into()).is_err());
+    }
+
+    #[test]
+    fn saving_preserves_external_profile_edits_creations_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, book) = Store::open_at(dir.path().into()).unwrap();
+        std::fs::write(&store.path, "# external\n").unwrap();
+        assert!(store.save(&book).is_err());
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), "# external\n");
+        drop(store);
+
+        let (mut store, book) = Store::open_at(dir.path().into()).unwrap();
+        store.save(&book).unwrap();
+        // The same instance can save repeatedly.
+        store.save(&book).unwrap();
+        std::fs::write(&store.path, "# replaced\n").unwrap();
+        assert!(store.save(&book).is_err());
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), "# replaced\n");
+        std::fs::remove_file(&store.path).unwrap();
+        assert!(store.save(&book).is_err());
+        assert!(!store.path.exists());
+    }
+
+    #[test]
+    fn replacing_the_lock_cannot_create_two_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut old, book) = Store::open_at(dir.path().into()).unwrap();
+        std::fs::remove_file(dir.path().join("client.lock")).unwrap();
+        let (mut new, _) = Store::open_at(dir.path().into()).unwrap();
+        assert!(old.save(&book).is_err());
+        assert!(!old.path.exists());
+        new.save(&book).unwrap();
+    }
+
+    #[test]
     fn profiles_round_trip_privately_and_exclude_other_writers() {
         let dir = tempfile::tempdir().unwrap();
-        let (store, mut book) = Store::open_at(dir.path().into()).unwrap();
+        let (mut store, mut book) = Store::open_at(dir.path().into()).unwrap();
         assert!(Store::open_at(dir.path().into()).is_err());
         let uri = "vless://11111111-1111-4111-8111-111111111111@[::1]:443?security=tls&sni=server.test#Test%20server";
         let pin = "ab".repeat(32);
