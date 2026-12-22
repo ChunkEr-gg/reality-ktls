@@ -18,6 +18,18 @@ pub(super) struct Monitor {
     pub(super) stats: Arc<Stats>,
 }
 
+/// The slice ends at the CRLF of the last nonempty line. Only the first
+/// request matters since every response closes the connection.
+fn request(head: &[u8]) -> Option<(&str, &str)> {
+    let mut lines = head.split_inclusive(|&b| b == b'\n');
+    let first = std::str::from_utf8(lines.next()?.strip_suffix(b"\r\n")?).ok()?;
+    let (method, target, _) = crate::http1::request_line(first).ok()?;
+    for line in lines {
+        crate::http1::header_name(line.strip_suffix(b"\r\n")?).ok()?;
+    }
+    Some((method, target))
+}
+
 impl Monitor {
     pub(super) async fn run(self, listener: TcpListener) {
         let state = Arc::new(self);
@@ -86,9 +98,9 @@ impl Monitor {
     async fn reply(&self, mut socket: impl AsyncRead + AsyncWrite + Unpin) -> std::io::Result<()> {
         let mut buf = [0; 4096];
         let mut used: usize = 0;
-        let complete = loop {
+        let end = loop {
             if used == buf.len() {
-                break false;
+                break None;
             }
             // A split delimiter can start at most three bytes before this read.
             let start = used.saturating_sub(3);
@@ -97,31 +109,29 @@ impl Monitor {
                 return Ok(());
             }
             used += n;
-            if buf[start..used].windows(4).any(|w| w == b"\r\n\r\n") {
-                break true;
+            if let Some(pos) = buf[start..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(start + pos + 2);
             }
         };
-        let line = buf[..used].split(|b| *b == b'\r').next().unwrap_or_default();
-        let mut words = line.split(|b| *b == b' ');
-        let method = words.next().unwrap_or_default();
-        let head = method == b"HEAD";
-        let path = words.next().unwrap_or_default();
-        let version = words.next().unwrap_or_default();
-        let valid = !path.is_empty() && matches!(version, b"HTTP/1.0" | b"HTTP/1.1") && words.next().is_none();
-        let endpoint = if head || method == b"GET" { path } else { &[] };
+        let parsed = end.and_then(|n| request(&buf[..n]));
+        let head = buf[..used].starts_with(b"HEAD ");
+        let endpoint = match parsed {
+            Some(("GET" | "HEAD", path)) => path,
+            _ => "",
+        };
         let (status, body) = match endpoint {
-            _ if !complete => (
+            _ if end.is_none() => (
                 "431 Request Header Fields Too Large",
                 "request header too large\n".into(),
             ),
-            _ if !valid => ("400 Bad Request", "bad request\n".into()),
-            b"/healthz" => ("200 OK", "ok\n".into()),
-            b"/readyz" if self.ready() => ("200 OK", "ready\n".into()),
-            b"/readyz" => ("503 Service Unavailable", "admission or workers unavailable\n".into()),
-            b"/metrics" => ("200 OK", self.metrics()),
+            _ if parsed.is_none() => ("400 Bad Request", "bad request\n".into()),
+            "/healthz" => ("200 OK", "ok\n".into()),
+            "/readyz" if self.ready() => ("200 OK", "ready\n".into()),
+            "/readyz" => ("503 Service Unavailable", "admission or workers unavailable\n".into()),
+            "/metrics" => ("200 OK", self.metrics()),
             _ => ("404 Not Found", "unknown endpoint\n".into()),
         };
-        let content_type = if endpoint == b"/metrics" && complete && valid {
+        let content_type = if endpoint == "/metrics" {
             "text/plain; version=0.0.4"
         } else {
             "text/plain"
@@ -246,10 +256,26 @@ mod tests {
     async fn partial_and_malformed_requests_cannot_report_healthy() {
         let (state, _rx) = monitor();
         assert!(response(&state, b"GET /healthz HTTP/1.1\r\n").await.is_empty());
-        for request in ["GET /healthz", "GET /readyz nonsense", "GET /healthz HTTP/1.1 extra"] {
+        for request in [
+            "GET /healthz",
+            "GET /readyz nonsense",
+            "GET /healthz HTTP/1.1 extra",
+            "GET /readyz HTTP/1.1\rjunk",
+            "GET /readyz HTTP/1.1\nHost: localhost",
+            "GET /readyz HTTP/1.1\r\nNoColon",
+            "GET /readyz HTTP/1.1\r\nX-Test : value",
+            "GET /readyz HTTP/1.1\r\nX-Test: value\x00",
+            "GET /metrics HTTP/1.1\r\nX-Test: value\nNext: header",
+        ] {
             let bytes = format!("{request}\r\n\r\n");
             assert!(response(&state, bytes.as_bytes()).await.starts_with("HTTP/1.1 400 "));
         }
+        let malformed = response(&state, b"HEAD /metrics HTTP/1.1\r\n bad\r\n\r\n").await;
+        assert!(malformed.starts_with("HTTP/1.1 400 "));
+        assert!(!malformed.contains("version=0.0.4"));
+        assert!(malformed.ends_with("\r\n\r\n"));
+        let valid = response(&state, b"GET /readyz HTTP/1.0\r\nX-A:\t\xff\r\nX-B:\r\n\r\n").await;
+        assert!(valid.starts_with("HTTP/1.1 200 "));
     }
 
     #[tokio::test]

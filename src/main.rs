@@ -9,6 +9,7 @@ mod config;
 mod crypto;
 mod dns;
 mod fallback;
+mod http1;
 mod ktls;
 mod net;
 mod outbound;
