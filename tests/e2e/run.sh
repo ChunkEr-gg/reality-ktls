@@ -11,10 +11,12 @@
 #   NATIVE_ONLY  run only the built-in client checks (no Xray needed)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
-# Resolve relative binary paths before entering the fixture directory.
+# Resolve relative paths before entering the fixture directory.
 if [ -n "${BIN:-}" ] && [ "${BIN#/}" = "$BIN" ]; then BIN="$(pwd)/$BIN"; fi
 if [ -n "${CLIENT_BIN:-}" ] && [ "${CLIENT_BIN#/}" = "$CLIENT_BIN" ]; then CLIENT_BIN="$(pwd)/$CLIENT_BIN"; fi
-W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover" "$W/nginx-tmp"; cd "$W"
+if [ -n "${XRAY:-}" ] && [ "${XRAY#/}" = "$XRAY" ]; then XRAY="$(pwd)/$XRAY"; fi
+if [ -n "${E2E_WORK:-}" ] && [ "${E2E_WORK#/}" = "$E2E_WORK" ]; then E2E_WORK="$(pwd)/$E2E_WORK"; fi
+W=${E2E_WORK:-$HERE/work}; mkdir -p "$W/www" "$W/cover" "$W/nginx-tmp"; W=$(cd "$W" && pwd); cd "$W"
 BIN=${BIN:-$ROOT/target/release/reality-ktls}; CLIENT_BIN=${CLIENT_BIN:-$BIN}; ARGS=${ARGS:-}
 if [ "${NATIVE_ONLY:-0}" != 1 ]; then
   XRAY=${XRAY:-$(command -v xray)}; [ -x "$XRAY" ] || { echo "set XRAY"; exit 2; }
@@ -113,7 +115,7 @@ count() { grep -c "$1" server.log; }
 tls_stat() { [ -r /proc/net/tls_stat ] && awk '$1 ~ /^Tls(Tx|Rx)(Sw|Device)$|TlsDecryptError|TlsRxNoPadViolation/ {printf "%s=%s ",$1,$2}' /proc/net/tls_stat || echo "(no /proc/net/tls_stat)"; }
 tls_stat_val() { awk -v k="$1" '$1==k {print $2}' /proc/net/tls_stat 2>/dev/null || echo 0; }
 
-for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092) $(seq 11100 11104); do
+for port in 18080 18081 18082 11095 18446 18447 $PORT $COVER_PORT 18453 18473 $(seq 11080 11092) $(seq 11100 11106); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use"; exit 2; fi
 done
 
@@ -145,11 +147,13 @@ native_client() { # name socks-port link-file [client flags]
   sed 's/&flow=xtls-rprx-vision//' native-reality.link > native-no-vision.link
   sed 's/sid=0123456789abcdef/sid=fedcba9876543210/' native-reality.link > native-wrong-id.link
 )
-native_client reality 11100 native-reality.link || exit 2
+native_client reality 11100 native-reality.link --http-listen 127.0.0.1:11105 || exit 2
+wait_port 11105 || exit 2
 native_client tls 11101 native-tls.link --tls-pin "$PIN" || exit 2
 native_client no-vision 11102 native-no-vision.link || exit 2
 native_client wrong-id 11103 native-wrong-id.link || exit 2
 native_client wrong-pin 11104 native-tls.link --tls-pin "$(printf '%064d' 0)" || exit 2
+native_client xudp 11106 native-reality.link --xudp || exit 2
 want=$(cat www/small.txt)
 for m in reality:11100 tls:11101 no-vision:11102; do n=${m%%:*} p=${m##*:}
   [ "$(C "$p" http://localhost:18080/small.txt)" = "$want" ] \
@@ -159,10 +163,19 @@ for m in reality:11100 tls:11101 no-vision:11102; do n=${m%%:*} p=${m##*:}
   UDP_SIZES=0,1400,16384 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
     && pass "native $n plain UDP" || fail "native $n plain UDP: $(tail -2 "native-udp-$n.log")"
 done
+[ "$(curl -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt)" = "$want" ] \
+  && pass "native HTTP proxy forward" || fail "native HTTP proxy forward"
+[ "$(curl -sS -k --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 https://127.0.0.1:18446/small.txt)" = "$want" ] \
+  && pass "native HTTP proxy CONNECT" || fail "native HTTP proxy CONNECT"
+UDP_SIZES=1,512,1400,7000 python3 -I "$HERE/udp.py" client 11106 15353 > native-xudp.log 2>&1 \
+  && pass "native REALITY XUDP" || fail "native REALITY XUDP: $(tail -2 native-xudp.log)"
 want=$(cat www/big.sha256)
 got=$(C 11100 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1)
 [ "$got" = "$want" ] && pass "native Vision HTTPS download integrity" || fail "native Vision HTTPS download integrity"
-sleep 0.3
+for _ in $(seq 1 30); do
+  grep -q "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true" server.log && break
+  sleep 0.1
+done
 grep -q "session path=reality .*vision=true .*detail=ok splice_up=true splice_down=true" server.log \
   && pass "native Vision Direct reached in both directions" || fail "native Vision Direct transition"
 for m in wrong-id:11103 wrong-pin:11104; do n=${m%%:*} p=${m##*:}
@@ -172,15 +185,25 @@ for m in wrong-id:11103 wrong-pin:11104; do n=${m%%:*} p=${m##*:}
     pass "native $n refused"
   fi
 done
-if [ "${NATIVE_ONLY:-0}" = 1 ]; then exit "$(( FAILS != 0 ))"; fi
+if [ "${NATIVE_ONLY:-0}" = 1 ]; then
+  body=$(curl -sS -k --noproxy '*' --max-time 10 --resolve cover.test:$PORT:127.0.0.1 https://cover.test:$PORT/)
+  [ "$body" = "COVER-SITE-OK" ] && pass "HTTPS probe with REALITY SNI gets the cover site" || fail "cover via REALITY SNI: '$body'"
+  "$BIN" check-cover 127.0.0.1:$COVER_PORT --sni cover.test > check-cover.out 2>&1; rc=$?
+  [ $rc != 0 ] && grep -qi "TLS 1.3" check-cover.out && grep -qi "h2" check-cover.out \
+    && pass "check-cover probes the cover and fails its self-signed certificate" || fail "check-cover: rc=$rc $(cat check-cover.out)"
+  "$BIN" check-cover -c server.toml 127.0.0.1:$PORT --sni cover.test > check-cover-loop.out 2>&1
+  grep -q "loop back" check-cover-loop.out && pass "check-cover refuses a cover that is this server" || fail "check-cover loop: $(cat check-cover-loop.out)"
+  echo "RESULT: $FAILS failure(s)"
+  exit "$(( FAILS != 0 ))"
+fi
 
 echo "server: $("$BIN" version)  xray: $("$XRAY" version | head -1)"
 grep -E "ready|kernel_tls" server.log | sed 's/^/  log: /'
 echo "tls_stat before: $(tls_stat)"
 
-xray_client reality 11080 "$(reality_out r $PORT $RUUID $PUB $SID xtls-rprx-vision)"
-xray_client ktls    11081 "$(ktls_out k $PORT $KUUID '')"
-xray_client reality-novision 11091 "$(reality_out r $PORT $RUUID $PUB $SID '')"
+xray_client reality 11080 "$(reality_out r $PORT $RUUID $PUB $SID xtls-rprx-vision)" || exit 2
+xray_client ktls    11081 "$(ktls_out k $PORT $KUUID '')" || exit 2
+xray_client reality-novision 11091 "$(reality_out r $PORT $RUUID $PUB $SID '')" || exit 2
 
 # --- 1. small file over IP and domain destinations --------------------------------
 want=$(cat www/small.txt)
@@ -200,7 +223,7 @@ done
 # --- 3. big download integrity + timing -----------------------------------------
 # Snapshot here, not at startup: probe_cipher() runs in every server start and
 # installs TX/RX on a loopback pair, so a startup-to-end delta proves nothing.
-DL0_TX=$(tls_stat_val TlsTxSw); DL0_RX=$(tls_stat_val TlsRxSw)
+DL0_TX=$(tls_stat_val TlsTxSw); DL0_RX=$(tls_stat_val TlsRxSw); DL0_NOPAD=$(tls_stat_val TlsRxNoPadViolation)
 want=$(cat www/big.sha256); mib=$(( $(stat -c %s www/big.bin) / 1048576 ))
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
   t0=$(date +%s.%N)
@@ -263,8 +286,8 @@ if [ "${EXPECT_KTLS:-0}" = 1 ]; then
     # run's until the reload test below clears it.
     ! grep -qs ktls_rx_no_pad_unavailable server.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
       || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -s ktls_rx_no_pad_unavailable server.log | head -1)"
-    [ "$(tls_stat_val TlsRxNoPadViolation)" = 0 ] && pass "no padded record undid the no-pad receive path" \
-      || fail "TlsRxNoPadViolation=$(tls_stat_val TlsRxNoPadViolation)"
+    [ "$(tls_stat_val TlsRxNoPadViolation)" = "${DL0_NOPAD:-0}" ] && pass "no padded record undid the no-pad receive path" \
+      || fail "TlsRxNoPadViolation grew: ${DL0_NOPAD:-0} -> $(tls_stat_val TlsRxNoPadViolation)"
   fi
 fi
 
@@ -392,9 +415,17 @@ n=$(( $(LOGS | grep -c "error=dial: blocked by rule") - blocked0 ))
 grep -q "18080" socks5.log && fail "a direct destination went through the proxy" || pass "other destinations stay direct"
 bt=$(python3 -I - 11081 18081 <<'PY'
 import socket, sys
+def recv_exact(sock, n):
+    out = bytearray()
+    while len(out) < n:
+        c = sock.recv(n - len(out))
+        if not c:
+            break
+        out += c
+    return bytes(out)
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
-s.sendall(b"\x05\x01\x00"); s.recv(2)
-s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + int(sys.argv[2]).to_bytes(2, "big")); s.recv(10)
+s.sendall(b"\x05\x01\x00"); recv_exact(s, 2)
+s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + int(sys.argv[2]).to_bytes(2, "big")); recv_exact(s, 10)
 s.sendall(b"\x13BitTorrent protocol" + bytes(8) + bytes(40))
 try:
     print("echoed" if s.recv(100) else "closed")

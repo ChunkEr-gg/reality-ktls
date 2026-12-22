@@ -1,4 +1,4 @@
-//! OWNER: lead. From an established outer TLS session to a running VLESS
+//! From an established outer TLS session to a running VLESS
 //! command: request decoding, user lookup, Vision setup, dispatch.
 
 use std::cell::RefCell;
@@ -24,13 +24,9 @@ use crate::server::Shared;
 pub fn find_user(shared: &Shared, uuid: &[u8; 16]) -> Option<usize> {
     let mut found = usize::MAX;
     for (i, u) in shared.config.users.iter().enumerate() {
-        let mut diff = 0_u8;
-        for (a, b) in u.uuid.iter().zip(uuid) {
-            diff |= a ^ b;
-        }
-        // Branch-free select.
-        let hit = usize::from(diff == 0);
-        found = found * (1 - hit) + i * hit;
+        let hit = aws_lc_rs::constant_time::verify_slices_are_equal(&u.uuid, uuid).is_ok();
+        let mask = usize::from(std::hint::black_box(hit)).wrapping_neg();
+        found = (found & !mask) | (i & mask);
     }
     (found != usize::MAX).then_some(found)
 }
@@ -82,10 +78,11 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
     let traffic = RefCell::new(TrafficState::new());
     // Probed once per generation in Shared::build, independent of [ktls], so a
     // REALITY-only deployment still gets kernel offload.
-    let kernel = shared.kernel;
+    let rx_kernel = shared.kernel.supports(est.rx.aead);
+    let tx_kernel = shared.kernel.supports(est.tx.aead);
     let (mut rx, mut tx) = match (
-        Rx::new(&client, est.rx, est.leftover, kernel, &traffic, &activity),
-        Tx::new(&client, est.tx, kernel, &traffic, &activity),
+        Rx::new(&client, est.rx, est.leftover, rx_kernel, &traffic, &activity),
+        Tx::new(&client, est.tx, tx_kernel, &traffic, &activity),
     ) {
         (Ok(rx), Ok(tx)) => (rx, tx),
         _ => return abort(&client),
@@ -139,12 +136,13 @@ pub async fn run_reality(shared: Arc<Shared>, client: TcpStream, est: Establishe
         rx.set_vision(request.uuid);
         tx.set_vision(request.uuid);
     }
-    let payload = head[request.len..].to_vec();
-    if let Err(e) = rx.unread(&payload) {
+    if let Err(e) = rx.unread(&head[request.len..]) {
         crate::log!(2, "rejected", path = "reality", reason = "vision", error = e);
         return abort(&client);
     }
+    drop(head);
     rx.release_kernel();
+    net::enable_keepalive(&client);
     dispatch(&shared, user, &client, rx, tx, request, &activity, "reality").await;
 }
 
@@ -159,10 +157,11 @@ pub async fn run_ktls(
 ) {
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
-    let kernel = shared.kernel;
-    let (mut rx, tx) = match (
-        Rx::new(&client, est.rx, Vec::new(), kernel, &traffic, &activity),
-        Tx::new(&client, est.tx, kernel, &traffic, &activity),
+    let rx_kernel = shared.kernel.supports(est.rx.aead);
+    let tx_kernel = shared.kernel.supports(est.tx.aead);
+    let (mut rx, mut tx) = match (
+        Rx::new(&client, est.rx, est.leftover, rx_kernel, &traffic, &activity),
+        Tx::new(&client, est.tx, tx_kernel, &traffic, &activity),
     ) {
         (Ok(rx), Ok(tx)) => (rx, tx),
         _ => return abort(&client),
@@ -174,10 +173,16 @@ pub async fn run_ktls(
             crate::log!(3, "rejected", path = "ktls", reason = "read_failed", error = e);
             return abort(&client);
         }
-        // A silent client: nginx would also wait and then close.
+        // A silent client: nginx would also wait and then send close_notify + FIN.
         Err(_) => {
             crate::log!(3, "rejected", path = "ktls", reason = "request_timeout");
-            return abort(&client);
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(2), super::io::PlainWrite::close(&mut tx)).await,
+                Ok(Ok(()))
+            ) {
+                abort(&client);
+            }
+            return;
         }
     };
     let decision = match vless::decode_request(&first) {
@@ -195,6 +200,8 @@ pub async fn run_ktls(
                 crate::log!(3, "unread_failed", error = e);
                 return abort(&client);
             }
+            drop(first);
+            net::enable_keepalive(&client);
             dispatch(&shared, user, &client, rx, tx, request, &activity, "ktls").await;
         }
         Err(reason) => {
@@ -254,6 +261,7 @@ async fn dispatch(
             match shared.outbound.dial_tcp(&addr.host(), port, &shared.local).await {
                 Err(e) => Err(io::Error::new(e.kind(), format!("dial: {e}"))),
                 Ok(dest) => {
+                    activity.touch();
                     let totals = std::cell::Cell::new(tcp::Totals::default());
                     let sniff = shared.outbound.block_bittorrent();
                     let r = tokio::select! {
@@ -280,6 +288,10 @@ async fn dispatch(
             }
         }
         Command::Udp | Command::Mux => {
+            // `serve_mux` and `serve_udp` maintain `ctx.activity` themselves;
+            // disable transport-layer `Instant::now()` updates on `rx`/`tx`.
+            rx.clear_activity();
+            tx.clear_activity();
             let ctx = Ctx::new(Arc::clone(shared), user);
             let r = async {
                 // Bounded here, since neither handler is running yet to
@@ -302,9 +314,14 @@ async fn dispatch(
             // No transport idle timer here: both handlers enforce idleness
             // themselves, and only they can see an upload still draining into
             // a destination while nothing crosses the client stream.
-            let r = r.await;
-            if r.is_ok() {
-                let _ = super::io::PlainWrite::close(&mut tx).await;
+            let mut r = r.await;
+            if r.is_ok()
+                && !matches!(
+                    tokio::time::timeout(Duration::from_secs(5), super::io::PlainWrite::close(&mut tx)).await,
+                    Ok(Ok(()))
+                )
+            {
+                r = Err(io::Error::new(io::ErrorKind::TimedOut, "close timed out"));
             }
             moved = (
                 ctx.up.get(),
@@ -316,6 +333,7 @@ async fn dispatch(
     };
     let secs = format!("{:.1}", started.elapsed().as_secs_f64());
     let (up, down, details) = moved;
+    shared.stats.record_session(path, result.is_ok(), up, down);
     match result {
         Ok(()) => crate::log!(
             2,

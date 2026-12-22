@@ -1,4 +1,4 @@
-//! OWNER: agent `net`. Outbound dialing with destination policy, PROXY
+//! Outbound dialing with destination policy, PROXY
 //! protocol v2, socket options, and systemd integration.
 
 use std::io;
@@ -67,6 +67,14 @@ impl LocalAddrs {
         };
         g.contains(&ip)
     }
+
+    fn contains_any(&self, ips: &[IpAddr], allow_private: bool) -> bool {
+        let g = match self.addrs.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        ips.iter().any(|c| !(allow_private && c.is_loopback()) && g.contains(c))
+    }
 }
 
 fn read_interface_addrs() -> Option<Vec<IpAddr>> {
@@ -109,10 +117,36 @@ fn v4_from_halves(hi: u16, lo: u16) -> Ipv4Addr {
     Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
 }
 
+/// Stack-backed list of IPv4 addresses embedded inside one IPv6 address.
+pub struct EmbeddedV4 {
+    addrs: [Ipv4Addr; 4],
+    len: usize,
+}
+
+impl EmbeddedV4 {
+    fn new() -> Self {
+        Self {
+            addrs: [Ipv4Addr::UNSPECIFIED; 4],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, addr: Ipv4Addr) {
+        if self.len < self.addrs.len() {
+            self.addrs[self.len] = addr;
+            self.len += 1;
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Ipv4Addr] {
+        &self.addrs[..self.len]
+    }
+}
+
 /// IPv4 addresses embedded in an IPv6 address by any known transition scheme.
-fn embedded_v4s(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
+pub fn embedded_v4s(ip: Ipv6Addr) -> EmbeddedV4 {
     let s = ip.segments();
-    let mut out = Vec::new();
+    let mut out = EmbeddedV4::new();
     if let Some(v4) = ip.to_ipv4_mapped() {
         out.push(v4);
         return out;
@@ -165,7 +199,7 @@ fn range_blocked_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn range_blocked_v6(ip: Ipv6Addr) -> bool {
-    if embedded_v4s(ip).into_iter().any(range_blocked_v4) {
+    if embedded_v4s(ip).as_slice().iter().copied().any(range_blocked_v4) {
         return true;
     }
     let s = ip.segments();
@@ -191,7 +225,7 @@ pub fn targets_monitor(target: SocketAddr, monitor: SocketAddr) -> bool {
     }
     let matches = |ip: IpAddr| ip == monitor.ip() || ip.is_unspecified();
     matches(target.ip())
-        || matches!(target.ip(), IpAddr::V6(v6) if embedded_v4s(v6).into_iter().any(|v4| matches(IpAddr::V4(v4))))
+        || matches!(target.ip(), IpAddr::V6(v6) if embedded_v4s(v6).as_slice().iter().any(|v4| matches(IpAddr::V4(*v4))))
 }
 
 /// Whether a destination is refused: unless `allow_private`, every
@@ -201,15 +235,18 @@ pub fn targets_monitor(target: SocketAddr, monitor: SocketAddr) -> bool {
 /// these, 6to4/Teredo embedding private IPv4, discard-only 100::/64) and
 /// always the server's own addresses.
 pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
-    // The address itself plus every IPv4 address it embeds.
-    let mut candidates = vec![ip];
+    // The address itself plus every IPv4 address it embeds (stack-allocated).
+    let mut candidates = [ip; 5];
+    let mut len = 1;
     if let IpAddr::V6(v6) = ip {
-        candidates.extend(embedded_v4s(v6).into_iter().map(IpAddr::V4));
+        for &v4 in embedded_v4s(v6).as_slice() {
+            candidates[len] = IpAddr::V4(v4);
+            len += 1;
+        }
     }
+    let candidates = &candidates[..len];
     // Loopback is "own" only when private destinations are refused anyway.
-    let own = candidates
-        .iter()
-        .any(|c| local.contains(*c) && !(allow_private && c.is_loopback()));
+    let own = local.contains_any(candidates, allow_private);
     // Link-local service endpoints, carrier NAT and cloud control planes must
     // stay unreachable even on deployments which opt into LAN access.
     let infrastructure = candidates.iter().any(|addr| match addr {
@@ -221,7 +258,11 @@ pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
             v6.is_unicast_link_local()
                 || matches!(
                     v6.segments(),
-                    [0xfd00, 0x0ec2, ..] | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x254]
+                    [0xfd00, 0x0ec2, ..]
+                        | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x254]
+                        // RFC 8215 Local-Use NAT64 can embed IPv4 at multiple
+                        // prefix lengths (/32../96), so block unconditionally.
+                        | [0x0064, 0xff9b, 1, ..]
                 )
         }
     });
@@ -243,8 +284,15 @@ pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
 
 /// Interleaves address families, starting with the family of the first address.
 fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let first_v6 = addrs.first().is_some_and(|a| a.is_ipv6());
-    let (mut a, mut b): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|x| x.is_ipv6() == first_v6);
+    if addrs.len() <= 1 {
+        return addrs;
+    }
+    let is_v6 = |a: &SocketAddr| a.ip().to_canonical().is_ipv6();
+    let first_v6 = addrs.first().is_some_and(is_v6);
+    let (mut a, mut b): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|x| is_v6(x) == first_v6);
+    if b.is_empty() {
+        return a;
+    }
     a.reverse();
     b.reverse();
     let mut out = Vec::with_capacity(a.len() + b.len());
@@ -273,6 +321,18 @@ pub fn tune_stream(s: &TcpStream) {
     let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, NOTSENT_LOWAT);
 }
 
+/// Enables TCP keepalive and bounded retransmit timeout (`TCP_USER_TIMEOUT`)
+/// on authenticated client sockets and outbound destination sockets so silent
+/// NAT/network drops don't pin file descriptors and connection slots.
+pub fn enable_keepalive(s: &TcpStream) {
+    let fd = s.as_raw_fd();
+    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60);
+    let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
+    let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4);
+    let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 30_000);
+}
+
 /// Clear the per-socket override and use the kernel's tcp_notsent_lowat setting.
 pub fn restore_default_notsent_lowat(s: &TcpStream) {
     let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, 0);
@@ -290,6 +350,7 @@ pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: D
     )
     .await?;
     tune_stream(&stream);
+    enable_keepalive(&stream);
     Ok(stream)
 }
 
@@ -305,6 +366,11 @@ where
     T: Send + 'static,
     F: Future<Output = io::Result<T>> + Send + 'static,
 {
+    if let [only] = addresses {
+        return tokio::time::timeout_at(deadline, dial(*only))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+    }
     let mut remaining = addresses.iter().copied();
     let mut pending = JoinSet::new();
     let mut order = std::collections::VecDeque::<(tokio::task::AbortHandle, Instant)>::new();
@@ -425,8 +491,12 @@ impl DualUdp {
 // ---------------------------------------------------------------------------
 
 /// PROXY protocol v2 header (PROXY command, TCP over v4/v6).
+/// Canonicalizes IPv4-mapped IPv6 addresses (from dual-stack `[::]` listeners)
+/// so IPv4 clients emit a 28-byte TCP4 header instead of TCP6 `::ffff:x.x.x.x`.
 pub fn proxy_v2_header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
-    let mut h = Vec::with_capacity(52);
+    let src = SocketAddr::new(src.ip().to_canonical(), src.port());
+    let dst = SocketAddr::new(dst.ip().to_canonical(), dst.port());
+    let mut h = Vec::with_capacity(if src.is_ipv4() && dst.is_ipv4() { 28 } else { 52 });
     h.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
     h.push(0x21); // version 2, PROXY
     match (src, dst) {
@@ -539,6 +609,9 @@ fn bind_fd(fd: &OwnedFd, addr: SocketAddr) -> io::Result<()> {
 }
 
 fn bind_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    // Canonicalize IPv4-mapped IPv6 addresses (e.g. [::ffff:127.0.0.1]:443) so
+    // IPV6_V6ONLY=1 doesn't fail bind(2) with EINVAL.
+    let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
     let domain = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
     let fd = new_socket(domain, libc::SOCK_STREAM)?;
     setsockopt_int(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
@@ -553,6 +626,14 @@ fn bind_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
         return Err(io::Error::last_os_error());
     }
     Ok(std::net::TcpListener::from(fd))
+}
+
+fn getsockopt_i32(fd: RawFd, level: i32, name: i32) -> io::Result<i32> {
+    let mut v: i32 = 0;
+    let mut len = mem::size_of::<i32>() as libc::socklen_t;
+    // SAFETY: `v` and `len` are valid for the call.
+    let r = unsafe { libc::getsockopt(fd, level, name, (&raw mut v).cast(), &raw mut len) };
+    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(v) }
 }
 
 /// Parses LISTEN_PID / LISTEN_FDS: the number of passed fds (from fd 3) when
@@ -572,6 +653,14 @@ fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
         let fd = 3 + i as RawFd;
         // SAFETY: systemd handed us these descriptors; each is taken exactly once.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let sock_type = getsockopt_i32(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TYPE)?;
+        let accept_conn = getsockopt_i32(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ACCEPTCONN)?;
+        if sock_type != libc::SOCK_STREAM || accept_conn == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("inherited fd {fd} is not a listening TCP socket"),
+            ));
+        }
         // SAFETY: fcntl on a descriptor we own.
         unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
         let l = std::net::TcpListener::from(owned);
@@ -616,7 +705,14 @@ fn clear_defer_accept(l: &std::net::TcpListener) {
 fn sd_notify_to(target: &str, state: &str) -> io::Result<()> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
+    if !target.starts_with('/') && !target.starts_with('@') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NOTIFY_SOCKET must start with / or @",
+        ));
+    }
     let sock = UnixDatagram::unbound()?;
+    sock.set_nonblocking(true)?;
     let addr = match target.strip_prefix('@') {
         Some(name) => UnixAddr::from_abstract_name(name.as_bytes())?,
         None => UnixAddr::from_pathname(target)?,

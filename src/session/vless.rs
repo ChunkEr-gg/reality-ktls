@@ -1,4 +1,4 @@
-//! OWNER: agent `vision`. VLESS request/response codec.
+//! VLESS request/response codec.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 

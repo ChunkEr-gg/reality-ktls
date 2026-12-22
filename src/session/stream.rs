@@ -1,4 +1,4 @@
-//! OWNER: lead. The two directions of a client connection after its TLS
+//! The two directions of a client connection after its TLS
 //! handshake. Each direction is independently in one of three modes:
 //!
 //! - `Soft`: our userspace record layer (`tls/record.rs`);
@@ -10,7 +10,7 @@
 //! receive) nothing buffered past a record boundary.
 
 use std::cell::RefCell;
-use std::io;
+use std::io::{self, IoSlice};
 use std::os::fd::AsRawFd;
 
 use tokio::net::TcpStream;
@@ -21,7 +21,13 @@ use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncod
 use crate::ktls::sol::{self, Direction, KernelRead};
 use crate::tls::record::{self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, Sealer, Version};
 
-const RX_BUF: usize = 2 * (record::HEADER_LEN + record::MAX_CIPHERTEXT);
+/// Initial receive buffer size: fits VLESS headers and small requests without
+/// zero-filling 66 KiB on short connections. Grows lazily up to `RX_BUF`.
+const RX_BUF_INIT: usize = 4096;
+/// Room for up to 4 full-sized TLS 1.3 records in one read/recvmsg syscall.
+const RX_BUF: usize = 4 * (record::HEADER_LEN + record::MAX_CIPHERTEXT);
+/// Maximum userspace TLS records opened in one vectored batch.
+const MAX_RX_BATCH: usize = 4;
 
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
@@ -55,6 +61,73 @@ pub async fn write_all_counted(sock: &TcpStream, mut data: &[u8], sent: impl Fn(
     Ok(())
 }
 
+/// `write_all` over multiple slices using `writev(2)` to avoid copying
+/// non-contiguous records or prefixes before sending.
+pub async fn write_vectored_all_counted(sock: &TcpStream, slices: &[&[u8]], sent: impl Fn(u64)) -> io::Result<()> {
+    let mut i = 0;
+    let mut off = 0;
+    while i < slices.len() {
+        while i < slices.len() && off >= slices[i].len() {
+            i += 1;
+            off = 0;
+        }
+        if i >= slices.len() {
+            break;
+        }
+        if i + 1 == slices.len() {
+            return write_all_counted(sock, &slices[i][off..], sent).await;
+        }
+        let mut iovs = [IoSlice::new(&[]); MAX_RX_BATCH];
+        let mut count = 0;
+        for (idx, slice) in slices[i..].iter().enumerate() {
+            if count >= iovs.len() {
+                break;
+            }
+            let s = if idx == 0 { &slice[off..] } else { *slice };
+            if !s.is_empty() {
+                iovs[count] = IoSlice::new(s);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        sock.writable().await?;
+        match sock.try_write_vectored(&iovs[..count]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(mut n) => {
+                sent(n as u64);
+                while n > 0 && i < slices.len() {
+                    let rem = slices[i].len() - off;
+                    if n < rem {
+                        off += n;
+                        n = 0;
+                    } else {
+                        n -= rem;
+                        i += 1;
+                        off = 0;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Up to `MAX_RX_BATCH` decrypted plaintext slices borrowed directly from `Rx`.
+pub struct RxBatch<'a> {
+    slices: [&'a [u8]; MAX_RX_BATCH],
+    len: usize,
+}
+
+impl<'a> RxBatch<'a> {
+    pub fn as_slices(&self) -> &[&'a [u8]] {
+        &self.slices[..self.len]
+    }
+}
+
 pub fn shutdown_write(sock: &TcpStream) {
     // SAFETY: shutdown(2) on a descriptor we borrow; it only changes socket
     // state and never invalidates the fd.
@@ -64,6 +137,9 @@ pub fn shutdown_write(sock: &TcpStream) {
 }
 
 enum RxMode {
+    /// Keys ready, userspace `Opener` not yet constructed (avoids AES key
+    /// schedule expansion if `TLS_RX` takes over before the first record).
+    Pending(DirectionKeys),
     Soft(Opener),
     Kernel,
     Raw,
@@ -86,7 +162,7 @@ pub struct Rx<'a> {
     pending: bool,
     vision: Option<VisionDecoder>,
     traffic: &'a RefCell<TrafficState>,
-    activity: &'a Activity,
+    activity: Option<&'a Activity>,
     /// The kernel may take over this direction; read record-exact until it does.
     kernel_ok: bool,
     /// While set, RX stays in userspace even if the kernel could take over
@@ -106,13 +182,12 @@ impl<'a> Rx<'a> {
         activity: &'a Activity,
     ) -> io::Result<Self> {
         let kernel_ok = kernel_ok && keys.version == Version::Tls13;
-        let opener = Opener::new(keys).ok_or_else(|| io::Error::other("bad receive keys"))?;
         let mut buf = leftover;
         let end = buf.len();
-        buf.resize(RX_BUF.max(end), 0);
+        buf.resize(RX_BUF_INIT.max(end), 0);
         Ok(Rx {
             sock,
-            mode: RxMode::Soft(opener),
+            mode: RxMode::Pending(keys),
             buf,
             start: 0,
             end,
@@ -121,12 +196,35 @@ impl<'a> Rx<'a> {
             pending: false,
             vision: None,
             traffic,
-            activity,
+            activity: Some(activity),
             kernel_ok,
             kernel_hold: false,
             allow_server_tickets: false,
             eof: false,
         })
+    }
+
+    fn touch(&self) {
+        if let Some(a) = self.activity {
+            a.touch();
+        }
+    }
+
+    /// Stops touching the transport `Activity` when a higher-level handler
+    /// (`serve_mux`/`serve_udp`) tracks activity itself.
+    pub fn clear_activity(&mut self) {
+        self.activity = None;
+    }
+
+    fn opener_mut(&mut self) -> io::Result<&mut Opener> {
+        if let RxMode::Pending(keys) = self.mode {
+            let opener = Opener::new(keys).ok_or_else(|| io::Error::other("bad receive keys"))?;
+            self.mode = RxMode::Soft(opener);
+        }
+        match &mut self.mode {
+            RxMode::Soft(opener) => Ok(opener),
+            _ => unreachable!("opener_mut called outside soft mode"),
+        }
     }
 
     pub fn set_vision(&mut self, uuid: [u8; 16]) {
@@ -183,6 +281,7 @@ impl<'a> Rx<'a> {
 
     fn decode_into_plain(&mut self, data: &[u8]) -> io::Result<()> {
         let before = self.plain.len();
+        let mut vision_done = false;
         match &mut self.vision {
             Some(v) if v.mode() != VisionMode::Direct || !self.plain.is_empty() || !data.is_empty() => {
                 let was_framed = v.mode() == VisionMode::Framed;
@@ -192,15 +291,23 @@ impl<'a> Rx<'a> {
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("vision: {e:?}")))?;
                     if mode == VisionMode::Direct {
                         self.mode = RxMode::Raw;
+                    } else if mode == VisionMode::Plain {
+                        vision_done = true;
                     }
                 } else {
                     self.plain.extend_from_slice(data);
+                    vision_done = v.mode() == VisionMode::Plain;
                 }
             }
             _ => self.plain.extend_from_slice(data),
         }
         if self.vision.is_some() && self.plain.len() > before {
             self.traffic.borrow_mut().observe(&self.plain[before..]);
+        }
+        // Once Vision has ended in Plain mode and inner-TLS sniffing is done,
+        // drop the decoder so subsequent records take the zero-copy batch path.
+        if vision_done && self.traffic.borrow().filter_remaining() == 0 {
+            self.vision = None;
         }
         Ok(())
     }
@@ -209,16 +316,21 @@ impl<'a> Rx<'a> {
         if !self.kernel_ok || self.kernel_hold || self.start != self.end || self.vision_framed() {
             return;
         }
-        if let RxMode::Soft(opener) = &self.mode {
-            match sol::install(self.sock, Direction::Rx, opener.keys()) {
-                Ok(()) => {
-                    crate::log!(3, "ktls_rx_installed", seq = opener.keys().seq);
-                    self.mode = RxMode::Kernel;
-                }
-                Err(e) => {
-                    crate::log!(1, "ktls_rx_install_failed", error = e);
-                    self.kernel_ok = false;
-                }
+        let keys = match &self.mode {
+            RxMode::Pending(keys) => *keys,
+            RxMode::Soft(opener) => *opener.keys(),
+            RxMode::Kernel | RxMode::Raw => return,
+        };
+        match sol::install(self.sock, Direction::Rx, &keys) {
+            Ok(()) => {
+                crate::log!(3, "ktls_rx_installed", seq = keys.seq);
+                self.mode = RxMode::Kernel;
+                self.vision = None;
+                self.plain = Vec::new();
+            }
+            Err(e) => {
+                crate::log!(1, "ktls_rx_install_failed", error = e);
+                self.kernel_ok = false;
             }
         }
     }
@@ -234,21 +346,38 @@ impl<'a> Rx<'a> {
             self.end -= self.start;
             self.start = 0;
         }
-        let limit = if self.kernel_ok && matches!(self.mode, RxMode::Soft(_)) {
+        let limit = if self.kernel_ok && matches!(self.mode, RxMode::Pending(_) | RxMode::Soft(_)) {
             let have = self.end - self.start;
             match record::record_len(&self.buf[self.start..self.end]) {
-                Ok(Some(total)) => total - have,
+                Ok(Some(total)) => {
+                    if self.start + total > self.buf.len() {
+                        let new_len = (self.start + total).max(self.buf.len() * 2).min(RX_BUF);
+                        self.buf.resize(new_len.max(self.start + total), 0);
+                    }
+                    total - have
+                }
                 Ok(None) => record::HEADER_LEN - have,
                 Err(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad record header")),
             }
         } else {
+            if let Ok(Some(total)) = record::record_len(&self.buf[self.start..self.end])
+                && self.start + total > self.buf.len()
+            {
+                let new_len = (self.start + total).max(self.buf.len() * 2).min(RX_BUF);
+                self.buf.resize(new_len.max(self.start + total), 0);
+            }
             self.buf.len() - self.end
         };
         let end = self.end;
         let n = read_some(self.sock, &mut self.buf[end..end + limit]).await?;
         self.end += n;
         if n > 0 {
-            self.activity.touch();
+            self.touch();
+            // Grow lazily toward `RX_BUF` once a stream sustains bulk traffic.
+            if n == limit && !self.kernel_ok && self.buf.len() < RX_BUF {
+                let next = (self.buf.len() * 2).min(RX_BUF);
+                self.buf.resize(next, 0);
+            }
         }
         Ok(n)
     }
@@ -259,12 +388,16 @@ impl<'a> Rx<'a> {
             self.pending = false;
             return Ok(true);
         }
-        self.plain.clear();
+        if self.vision.is_none() && self.plain.capacity() > 0 {
+            self.plain = Vec::new();
+        } else {
+            self.plain.clear();
+        }
         if self.eof {
             return Ok(false);
         }
         loop {
-            match &mut self.mode {
+            match self.mode {
                 RxMode::Raw => {
                     if self.start < self.end {
                         self.chunk = Some(self.start..self.end);
@@ -276,24 +409,31 @@ impl<'a> Rx<'a> {
                         self.eof = true;
                         return Ok(false);
                     }
-                    self.activity.touch();
+                    self.touch();
                     self.start = 0;
                     self.end = 0;
                     self.chunk = Some(0..n);
                     return Ok(true);
                 }
-                RxMode::Kernel => match sol::read_kernel(self.sock, &mut self.buf).await? {
-                    KernelRead::Eof => {
-                        self.eof = true;
-                        return Ok(false);
+                RxMode::Kernel => {
+                    match sol::read_kernel_with_tickets(self.sock, &mut self.buf, self.allow_server_tickets).await? {
+                        KernelRead::Eof => {
+                            self.eof = true;
+                            return Ok(false);
+                        }
+                        KernelRead::Data(n) => {
+                            self.touch();
+                            if n == self.buf.len() && self.buf.len() < RX_BUF {
+                                // Next read gets a bigger buffer without moving `0..n`.
+                                let next = (self.buf.len() * 2).min(RX_BUF);
+                                self.buf.resize(next, 0);
+                            }
+                            self.chunk = Some(0..n);
+                            return Ok(true);
+                        }
                     }
-                    KernelRead::Data(n) => {
-                        self.activity.touch();
-                        self.chunk = Some(0..n);
-                        return Ok(true);
-                    }
-                },
-                RxMode::Soft(opener) => {
+                }
+                RxMode::Pending(_) | RxMode::Soft(_) => {
                     let avail = &self.buf[self.start..self.end];
                     let total = match record::record_len(avail) {
                         Ok(Some(total)) if total <= avail.len() => total,
@@ -316,9 +456,15 @@ impl<'a> Rx<'a> {
                     };
                     let range = self.start..self.start + total;
                     self.start += total;
-                    let (ct, plain) = opener
-                        .open(&mut self.buf[range.clone()])
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("record: {e:?}")))?;
+                    let (ct, plain) = {
+                        let _ = self.opener_mut()?;
+                        let RxMode::Soft(opener) = &mut self.mode else {
+                            unreachable!();
+                        };
+                        opener
+                            .open(&mut self.buf[range.clone()])
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("record: {e:?}")))?
+                    };
                     let plain = range.start + plain.start..range.start + plain.end;
                     match ct {
                         CT_APPLICATION_DATA if self.vision.is_none() => {
@@ -350,7 +496,7 @@ impl<'a> Rx<'a> {
                             ));
                         }
                         record::CT_HANDSHAKE
-                            if self.allow_server_tickets && is_session_ticket(&self.buf[plain.clone()]) => {}
+                            if self.allow_server_tickets && sol::is_session_tickets(&self.buf[plain.clone()]) => {}
                         // Other post-handshake messages would require a change
                         // to the record layer (for example, KeyUpdate).
                         other => {
@@ -364,14 +510,73 @@ impl<'a> Rx<'a> {
             }
         }
     }
-}
-
-/// The REALITY server puts each NewSessionTicket in its own TLS record.
-fn is_session_ticket(message: &[u8]) -> bool {
-    let Some(&[4, hi, mid, lo]) = message.first_chunk() else {
-        return false;
-    };
-    u32::from_be_bytes([0, hi, mid, lo]) as usize == message.len() - 4
+    /// Reads the next chunk, and in userspace non-Vision mode opens up to
+    /// `MAX_RX_BATCH` already-buffered records in place so the caller can send
+    /// them with one `writev(2)` syscall.
+    pub async fn read_batch(&mut self) -> io::Result<Option<RxBatch<'_>>> {
+        if !self.next_chunk().await? {
+            return Ok(None);
+        }
+        let mut ranges = [0..0, 0..0, 0..0, 0..0];
+        let Some(first) = self.chunk.clone() else {
+            return Ok(Some(RxBatch {
+                slices: [&self.plain, &[], &[], &[]],
+                len: 1,
+            }));
+        };
+        ranges[0] = first;
+        let mut count = 1;
+        if self.vision.is_none()
+            && !self.eof
+            && let RxMode::Soft(opener) = &mut self.mode
+        {
+            while count < MAX_RX_BATCH {
+                let avail = &self.buf[self.start..self.end];
+                let total = match record::record_len(avail) {
+                    Ok(Some(total)) if total <= avail.len() => total,
+                    _ => break,
+                };
+                let range = self.start..self.start + total;
+                self.start += total;
+                let (ct, plain) = opener
+                    .open(&mut self.buf[range.clone()])
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("record: {e:?}")))?;
+                let plain = range.start + plain.start..range.start + plain.end;
+                match ct {
+                    CT_APPLICATION_DATA => {
+                        if !plain.is_empty() {
+                            ranges[count] = plain;
+                            count += 1;
+                        }
+                    }
+                    CT_ALERT => {
+                        let alert = &self.buf[plain];
+                        if alert.len() == 2 && alert[1] == 0 {
+                            self.eof = true;
+                            break;
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("peer alert {alert:?}"),
+                        ));
+                    }
+                    record::CT_HANDSHAKE
+                        if self.allow_server_tickets && sol::is_session_tickets(&self.buf[plain.clone()]) => {}
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unexpected record type {other}"),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut slices = [&[][..]; MAX_RX_BATCH];
+        for (dst, range) in slices.iter_mut().zip(ranges.iter()).take(count) {
+            *dst = &self.buf[range.clone()];
+        }
+        Ok(Some(RxBatch { slices, len: count }))
+    }
 }
 
 impl PlainRead for Rx<'_> {
@@ -388,6 +593,9 @@ impl PlainRead for Rx<'_> {
 }
 
 enum TxMode {
+    /// Keys ready, userspace `Sealer` not yet constructed (avoids AES key
+    /// expansion if `TLS_TX` takes over before the first write).
+    Pending(DirectionKeys),
     Soft(Sealer),
     Kernel,
     Raw,
@@ -401,8 +609,11 @@ pub struct Tx<'a> {
     /// VLESS response header, sent in front of the first downlink bytes.
     prefix: Option<[u8; 2]>,
     traffic: &'a RefCell<TrafficState>,
-    activity: &'a Activity,
+    activity: Option<&'a Activity>,
     kernel_ok: bool,
+    /// While set, TX stays in userspace even if the kernel could take over
+    /// (the unframed VLESS request header is written before Vision is attached).
+    kernel_hold: bool,
     closed: bool,
 }
 
@@ -415,22 +626,46 @@ impl<'a> Tx<'a> {
         activity: &'a Activity,
     ) -> io::Result<Self> {
         let kernel_ok = kernel_ok && keys.version == Version::Tls13;
-        let sealer = Sealer::new(keys).ok_or_else(|| io::Error::other("bad send keys"))?;
         Ok(Tx {
             sock,
-            mode: TxMode::Soft(sealer),
+            mode: TxMode::Pending(keys),
             out: Vec::new(),
             vision: None,
             prefix: None,
             traffic,
-            activity,
+            activity: Some(activity),
             kernel_ok,
+            kernel_hold: false,
             closed: false,
         })
     }
 
+    pub fn clear_activity(&mut self) {
+        self.activity = None;
+    }
+
+    fn ensure_sealer(&mut self) -> io::Result<()> {
+        if let TxMode::Pending(keys) = self.mode {
+            let sealer = Sealer::new(keys).ok_or_else(|| io::Error::other("bad send keys"))?;
+            self.mode = TxMode::Soft(sealer);
+        }
+        Ok(())
+    }
+
     pub fn set_vision(&mut self, uuid: [u8; 16]) {
         self.vision = Some(VisionEncoder::new(uuid));
+    }
+
+    /// Keeps TX in userspace until `release_kernel`, so a VLESS request header
+    /// sent before `set_vision` does not hand the socket to `TLS_TX` prematurely.
+    #[cfg(feature = "client")]
+    pub fn hold_kernel(&mut self) {
+        self.kernel_hold = true;
+    }
+
+    #[cfg(feature = "client")]
+    pub fn release_kernel(&mut self) {
+        self.kernel_hold = false;
     }
 
     pub fn set_prefix(&mut self, prefix: [u8; 2]) {
@@ -439,7 +674,9 @@ impl<'a> Tx<'a> {
 
     /// Splice-able: the outer TLS is gone (Raw) or in the kernel.
     pub fn bypasses_userspace(&self) -> bool {
-        matches!(self.mode, TxMode::Raw | TxMode::Kernel) && self.prefix.is_none()
+        matches!(self.mode, TxMode::Raw | TxMode::Kernel)
+            && self.prefix.is_none()
+            && !self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed)
     }
 
     /// Splice and shutdown no longer need a userspace record buffer.
@@ -458,24 +695,43 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// Optimal read buffer chunk for TCP relays feeding `write_chunk`: 8 KiB
+    /// while Vision is framing, 16 KiB for the single record before kernel
+    /// takeover, and 64 KiB in userspace TLS so up to 4 records are sealed and
+    /// flushed in one write syscall.
+    pub fn max_read_chunk(&self) -> usize {
+        if self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
+            8192
+        } else if self.kernel_ok && matches!(self.mode, TxMode::Pending(_) | TxMode::Soft(_)) {
+            16 * 1024
+        } else {
+            64 * 1024
+        }
+    }
+
     pub fn is_kernel(&self) -> bool {
         matches!(self.mode, TxMode::Kernel)
     }
 
     fn try_kernel(&mut self) {
-        if !self.kernel_ok || self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
+        if !self.kernel_ok || self.kernel_hold || self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
             return;
         }
-        if let TxMode::Soft(sealer) = &self.mode {
-            match sol::install(self.sock, Direction::Tx, sealer.keys()) {
-                Ok(()) => {
-                    crate::log!(3, "ktls_tx_installed", seq = sealer.keys().seq);
-                    self.mode = TxMode::Kernel;
-                }
-                Err(e) => {
-                    crate::log!(1, "ktls_tx_install_failed", error = e);
-                    self.kernel_ok = false;
-                }
+        let keys = match &self.mode {
+            TxMode::Pending(keys) => *keys,
+            TxMode::Soft(sealer) => *sealer.keys(),
+            TxMode::Kernel | TxMode::Raw => return,
+        };
+        match sol::install(self.sock, Direction::Tx, &keys) {
+            Ok(()) => {
+                crate::log!(3, "ktls_tx_installed", seq = keys.seq);
+                self.mode = TxMode::Kernel;
+                self.out = Vec::new();
+                self.vision = None;
+            }
+            Err(e) => {
+                crate::log!(1, "ktls_tx_install_failed", error = e);
+                self.kernel_ok = false;
             }
         }
     }
@@ -487,12 +743,26 @@ impl<'a> Tx<'a> {
         self.is_kernel()
     }
 
-    fn seal_records(&mut self, data: &[u8]) -> io::Result<()> {
+    fn seal_records(&mut self, prefix: &[u8], data: &[u8]) -> io::Result<()> {
+        self.ensure_sealer()?;
         let TxMode::Soft(sealer) = &mut self.mode else {
+            self.out.extend_from_slice(prefix);
             self.out.extend_from_slice(data);
             return Ok(());
         };
-        for piece in data.chunks(MAX_PLAINTEXT) {
+        let total = prefix.len() + data.len();
+        let records = total.div_ceil(MAX_PLAINTEXT).max(1);
+        self.out.reserve(total + records * 32);
+        let rest = if !prefix.is_empty() {
+            let take = data.len().min(MAX_PLAINTEXT - prefix.len());
+            sealer
+                .seal_prefixed(CT_APPLICATION_DATA, prefix, &data[..take], 0, &mut self.out)
+                .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
+            &data[take..]
+        } else {
+            data
+        };
+        for piece in rest.chunks(MAX_PLAINTEXT) {
             sealer
                 .seal(CT_APPLICATION_DATA, piece, 0, &mut self.out)
                 .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
@@ -502,9 +772,14 @@ impl<'a> Tx<'a> {
 
     async fn flush(&mut self) -> io::Result<()> {
         if !self.out.is_empty() {
-            write_all(self.sock, &self.out).await?;
+            let activity = self.activity;
+            write_all_counted(self.sock, &self.out, |_| {
+                if let Some(a) = activity {
+                    a.touch();
+                }
+            })
+            .await?;
             self.out.clear();
-            self.activity.touch();
         }
         Ok(())
     }
@@ -512,10 +787,33 @@ impl<'a> Tx<'a> {
     /// Writes the pending response header alone (Mux/UDP sessions whose
     /// destination may stay silent while the client waits for it).
     pub async fn flush_prefix(&mut self) -> io::Result<()> {
-        if self.vision.is_none()
-            && let Some(prefix) = self.prefix.take()
-        {
-            self.seal_records(&prefix)?;
+        let Some(prefix) = self.prefix.take() else {
+            return Ok(());
+        };
+        if self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
+            self.ensure_sealer()?;
+            let TxMode::Soft(sealer) = &mut self.mode else {
+                return Err(io::Error::other("vision framing outside userspace TLS"));
+            };
+            let out = &mut self.out;
+            let enc = self.vision.as_mut().expect("checked above");
+            enc.encode_empty_frame(false, Some(&prefix[..]), |payload| {
+                sealer
+                    .seal(CT_APPLICATION_DATA, payload, 0, out)
+                    .map_err(|e| io::Error::other(format!("seal: {e:?}")))
+            })?;
+            return self.flush().await;
+        }
+        if matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
+            let activity = self.activity;
+            write_all_counted(self.sock, &prefix, |_| {
+                if let Some(a) = activity {
+                    a.touch();
+                }
+            })
+            .await?;
+        } else {
+            self.seal_records(&prefix, &[])?;
             self.flush().await?;
         }
         Ok(())
@@ -524,40 +822,95 @@ impl<'a> Tx<'a> {
     /// Writes bytes the destination produced while this direction is still
     /// handled in userspace.
     async fn write_inner(&mut self, data: &[u8]) -> io::Result<()> {
-        if let Some(enc) = &mut self.vision
-            && enc.mode() == VisionMode::Framed
-        {
+        if self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
             let prefix = self.prefix.take();
-            let (records, mode) = enc
-                .encode_chunk(data, &mut self.traffic.borrow_mut(), prefix.as_ref().map(|p| &p[..]))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("vision: {e:?}")))?;
+            self.ensure_sealer()?;
             let TxMode::Soft(sealer) = &mut self.mode else {
                 return Err(io::Error::other("vision framing outside userspace TLS"));
             };
-            for payload in &records {
-                sealer
-                    .seal(CT_APPLICATION_DATA, payload, 0, &mut self.out)
-                    .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
-            }
+            let out = &mut self.out;
+            let enc = self.vision.as_mut().expect("checked above");
+            let mode = enc
+                .encode_chunk_with(
+                    data,
+                    &mut self.traffic.borrow_mut(),
+                    prefix.as_ref().map(|p| &p[..]),
+                    |payload| {
+                        sealer
+                            .seal(CT_APPLICATION_DATA, payload, 0, out)
+                            .map_err(|e| io::Error::other(format!("seal: {e:?}")))
+                    },
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("vision: {e:?}")))??;
             self.flush().await?;
             match mode {
-                VisionMode::Direct => self.mode = TxMode::Raw,
-                VisionMode::Plain => self.try_kernel(),
+                VisionMode::Direct => {
+                    self.mode = TxMode::Raw;
+                    self.out = Vec::new();
+                    self.vision = None;
+                }
+                VisionMode::Plain => {
+                    self.vision = None;
+                    self.try_kernel();
+                }
                 VisionMode::Framed => {}
             }
             return Ok(());
         }
+        if matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
+            let activity = self.activity;
+            if let Some(prefix) = self.prefix.take() {
+                write_vectored_all_counted(self.sock, &[&prefix, data], |_| {
+                    if let Some(a) = activity {
+                        a.touch();
+                    }
+                })
+                .await?;
+            } else {
+                write_all_counted(self.sock, data, |_| {
+                    if let Some(a) = activity {
+                        a.touch();
+                    }
+                })
+                .await?;
+            }
+            return Ok(());
+        }
         if let Some(prefix) = self.prefix.take() {
-            let mut joined = Vec::with_capacity(prefix.len() + data.len());
-            joined.extend_from_slice(&prefix);
-            joined.extend_from_slice(data);
-            self.seal_records(&joined)?;
+            self.seal_records(&prefix, data)?;
         } else {
-            self.seal_records(data)?;
+            self.seal_records(&[], data)?;
         }
         self.flush().await?;
         // Unframed from here on (no Vision, or Vision ended): the kernel can
         // take over the next record. A no-op once it already has.
+        self.try_kernel();
+        Ok(())
+    }
+
+    /// Writes `prefix || data` in one record (or vectored write when in kernel/raw
+    /// mode), avoiding an extra packet when initial payload is already buffered.
+    #[cfg(feature = "client")]
+    pub async fn write_prefixed(&mut self, prefix: &[u8], data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return self.write_chunk(prefix).await;
+        }
+        if self.vision.is_some() || self.prefix.is_some() {
+            self.write_chunk(prefix).await?;
+            return self.write_chunk(data).await;
+        }
+        if matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
+            let activity = self.activity;
+            write_vectored_all_counted(self.sock, &[prefix, data], |_| {
+                if let Some(a) = activity {
+                    a.touch();
+                }
+            })
+            .await?;
+            return Ok(());
+        }
+        self.seal_records(prefix, data)?;
+        self.flush().await?;
         self.try_kernel();
         Ok(())
     }
@@ -580,8 +933,39 @@ impl PlainWrite for Tx<'_> {
             return Ok(());
         }
         self.closed = true;
-        match &mut self.mode {
-            TxMode::Soft(sealer) => {
+        // Flush any unsent VLESS response header (e.g., destination closed
+        // after 0 bytes, or Vision+Mux ended before sending downlink data).
+        if let Some(prefix) = self.prefix.take() {
+            if self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
+                self.ensure_sealer()?;
+                let TxMode::Soft(sealer) = &mut self.mode else {
+                    return Err(io::Error::other("vision framing outside userspace TLS"));
+                };
+                let out = &mut self.out;
+                let enc = self.vision.as_mut().expect("checked above");
+                enc.encode_empty_frame(true, Some(&prefix[..]), |payload| {
+                    sealer
+                        .seal(CT_APPLICATION_DATA, payload, 0, out)
+                        .map_err(|e| io::Error::other(format!("seal: {e:?}")))
+                })?;
+            } else if matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
+                let activity = self.activity;
+                write_all_counted(self.sock, &prefix, |_| {
+                    if let Some(a) = activity {
+                        a.touch();
+                    }
+                })
+                .await?;
+            } else {
+                self.seal_records(&prefix, &[])?;
+            }
+        }
+        match self.mode {
+            TxMode::Pending(_) | TxMode::Soft(_) => {
+                self.ensure_sealer()?;
+                let TxMode::Soft(sealer) = &mut self.mode else {
+                    unreachable!();
+                };
                 sealer
                     .seal(CT_ALERT, &[1, 0], 0, &mut self.out)
                     .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
@@ -592,5 +976,33 @@ impl PlainWrite for Tx<'_> {
         }
         shutdown_write(self.sock);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+    use crate::crypto::Hash;
+    use crate::tls::record::Aead;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tx_hold_kernel_keeps_userspace_for_vision_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _server) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let keys = DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7u8; 32]);
+        let traffic = RefCell::new(TrafficState::new());
+        let activity = Activity::new();
+        let mut tx = Tx::new(&client, keys, true, &traffic, &activity).unwrap();
+        tx.hold_kernel();
+        tx.write_chunk(b"vless-request-header").await.unwrap();
+        // Holding prevents try_kernel() from running (neither installing TLS_TX
+        // nor clearing kernel_ok on hosts without kTLS).
+        assert!(!tx.is_kernel());
+        assert!(tx.kernel_ok);
+        tx.set_vision([0x11; 16]);
+        tx.release_kernel();
+        assert!(!tx.bypasses_userspace());
     }
 }
