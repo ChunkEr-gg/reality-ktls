@@ -441,30 +441,21 @@ impl Opened {
             // Enable kTLS TX before the first write to skip userspace AES setup.
             tx.kernel_now();
         }
-        let mut sent_initial = 0_usize;
-        let write_res = if !vision
-            && let Job::Tcp { initial, .. } = job
-            && !initial.is_empty()
-        {
-            let take = initial.len().min(tx.max_chunk().saturating_sub(request.len()));
-            if take > 0 {
-                sent_initial = take;
-                timeout_at(deadline, tx.write_prefixed(&request, &initial[..take]))
-                    .await
-                    .map_err(timed_out)
-                    .and_then(|r| r)
-            } else {
-                timeout_at(deadline, tx.write_chunk(&request))
-                    .await
-                    .map_err(timed_out)
-                    .and_then(|r| r)
+        // HTTP can have bytes ready to ride with the request. Vision starts
+        // only after that header, so its payload goes through the relay.
+        let initial = match job {
+            Job::Tcp { initial, .. } if !vision => {
+                let room = tx.max_chunk().saturating_sub(request.len());
+                &initial[..initial.len().min(room)]
             }
-        } else {
-            timeout_at(deadline, tx.write_chunk(&request))
-                .await
-                .map_err(timed_out)
-                .and_then(|r| r)
+            _ => &[][..],
         };
+        let sent_initial = initial.len();
+        let write_res = timeout_at(deadline, tx.write_prefixed(&request, initial))
+            .await
+            .map_err(timed_out)
+            .and_then(|r| r);
+        drop(request);
         job.started(write_res).await?;
         if vision {
             tx.set_vision(*uuid);
@@ -662,12 +653,10 @@ fn request(uuid: &[u8; 16], (addr, port): &(Address, u16), udp: bool, vision: bo
     header
 }
 
-fn mux_request(uuid: &[u8; 16]) -> Vec<u8> {
-    let mut header = Vec::with_capacity(19);
-    header.push(0);
-    header.extend_from_slice(uuid);
-    header.push(0); // empty addons
-    header.push(3); // command 3 = Mux
+fn mux_request(uuid: &[u8; 16]) -> [u8; 19] {
+    let mut header = [0; 19]; // version 0, UUID, empty addons, command
+    header[1..17].copy_from_slice(uuid);
+    header[18] = 3; // Mux
     header
 }
 
@@ -809,6 +798,19 @@ mod tests {
             !profile.addrs.get(deadline).await.unwrap().1,
             "the next connection must resolve again"
         );
+    }
+
+    #[test]
+    fn mux_request_has_no_addons_or_target() {
+        use crate::session::vless::{Command, Flow, decode_request};
+        let uuid = std::array::from_fn(|i| i as u8 + 1);
+        let wire = mux_request(&uuid);
+        let req = decode_request(&wire).unwrap();
+        assert_eq!(req.uuid, uuid);
+        assert_eq!(req.len, wire.len());
+        assert_eq!(req.command, Command::Mux);
+        assert_eq!(req.flow, Flow::None);
+        assert!(req.dest.is_none());
     }
 
     /// The server can answer and end the session in one record. What came
