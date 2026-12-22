@@ -115,36 +115,30 @@ async fn read_line_lossy<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     buf: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
-    buf.clear();
-    let mut discarded = false;
+    // select! may drop this future after it has consumed part of a line.
+    // The caller keeps one buffer per pipe until a delimiter or EOF.
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
-            if buf.is_empty() && !discarded {
+            if buf.is_empty() {
                 return Ok(None);
             }
             break;
         }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos.min(MAX_LOG_LINE.saturating_sub(buf.len()));
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(pos + 1);
+        let newline = available.iter().position(|&b| b == b'\n');
+        let len = newline.unwrap_or(available.len());
+        buf.extend_from_slice(&available[..len.min(MAX_LOG_LINE - buf.len())]);
+        reader.consume(len + usize::from(newline.is_some()));
+        if newline.is_some() {
             break;
         }
-        let len = available.len();
-        let room = MAX_LOG_LINE.saturating_sub(buf.len());
-        if room > 0 {
-            buf.extend_from_slice(&available[..len.min(room)]);
-        }
-        if len > room {
-            discarded = true;
-        }
-        reader.consume(len);
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+    let line = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    Ok(Some(line))
 }
 
 async fn shutdown_child(child: &mut Child) {
@@ -181,7 +175,7 @@ pub(super) async fn run(
     let binary = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name(format!("reality-sing-box{}", std::env::consts::EXE_SUFFIX));
-    let mut child = Command::new(binary)
+    let child = Command::new(binary)
         .args(["run", "--disable-color", "-c", "stdin"])
         .env("RK_DESKTOP_EVENTS", "1")
         .stdin(Stdio::piped())
@@ -190,18 +184,30 @@ pub(super) async fn run(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Starting reality-sing-box: {e}. Build the desktop core beside the client."))?;
-    // Feed config strictly over an in-memory pipe so credentials never touch disk.
-    if let Some(mut stdin) = child.stdin.take() {
-        let write_res = tokio::time::timeout(Duration::from_secs(5), async {
-            stdin.write_all(&payload).await?;
-            stdin.shutdown().await
-        })
-        .await;
-        drop(stdin);
-        if write_res.is_err() || matches!(write_res, Ok(Err(_))) {
-            shutdown_child(&mut child).await;
-            return Err("Could not send configuration to desktop core.".into());
-        }
+    supervise(child, &payload, listen, cancel, emit).await
+}
+
+async fn supervise(
+    mut child: Child,
+    payload: &[u8],
+    listen: SocketAddr,
+    mut cancel: oneshot::Receiver<()>,
+    emit: impl Fn(Event),
+) -> Result<(), String> {
+    // Feed credentials only over the pipe. Stop also interrupts a stalled write.
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    let written = tokio::select! {
+        _ = &mut cancel => None,
+        result = tokio::time::timeout(Duration::from_secs(5), stdin.write_all(payload)) => Some(result),
+    };
+    drop(stdin);
+    if !matches!(written, Some(Ok(Ok(())))) {
+        shutdown_child(&mut child).await;
+        return if written.is_none() {
+            Ok(())
+        } else {
+            Err("Could not send configuration to desktop core.".into())
+        };
     }
     let mut output = BufReader::new(child.stdout.take().expect("stdout piped"));
     let mut errors = BufReader::new(child.stderr.take().expect("stderr piped"));
@@ -212,11 +218,17 @@ pub(super) async fn run(
     let mut ready = false;
     let deadline = tokio::time::sleep(Duration::from_secs(20));
     tokio::pin!(deadline);
-    while reading_out || reading_err {
+    loop {
         tokio::select! {
             _ = &mut cancel => {
                 shutdown_child(&mut child).await;
                 return Ok(());
+            }
+            // Drain both pipes on exit, but stay cancellable if the core
+            // closes them while it is still alive.
+            status = child.wait(), if !reading_out && !reading_err => {
+                let status = status.map_err(|e| e.to_string())?;
+                return Err(format!("Desktop core exited ({status}). See Activity for details."));
             }
             _ = &mut deadline, if !ready => {
                 shutdown_child(&mut child).await;
@@ -230,7 +242,7 @@ pub(super) async fn run(
                             shutdown_child(&mut child).await;
                             return Err("Malformed core address".into());
                         };
-                        if address.ip() != listen.ip() || (listen.port() != 0 && address.port() != listen.port()) {
+                        if address.port() == 0 || address.ip() != listen.ip() || (listen.port() != 0 && address.port() != listen.port()) {
                             shutdown_child(&mut child).await;
                             return Err("Unexpected core listener address".into());
                         }
@@ -251,11 +263,119 @@ pub(super) async fn run(
             },
         }
     }
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-    Err(format!("Desktop core exited ({status}). See Activity for details."))
 }
 
 fn log_line(line: String) -> Event {
     let error = line.contains("ERROR") || line.contains("FATAL");
     Event::Log(line, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_core(script: &str) -> Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stop_works_even_after_the_core_closed_both_pipes() {
+        let child = fake_core("cat >/dev/null; echo READY 127.0.0.1:1234; exec 1>&- 2>&-; exec sleep 60");
+        let (stop, cancel) = oneshot::channel();
+        let listen = "127.0.0.1:1234".parse().unwrap();
+        let ready = tokio::sync::Notify::new();
+        let run = supervise(child, b"{}", listen, cancel, |event| {
+            if let Event::Listening(address) = event {
+                assert_eq!(address, listen);
+                ready.notify_one();
+            }
+        });
+        let shutdown = async {
+            ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stop.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(run, shutdown);
+            result.unwrap();
+        })
+        .await
+        .expect("stop interrupted the child wait");
+    }
+
+    #[tokio::test]
+    async fn stop_works_while_the_core_is_not_reading_its_config() {
+        let child = fake_core("exec sleep 60");
+        let (stop, cancel) = oneshot::channel();
+        let listen = "127.0.0.1:0".parse().unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            supervise(child, &vec![0; 2 * 1024 * 1024], listen, cancel, |_| {}),
+        )
+        .await
+        .expect("stop interrupted stdin")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_listeners_are_rejected_and_the_child_is_reaped() {
+        for address in ["127.0.0.1:0", "0.0.0.0:1234", "127.0.0.1:1235", "garbage"] {
+            let child = fake_core(&format!("cat >/dev/null; echo READY {address}; exec sleep 60"));
+            let (_stop, cancel) = oneshot::channel();
+            let listen = "127.0.0.1:1234".parse().unwrap();
+            let error = supervise(child, b"{}", listen, cancel, |_| panic!("invalid event"))
+                .await
+                .unwrap_err();
+            assert!(error.contains("address"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_control_line_survives_select_cancellation() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(rx);
+        let mut buf = Vec::new();
+        tx.write_all(b"READY 127.0.").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = read_line_lossy(&mut reader, &mut buf) => panic!("expected a partial line"),
+            _ = std::future::ready(()) => {}
+        }
+        tx.write_all(b"0.1:16127\r\nBYTES 1 2").await.unwrap();
+        drop(tx);
+        assert_eq!(
+            read_line_lossy(&mut reader, &mut buf).await.unwrap().as_deref(),
+            Some("READY 127.0.0.1:16127")
+        );
+        assert_eq!(
+            read_line_lossy(&mut reader, &mut buf).await.unwrap().as_deref(),
+            Some("BYTES 1 2")
+        );
+        assert!(read_line_lossy(&mut reader, &mut buf).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_log_line_cannot_swallow_the_next_event() {
+        let mut input = vec![b'x'; MAX_LOG_LINE * 2 + 1];
+        input.extend_from_slice(b"\nBYTES 2 4\n\xff\n\n");
+        let mut reader = BufReader::with_capacity(127, &input[..]);
+        let mut buf = Vec::new();
+        let first = read_line_lossy(&mut reader, &mut buf).await.unwrap().unwrap();
+        assert_eq!(first, "x".repeat(MAX_LOG_LINE));
+        for expected in ["BYTES 2 4", "\u{FFFD}", ""] {
+            assert_eq!(
+                read_line_lossy(&mut reader, &mut buf).await.unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(read_line_lossy(&mut reader, &mut buf).await.unwrap().is_none());
+    }
 }

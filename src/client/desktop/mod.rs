@@ -1,4 +1,4 @@
-//! Desktop front end for the same in-process SOCKS5 client as the CLI.
+//! Desktop front end for the bundled sing-box child process.
 
 mod dialogs;
 mod engine;
@@ -619,12 +619,13 @@ impl eframe::App for Desktop {
         }
         if finished {
             let worker = self.worker.take().expect("worker checked above");
-            let was_listening = self.listening.take().is_some();
             self.copied_at = None;
             let (events_rx, result) = worker.finish();
             while let Ok(ev) = events_rx.try_recv() {
                 self.apply_event(ev);
             }
+            // The final drain can include the one listening event. Clear it last.
+            let was_listening = self.listening.take().is_some();
             match result {
                 Ok(()) => self.log("Proxy stopped", false),
                 Err(e) => {
