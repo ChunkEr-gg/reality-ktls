@@ -367,7 +367,7 @@ mod tests {
     /// A failed rotation should leave the active log and its neighbors alone.
     #[test]
     fn a_failed_rotation_is_not_retried_per_line() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_dir();
         let dir = temp.path();
         let path = dir.join("log");
         let mut sink = test_sink(&path, 10, 2);
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn rotation_reopens_an_externally_replaced_log_without_shifting_backups() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("log");
         let backup = dir.path().join("log.1");
         let old = dir.path().join("old");
@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn a_log_pipe_stays_a_pipe_after_the_rotation_threshold() {
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("log");
         assert!(
             std::process::Command::new("mkfifo")
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_deleted_log_is_recreated_at_the_next_rotation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_dir();
         let dir = temp.path();
         let path = dir.join("log");
         let mut sink = test_sink(&path, 10, 3);
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn the_log_file_rotates_and_keeps_its_limit() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_dir();
         let dir = temp.path().join("nested/more");
         let path = dir.join("server.log");
         let mut sink = test_sink(&path, 100, 2);

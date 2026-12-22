@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_partial_staging_failure_leaves_the_installed_file_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("installed");
         fs::write(&path, "previous").unwrap();
         let error = stage_file(&path, 0o755, |file| {
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn setup_cannot_overwrite_an_intervening_change_or_creation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("config.toml");
         fs::write(&path, "new").unwrap();
         assert!(install(&path, None, "other").is_err());
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn setup_replaces_a_link_and_preserves_non_utf8_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("config.toml");
         let original = dir.path().join("original.toml");
         fs::write(&original, [0xff, 0]).unwrap();
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn recovery_files_cannot_replace_a_link_in_the_config_path() {
         use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("config.toml");
         let live = dir.path().join("active.toml");
         let backup = backup_path(&path);
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn repeated_comparisons_keep_the_locked_file_and_its_position() {
         use std::io::{Seek, SeekFrom};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("config.toml");
         let mut expected = vec![42; 32_769];
         fs::write(&path, &expected).unwrap();
@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn comparisons_follow_only_the_original_link() {
         use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("current");
         let link = dir.path().join("link");
         let copy = dir.path().join("copy");
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn locks_cover_both_setup_and_scripted_edits() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let path = dir.path().join("config.toml");
         fs::write(&path, "old").unwrap();
         let lock = ConfigLock::acquire(&path, false).unwrap();
@@ -473,8 +473,8 @@ mod tests {
 
     #[test]
     fn a_backup_keeps_the_configs_mode() {
-        let dir = std::env::temp_dir().join(format!("rk-bak-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let path = dir.join("c.toml");
         std::fs::write(&path, "new").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -494,27 +494,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
         assert!(!std::fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file left");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3, "no temporary file left");
 
         // A directory we cannot add to: nothing is saved without a backup,
         // and the old `.bak` is left alone. (Root ignores the mode.)
         if !system::is_root() {
             let before = std::fs::read_to_string(&path).unwrap();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
             let r = edit(&path, &before, "saved");
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(r.unwrap_err().contains("nothing was changed"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
             assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older");
             assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep me");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_new_config_is_private_and_an_old_one_is_backed_up() {
-        let dir = std::env::temp_dir().join(format!("rk-cli-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let path = dir.join("sub/config.toml");
         install(&path, None, "a = 1\n").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -525,6 +524,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "a = 1\n");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode kept");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn sharing_a_certificate_leaves_external_files_and_directories_untouched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let external = dir.path().join("managed-by-another-service");
         let link = dir.path().join("linked.pem");
         let alias = dir.path().join("alias.pem");
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn the_hook_and_service_keep_the_config_directory_for_relative_certificate_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let elsewhere = dir.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let target = elsewhere.join("current.toml");
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn the_renewal_hook_asks_the_binary_to_reload_only_the_checked_config() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let dest = dir.path().join("dest");
         let live = dir.path().join("vpn.example.org");
         std::fs::create_dir(&dest).unwrap();
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn the_hook_rolls_back_a_failed_second_rename_and_preserves_linked_originals() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let dest = dir.path().join("certificate directory");
         let live = dir.path().join("vpn.example.org");
         std::fs::create_dir(&dest).unwrap();
@@ -944,7 +944,7 @@ mv() {
 
     #[test]
     fn renewal_uses_private_staging_and_leaves_existing_scratch_names_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let dest = dir.path().join("dest");
         let live = dir.path().join("vpn.example.org");
         std::fs::create_dir(&dest).unwrap();
@@ -978,8 +978,8 @@ mv() {
     /// the certificate alone for any other lineage, or with no DOMAIN at all.
     #[test]
     fn the_hook_renews_only_its_own_lineage() {
-        let dir = std::env::temp_dir().join(format!("rk-hook-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let (dest, other) = (dir.join("dest"), dir.join("live/web.example.org"));
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::create_dir_all(&other).unwrap();
@@ -1005,15 +1005,14 @@ mv() {
 
         assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
         assert!(!dest.join("fullchain.pem.new").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A pair that `check` rejects is never left in place: the previous pair
     /// comes back, and with none, nothing stays (so setup copies again later).
     #[test]
     fn a_rejected_certificate_is_rolled_back() {
-        let dir = std::env::temp_dir().join(format!("rk-hook-rb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = crate::test_dir();
+        let dir = temp.path();
         let (dest, live) = (dir.join("dest"), dir.join("live/vpn.example.org"));
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::create_dir_all(&live).unwrap();
@@ -1061,6 +1060,5 @@ mv() {
         assert_eq!(names(&dest), ["config.toml", "fullchain.pem", "privkey.pem"]);
         assert_eq!(std::fs::read_to_string(dest.join("fullchain.pem")).unwrap(), "ours");
         assert_eq!(std::fs::read_to_string(dest.join("privkey.pem")).unwrap(), "ours");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

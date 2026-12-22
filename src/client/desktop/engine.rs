@@ -391,7 +391,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_core_can_flush_logs_during_shutdown() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let child = core_command(
             r#"
             trap 'i=0; while [ "$i" -lt 512 ]; do

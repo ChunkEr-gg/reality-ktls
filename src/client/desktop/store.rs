@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn the_lock_never_changes_the_permissions_of_another_file() {
         for symlink in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::test_dir();
             let target = dir.path().join("other");
             let lock = dir.path().join("client.lock");
             std::fs::write(&target, b"unrelated").unwrap();
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn the_profile_store_only_reads_regular_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         std::os::unix::fs::symlink("/dev/null", dir.path().join("client.toml")).unwrap();
         assert!(Store::open_at(dir.path().into()).is_err());
     }
@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn saving_does_not_break_a_link_to_a_profile_file() {
         for symlink in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::test_dir();
             let original = dir.path().join("managed.toml");
             let path = dir.path().join("client.toml");
             std::fs::write(&original, "# managed\n").unwrap();
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_link_to_the_directory_keeps_the_lock_and_updates_the_real_store() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_dir();
         let dir = root.path().join("managed");
         let link = root.path().join("linked");
         std::fs::create_dir(&dir).unwrap();
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn an_extra_link_to_the_open_lock_prevents_a_save() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let (mut store, book) = Store::open_at(dir.path().into()).unwrap();
         std::fs::hard_link(dir.path().join("client.lock"), dir.path().join("other")).unwrap();
         assert!(store.save(&book).is_err());
@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn saving_preserves_external_profile_edits_creations_and_deletions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let (mut store, book) = Store::open_at(dir.path().into()).unwrap();
         std::fs::write(&store.path, "# external\n").unwrap();
         assert!(store.save(&book).is_err());
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn replacing_the_lock_cannot_create_two_writers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let (mut old, book) = Store::open_at(dir.path().into()).unwrap();
         std::fs::remove_file(dir.path().join("client.lock")).unwrap();
         let (mut new, _) = Store::open_at(dir.path().into()).unwrap();
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn profiles_round_trip_privately_and_exclude_other_writers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let (mut store, mut book) = Store::open_at(dir.path().into()).unwrap();
         assert!(Store::open_at(dir.path().into()).is_err());
         let uri = "vless://11111111-1111-4111-8111-111111111111@[::1]:443?security=tls&sni=server.test#Test%20server";
