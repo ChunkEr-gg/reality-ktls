@@ -4,16 +4,12 @@
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
-use tokio::task::spawn_local;
+use tokio::net::TcpStream;
 
 use super::profile::{ClientOptions, Profile};
-use super::socks::{Event, Reporter};
 use super::tunnel::{self, Job, TcpReply};
 use crate::config::split_host_port;
 use crate::session::vless::Address;
@@ -21,49 +17,12 @@ use crate::session::vless::Address;
 const MAX_HEAD: usize = 16 * 1024;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub async fn serve(
-    profile: Rc<Profile>,
-    opts: ClientOptions,
-    listener: TcpListener,
-    limit: Arc<Semaphore>,
-    report: Reporter,
-) -> io::Result<()> {
-    loop {
-        let (sock, _) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                report(Event::SessionError(format!("HTTP proxy accept: {e}")));
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        let permit = Arc::clone(&limit).acquire_owned().await.map_err(io::Error::other)?;
-        let profile = Rc::clone(&profile);
-        let report = Rc::clone(&report);
-        spawn_local(async move {
-            let _permit = permit;
-            if let Err(e) = session(sock, profile, opts).await {
-                report(Event::SessionError(format!("HTTP proxy session: {e}")));
-            }
-        });
-    }
-}
-
 enum ParsedRequest {
     Connect { dest: (Address, u16), initial: Vec<u8> },
     Forward { dest: (Address, u16), rewritten: Vec<u8> },
 }
 
-async fn session(mut local: TcpStream, profile: Rc<Profile>, opts: ClientOptions) -> io::Result<()> {
-    crate::net::tune_stream(&local);
+pub(super) async fn session(mut local: TcpStream, profile: Rc<Profile>, opts: ClientOptions) -> io::Result<()> {
     let parsed = match tokio::time::timeout(NEGOTIATION_TIMEOUT, read_http_request(&mut local)).await {
         Ok(Ok(Some(req))) => req,
         Ok(Ok(None)) => return Ok(()),
@@ -288,6 +247,7 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<(Ad
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use tokio::net::TcpListener;
 
     #[test]
     fn authority_parses_v4_v6_and_domains() {

@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
-use tokio::task::{JoinSet, spawn_local};
+use tokio::task::JoinSet;
 
 use super::profile::{ClientOptions, Profile};
 use super::tunnel::{self, Job, TcpReply};
+use super::{Event, Reporter};
 use crate::session::vless::Address;
 
 const MAX_UDP_DESTINATIONS: usize = 64;
@@ -20,52 +21,8 @@ const XUDP_QUEUE: usize = 64;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Destination = (Address, u16);
-pub type Reporter = Rc<dyn Fn(Event)>;
 
-pub enum Event {
-    Listening(SocketAddr),
-    HttpListening(SocketAddr),
-    SessionError(String),
-}
-
-pub async fn serve(
-    profile: Rc<Profile>,
-    opts: ClientOptions,
-    listener: TcpListener,
-    limit: Arc<Semaphore>,
-    report: Reporter,
-) -> io::Result<()> {
-    loop {
-        let (sock, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                report(Event::SessionError(format!("SOCKS5 accept: {e}")));
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        let permit = Arc::clone(&limit).acquire_owned().await.map_err(io::Error::other)?;
-        let profile = Rc::clone(&profile);
-        let limit = Arc::clone(&limit);
-        let report = Rc::clone(&report);
-        spawn_local(async move {
-            let _permit = permit;
-            if let Err(e) = session(sock, peer, profile, opts, limit, &report).await {
-                report(Event::SessionError(format!("SOCKS5 session: {e}")));
-            }
-        });
-    }
-}
-
-async fn session(
+pub(super) async fn session(
     mut local: TcpStream,
     peer: SocketAddr,
     profile: Rc<Profile>,
@@ -73,7 +30,6 @@ async fn session(
     limit: Arc<Semaphore>,
     report: &Reporter,
 ) -> io::Result<()> {
-    crate::net::tune_stream(&local);
     let request = tokio::time::timeout(NEGOTIATION_TIMEOUT, negotiate(&mut local))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 negotiation timed out"))??;

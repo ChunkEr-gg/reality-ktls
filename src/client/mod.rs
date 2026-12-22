@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use profile::{ClientOptions, Profile};
-use socks::Event;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -150,6 +149,75 @@ fn parse_listen(flag: &str, listen: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+type Reporter = Rc<dyn Fn(Event)>;
+
+enum Event {
+    Listening(SocketAddr),
+    HttpListening(SocketAddr),
+    SessionError(String),
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Socks,
+    Http,
+}
+
+#[derive(Clone)]
+struct LocalProxy {
+    profile: Rc<Profile>,
+    opts: ClientOptions,
+    limit: Arc<Semaphore>,
+    report: Reporter,
+}
+
+impl LocalProxy {
+    async fn serve(&self, listener: TcpListener, protocol: Protocol) -> io::Result<()> {
+        let label = match protocol {
+            Protocol::Socks => "SOCKS5",
+            Protocol::Http => "HTTP proxy",
+        };
+        loop {
+            let (sock, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    (self.report)(Event::SessionError(format!("{label} accept: {e}")));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            // Acquire after accept so an idle listener never reserves a slot
+            // from the budget shared by both protocols and UDP associations.
+            let permit = Arc::clone(&self.limit)
+                .acquire_owned()
+                .await
+                .map_err(io::Error::other)?;
+            let proxy = self.clone();
+            tokio::task::spawn_local(async move {
+                let _permit = permit;
+                crate::net::tune_stream(&sock);
+                let result = match protocol {
+                    Protocol::Socks => {
+                        socks::session(sock, peer, proxy.profile, proxy.opts, proxy.limit, &proxy.report).await
+                    }
+                    Protocol::Http => http::session(sock, proxy.profile, proxy.opts).await,
+                };
+                if let Err(e) = result {
+                    (proxy.report)(Event::SessionError(format!("{label} session: {e}")));
+                }
+            });
+        }
+    }
+}
+
 fn run_proxy(
     profile: Profile,
     opts: ClientOptions,
@@ -168,27 +236,22 @@ fn run_proxy(
             Some(addr) => Some(TcpListener::bind(addr).await?),
             None => None,
         };
-        let profile = Rc::new(profile);
-        let report: socks::Reporter = Rc::new(report);
         report(Event::Listening(socks_listener.local_addr()?));
         if let Some(ref hl) = http_listener {
             report(Event::HttpListening(hl.local_addr()?));
         }
-        let limit = Arc::new(Semaphore::new(opts.max_connections));
+        let proxy = LocalProxy {
+            profile: Rc::new(profile),
+            opts,
+            report: Rc::new(report),
+            limit: Arc::new(Semaphore::new(opts.max_connections)),
+        };
         let serve_all = async {
-            match http_listener {
-                Some(hl) => {
-                    let s = socks::serve(
-                        Rc::clone(&profile),
-                        opts,
-                        socks_listener,
-                        Arc::clone(&limit),
-                        Rc::clone(&report),
-                    );
-                    let h = http::serve(profile, opts, hl, limit, report);
-                    tokio::try_join!(s, h).map(|((), ())| ())
-                }
-                None => socks::serve(profile, opts, socks_listener, limit, report).await,
+            let socks = proxy.serve(socks_listener, Protocol::Socks);
+            if let Some(listener) = http_listener {
+                tokio::try_join!(socks, proxy.serve(listener, Protocol::Http)).map(|((), ())| ())
+            } else {
+                socks.await
             }
         };
         tokio::select! {
@@ -210,6 +273,82 @@ mod tests {
     use rustls::pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    fn loopback_profile() -> Profile {
+        Profile::parse(
+            "vless://11111111-1111-4111-8111-111111111111@127.0.0.1:1?security=tls&sni=server.test",
+            Some(&"ab".repeat(32)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn http_bind_failure_reports_no_listeners() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = run_proxy(
+            loopback_profile(),
+            ClientOptions::default(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(reserved.local_addr().unwrap()),
+            |_| panic!("announced a partially started proxy"),
+            std::future::pending(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn socks_and_http_share_the_same_connection_limit() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, cancel) = tokio::sync::oneshot::channel();
+        let worker = std::thread::spawn(move || {
+            run_proxy(
+                loopback_profile(),
+                ClientOptions {
+                    max_connections: 1,
+                    ..ClientOptions::default()
+                },
+                "127.0.0.1:0".parse().unwrap(),
+                Some("127.0.0.1:0".parse().unwrap()),
+                move |event| {
+                    let _ = tx.send(event);
+                },
+                async move {
+                    let _ = cancel.await;
+                    Ok(())
+                },
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let Some(Event::Listening(socks)) = rx.recv().await else {
+                panic!()
+            };
+            let Some(Event::HttpListening(http)) = rx.recv().await else {
+                panic!()
+            };
+            let mut first = TcpStream::connect(socks).await.unwrap();
+            first.write_all(&[5, 1, 0]).await.unwrap();
+            let mut reply = [0; 2];
+            first.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 0]);
+
+            let mut second = TcpStream::connect(http).await.unwrap();
+            second.write_all(b"bad\r\n\r\n").await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), second.readable())
+                    .await
+                    .is_err()
+            );
+            drop(first);
+            let mut reply = Vec::new();
+            second.read_to_end(&mut reply).await.unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 400"));
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+    }
 
     /// Starts an in-process kTLS/TLS server using the test fixture cert/key and
     /// returns `(server_addr, vless_tls_link, cert_pin_hex, temp_dir_guard)`.
