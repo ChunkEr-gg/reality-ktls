@@ -12,6 +12,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use crate::check_cover::{Line, Verdict};
+use crate::config::check_public_address as valid_address;
 use term::{Color, Res, Term};
 
 pub use menu::command as menu;
@@ -37,16 +38,6 @@ fn valid_user_name(s: &str) -> Result<(), String> {
         || !s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
     {
         return Err("use 1 to 64 letters, digits, dots, dashes or underscores (must not start with `-`)".into());
-    }
-    Ok(())
-}
-
-/// The same rule `public_address` has in the config.
-fn valid_address(s: &str) -> Result<(), String> {
-    crate::config::check_public_address(s)?;
-    // A typo such as `1` is neither an IP nor a usable name.
-    if s.parse::<std::net::IpAddr>().is_err() && !s.contains('.') {
-        return Err("enter an IP address or a DNS name".into());
     }
     Ok(())
 }
@@ -134,7 +125,13 @@ mod tests {
     /// finish on an address `check` then refuses.
     #[test]
     fn address_prompts_follow_the_config_rule() {
-        for ok in ["vpn.example.org", "203.0.113.7", "2001:db8::1"] {
+        for ok in [
+            "vpn.example.org",
+            "vpn.example.org.",
+            "localhost",
+            "203.0.113.7",
+            "2001:db8::1",
+        ] {
             assert!(valid_address(ok).is_ok(), "{ok}");
         }
         for bad in [
@@ -143,6 +140,11 @@ mod tests {
             "[2001:db8::1]:443",
             "1",
             "a b.c",
+            "broken..test",
+            "vpn.999",
+            "*.example.org",
+            "broken%.org",
+            "1.2.3.999",
             "",
         ] {
             assert!(valid_address(bad).is_err(), "{bad}");

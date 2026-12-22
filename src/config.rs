@@ -319,16 +319,15 @@ pub fn check_monitor_bind(config: &Config) -> Result<(), String> {
 /// `public_address`: a host name or IP address, without a port. Shared with
 /// the setup prompts, so an answer they take is one the config takes.
 pub fn check_public_address(a: &str) -> Result<(), String> {
-    if a.is_empty() || a.contains(|c: char| c.is_whitespace() || c.is_control() || "/?#@[]".contains(c)) {
-        return Err(format!("`{a}` is not a host name or IP address"));
+    // Use the client parser's host grammar so a link we export can also
+    // be imported. Keep a specific diagnostic for host:port input.
+    if rustls::pki_types::ServerName::try_from(a).is_ok() {
+        return Ok(());
     }
-    // Links add the port themselves (the listen port, or `share --port`).
-    if a.contains(':') && a.parse::<std::net::Ipv6Addr>().is_err() {
-        return Err(format!(
-            "`{a}` carries a port; give the host only (links use the listen port, or share --port)"
-        ));
+    if split_host_port(a).is_some() {
+        return Err("give the host without a port (links use the listen port or share --port)".into());
     }
-    Ok(())
+    Err("expected a DNS name or IP address without brackets or a port".into())
 }
 
 /// Validates a configured server name or domain (optional leading `*.`, valid
@@ -336,19 +335,9 @@ pub fn check_public_address(a: &str) -> Result<(), String> {
 /// metacharacters).
 pub fn valid_server_name(s: &str) -> bool {
     let host = s.strip_prefix("*.").unwrap_or(s);
-    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    // rustls accepts underscores and a final dot. Configured certificate
+    // names use a narrower syntax, and a wildcard needs space for a label.
+    s.len() <= 253 && !host.ends_with('.') && !host.contains('_') && rustls::pki_types::DnsName::try_from(host).is_ok()
 }
 
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
@@ -1070,6 +1059,9 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         assert!(!valid_server_name("example.com."));
         assert!(!valid_server_name("bad host.com"));
         assert!(!valid_server_name("1.2.3.4"));
+        assert!(!valid_server_name("edge.123"));
+        assert!(!valid_server_name("*.123"));
+        assert!(!valid_server_name("with_underscore.org"));
         assert!(!valid_server_name("example.com;rm"));
 
         let base = format!(
