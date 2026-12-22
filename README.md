@@ -408,10 +408,12 @@ RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-f
   desktop_core_pinned_tls_round_trip -- --ignored
 ```
 
-The window smoke test opens a private X11 display, waits for a rendered
-frame, verifies that a second instance sees the profile lock, then closes
-and reopens the app. It uses an empty temporary home directory. On Ubuntu
-it needs `xvfb`, `xauth`, `python3-xlib`, `libxkbcommon-x11-0` and Mesa.
+The window test uses a private X11 display, a temporary home directory and
+the desktop core built above. It checks rendering and the profile lock, then
+loads a loopback profile with auto-start enabled. It exchanges a SOCKS5
+greeting, closes the window and checks that the next launch can reuse the
+same port. No traffic leaves the host. On Ubuntu it needs `xvfb`, `xauth`,
+`python3-xlib`, `libxkbcommon-x11-0` and Mesa.
 
 ```sh
 cargo build --locked --features desktop

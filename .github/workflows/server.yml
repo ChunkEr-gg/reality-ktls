@@ -103,7 +103,7 @@ jobs:
         run: |
           RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
             desktop_core_pinned_tls_round_trip -- --ignored
-      - name: Render, close and reopen the desktop on a private X11 display
+      - name: Verify desktop auto-start and listener cleanup on a private X11 display
         timeout-minutes: 5
         run: |
           sudo apt-get update
