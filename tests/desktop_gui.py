@@ -91,6 +91,16 @@ def main():
     if not core.is_file() or not os.access(core, os.X_OK):
         raise RuntimeError(f"build the desktop core beside the client at {core}")
     with tempfile.TemporaryDirectory() as home:
+        # Invalid environment paths must never select the launch directory,
+        # even before a display is available.
+        with tempfile.TemporaryDirectory(dir=home) as launch:
+            for value in (None, "", "relative"):
+                invalid = {"XDG_CONFIG_HOME": "relative"}
+                if value is not None:
+                    invalid["HOME"] = value
+                result = subprocess.run(cmd, cwd=launch, env=invalid, capture_output=True, timeout=5)
+                if result.returncode != 1 or b"absolute path" not in result.stderr or any(Path(launch).iterdir()):
+                    raise RuntimeError("desktop used a relative profile directory")
         env = dict(
             os.environ,
             HOME=home,
@@ -103,6 +113,10 @@ def main():
         server = display.Display()
         try:
             exercise(server, cmd, env, check_lock=True)
+            # A valid HOME still works when XDG_CONFIG_HOME is relative.
+            exercise(server, cmd, dict(env, XDG_CONFIG_HOME="relative"))
+            if not (Path(home) / ".config" / "reality-ktls" / "client.lock").is_file():
+                raise RuntimeError("desktop did not fall back to HOME")
             directory = Path(home) / "reality-ktls"
             with socket.create_server(("127.0.0.1", 0)) as reservation:
                 proxy = reservation.getsockname()

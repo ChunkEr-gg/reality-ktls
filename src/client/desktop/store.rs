@@ -167,11 +167,15 @@ fn line_col(text: &str, at: usize) -> (usize, usize) {
 
 impl Store {
     pub fn open() -> Result<(Self, Book), String> {
-        let root = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .ok_or("Set HOME or XDG_CONFIG_HOME to store desktop profiles.")?;
+        // An empty or relative HOME would load profiles from the launch directory.
+        let absolute = |key: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let root = absolute("XDG_CONFIG_HOME")
+            .or_else(|| absolute("HOME").map(|home| home.join(".config")))
+            .ok_or("Set HOME or XDG_CONFIG_HOME to an absolute path to store desktop profiles.")?;
         Self::open_at(root.join("reality-ktls"))
     }
 
