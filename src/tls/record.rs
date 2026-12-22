@@ -9,6 +9,8 @@ pub const MAX_PLAINTEXT: usize = 16 * 1024;
 /// TLS 1.3 allows 256 bytes of expansion; TLS 1.2 AEAD needs 8 + 16.
 pub const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 256;
 const TAG_LEN: usize = 16;
+/// Header, inner content type and AEAD tag of an unpadded TLS 1.3 record.
+pub const TLS13_OVERHEAD: usize = HEADER_LEN + 1 + TAG_LEN;
 /// Most a record without padding adds to its plaintext (TLS 1.2 AES-GCM).
 pub const MAX_OVERHEAD: usize = HEADER_LEN + 8 + TAG_LEN;
 
