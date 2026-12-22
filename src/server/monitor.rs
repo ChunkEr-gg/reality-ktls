@@ -1,5 +1,6 @@
 //! Optional loopback HTTP listener. Bound request size, concurrency and duration.
 use super::{Arc, Duration, Limiter, Ordering, SocketAddr, Stats, Workers};
+use std::sync::LazyLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -28,6 +29,34 @@ fn request(head: &[u8]) -> Option<(&str, &str)> {
         crate::http1::header_name(line.strip_suffix(b"\r\n")?).ok()?;
     }
     Some((method, target))
+}
+
+/// Fixed replies are formatted once. HEAD uses the same headers as GET.
+struct Response {
+    wire: String,
+    header_len: usize,
+}
+
+impl Response {
+    fn text(status: &str, body: &str) -> Self {
+        Self::new(status, "text/plain", body)
+    }
+
+    fn new(status: &str, content_type: &str, body: &str) -> Self {
+        let wire = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        Self {
+            header_len: wire.len() - body.len(),
+            wire,
+        }
+    }
+
+    fn bytes(&self, head: bool) -> &[u8] {
+        let data = self.wire.as_bytes();
+        if head { &data[..self.header_len] } else { data }
+    }
 }
 
 impl Monitor {
@@ -64,10 +93,21 @@ impl Monitor {
             covers,
             stats,
         } = self;
-        let is_ready = self.ready();
-        let queued: usize = workers.senders.iter().map(|tx| tx.max_capacity() - tx.capacity()).sum();
-        let capacity: usize = workers.senders.iter().map(|tx| tx.max_capacity()).sum();
-        let active = limiter.slots().used;
+        // Use the same admission and queue samples for readiness and the
+        // exported counts, taking the admission lock only once per scrape.
+        let (active, mut is_ready) = {
+            let slots = limiter.slots();
+            (slots.used, slots.used < slots.max)
+        };
+        let mut queued = 0;
+        let mut capacity = 0;
+        for tx in &workers.senders {
+            let max = tx.max_capacity();
+            capacity += max;
+            queued += max - tx.capacity();
+            is_ready &= !tx.is_closed();
+        }
+        is_ready &= queued < capacity;
         let active_handshakes = handshakes.slots().used;
         let active_covers = covers.slots().used;
         let rejected = workers.rejected.load(Ordering::Relaxed);
@@ -119,29 +159,24 @@ impl Monitor {
             Some(("GET" | "HEAD", path)) => path,
             _ => "",
         };
-        let (status, body) = match endpoint {
-            _ if end.is_none() => (
-                "431 Request Header Fields Too Large",
-                "request header too large\n".into(),
-            ),
-            _ if parsed.is_none() => ("400 Bad Request", "bad request\n".into()),
-            "/healthz" => ("200 OK", "ok\n".into()),
-            "/readyz" if self.ready() => ("200 OK", "ready\n".into()),
-            "/readyz" => ("503 Service Unavailable", "admission or workers unavailable\n".into()),
-            "/metrics" => ("200 OK", self.metrics()),
-            _ => ("404 Not Found", "unknown endpoint\n".into()),
+        static HEALTHY: LazyLock<Response> = LazyLock::new(|| Response::text("200 OK", "ok\n"));
+        static READY: LazyLock<Response> = LazyLock::new(|| Response::text("200 OK", "ready\n"));
+        static UNAVAILABLE: LazyLock<Response> =
+            LazyLock::new(|| Response::text("503 Service Unavailable", "admission or workers unavailable\n"));
+        static TOO_LARGE: LazyLock<Response> =
+            LazyLock::new(|| Response::text("431 Request Header Fields Too Large", "request header too large\n"));
+        static INVALID: LazyLock<Response> = LazyLock::new(|| Response::text("400 Bad Request", "bad request\n"));
+        static UNKNOWN: LazyLock<Response> = LazyLock::new(|| Response::text("404 Not Found", "unknown endpoint\n"));
+        let response: &Response = match endpoint {
+            _ if end.is_none() => &TOO_LARGE,
+            _ if parsed.is_none() => &INVALID,
+            "/healthz" => &HEALTHY,
+            "/readyz" if self.ready() => &READY,
+            "/readyz" => &UNAVAILABLE,
+            "/metrics" => &Response::new("200 OK", "text/plain; version=0.0.4", &self.metrics()),
+            _ => &UNKNOWN,
         };
-        let content_type = if endpoint == "/metrics" {
-            "text/plain; version=0.0.4"
-        } else {
-            "text/plain"
-        };
-        let payload = if head { "" } else { &body };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            body.len()
-        );
-        socket.write_all(response.as_bytes()).await
+        socket.write_all(response.bytes(head)).await
     }
 }
 
@@ -167,6 +202,32 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn readiness_and_metrics_agree_across_worker_queues() {
+        let (mut state, rx) = monitor();
+        let (other, _rx) = tokio::sync::mpsc::channel(2);
+        Arc::get_mut(&mut state.workers).unwrap().senders.push(other);
+        let check = |queued, ready| {
+            let metrics = state.metrics();
+            assert!(metrics.contains(&format!("reality_ktls_queue_depth {queued}\n")));
+            assert!(metrics.contains("reality_ktls_queue_capacity 6\n"));
+            assert!(metrics.contains(&format!("reality_ktls_ready {}\n", u8::from(ready))));
+            assert_eq!(state.ready(), ready);
+        };
+        let first = state.workers.senders[0].try_reserve_many(4).unwrap();
+        check(4, true);
+        let second = state.workers.senders[1].try_reserve_many(2).unwrap();
+        check(6, false);
+        drop(first);
+        check(2, true);
+        drop(second);
+        let permit = state.limiter.try_admit().unwrap();
+        check(0, false);
+        drop(permit);
+        drop(rx);
+        check(0, false);
     }
 
     #[test]

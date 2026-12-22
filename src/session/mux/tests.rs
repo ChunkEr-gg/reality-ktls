@@ -165,6 +165,9 @@ fn frame_codec_round_trip() {
     codec::encode_udp(&mut out, 7, &a, p, None, b"hello");
     codec::encode_end(&mut out, 9, 0);
     let (f, n) = parse_frame(&out).unwrap().unwrap();
+    let (borrowed, size) = codec::parse_request(&out).unwrap().unwrap();
+    assert_eq!(size, n);
+    assert_eq!(borrowed.data.as_ptr(), out[n - 5..].as_ptr());
     assert_eq!(
         (f.id, f.status, f.network, f.data.as_slice()),
         (7, STATUS_KEEP, NET_UDP, &b"hello"[..])
@@ -175,6 +178,41 @@ fn frame_codec_round_trip() {
     // Every strict prefix is incomplete, never an error or panic.
     for i in 0..n {
         assert!(parse_frame(&out[..i]).unwrap().is_none(), "prefix {i}");
+    }
+}
+
+#[test]
+fn uplink_borrows_complete_reads_and_keeps_only_the_split_frame() {
+    let mut wire = Vec::new();
+    codec::encode_tcp(&mut wire, 1, b"one");
+    codec::encode_udp(&mut wire, 2, &Address::Domain("example.org".into()), 53, None, b"two");
+    codec::encode_end(&mut wire, 1, 0);
+    for size in 1..=wire.len() {
+        let mut pending = Fragments::default();
+        let mut decoded = Vec::new();
+        for chunk in wire.chunks(size) {
+            let input = pending.join(chunk);
+            let mut start = 0;
+            while let Some((f, n)) = parse_frame(&input[start..]).unwrap() {
+                decoded.push((f.id, f.status, f.data));
+                start += n;
+            }
+            pending.consumed(chunk, start);
+        }
+        assert_eq!(
+            decoded,
+            [
+                (1, STATUS_KEEP, b"one".to_vec()),
+                (2, STATUS_KEEP, b"two".to_vec()),
+                (1, STATUS_END, vec![])
+            ],
+            "chunk size {size}"
+        );
+        assert!(pending.0.is_empty());
+        assert_eq!(pending.join(&wire).as_ptr(), wire.as_ptr());
+        if size == wire.len() {
+            assert_eq!(pending.0.capacity(), 0);
+        }
     }
 }
 

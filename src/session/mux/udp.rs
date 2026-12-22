@@ -93,15 +93,25 @@ impl Routes {
     /// is dropped, before it is copied.
     fn deliver(&self, batch: &[(&[u8], SocketAddr)]) {
         let mut open: Option<Reply<'_>> = None;
-        for &(data, src) in batch {
+        let mut last: Option<(&SocketAddr, &Sink)> = None;
+        for &(data, ref src) in batch {
             if !fits_client(data) {
                 continue;
             }
-            let Some(sink) = self.sink(&src) else { continue };
+            // A receive burst often has one source. Routes cannot change
+            // under this borrow, but a lease can close between datagrams.
+            let sink = match last {
+                Some((peer, sink)) if peer == src && !sink.1.is_closed() => sink,
+                _ => {
+                    let Some(sink) = self.sink(src) else { continue };
+                    last = Some((src, sink));
+                    sink
+                }
+            };
             if let Some((to, _, message)) = &mut open
                 && to.0 == sink.0
                 && to.1.same_channel(&sink.1)
-                && append_udp_reply(message, sink.0, src, data)
+                && append_udp_reply(message, sink.0, *src, data)
             {
                 continue;
             }
@@ -109,7 +119,7 @@ impl Routes {
                 slot.send(message);
             }
             if let Ok(slot) = sink.1.try_reserve() {
-                open = Some((sink, slot, encode_udp_reply(sink.0, src, data)));
+                open = Some((sink, slot, encode_udp_reply(sink.0, *src, data)));
             }
         }
         if let Some((_, slot, message)) = open {
@@ -382,11 +392,52 @@ pub(super) struct UdpSub {
 }
 
 impl UdpSub {
-    pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: Vec<u8>) {
+    pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: &[u8]) {
+        if !Self::fits(queued, data) {
+            return;
+        }
+        let Ok(slot) = self.tx.try_reserve() else { return };
+        self.send(slot, queued, dest, data);
+    }
+
+    /// Following Keeps for the same live sub-session need only one lookup
+    /// and one channel reservation. Leave other IDs, control frames and
+    /// incomplete or malformed input for the main decoder.
+    pub(super) fn enqueue_keeps(&self, queued: &Arc<AtomicUsize>, id: u16, rest: &mut &[u8]) {
+        let Ok(mut slots) = self.tx.try_reserve_many(GSO_MAX) else {
+            return;
+        };
+        while let Ok(Some((frame, n))) = codec::parse_request(rest) {
+            if frame.id != id || frame.status != codec::STATUS_KEEP {
+                break;
+            }
+            if !frame.data.is_empty() && Self::fits(queued, frame.data) {
+                let Some(slot) = slots.next() else { break };
+                self.send(slot, queued, frame.dest, frame.data);
+            }
+            *rest = &rest[n..];
+        }
+    }
+
+    /// Reject a full backlog before copying. The final charge includes
+    /// any domain allocation and the actual capacity of the copied data.
+    fn fits(queued: &AtomicUsize, data: &[u8]) -> bool {
+        data.len() <= MAX_UDP_PAYLOAD
+            && queued.load(Ordering::Relaxed) + mem::size_of::<Datagram>() + data.len() <= MAX_UDP_BACKLOG
+    }
+
+    fn send(
+        &self,
+        slot: mpsc::Permit<'_, Datagram>,
+        queued: &Arc<AtomicUsize>,
+        dest: Option<(Address, u16)>,
+        data: &[u8],
+    ) {
         let address = &dest.as_ref().unwrap_or(&self.dest).0;
+        let data = data.to_vec();
         if let Some(c) = UdpCharge::take(queued, address, &data) {
             let (a, p) = dest.unwrap_or_else(|| self.dest.clone());
-            let _ = self.tx.try_send((a, p, data, c));
+            slot.send((a, p, data, c));
         }
     }
 }
@@ -454,7 +505,7 @@ pub(super) fn open(
     worker: Worker,
     dest: (Address, u16),
     global_id: Option<[u8; 8]>,
-    payload: Option<Vec<u8>>,
+    payload: Option<&[u8]>,
 ) -> io::Result<Sub> {
     let lease = open_udp(ctx, global_id)?;
     let (tx, rx) = mpsc::channel(UPLINK_QUEUE);
@@ -492,65 +543,62 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
         // What goes out together: datagrams already waiting for one destination.
         let mut batch: Vec<Vec<u8>> = Vec::new();
         let mut charges: Vec<UdpCharge> = Vec::new();
-        let mut held: Option<Datagram> = None;
-        loop {
-            let next = match held.take() {
-                Some(datagram) => Some(datagram),
-                None => data_rx.recv().await,
-            };
-            let Some((addr, port, data, charge)) = next else { return };
-            let now = tokio::time::Instant::now();
-            let resolved = match &last {
-                // The own-address list may have been refreshed since: an
-                // address that became ours is resolved (and refused) again.
-                Some((a, p, sa, at))
-                    if *a == addr && *p == port && now < *at + UDP_RESOLVE_REUSE && !shared.local.contains(sa.ip()) =>
+        // Take only what's ready. Return channel slots in one operation
+        // per burst, but keep each datagram charged through its send.
+        let mut ready = Vec::new();
+        while data_rx.recv_many(&mut ready, GSO_MAX).await != 0 {
+            let mut requests = ready.drain(..).peekable();
+            while let Some((addr, port, data, charge)) = requests.next() {
+                let now = tokio::time::Instant::now();
+                let resolved = match &last {
+                    // The own-address list may have been refreshed since: an
+                    // address that became ours is resolved (and refused) again.
+                    Some((a, p, sa, at))
+                        if *a == addr
+                            && *p == port
+                            && now < *at + UDP_RESOLVE_REUSE
+                            && !shared.local.contains(sa.ip()) =>
+                    {
+                        Ok(*sa)
+                    }
+                    _ => {
+                        let r = shared
+                            .outbound
+                            .resolve_udp(&addr, port, &shared.local, prefer)
+                            .await
+                            .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
+                        if matches!(&addr, Address::V4(_)) {
+                            last = r.as_ref().ok().map(|sa| (addr.clone(), port, *sa, now));
+                        }
+                        r
+                    }
+                };
+                let Ok(sa) = resolved else { continue };
+                batch.push(data);
+                charges.push(charge);
+                while let Some((_, _, data, charge)) = requests.next_if(|(a, p, ..)| *a == addr && *p == port) {
+                    batch.push(data);
+                    charges.push(charge);
+                }
+                if bt.on {
+                    batch.retain(|data| !bt.blocks(sa, data));
+                }
+                if !batch.is_empty()
+                    && let Some(h) = &hub
+                    && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
                 {
-                    Ok(*sa)
-                }
-                _ => {
-                    let r = shared
-                        .outbound
-                        .resolve_udp(&addr, port, &shared.local, prefer)
-                        .await
-                        .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
-                    if matches!(&addr, Address::V4(_)) {
-                        last = r.as_ref().ok().map(|sa| (addr.clone(), port, *sa, now));
+                    // Replies from this destination belong to this sub-session.
+                    let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
+                    if before != seen || evicted || routed.len() >= ROUTE_CAP {
+                        routed.clear();
                     }
-                    r
+                    routed.insert(sa);
+                    seen = after;
                 }
-            };
-            let Ok(sa) = resolved else { continue };
-            batch.push(data);
-            charges.push(charge);
-            while batch.len() < GSO_MAX {
-                match data_rx.try_recv() {
-                    Ok((a, p, data, charge)) if a == addr && p == port => {
-                        batch.push(data);
-                        charges.push(charge);
-                    }
-                    other => {
-                        held = other.ok();
-                        break;
-                    }
-                }
+                sock.send_all(&batch, sa).await;
+                batch.clear();
+                charges.clear();
             }
-            batch.retain(|data| !bt.blocks(sa, data));
-            if !batch.is_empty()
-                && let Some(h) = &hub
-                && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
-            {
-                // Replies from this destination belong to this sub-session.
-                let (before, after, evicted) = h.route(sa, id, reply_tx.clone());
-                if before != seen || evicted || routed.len() >= ROUTE_CAP {
-                    routed.clear();
-                }
-                routed.insert(sa);
-                seen = after;
-            }
-            sock.send_all(&batch, sa).await;
-            batch.clear();
-            charges.clear();
         }
     };
     let down = async {
@@ -716,17 +764,12 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     let mut bt = BtFilter::new(outbound.block_bittorrent());
 
     let up = async {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut start = 0usize;
-        loop {
-            {
-                let Some(chunk) = rx.read_chunk().await? else {
-                    return Ok::<(), io::Error>(());
-                };
-                ctx.activity.touch();
-                ctx.count_up(chunk.len());
-                buf.extend_from_slice(chunk);
-            }
+        let mut pending = super::Fragments::default();
+        while let Some(chunk) = rx.read_chunk().await? {
+            ctx.activity.touch();
+            ctx.count_up(chunk.len());
+            let buf = pending.join(chunk);
+            let mut start = 0;
             let mut datagrams: Vec<&[u8]> = Vec::new();
             while buf.len() - start >= 2 {
                 let len = u16::from_be_bytes([buf[start], buf[start + 1]]) as usize;
@@ -740,14 +783,9 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                 start += 2 + len;
             }
             sock.send_all(&datagrams, target).await;
-            if start == buf.len() {
-                buf.clear();
-                start = 0;
-            } else if start >= 64 * 1024 {
-                buf.drain(..start);
-                start = 0;
-            }
+            pending.consumed(chunk, start);
         }
+        Ok::<(), io::Error>(())
     };
     let down = async {
         loop {

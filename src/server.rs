@@ -4,6 +4,7 @@ mod monitor;
 
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -155,32 +156,29 @@ impl Shared {
     }
 }
 
+/// Reject a literal star in the requested name. Check it only on a match
+/// so a long list of unrelated patterns doesn't scan the whole SNI each time.
+fn matches_pattern(pattern: &str, name: &str, single_label: bool) -> bool {
+    let matched = match pattern.strip_prefix("*.") {
+        Some(suffix) => name
+            .strip_suffix(suffix)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|labels| !labels.is_empty() && (!single_label || !labels.contains('.'))),
+        None => pattern == name,
+    };
+    matched && !name.contains('*')
+}
+
 /// `*.example.com` matches one or more labels in front of example.com.
 pub fn name_matches(pattern: &str, name: &str) -> bool {
-    if name.contains('*') {
-        return false;
-    }
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => {
-            name.len() > suffix.len() + 1
-                && name.ends_with(suffix)
-                && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
-        }
-        None => pattern == name,
-    }
+    matches_pattern(pattern, name, false)
 }
 
 /// `*.example.com` matches exactly one label in front of example.com, the
 /// way a certificate's wildcard does (RFC 6125 6.4.3). kTLS serves its own
 /// certificate, so it takes only the names that certificate can be valid for.
 pub fn cert_name_matches(pattern: &str, name: &str) -> bool {
-    if name.contains('*') {
-        return false;
-    }
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => name_matches(pattern, name) && !name[..name.len() - suffix.len() - 1].contains('.'),
-        None => pattern == name,
-    }
+    matches_pattern(pattern, name, true)
 }
 
 enum Route {
@@ -258,6 +256,10 @@ impl Limiter {
         if let Some(slot) = self.try_admit() {
             return slot;
         }
+        self.wait_for_slot().await
+    }
+
+    async fn wait_for_slot(self: &Arc<Self>) -> Admission {
         loop {
             // Register before rechecking to avoid missing a release.
             let freed = self.freed.notified();
@@ -537,11 +539,27 @@ struct Job {
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
 
-struct ActiveGuard(Arc<AtomicUsize>);
+/// Connection tasks stay on the worker's runtime. Share these handles
+/// locally instead of changing four cross-thread reference counts per job.
+struct WorkerState {
+    load: Arc<AtomicUsize>,
+    current: Current,
+    handshakes: Arc<Limiter>,
+    covers: Arc<Limiter>,
+}
+
+struct ActiveGuard(Rc<WorkerState>);
+
+impl WorkerState {
+    fn start(self: &Rc<Self>) -> ActiveGuard {
+        self.load.fetch_add(1, Ordering::Relaxed);
+        ActiveGuard(Rc::clone(self))
+    }
+}
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.load.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -562,11 +580,12 @@ impl Workers {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Two contiguous ranges walk the ring without a division per worker.
+        let round = |from| (from..n).chain(0..from);
         let start = *next % n;
-        let mut best = None;
+        let mut first = start;
         let mut best_load = usize::MAX;
-        for offset in 0..n {
-            let idx = (start + offset) % n;
+        for idx in round(start) {
             let cap = self.senders[idx].capacity();
             if cap == 0 {
                 continue;
@@ -575,16 +594,14 @@ impl Workers {
             let load = self.active[idx].load(Ordering::Relaxed) + queued;
             if load < best_load {
                 best_load = load;
-                best = Some(idx);
+                first = idx;
                 if load == 0 {
                     break;
                 }
             }
         }
-        let first = best.unwrap_or(start);
-        *next = (first + 1) % n;
-        for offset in 0..n {
-            let idx = (first + offset) % n;
+        *next = if first + 1 == n { 0 } else { first + 1 };
+        for idx in round(first) {
             match self.senders[idx].try_send(job) {
                 Ok(()) => return,
                 Err(e) => job = e.into_inner(),
@@ -622,11 +639,14 @@ impl WorkerThreads {
 /// caller's async context. Wait for initialization before reporting readiness.
 async fn spawn_worker(
     builder: std::thread::Builder,
-    run: impl FnOnce(tokio::runtime::Runtime) + Send + 'static,
+    run: impl FnOnce(tokio::runtime::LocalRuntime) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let (ready, started) = tokio::sync::oneshot::channel();
-    let worker = builder.spawn(
-        move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let worker = builder.spawn(move || {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build_local(Default::default())
+        {
             Ok(runtime) => {
                 if ready.send(Ok(())).is_ok() {
                     run(runtime);
@@ -635,8 +655,8 @@ async fn spawn_worker(
             Err(e) => {
                 let _ = ready.send(Err(e));
             }
-        },
-    )?;
+        }
+    })?;
     started.await.map_err(std::io::Error::other)??;
     Ok(worker)
 }
@@ -656,39 +676,35 @@ async fn spawn_workers(
     for i in 0..n {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(WORKER_QUEUE_CAPACITY);
         let load = Arc::new(AtomicUsize::new(0));
-        let worker_load = Arc::clone(&load);
-        let current = Arc::clone(current);
-        let handshakes = Arc::clone(handshakes);
-        let covers = Arc::clone(covers);
+        let worker = WorkerState {
+            load: Arc::clone(&load),
+            current: Arc::clone(current),
+            handshakes: Arc::clone(handshakes),
+            covers: Arc::clone(covers),
+        };
         let mut stop_rx = stopped.clone();
         let builder = std::thread::Builder::new().name(format!("worker-{i}"));
         let handle = spawn_worker(builder, move |runtime| {
-            let local = tokio::task::LocalSet::new();
+            let worker = Rc::new(worker);
             let dispatch = async move {
                 while let Some(job) = rx.recv().await {
                     let Ok(sock) = TcpStream::from_std(job.sock) else {
                         continue;
                     };
-                    worker_load.fetch_add(1, Ordering::Relaxed);
-                    let guard = ActiveGuard(Arc::clone(&worker_load));
-                    let current = Arc::clone(&current);
-                    let handshakes = Arc::clone(&handshakes);
-                    let covers = Arc::clone(&covers);
+                    let guard = worker.start();
                     tokio::task::spawn_local(async move {
-                        let _active = guard;
-                        handle(job.shared, &current, sock, job.peer, &handshakes, &covers).await;
+                        handle(&guard.0, job.shared, sock, job.peer).await;
                         drop(job.permit);
                     });
                 }
             };
-            local.block_on(&runtime, async {
+            runtime.block_on(async {
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => {}
                     () = dispatch => {}
                 }
             });
-            drop(local);
             // An already running system lookup cannot be cancelled.
             runtime.shutdown_background();
             drop(stop_rx);
@@ -806,7 +822,11 @@ async fn accept_loop(
 /// every slot stayed busy: the connection is then reset, like any other
 /// handshake that does not finish in time.
 async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Admission> {
-    match tokio::time::timeout(shared.config.handshake_timeout, handshakes.admit()).await {
+    // An uncontended handshake needs neither a clock read nor a timer.
+    if let Some(slot) = handshakes.try_admit() {
+        return Some(slot);
+    }
+    match tokio::time::timeout(shared.config.handshake_timeout, handshakes.wait_for_slot()).await {
         Ok(slot) => Some(slot),
         Err(_) => {
             crate::log!(1, "handshake_slots_exhausted", max = shared.config.max_handshakes);
@@ -815,16 +835,14 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
     }
 }
 
-async fn handle(
-    shared: Arc<Shared>,
-    current: &Current,
-    mut sock: TcpStream,
-    peer: SocketAddr,
-    handshakes: &Arc<Limiter>,
-    covers: &Arc<Limiter>,
-) {
+async fn handle(worker: &WorkerState, shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr) {
+    let WorkerState {
+        current,
+        handshakes,
+        covers,
+        ..
+    } = worker;
     crate::net::tune_stream(&sock);
-    let local = sock.local_addr().unwrap_or(peer);
     let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
         Ok(ReadHello::Hello(h)) => h,
         Ok(ReadHello::NotHello(bytes)) => return to_cover(&shared, sock, bytes, covers).await,
@@ -843,26 +861,28 @@ async fn handle(
             // with; don't carry it through the session.
             drop(hello);
             match result {
-                Ok(est) => run::run_ktls(shared, current, sock, est, peer, local).await,
+                Ok(est) => {
+                    let local = sock.local_addr().unwrap_or(peer);
+                    run::run_ktls(shared, current, sock, est, peer, local).await;
+                }
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
             }
         }
         Route::Reality => {
-            let Some(r) = shared.reality.clone() else { return };
+            let Some(r) = &shared.reality else { return };
             let Some(slot) = handshake_slot(&shared, handshakes).await else {
                 return net::set_linger_zero(&sock);
             };
             // A client that fails authentication takes its relay slot before
             // the cover is dialled, not after.
             let mut relay = None;
-            let outcome = reality::accept_with(&r, &mut sock, &hello, timeout, || {
+            let outcome = reality::accept_with(r, &mut sock, &hello, timeout, || {
                 relay = cover_slot(covers);
                 relay.is_some()
             })
             .await;
             drop(slot);
             drop(hello);
-            drop(r);
             match outcome {
                 Outcome::Established(est) => run::run_reality(shared, current, sock, est).await,
                 Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
@@ -950,6 +970,24 @@ mod tests {
             std::path::Path::new("."),
         )
         .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_admission_only_waits_under_pressure() {
+        let shared = Shared::build(test_config(), true, None).unwrap();
+        let slots = Limiter::new(1);
+        let start = tokio::time::Instant::now();
+        let first = handshake_slot(&shared, &slots).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(handshake_slot(&shared, &slots).await.is_none());
+        // Tokio rounds deadlines up to the next millisecond.
+        let timeout = shared.config.handshake_timeout;
+        assert!((timeout..=timeout + Duration::from_millis(1)).contains(&start.elapsed()));
+        assert_eq!(slots.available(), 0);
+        drop(first);
+        let now = tokio::time::Instant::now();
+        let _next = handshake_slot(&shared, &slots).await.unwrap();
+        assert_eq!(now.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -1100,6 +1138,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_local_job_before_first_poll_releases_its_load() {
+        let worker = Rc::new(WorkerState {
+            load: Arc::new(AtomicUsize::new(0)),
+            current: Arc::new(RwLock::new(Arc::new(Shared::build(test_config(), true, None).unwrap()))),
+            handshakes: Limiter::new(1),
+            covers: Limiter::new(1),
+        });
+        let local = tokio::task::LocalSet::new();
+        let active = worker.start();
+        let guard = worker.start();
+        let pending = local.spawn_local(async move {
+            std::future::pending::<()>().await;
+            drop(guard);
+        });
+        assert_eq!(worker.load.load(Ordering::Relaxed), 2);
+        pending.abort();
+        assert!(local.run_until(pending).await.unwrap_err().is_cancelled());
+        assert_eq!(worker.load.load(Ordering::Relaxed), 1);
+        drop(active);
+        assert_eq!(worker.load.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn workers_release_their_state_when_dispatch_stops() {
         let shared = Shared::build(test_config(), true, None).unwrap();
         let current: Current = Arc::new(RwLock::new(Arc::new(shared)));
@@ -1184,6 +1245,37 @@ mod tests {
         drop(first_rx.try_recv().unwrap());
         drop(second_rx.try_recv().unwrap());
         assert_eq!(limiter.available(), 3);
+    }
+
+    #[tokio::test]
+    async fn dispatch_rotates_equal_loads_and_wraps_past_a_closed_queue() {
+        let shared = Arc::new(Shared::build(test_config(), true, None).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let sock = std::net::TcpStream::connect(peer).unwrap();
+        let limiter = Limiter::new(1);
+        let mut job = Job {
+            sock,
+            peer,
+            shared,
+            permit: limiter.try_admit().unwrap(),
+        };
+        let (senders, mut queues): (Vec<_>, Vec<_>) = (0..3).map(|_| tokio::sync::mpsc::channel(1)).unzip();
+        let workers = Workers {
+            senders,
+            active: (0..3).map(|_| Arc::new(AtomicUsize::new(2))).collect(),
+            rejected: AtomicU64::new(0),
+        };
+        let mut next = 2;
+        for i in [2, 0, 1] {
+            workers.dispatch(job, &mut next);
+            job = queues[i].try_recv().unwrap();
+        }
+        queues[2].close();
+        workers.dispatch(job, &mut next);
+        assert!(queues[0].try_recv().is_ok());
+        assert_eq!(workers.rejected.load(Ordering::Relaxed), 0);
+        assert_eq!(limiter.available(), 1);
     }
 
     #[tokio::test]
@@ -1317,5 +1409,18 @@ mod tests {
         assert!(!cert_name_matches("*.example.com", "a.b.example.com"));
         assert!(!cert_name_matches("*.example.com", "example.com"));
         assert!(cert_name_matches("example.com", "example.com"));
+        for matcher in [name_matches, cert_name_matches] {
+            for name in [
+                "*.example.com",
+                "a*.example.com",
+                ".example.com",
+                "example.com",
+                "aexample.com",
+            ] {
+                assert!(!matcher("*.example.com", name), "{name}");
+            }
+            assert!(!matcher("a*b.example.com", "a*b.example.com"));
+            assert!(matcher("*.example.com", "a.example.com"));
+        }
     }
 }

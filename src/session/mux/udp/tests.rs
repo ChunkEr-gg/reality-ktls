@@ -75,22 +75,85 @@ fn a_queued_datagram_pays_for_its_domain() {
     let each = mem::size_of::<Datagram>() + name.len() + 1;
     for dest in [None, Some((Address::Domain(name), 80))] {
         q.store(MAX_UDP_BACKLOG - each + 1, Ordering::Relaxed);
-        sub.enqueue(&q, dest.clone(), vec![0]);
+        sub.enqueue(&q, dest.clone(), &[0]);
         assert!(rx.try_recv().is_err(), "admitted a datagram one byte over the limit");
         q.store(MAX_UDP_BACKLOG - each, Ordering::Relaxed);
-        sub.enqueue(&q, dest, vec![0]);
+        sub.enqueue(&q, dest, &[0]);
         assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG);
         drop(rx.try_recv().unwrap());
         assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG - each);
     }
     q.store(0, Ordering::Relaxed);
+    sub.enqueue(&q, None, &[0; MAX_UDP_PAYLOAD + 1]);
+    assert_eq!(q.load(Ordering::Relaxed), 0);
+    assert_eq!(sub.tx.capacity(), 2);
     for _ in 0..3 {
-        sub.enqueue(&q, None, vec![0]);
+        sub.enqueue(&q, None, &[0]);
     }
-    assert_eq!(q.load(Ordering::Relaxed), 2 * each, "full channel refunded the third");
+    assert_eq!(q.load(Ordering::Relaxed), 2 * each, "full channel dropped the third");
     drop(rx);
-    sub.enqueue(&q, None, vec![0]);
+    sub.enqueue(&q, None, &[0]);
     assert_eq!(q.load(Ordering::Relaxed), 0, "closed channel holds no charge");
+}
+
+#[test]
+fn a_udp_burst_stops_at_the_first_frame_it_does_not_own() {
+    let queued = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::channel(GSO_MAX);
+    let (end, _) = oneshot::channel();
+    let sub = UdpSub {
+        dest: v4(53),
+        tx,
+        _end: end,
+    };
+    let keep = |id, data: &[u8]| frame(id, codec::STATUS_KEEP, OPT_DATA, None, &[], Some(data));
+    let one = keep(7, b"one");
+    let mut two = Vec::new();
+    codec::encode_udp(&mut two, 7, &v4(54).0, 54, None, b"two");
+    let mut burst = one.clone();
+    burst.extend(keep(7, b""));
+    burst.extend(keep(7, &[0; MAX_UDP_PAYLOAD + 1]));
+    burst.extend(&two);
+    let incomplete = &two[..two.len() - 1];
+    let malformed = &[0, 3, 0, 7, codec::STATUS_KEEP, OPT_DATA];
+    for tail in [
+        &keep(8, b"other")[..],
+        &frame(7, STATUS_END, OPT_DATA, None, &[], Some(b"end")),
+        &frame(7, STATUS_NEW, 0, Some((NET_UDP, v4(80).0, 80)), &[], None),
+        incomplete,
+        malformed,
+    ] {
+        let input = [&burst[..], tail].concat();
+        let mut rest = &input[..];
+        sub.enqueue_keeps(&queued, 7, &mut rest);
+        assert_eq!(rest, tail);
+        assert_eq!(sub.tx.capacity(), GSO_MAX - 2);
+        for (expected, data) in [(53, b"one"), (54, b"two")] {
+            let (addr, port, payload, _charge) = rx.try_recv().unwrap();
+            assert_eq!((addr, port), v4(expected));
+            assert_eq!(payload, data);
+        }
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+    }
+    assert!(codec::parse_request(incomplete).unwrap().is_none());
+    assert!(codec::parse_request(malformed).is_err());
+
+    let run = one.repeat(GSO_MAX + 1);
+    let mut rest = &run[..];
+    sub.enqueue_keeps(&queued, 7, &mut rest);
+    assert_eq!(rest, one, "the first unreserved frame stays in the input");
+    for _ in 0..GSO_MAX {
+        assert_eq!(rx.try_recv().unwrap().2, b"one");
+    }
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+
+    // If there is not room for a whole burst, leave it to single admissions.
+    sub.enqueue(&queued, None, b"first");
+    let mut rest = &burst[..];
+    sub.enqueue_keeps(&queued, 7, &mut rest);
+    assert_eq!(rest, burst);
+    assert_eq!(rx.try_recv().unwrap().2, b"first");
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -320,6 +383,45 @@ async fn the_hub_batches_per_sub_session() {
     assert_eq!(messages, 2, "one for each run between the other peer's datagrams");
     assert_eq!(a_rx.recv().await.unwrap(), b"full");
     assert!(a_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_queued_burst_preserves_destinations_order_and_the_last_datagram_on_end() {
+    let ctx = test_ctx();
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peers = [&a, &b];
+    let mut expected = [Vec::new(), Vec::new()];
+    let mut wire = Vec::new();
+    for i in 0..GSO_MAX + 7 {
+        let index = (i / 3) % 2;
+        let (addr, port) = v4(peers[index].local_addr().unwrap().port());
+        let data = (i as u16).to_be_bytes();
+        let gid = (i == 0).then_some([1; 8]);
+        codec::encode_udp(&mut wire, 7, &addr, port, gid.as_ref(), &data);
+        expected[index].push(data);
+    }
+    // End the first read midway through the last payload. The decoder must
+    // keep the incomplete frame, even after a full burst plus several Keeps.
+    let mut tail = wire.split_off(wire.len() - 1);
+    codec::encode_end(&mut tail, 7, 0);
+    run_mux(&ctx, |up, _| async move {
+        up.send(wire).unwrap();
+        up.send(tail).unwrap();
+    })
+    .await;
+
+    for (peer, packets) in peers.into_iter().zip(expected) {
+        for packet in packets {
+            let mut buf = [0; 3];
+            let n = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf))
+                .await
+                .expect("missing datagram")
+                .unwrap();
+            assert_eq!(buf[..n], packet);
+        }
+        assert_eq!(peer.try_recv(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
 }
 
 /// Sent and blocked datagrams give their share of the session's budget
