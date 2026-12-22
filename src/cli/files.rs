@@ -204,7 +204,7 @@ pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
         return 0;
     };
     let standalone = crate::config::check_monitor_bind(&c).is_ok();
-    if crate::server::Shared::build(c, true, None).is_err() {
+    if crate::server::preflight(&c).is_err() {
         return 1;
     }
     if standalone { 3 } else { 2 }

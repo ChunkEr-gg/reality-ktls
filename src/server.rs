@@ -72,6 +72,28 @@ pub struct Shared {
     pub kernel: KernelCaps,
 }
 
+/// Offline validation for administrative commands. Listener checks depend on
+/// socket activation and stay with the caller. No workers, probes or caches.
+pub fn preflight(config: &Config) -> Result<(), String> {
+    if let Some(log) = &config.log_file {
+        match std::fs::metadata(&log.path) {
+            Ok(meta) if meta.is_dir() => return Err(format!("log_file: `{}` is a directory", log.path.display())),
+            // Startup creates any missing parent directories.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("log_file: `{}`: {e}", log.path.display()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(r) = &config.reality {
+        reality::auth::load_key(r)?;
+    }
+    if let Some(k) = &config.ktls {
+        crate::ktls::accept::load_server_pair(k)?;
+    }
+    Ok(())
+}
+
 impl Shared {
     pub fn build(config: Config, no_kernel: bool, previous: Option<&Shared>) -> Result<Self, String> {
         // `[ktls].kernel = false` is a global disable; `--no-kernel-tls` too.
@@ -83,7 +105,7 @@ impl Shared {
         };
         let reality = match &config.reality {
             Some(r) => {
-                let mut state = RealityState::new(r, &config.users)?;
+                let mut state = RealityState::build(r, &config.users)?;
                 if let Some(old) = previous.and_then(|p| p.reality.as_deref()) {
                     state.carry_over(old);
                 }
@@ -91,24 +113,7 @@ impl Shared {
             }
             None => None,
         };
-        let ktls = match &config.ktls {
-            Some(k) => {
-                let mut k = k.clone();
-                k.kernel &= !no_kernel;
-                match KtlsState::new(&k) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        // This generation never goes live; don't leave its
-                        // cover prober dialling in the background.
-                        if let Some(r) = &reality {
-                            r.covers.stop_prober();
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            None => None,
-        };
+        let ktls = config.ktls.as_ref().map(KtlsState::new).transpose()?;
         // Keep the DNS cache across a reload that leaves `[dns]` alone.
         let resolver = previous
             .map(|p| p.outbound.resolver())
@@ -319,6 +324,9 @@ pub async fn serve(
     let covers = Limiter::new(cover_slots(config.max_connections));
     let metrics_listen = config.metrics_listen;
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
+    if let Some(r) = &shared.reality {
+        r.covers.start_prober();
+    }
     log_ready(&shared, no_kernel);
     let stats = Arc::clone(&shared.stats);
     let current: Current = Arc::new(RwLock::new(shared));
@@ -403,6 +411,9 @@ pub async fn serve(
                         // Retire the old generation's prober only now that the
                         // new one is built: a failed reload must leave the live
                         // generation still probing its covers.
+                        if let Some(r) = &new.reality {
+                            r.covers.start_prober();
+                        }
                         if let Some(old) = &previous
                             && let Some(r) = &old.reality
                         {

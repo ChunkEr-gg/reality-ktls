@@ -23,18 +23,7 @@ pub struct KtlsState {
 
 impl KtlsState {
     pub fn new(cfg: &config::Ktls) -> Result<Self, String> {
-        let certs = load_chain(&cfg.cert, &cfg.domains)?;
-        // Not refused: a restart that refuses it would take REALITY down too,
-        // and a renewal plus reload fixes it. Said loudly instead.
-        if let Err(e) = still_valid(&certs[0], unix_now()) {
-            crate::log!(
-                0,
-                "ktls_certificate_expired",
-                path = cfg.cert.display(),
-                note = format!("{e}; verifying clients fail until it is renewed and reloaded")
-            );
-        }
-        let mut server_config = with_key(cfg, certs)?;
+        let mut server_config = load_server_pair(cfg)?;
         server_config.alpn_protocols = cfg.alpn.clone();
         server_config.enable_secret_extraction = true;
         server_config.send_tls13_tickets = 2;
@@ -44,6 +33,22 @@ impl KtlsState {
             server_config: Arc::new(server_config),
         })
     }
+}
+
+/// Validate server credentials without starting a ticket service or session cache.
+pub fn load_server_pair(cfg: &config::Ktls) -> Result<rustls::ServerConfig, String> {
+    let certs = load_chain(&cfg.cert, &cfg.domains)?;
+    // Not refused: a restart that refuses it would take REALITY down too,
+    // and a renewal plus reload fixes it. Said loudly instead.
+    if let Err(e) = still_valid(&certs[0], unix_now()) {
+        crate::log!(
+            0,
+            "ktls_certificate_expired",
+            path = cfg.cert.display(),
+            note = format!("{e}; verifying clients fail until it is renewed and reloaded")
+        );
+    }
+    with_key(cfg, certs)
 }
 
 /// A server config for `certs` and the key at `cfg.key`, which must load and

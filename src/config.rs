@@ -1,5 +1,6 @@
 //! TOML configuration: schema, defaults and validation into [`Config`].
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -493,6 +494,11 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
         return Err("users: at least one [[users]] entry is required".into());
     }
 
+    // Only used during parsing. Retain configuration order and keep runtime
+    // user matching independent of these temporary indices.
+    let mut names = HashSet::with_capacity(raw.users.len());
+    let mut uuids = HashSet::with_capacity(raw.users.len());
+    let mut short_ids = HashSet::new();
     let mut users = Vec::with_capacity(raw.users.len());
     for u in raw.users {
         if u.name.is_empty() || u.name.starts_with('-') || u.name.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -520,13 +526,13 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
         };
         // Names identify users to the operator (logs, share links, the menu
         // and `user remove`), so two of one name would be ambiguous there.
-        if users.iter().any(|o: &User| o.name == u.name) {
+        if !names.insert(u.name.clone()) {
             return Err(format!("user `{}`: duplicate name", u.name));
         }
-        if users.iter().any(|o: &User| o.uuid == uuid) {
+        if !uuids.insert(uuid) {
             return Err(format!("user `{}`: duplicate uuid", u.name));
         }
-        if reality.is_some() && users.iter().any(|o: &User| o.short_id == short_id) {
+        if reality.is_some() && !short_ids.insert(short_id) {
             return Err(format!("user `{}`: duplicate short_id", u.name));
         }
         users.push(User {
@@ -925,6 +931,27 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         );
         assert_eq!(line_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_column("é=", 2), (1, 2));
+    }
+
+    #[test]
+    fn duplicate_checks_preserve_error_order_and_ignore_tls_only_short_ids() {
+        let first = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let second = "c831381d-6324-4d53-ad4f-8cda48b30811";
+        let user = |name, uuid| format!("[[users]]\nname=\"{name}\"\nuuid=\"{uuid}\"\nshort_id=\"ab\"\n");
+        let reality = format!("[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n");
+        let one = user("alice", first);
+        for (name, uuid, error) in [
+            ("alice", first, "duplicate name"),
+            ("bob", first, "duplicate uuid"),
+            ("bob", second, "duplicate short_id"),
+        ] {
+            let text = format!("{reality}{one}{}", user(name, uuid));
+            assert!(parse(&text, Path::new(".")).unwrap_err().contains(error));
+        }
+        let tls = "[ktls]\ndomains=[\"vpn.example.org\"]\ncert=\"cert.pem\"\nkey=\"key.pem\"\n";
+        let cfg = parse(&format!("{tls}{one}{}", user("bob", second)), Path::new(".")).unwrap();
+        assert_eq!(cfg.users[0].name, "alice");
+        assert_eq!(cfg.users[1].name, "bob");
     }
 
     #[test]

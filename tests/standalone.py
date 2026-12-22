@@ -152,6 +152,13 @@ uuid = "{uuid}"
     write_config(user)
     def cli(*args):
         return subprocess.check_output([binary, *args], cwd=work, env={"PATH": "", "HOME": str(work)})
+    write_config(user, 'log_file = "future/logs/service.log"')
+    cli("check", "-c", config)
+    assert not (work / "future").exists(), "check should never create runtime directories"
+    for invalid in (".", "cert.pem/service.log"):
+        write_config(user, f'log_file = "{invalid}"')
+        assert subprocess.run([binary, "check", "-c", config], capture_output=True).returncode != 0
+    write_config(user)
     cli("check", "-c", config)
     link = work / "profile"
     link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))

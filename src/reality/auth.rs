@@ -48,9 +48,13 @@ struct Bucket {
     last: Instant,
 }
 
+pub fn load_key(cfg: &config::Reality) -> Result<StaticX25519, String> {
+    StaticX25519::new(&cfg.private_key).ok_or_else(|| "reality: invalid X25519 private key".into())
+}
+
 impl Authenticator {
     pub fn new(cfg: &config::Reality, users: &[config::User]) -> Result<Self, String> {
-        let key = StaticX25519::new(&cfg.private_key).ok_or("reality: invalid X25519 private key")?;
+        let key = load_key(cfg)?;
         let now = Instant::now();
         Ok(Authenticator {
             key,

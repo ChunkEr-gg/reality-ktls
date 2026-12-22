@@ -99,9 +99,10 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
         }
         _ => return Err("user: list | add NAME [UUID] | remove NAME".into()),
     };
-    let new = crate::config::parse(&d.text(), base)?;
-    crate::server::Shared::build(new.clone(), true, None)?;
-    files::edit(config_path, d.source(), &d.text())?;
+    let proposed = d.text();
+    let new = crate::config::parse(&proposed, base)?;
+    crate::server::preflight(&new)?;
+    files::edit(config_path, d.source(), &proposed)?;
     if action.0 == "add" {
         actions::print_links(&mut t, &new, action.1, None);
     } else {
