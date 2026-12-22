@@ -247,7 +247,7 @@ async fn dispatch(
     tx.set_prefix(vless::RESPONSE_HEADER);
     let started = tokio::time::Instant::now();
     let idle = shared.config.idle_timeout;
-    let name = shared.config.users[user].name.clone();
+    let name = &shared.config.users[user].name;
     let command = match request.command {
         Command::Tcp => "tcp",
         Command::Udp => "udp",
@@ -262,11 +262,11 @@ async fn dispatch(
         command = command,
         vision = vision
     );
-    // (bytes up, bytes down, details) whether or not the session failed.
-    let mut moved = (0_u64, 0_u64, String::new());
+    // Preserve partial counts even if the relay fails. Only TCP can splice.
+    let mut moved = (0, 0, None);
     let result: io::Result<()> = match request.command {
         Command::Tcp => {
-            let Some((addr, port)) = request.dest.clone() else {
+            let Some((addr, port)) = request.dest else {
                 return abort(client);
             };
             match shared.outbound.dial_tcp(&addr.host(), port, &shared.local).await {
@@ -283,17 +283,7 @@ async fn dispatch(
                         abort(&dest);
                     }
                     let t = totals.get();
-                    moved = (
-                        t.up,
-                        t.down,
-                        format!(
-                            " splice_up={} splice_down={} ktls_rx={} ktls_tx={}",
-                            t.up_spliced,
-                            t.down_spliced,
-                            rx.is_kernel(),
-                            tx.is_kernel()
-                        ),
-                    );
+                    moved = (t.up, t.down, Some((t.up_spliced, t.down_spliced)));
                     r
                 }
             }
@@ -317,7 +307,6 @@ async fn dispatch(
                 } else {
                     let dest = request
                         .dest
-                        .clone()
                         .ok_or_else(|| io::Error::other("udp without destination"))?;
                     mux::serve_udp(&ctx, rx, tx, dest).await
                 }
@@ -334,17 +323,21 @@ async fn dispatch(
             {
                 r = Err(io::Error::new(io::ErrorKind::TimedOut, "close timed out"));
             }
-            moved = (
-                ctx.up.get(),
-                ctx.down.get(),
-                format!(" ktls_rx={} ktls_tx={}", rx.is_kernel(), tx.is_kernel()),
-            );
+            moved = (ctx.up.get(), ctx.down.get(), None);
             r
         }
     };
-    let secs = format!("{:.1}", started.elapsed().as_secs_f64());
-    let (up, down, details) = moved;
+    let (up, down, spliced) = moved;
     shared.stats.record_session(path, result.is_ok(), up, down);
+    // Write straight into the log line, and do no formatting at lower levels.
+    let details = std::fmt::from_fn(|f| {
+        if let Some((u, d)) = spliced {
+            write!(f, " splice_up={u} splice_down={d}")?;
+        } else if request.command == Command::Tcp {
+            return Ok(()); // Dial failed before the relay started.
+        }
+        write!(f, " ktls_rx={} ktls_tx={}", rx.is_kernel(), tx.is_kernel())
+    });
     match result {
         Ok(()) => crate::log!(
             2,
@@ -353,7 +346,7 @@ async fn dispatch(
             user = name,
             command = command,
             vision = vision,
-            secs = secs,
+            secs = format_args!("{:.1}", started.elapsed().as_secs_f64()),
             up = up,
             down = down,
             detail = format_args!("ok{details}")
@@ -367,7 +360,7 @@ async fn dispatch(
                 user = name,
                 command = command,
                 vision = vision,
-                secs = secs,
+                secs = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                 up = up,
                 down = down,
                 detail = format_args!("failed{details}"),
