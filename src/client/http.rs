@@ -80,7 +80,7 @@ fn is_hop_by_hop(name: &str, nominated: &[String]) -> bool {
         || nominated.iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
-async fn read_http_request(local: &mut TcpStream) -> io::Result<Option<ParsedRequest>> {
+async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Option<ParsedRequest>> {
     let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
@@ -158,10 +158,12 @@ async fn read_http_request(local: &mut TcpStream) -> io::Result<Option<ParsedReq
     }
 
     // Plain HTTP proxy request: `METHOD http://host[:port]/path HTTP/1.1`
-    if target.len() < 7 || !target[..7].eq_ignore_ascii_case("http://") {
+    let Some((_, after_scheme)) = target
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+    else {
         return Err(invalid("expected http:// URI"));
-    }
-    let after_scheme = &target[7..];
+    };
     let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
     let (authority, path_prefix, path_rest) = match without_frag.find(['/', '?']) {
         Some(idx) if without_frag.as_bytes()[idx] == b'?' => (&without_frag[..idx], "/", &without_frag[idx..]),
@@ -182,22 +184,40 @@ async fn read_http_request(local: &mut TcpStream) -> io::Result<Option<ParsedReq
     rewritten.extend_from_slice(version.as_bytes());
     rewritten.extend_from_slice(b"\r\n");
 
-    let mut has_host = false;
+    let mut content_length = None;
+    let mut transfer_encoding = false;
     for (name, line) in headers {
-        if is_hop_by_hop(name, &nominated) {
+        // The stream forwards body bytes unchanged. Dropping a framing
+        // field here would give the recipient a different message length.
+        let skip = is_hop_by_hop(name, &nominated);
+        if name.eq_ignore_ascii_case("content-length") {
+            let value = line[name.len() + 1..].trim_matches([' ', '\t']);
+            if skip || transfer_encoding || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("invalid Content-Length"));
+            }
+            let n = value.parse::<u64>().map_err(|_| invalid("invalid Content-Length"))?;
+            if let Some(old) = content_length {
+                if old != n {
+                    return Err(invalid("conflicting Content-Length"));
+                }
+                continue;
+            }
+            content_length = Some(n);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if skip || content_length.is_some() {
+                return Err(invalid("ambiguous Transfer-Encoding"));
+            }
+            transfer_encoding = true;
+        } else if skip || name.eq_ignore_ascii_case("host") {
             continue;
-        }
-        if name.eq_ignore_ascii_case("host") {
-            has_host = true;
         }
         rewritten.extend_from_slice(line.as_bytes());
         rewritten.extend_from_slice(b"\r\n");
     }
-    if !has_host {
-        rewritten.extend_from_slice(b"Host: ");
-        rewritten.extend_from_slice(authority.as_bytes());
-        rewritten.extend_from_slice(b"\r\n");
-    }
+    // The absolute URI determines both the tunnel destination and Host.
+    rewritten.extend_from_slice(b"Host: ");
+    rewritten.extend_from_slice(authority.as_bytes());
+    rewritten.extend_from_slice(b"\r\n");
     // Single-request tunnel: instruct the origin to close after the response so
     // the connection does not sit open until idle_timeout.
     rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
@@ -247,7 +267,6 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<(Ad
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use tokio::net::TcpListener;
 
     #[test]
     fn authority_parses_v4_v6_and_domains() {
@@ -275,25 +294,81 @@ mod tests {
         assert!(parse_authority("::1", Some(80)).is_err());
     }
 
+    async fn parse_raw(mut raw: &[u8]) -> io::Result<Option<ParsedRequest>> {
+        read_http_request(&mut raw).await
+    }
+
+    #[tokio::test]
+    async fn malformed_schemes_return_an_error_at_any_utf8_boundary() {
+        for prefix in 0..8 {
+            let request = format!("GET {}λ.invalid/ HTTP/1.1\r\n\r\n", "a".repeat(prefix));
+            assert!(matches!(parse_raw(request.as_bytes()).await, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_uses_the_uri_authority_and_keeps_the_body() {
+        let req = b"POST http://[::1]:8181/upload HTTP/1.1\r\n\
+            Host: stale.example\r\n\
+            Content-Length: 4\r\n\r\n\xffxyz";
+        let Some(ParsedRequest::Forward { dest, rewritten }) = parse_raw(req).await.unwrap() else {
+            panic!("expected Forward");
+        };
+        assert_eq!(dest, (Address::V6(Ipv6Addr::LOCALHOST), 8181));
+        assert_eq!(
+            rewritten,
+            b"POST /upload HTTP/1.1\r\nContent-Length: 4\r\nHost: [::1]:8181\r\nConnection: close\r\n\r\n\xffxyz"
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarding_preserves_unambiguous_body_lengths() {
+        let request = |headers: &str| format!("POST http://example.org HTTP/1.1\r\n{headers}\r\n\r\n");
+        for fields in [
+            "Content-Length: -1",
+            "Content-Length: 2\r\nContent-Length: 3",
+            "Content-Length: 2\r\nTransfer-Encoding: chunked",
+            "Connection: content-length\r\nContent-Length: 4",
+            "Connection: transfer-encoding\r\nTransfer-Encoding: chunked",
+        ] {
+            assert!(parse_raw(request(fields).as_bytes()).await.is_err(), "{fields}");
+        }
+        for fields in ["Content-Length: 0", "Transfer-Encoding: chunked"] {
+            let Some(ParsedRequest::Forward { rewritten, .. }) = parse_raw(request(fields).as_bytes()).await.unwrap()
+            else {
+                panic!("expected Forward");
+            };
+            assert!(String::from_utf8(rewritten).unwrap().contains(fields));
+        }
+        let repeated = request("Content-Length: 0\r\ncontent-length: 0");
+        let Some(ParsedRequest::Forward { rewritten, .. }) = parse_raw(repeated.as_bytes()).await.unwrap() else {
+            panic!("expected Forward");
+        };
+        let head = String::from_utf8(rewritten).unwrap().to_ascii_lowercase();
+        assert_eq!(head.matches("content-length:").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn connect_keeps_initial_bytes_and_bounds_only_the_header() {
+        let mut req = b"CONNECT example.org:443 HTTP/1.1\r\nX-Fill: ".to_vec();
+        req.resize(MAX_HEAD - 4, b'a');
+        req.extend_from_slice(b"\r\n\r\n");
+        let Some(ParsedRequest::Connect { dest, .. }) = parse_raw(&req).await.unwrap() else {
+            panic!("expected CONNECT");
+        };
+        assert_eq!(dest, (Address::Domain("example.org".into()), 443));
+        req.insert(MAX_HEAD - 4, b'a');
+        assert!(parse_raw(&req).await.is_err());
+
+        let req = b"CONNECT example.org:443 HTTP/1.1\r\n\r\n\x16\x03\x01\xff";
+        let Some(ParsedRequest::Connect { initial, .. }) = parse_raw(req).await.unwrap() else {
+            panic!("expected CONNECT");
+        };
+        assert_eq!(initial, [0x16, 3, 1, 0xff]);
+    }
+
     #[tokio::test]
     async fn forward_strips_hop_by_hop_adds_close_and_rejects_smuggling() {
-        use tokio::io::AsyncWriteExt;
-
-        async fn parse_raw(raw: &[u8]) -> io::Result<Option<ParsedRequest>> {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            let data = raw.to_vec();
-            let client = tokio::spawn(async move {
-                let mut s = TcpStream::connect(addr).await.unwrap();
-                s.write_all(&data).await.unwrap();
-                s.shutdown().await.unwrap();
-            });
-            let (mut srv, _) = l.accept().await.unwrap();
-            let res = read_http_request(&mut srv).await;
-            client.await.unwrap();
-            res
-        }
-
         // Case-insensitive scheme, query-only path, fragment stripped, hop-by-hop + Connection-nominated headers stripped, Connection: close added.
         let req = b"GET HTTP://example.com?a=1#frag HTTP/1.1\r\n\
             Host: example.com\r\n\
