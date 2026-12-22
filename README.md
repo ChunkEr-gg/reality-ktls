@@ -375,8 +375,11 @@ egress is enabled. A UDP service can use the same address and port.
 On reload, listener changes wait for restart while user and routing changes take effect.
 
 Each worker accepts up to 64 queued connections. Dispatch picks the least-loaded
-worker (active connections plus queued jobs) and tries other workers before
-closing a connection and counting a rejection. `/metrics` exposes
+worker (active connections plus queued jobs). If every queue is full, each
+listener pauses acceptance for up to 50 ms while waiting for any worker to
+make room. The waiting connection counts toward `max_connections`. If the
+wait expires or all workers stop, the server closes the connection and
+counts a queue rejection. `/metrics` exposes
 `reality_ktls_ready`, `reality_ktls_admitted_connections`,
 `reality_ktls_queue_depth`, `reality_ktls_queue_capacity`,
 `reality_ktls_queue_rejections_total`, `reality_ktls_handshakes_active`,
