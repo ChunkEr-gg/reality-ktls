@@ -2,11 +2,12 @@
 
 use std::ffi::CString;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::files;
 use super::term::Res;
 use crate::net::Reload;
 
@@ -449,24 +450,6 @@ pub fn give_group(path: &Path, group: &str) -> Res<()> {
     Ok(())
 }
 
-/// fsyncs `path`'s directory, so a rename into it survives a crash. Best
-/// effort where it cannot be done: a directory this user may write but not
-/// read (no fd to sync), or a filesystem that cannot sync one (EINVAL). A
-/// sync that is attempted and fails (EIO) is an error.
-pub(super) fn sync_dir(path: &Path) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let Ok(d) = std::fs::File::open(dir) else {
-        return Ok(());
-    };
-    match d.sync_all() {
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
-        r => r,
-    }
-}
-
 /// Creates the service account when it is missing; true when created.
 pub fn ensure_account() -> Res<bool> {
     let has_user = user_ids(ACCOUNT).is_some();
@@ -508,31 +491,16 @@ pub fn install_binary() -> Res<PathBuf> {
         && std::fs::canonicalize(&target).is_ok_and(|t| std::fs::canonicalize(&me).is_ok_and(|m| m == t));
     let hook_copy = Path::new(HOOK_BIN_PATH);
     let mut staged = Vec::new();
-    let mut stage_all = || -> Res<()> {
-        if hook_copy.exists() {
-            staged.push((stage_binary(&me, hook_copy, &root_only)?, hook_copy.to_path_buf()));
-        }
-        if !same {
-            staged.push((stage_binary(&me, &target, &|_| true)?, target.clone()));
-        }
-        Ok(())
-    };
-    if let Err(e) = stage_all() {
-        for (tmp, _) in &staged {
-            let _ = std::fs::remove_file(tmp);
-        }
-        return Err(e);
+    if hook_copy.exists() {
+        staged.push((stage_binary(&me, hook_copy, &root_only)?, hook_copy));
     }
-    // The service binary last: if it cannot move, the hook already checks
-    // with the new build, which is harmless.
-    for (i, (tmp, to)) in staged.iter().enumerate() {
-        if let Err(e) = std::fs::rename(tmp, to) {
-            for (left, _) in &staged[i..] {
-                let _ = std::fs::remove_file(left);
-            }
-            return Err(format!("{}: {e}", to.display()));
-        }
-        let _ = sync_dir(to);
+    if !same {
+        staged.push((stage_binary(&me, &target, &|_| true)?, target.as_path()));
+    }
+    // Install the service binary last. Dropping an uncommitted TempPath
+    // removes its staging file on either a copy or a rename failure.
+    for (tmp, to) in staged {
+        files::publish(tmp, to)?;
     }
     Ok(target)
 }
@@ -552,11 +520,7 @@ pub fn binary_for_hook() -> Res<PathBuf> {
         HookBinary::Use(p) => Ok(p),
         HookBinary::Copy(p) => {
             let tmp = stage_binary(&me, &p, &root_only)?;
-            if let Err(e) = std::fs::rename(&tmp, &p) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("{}: {e}", p.display()));
-            }
-            let _ = sync_dir(&p);
+            files::publish(tmp, &p)?;
             Ok(p)
         }
     }
@@ -614,7 +578,7 @@ fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool)
 /// replacing a running binary in place fails with ETXTBSY. Every directory
 /// above `to` must pass `dir_ok`, so a copy a root hook will run cannot sit
 /// where someone else could swap it.
-fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<PathBuf> {
+fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<tempfile::TempPath> {
     if let Some(dir) = to.parent() {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -628,60 +592,14 @@ fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<P
             ));
         }
     }
-    let mut tmp = to.as_os_str().to_owned();
-    tmp.push(format!(
-        ".new-{}-{}",
-        std::process::id(),
-        crate::util::hex(&crate::util::random_bytes::<6>())
-    ));
-    let tmp = PathBuf::from(tmp);
     let mut src = std::fs::File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    let mut dst = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let copy_res = (|| -> std::io::Result<()> {
-        std::io::copy(&mut src, &mut dst)?;
-        dst.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-        dst.sync_all()
-    })();
-    if let Err(e) = copy_res {
-        drop(dst);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", tmp.display()));
-    }
-    Ok(tmp)
+    files::stage_file(to, 0o755, |dst| std::io::copy(&mut src, dst).map(drop))
 }
 
-fn write_system_file(path: &str, contents: &str, mode: u32) -> Res<()> {
-    let p = Path::new(path);
-    let mut tmp = p.as_os_str().to_owned();
-    tmp.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        crate::util::hex(&crate::util::random_bytes::<4>())
-    ));
-    let tmp = PathBuf::from(tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(|e| format!("{path}: {e}"))?;
-    let res = (|| -> std::io::Result<()> {
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, p)?;
-        sync_dir(p)
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{path}: {e}"));
-    }
-    Ok(())
+pub(super) fn write_system_file(path: &str, contents: &str, mode: u32) -> Res<()> {
+    let path = Path::new(path);
+    let staged = files::stage_file(path, mode, |file| file.write_all(contents.as_bytes()))?;
+    files::publish(staged, path)
 }
 
 pub fn write_unit(bin: &Path, config: &Path) -> Res<()> {
@@ -739,6 +657,7 @@ pub fn remove_unit() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn service_target_uses_actual_arguments_including_spaces_and_specifiers() {
@@ -938,6 +857,40 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!readable_by("no-such-user-rk", &[&f]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staging_does_not_leave_an_executable_on_an_abandoned_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dest = dir.path().join("installed");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        let staged = stage_binary(&src, &dest, &|_| true).unwrap();
+        let name = staged.to_path_buf();
+        assert_eq!(std::fs::read(&name).unwrap(), b"new");
+        assert_eq!(name.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        drop(staged);
+        assert!(!name.exists(), "abandoned staged executable remains on disk");
+    }
+
+    #[test]
+    fn system_files_replace_only_the_named_entry_and_clean_up_after_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let dest = dir.path().join("hook");
+        std::fs::write(&original, "untouched").unwrap();
+        std::os::unix::fs::symlink(&original, &dest).unwrap();
+        write_system_file(dest.to_str().unwrap(), "#!/bin/sh\n", 0o755).unwrap();
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "untouched");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "#!/bin/sh\n");
+        assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        let directory = dir.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(write_system_file(directory.to_str().unwrap(), "bad", 0o644).is_err());
+        assert!(directory.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]

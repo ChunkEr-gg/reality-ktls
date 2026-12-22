@@ -621,30 +621,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let tmp = Path::new(HOOK_PATH).with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            crate::util::hex(&crate::util::random_bytes::<4>())
-        ));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(&tmp)
-            .map_err(|e| format!("{HOOK_PATH}: {e}"))?;
-        let res = (|| -> std::io::Result<()> {
-            f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-            f.write_all(hook.as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, HOOK_PATH)
-        })();
-        if let Err(e) = res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{HOOK_PATH}: {e}"));
-        }
-    }
+    system::write_system_file(HOOK_PATH, &hook, 0o755)?;
     t.ok(&format!("installed the renewal hook {HOOK_PATH}"));
     // `certbot renew` runs the hook itself after a renewal; a pair that is
     // already the lineage's is not copied (and the service reloaded) again.
