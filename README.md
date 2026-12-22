@@ -463,9 +463,11 @@ nginx as the cover. It covers:
 A manual run of the Server workflow also runs the suite inside a User-Mode
 Linux guest with kernel TLS enabled. The guest uses the host filesystem
 and binaries. To reproduce this locally, install the test dependencies
-above plus gcc, make, flex and bison. The build checks the SHA-256 of the
+above plus gcc, make, bc, flex, bison and flock. The build checks the SHA-256 of the
 default kernel source archive (6.8.12) before extraction. With a custom
-`KVER`, set `KERNEL_SHA256` to verify that archive.
+`KVER`, set `KERNEL_SHA256` to verify that archive. A build takes an exclusive
+lock on `UML_DIR`. Guest runs can share a finished kernel and fail quickly
+if a build is using that cache.
 
 ```sh
 tests/uml/build.sh            # once: builds the guest kernel, ~10 minutes

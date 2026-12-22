@@ -15,3 +15,11 @@ check_private_path() {
     exit 2
   fi
 }
+
+# Builders update the source tree and executable in place. Multiple guests
+# may share the finished kernel, but a build needs the cache to itself.
+lock_cache() {
+  check_private_path "$UML_DIR"
+  exec 9<"$UML_DIR"
+  flock --nonblock "$1" 9 || { echo "UML cache in use: $UML_DIR" >&2; exit 2; }
+}

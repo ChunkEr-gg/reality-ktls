@@ -1,7 +1,10 @@
 """Exercise the UML runner's error paths without a kernel, network or privileges."""
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -25,10 +28,70 @@ exit "$STATUS"
 """)
         self.kernel.chmod(0o700)
 
-    def boot(self, output="PASS fixture\nRESULT: 0 failure(s)\nEXIT=0", status=0):
+    def boot(self, output="PASS fixture\nRESULT: 0 failure(s)\nEXIT=0", status=0, **options):
         env = dict(os.environ, UML_DIR=str(self.directory), KVER="6.8.12",
-                   NATIVE_ONLY="1", OUTPUT=output, STATUS=str(status))
+                   NATIVE_ONLY="1", KERNEL="1", OUTPUT=output, STATUS=str(status))
+        env.update(options)
         return subprocess.run([RUNNER], env=env, timeout=10, capture_output=True, text=True)
+
+    def build(self, version="6.13.0", checksum="0" * 64):
+        tools = self.directory / "tools"
+        tools.mkdir(exist_ok=True)
+        for command in ("bison", "flex", "make", "curl"):
+            script = tools / command
+            body = "exit 0"
+            if command == "curl":
+                body = """while [ "$1" != -o ]; do shift; done
+cp "$ARCHIVE" "$2" """
+            script.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            script.chmod(0o700)
+        env = dict(os.environ, PATH=f"{tools}:/usr/bin:/bin", UML_DIR=str(self.directory), KVER=version,
+                   ARCHIVE=str(self.directory / "archive"), KERNEL_SHA256=checksum)
+        return subprocess.run([RUNNER.with_name("build.sh")], env=env, timeout=10, capture_output=True, text=True)
+
+    def test_build_excludes_runners_and_other_builds(self):
+        lock = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertEqual(self.boot().returncode, 0)
+            self.assertIn("in use", self.build().stderr)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("in use", self.boot().stderr)
+            self.assertIn("in use", self.build().stderr)
+        finally:
+            os.close(lock)
+        self.assertEqual(self.boot().returncode, 0)
+
+    def test_download_and_checksum_failure_preserve_previous_cache_entries(self):
+        original = self.directory / "unrelated"
+        original.write_text("keep")
+        (self.directory / "linux.tar.xz").symlink_to(original)
+        (self.directory / "archive").write_bytes(b"invalid archive")
+        failed = self.build()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("FAILED", failed.stdout)
+        self.assertEqual(original.read_text(), "keep")
+        self.assertFalse((self.directory / "linux-6.13.0").exists())
+        self.assertFalse(list(self.directory.glob(".linux-*")))
+
+    def test_checked_source_is_installed_once_and_reusable_offline(self):
+        source = self.directory / "source"
+        source.mkdir()
+        (source / "scripts").mkdir()
+        config = source / "scripts/config"
+        config.write_text("#!/bin/sh\nexit 0\n")
+        config.chmod(0o700)
+        archive = self.directory / "archive"
+        with tarfile.open(archive, "w:xz") as tar:
+            tar.add(source, arcname="linux-6.13.0")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        first = self.build(checksum=digest)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue((self.directory / "linux-6.13.0/scripts/config").is_file())
+        self.assertFalse((self.directory / "linux.tar.xz").exists())
+        self.assertFalse(list(self.directory.glob(".linux-*")))
+        archive.unlink()
+        self.assertEqual(self.build(checksum=digest).returncode, 0)
 
     def test_only_current_successful_run_counts(self):
         completed = self.boot()
@@ -43,6 +106,14 @@ exit "$STATUS"
 
     def test_a_late_kernel_failure_cannot_be_a_pass(self):
         self.assertNotEqual(self.boot(status=17).returncode, 0)
+
+    def test_invalid_modes_cannot_silently_skip_kernel_checks(self):
+        for name in ("KERNEL", "NATIVE_ONLY"):
+            result = self.boot(**{name: "typo"})
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(name, result.stderr)
+        self.assertFalse((self.directory / "guest.log").exists())
+        self.assertEqual(self.boot(KERNEL="0").returncode, 0)
 
     def test_runs_leave_existing_directories_and_files_alone(self):
         for name in ["work", "home"]:
