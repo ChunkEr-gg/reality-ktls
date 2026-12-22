@@ -563,9 +563,6 @@ impl DualUdp {
                 (sock, false)
             }
         };
-        // Only the server receives coalesced replies. On older kernels the
-        // socket simply continues to deliver one datagram per message.
-        let _ = setsockopt_int(std_sock.as_raw_fd(), libc::SOL_UDP, libc::UDP_GRO, 1);
         Self::from_std(std_sock, v6)
     }
 
@@ -594,6 +591,10 @@ impl DualUdp {
     }
 
     fn from_std(sock: std::net::UdpSocket, v6: bool) -> io::Result<Self> {
+        // Both the SOCKS listener and outbound sockets read via recv_batch,
+        // which splits GRO before parsing any application headers. Older
+        // kernels simply continue to deliver one datagram per message.
+        let _ = setsockopt_int(sock.as_raw_fd(), libc::SOL_UDP, libc::UDP_GRO, 1);
         let sock = UdpSocket::from_std(sock)?;
         let gso_limit = AtomicUsize::new(if gso_known(&sock) { usize::MAX } else { 0 });
         Ok(Self { sock, v6, gso_limit })
