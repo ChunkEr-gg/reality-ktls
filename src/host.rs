@@ -32,6 +32,8 @@ pub struct HostAddrs {
 struct Inner {
     host: String,
     port: u16,
+    /// Literal endpoints never expire or need a new address list per dial.
+    literal: Option<Addrs>,
     latest: Mutex<Option<Arc<Lookup>>>,
 }
 
@@ -81,6 +83,10 @@ impl HostAddrs {
             inner: Arc::new(Inner {
                 host: host.to_owned(),
                 port,
+                literal: host
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| Arc::from([SocketAddr::new(ip, port)])),
                 latest: Mutex::new(None),
             }),
         }
@@ -96,13 +102,16 @@ impl HostAddrs {
         F: Future<Output = io::Result<Addrs>> + Send + 'static,
     {
         let inner = &self.inner;
-        if let Ok(ip) = inner.host.parse::<IpAddr>() {
-            return Ok((Arc::from([SocketAddr::new(ip, inner.port)]), false));
+        if let Some(literal) = &inner.literal {
+            return Ok((Arc::clone(literal), false));
         }
         let (lookup, shared) = inner.join(look_up);
-        let answer = timeout_at(deadline, lookup.answer.wait())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))?;
+        let answer = match lookup.answer.get() {
+            Some(answer) => answer,
+            None => timeout_at(deadline, lookup.answer.wait())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))?,
+        };
         let addrs = answer
             .addrs
             .clone()
@@ -115,6 +124,9 @@ impl HostAddrs {
 
     /// Drops the addresses `used` by a dial that failed. Newer ones stay.
     pub fn forget(&self, used: &Addrs) {
+        if self.inner.literal.is_some() {
+            return;
+        }
         self.inner.latest().take_if(|lookup| {
             let addrs = lookup.answer.get().and_then(|answer| answer.addrs.as_ref().ok());
             addrs.is_some_and(|addrs| Arc::ptr_eq(addrs, used))
@@ -304,11 +316,14 @@ mod tests {
     async fn an_address_is_not_looked_up() {
         for (host, addr) in [("192.0.2.1", "192.0.2.1:443"), ("::1", "[::1]:443")] {
             let host = HostAddrs::new(host, 443);
-            for _ in 0..2 {
-                let (addrs, cached) = host.get(soon()).await.unwrap();
-                assert!(!cached);
-                assert_eq!(*addrs, [addr.parse().unwrap()]);
-            }
+            let (addrs, cached) = host.get(soon()).await.unwrap();
+            assert!(!cached);
+            assert_eq!(*addrs, [addr.parse().unwrap()]);
+            host.forget(&addrs);
+            let (again, cached) = host.get(soon()).await.unwrap();
+            assert!(!cached);
+            assert!(Arc::ptr_eq(&addrs, &again));
+            assert!(host.inner.latest().is_none());
         }
     }
 }
