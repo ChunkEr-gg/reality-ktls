@@ -93,15 +93,25 @@ impl Routes {
     /// is dropped, before it is copied.
     fn deliver(&self, batch: &[(&[u8], SocketAddr)]) {
         let mut open: Option<Reply<'_>> = None;
-        for &(data, src) in batch {
+        let mut last: Option<(&SocketAddr, &Sink)> = None;
+        for &(data, ref src) in batch {
             if !fits_client(data) {
                 continue;
             }
-            let Some(sink) = self.sink(&src) else { continue };
+            // A receive burst often has one source. Routes cannot change
+            // under this borrow, but a lease can close between datagrams.
+            let sink = match last {
+                Some((peer, sink)) if peer == src && !sink.1.is_closed() => sink,
+                _ => {
+                    let Some(sink) = self.sink(src) else { continue };
+                    last = Some((src, sink));
+                    sink
+                }
+            };
             if let Some((to, _, message)) = &mut open
                 && to.0 == sink.0
                 && to.1.same_channel(&sink.1)
-                && append_udp_reply(message, sink.0, src, data)
+                && append_udp_reply(message, sink.0, *src, data)
             {
                 continue;
             }
@@ -109,7 +119,7 @@ impl Routes {
                 slot.send(message);
             }
             if let Ok(slot) = sink.1.try_reserve() {
-                open = Some((sink, slot, encode_udp_reply(sink.0, src, data)));
+                open = Some((sink, slot, encode_udp_reply(sink.0, *src, data)));
             }
         }
         if let Some((_, slot, message)) = open {
