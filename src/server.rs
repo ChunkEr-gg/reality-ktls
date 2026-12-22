@@ -302,6 +302,25 @@ impl Drop for Admission {
     }
 }
 
+/// File access, parsing and building user tables may take much longer than
+/// a shutdown. The worker can only return a candidate. Dropping the receiver
+/// prevents publication even if a blocking read is still in progress.
+async fn prepare_reload<T: Send + 'static>(
+    builder: std::thread::Builder,
+    build: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A fallible spawn lets us reject this reload if the OS is out of threads.
+    builder
+        .spawn(move || {
+            if !tx.is_closed() {
+                let _ = tx.send(build());
+            }
+        })
+        .map_err(|e| format!("starting reload worker: {e}"))?;
+    rx.await.map_err(|_| "reload worker exited unexpectedly")?
+}
+
 pub async fn serve(
     config_path: std::path::PathBuf,
     config: Config,
@@ -385,26 +404,39 @@ pub async fn serve(
         ));
     }
     drop(workers);
+    // Poll HUP only while idle. A HUP during preparation stays pending
+    // until the current generation has been applied or rejected.
+    let mut reload = JoinSet::new();
     let mut reload_sequence = 0_u64;
     notify(&net::Reload::Ready.message(reload_sequence));
     let outcome = loop {
         tokio::select! {
+            biased;
+            _ = term.recv() => break Ok(()),
+            _ = int.recv() => break Ok(()),
             end = tasks.join_next() => match end {
                 // Reload cancels the previous generation's prober.
                 Some(Err(e)) if e.is_cancelled() => continue,
                 Some(Err(e)) => break Err(format!("background task failed: {e}")),
                 _ => break Err("background task ended unexpectedly".into()),
             },
-            _ = hup.recv() => {
+            _ = hup.recv(), if reload.is_empty() => {
                 notify("RELOADING=1");
-                let previous = current.read().ok().map(|s| Arc::clone(&s));
-                let outcome = match crate::config::snapshot(&config_path, Some(&active_addresses)).and_then(|(_, mut c)| {
-                    if c.metrics_listen != metrics_listen {
+                let path = config_path.clone();
+                let addresses = active_addresses.clone();
+                let previous = Arc::clone(&current.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let builder = std::thread::Builder::new().name("config-reload".into());
+                reload.spawn(prepare_reload(builder, move || {
+                    let (_, mut config) = crate::config::snapshot(&path, Some(&addresses))?;
+                    if config.metrics_listen != metrics_listen {
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
-                        c.metrics_listen = metrics_listen;
+                        config.metrics_listen = metrics_listen;
                     }
-                    Shared::build(c, no_kernel, previous.as_deref())
-                }) {
+                    Shared::build(config, no_kernel, Some(&previous))
+                }));
+            }
+            Some(completed) = reload.join_next() => {
+                let outcome = match completed.unwrap_or_else(|e| Err(format!("preparing reload: {e}"))) {
                     Ok(new) => {
                         crate::util::set_log_level(new.config.log_level);
                         // A file that cannot be opened keeps the old sink: the
@@ -430,7 +462,11 @@ pub async fn serve(
                         if handshakes.resize(new.config.max_handshakes) {
                             crate::log!(2, "reload_handshakes", max = new.config.max_handshakes);
                         }
-                        *current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(new);
+                        // Release the lock before freeing the old generation's user tables.
+                        let _retired = {
+                            let mut live = current.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            std::mem::replace(&mut *live, Arc::new(new))
+                        };
                         crate::log!(2, "reloaded");
                         outcome
                     }
@@ -442,10 +478,9 @@ pub async fn serve(
                 reload_sequence += 1;
                 notify(&outcome.message(reload_sequence));
             }
-            _ = term.recv() => break Ok(()),
-            _ = int.recv() => break Ok(()),
         }
     };
+    drop(reload);
     notify("STOPPING=1");
     crate::log!(2, "stopping");
     tasks.shutdown().await;
@@ -1000,6 +1035,48 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_reload_does_not_wait_for_or_publish_a_blocked_candidate() {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let candidate = Arc::new(());
+        let weak = Arc::downgrade(&candidate);
+        let mut reload = JoinSet::new();
+        reload.spawn(prepare_reload(std::thread::Builder::new(), move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(candidate)
+        }));
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), reload.shutdown())
+            .await
+            .unwrap();
+        assert!(weak.upgrade().is_some());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the closed receiver retained a discarded generation");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn a_reload_worker_that_cannot_start_rejects_only_that_reload() {
+        let builder = std::thread::Builder::new().stack_size(1_usize << 62);
+        let err = prepare_reload::<()>(builder, || unreachable!()).await.unwrap_err();
+        assert!(err.contains("starting reload worker"));
+        assert_eq!(
+            prepare_reload(std::thread::Builder::new(), || Ok(42)).await.unwrap(),
+            42
+        );
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
