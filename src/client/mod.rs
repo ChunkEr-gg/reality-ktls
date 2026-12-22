@@ -553,6 +553,14 @@ uuid = "{uuid}"
         let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
         let relay_addr: SocketAddr = ([rep[4], rep[5], rep[6], rep[7]], relay_port).into();
 
+        // Port zero lets the first valid datagram choose the app's port.
+        // An oversized request from a different socket cannot claim it.
+        let stray = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut oversized = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        oversized.extend_from_slice(&udp1_addr.port().to_be_bytes());
+        oversized.resize(10 + tunnel::MAX_XUDP_PAYLOAD + 1, 42);
+        stray.send_to(&oversized, relay_addr).await.unwrap();
+
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut observed_ports = Vec::new();
         for (target, msg) in [(udp1_addr, b"one"), (udp2_addr, b"two")] {
