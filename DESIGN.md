@@ -24,6 +24,12 @@ with a reset.
 Logs use `crate::log!(level, "event", key = value, ...)`. Levels 0 through 3
 are error, warning, info, and debug. Session logs omit client IP addresses.
 
+Shutdown cancels listener and maintenance tasks and signals all connection
+workers to stop. Workers drop their local sessions and sockets before they
+report completion. The server waits up to two seconds for the workers and
+joins their threads. A system resolver call already running in the blocking
+pool can outlive the cancelled lookup and must not hold up process exit.
+
 ## Shared interfaces
 
 - `tls/record.rs`: `Copy` `DirectionKeys { version, aead, key: [u8; 32], iv, seq }`, `Sealer::{seal, seal_slices}`,

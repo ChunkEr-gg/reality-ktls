@@ -180,6 +180,17 @@ fn reject_positional(cmd: &str, o: &Opts, hint: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
+fn run_server(service: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let result = runtime.block_on(service);
+    // A blocking system lookup can outlive the task that requested it.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+    result
+}
+
 fn real_main(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first() else {
         if cli::stdin_is_tty() {
@@ -238,11 +249,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 println!("configuration OK");
                 return Ok(());
             }
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            runtime.block_on(server::serve(opts.config.clone(), config, opts.no_kernel, activated))
+            run_server(server::serve(opts.config, config, opts.no_kernel, activated))
         }
         "setup" | "menu" | "reload" | "user" | "users" => {
             let cmd = match command.as_str() {
@@ -419,6 +426,33 @@ fn generate(what: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_does_not_wait_for_an_uncancellable_lookup() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (release, blocked) = channel::<()>();
+        let (done, stopped) = channel();
+        let thread = std::thread::spawn(move || {
+            let result = run_server(async move {
+                let (running, started) = tokio::sync::oneshot::channel();
+                let lookup = tokio::task::spawn_blocking(move || {
+                    running.send(()).unwrap();
+                    let _ = blocked.recv_timeout(Duration::from_secs(5));
+                });
+                started.await.unwrap();
+                // Like getaddrinfo, this cannot be cancelled once running.
+                lookup.abort();
+                Ok(())
+            });
+            done.send(result).unwrap();
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(2));
+        drop(release);
+        thread.join().unwrap();
+        result.expect("runtime waited on a blocking lookup").unwrap();
+    }
 
     #[test]
     fn config_commands_reject_unrelated_flags_and_stray_paths() {

@@ -254,6 +254,14 @@ uuid = "{uuid}"
         fresh_request = [f"127.0.0.1:{fresh_socks}" if arg == f"127.0.0.1:{socks}" else arg for arg in request]
         assert subprocess.check_output(fresh_request) == b"standalone round trip"
         assert subprocess.run(request, capture_output=True).returncode != 0
+        # Leave a worker reading an incomplete request as the service exits.
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as pending:
+            pending.sendall(b"\x16\x03")
+            server.terminate()
+            assert notify.recv(4096) == b"STOPPING=1"
+            assert server.wait(timeout=5) == 0
+            with contextlib.suppress(ConnectionResetError):
+                assert pending.recv(1) == b""
     print("Standalone package passed userspace TLS, authenticated transfer, private egress and revocation checks.")
     check_socket_activation(binary, work, port, monitor)
 
