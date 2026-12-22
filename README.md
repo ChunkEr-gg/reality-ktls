@@ -371,6 +371,18 @@ NATIVE_ONLY=1 tests/e2e/run.sh
 XRAY=/usr/local/bin/xray tests/e2e/run.sh
 ```
 
+The desktop tests run without a display. To exercise the actual patched
+core, run the following commands from the repository root. The integration
+test uses ephemeral loopback ports. It checks the SOCKS5 listener, traffic
+counters, both a valid and an incorrect TLS pin, and shutdown.
+
+```sh
+cargo test --locked --all-features
+desktop-core/build.sh target/debug/reality-sing-box
+RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
+  desktop_core_pinned_tls_round_trip -- --ignored
+```
+
 The native checks need nginx, curl, openssl and python3. The full Xray suite
 also needs faketime and bc. To test a server-only binary, set `BIN` to that
 binary and `CLIENT_BIN` to a client-capable build. Use an empty `E2E_WORK`
