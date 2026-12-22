@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::ctx::Ctx;
@@ -449,10 +449,34 @@ enum SubKind {
     /// The channel itself is unbounded; `Counters` bound it, and `backpressure`
     /// holds the uplink while a sub-session or the session is over budget.
     Tcp(TcpSub),
-    Udp {
-        tx: Option<mpsc::Sender<Datagram>>,
-        dest: Option<(Address, u16)>,
-    },
+    Udp(Option<UdpSub>),
+}
+
+impl SubKind {
+    /// Close both queues from the producer side. The worker retains the
+    /// lease or stream until it has drained all accepted payloads.
+    fn finish(&mut self) {
+        match self {
+            Self::Tcp(t) => t.finish(),
+            Self::Udp(u) => *u = None,
+        }
+    }
+}
+
+struct UdpSub {
+    dest: (Address, u16),
+    tx: mpsc::Sender<Datagram>,
+    /// Dropped on End so the worker stops forwarding replies while draining.
+    _end: oneshot::Sender<()>,
+}
+
+impl UdpSub {
+    fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: Vec<u8>) {
+        if let Some(c) = UdpCharge::take(queued, data.len()) {
+            let (a, p) = dest.unwrap_or_else(|| self.dest.clone());
+            let _ = self.tx.try_send((a, p, data, c));
+        }
+    }
 }
 
 /// One queued uplink datagram and its charge against `MAX_UDP_BACKLOG`.
@@ -597,7 +621,7 @@ impl State {
     fn draining(&self, now: u64) -> bool {
         self.subs.borrow().values().any(|s| match &s.kind {
             SubKind::Tcp(t) => t.counters.msgs.load(Ordering::Relaxed) > 0 && !t.counters.stalled(now),
-            SubKind::Udp { .. } => false,
+            SubKind::Udp(_) => false,
         })
     }
 
@@ -858,12 +882,7 @@ async fn uplink<R: PlainRead>(ctx: &Ctx, rx: &mut R, st: &State, dl_tx: mpsc::Se
     // TCP writes drain + FIN and UDP sub-sessions exit instead of leaking
     // FDs/leases until `idle_timeout` (or forever on noisy UDP peers).
     for s in st.subs.borrow_mut().values_mut() {
-        match &mut s.kind {
-            SubKind::Tcp(t) => t.finish(),
-            SubKind::Udp { tx, .. } => {
-                *tx = None;
-            }
-        }
+        s.kind.finish();
     }
     let _ = dl_tx.send(Msg::Wake).await;
     Ok(())
@@ -1040,27 +1059,15 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                     }
                 };
                 let (tx, rx) = mpsc::channel(SUB_QUEUE);
-                if has_data
-                    && !f.data.is_empty()
-                    && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
-                {
-                    let _ = tx.try_send((dest.0.clone(), dest.1, f.data, c));
+                let (end, closed) = oneshot::channel();
+                let udp = UdpSub { tx, dest, _end: end };
+                if has_data && !f.data.is_empty() {
+                    udp.enqueue(&st.udp_queued, None, f.data);
                 }
-                let handle = tokio::spawn(udp_task(
-                    permit,
-                    ctx.shared.clone(),
-                    f.id,
-                    gen_id,
-                    lease,
-                    rx,
-                    dl_tx.clone(),
-                ));
+                let handle = tokio::spawn(udp_task(permit, closed, f.id, gen_id, lease, rx, dl_tx.clone()));
                 Sub {
                     gen_id,
-                    kind: SubKind::Udp {
-                        tx: Some(tx),
-                        dest: Some(dest),
-                    },
+                    kind: SubKind::Udp(Some(udp)),
                     handle,
                 }
             };
@@ -1069,76 +1076,40 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                 backpressure(st, dl_tx, f.id, gen_id).await;
             }
         }
-        STATUS_KEEP => {
-            // Enqueue under the borrow. No channel or sub-session handle
-            // needs cloning, and the borrow ends before either await.
+        STATUS_KEEP | STATUS_END => {
+            // A final payload has the same queue limits as a Keep. Close
+            // the sender before waiting so the worker can drain and exit.
             let queued = {
-                let subs = st.subs.borrow();
-                match subs.get(&f.id) {
-                    None => None,
-                    Some(_) if !has_data || f.data.is_empty() => return,
-                    Some(Sub {
-                        kind: SubKind::Tcp(t),
-                        gen_id,
-                        ..
-                    }) => {
-                        if !t.enqueue(f.data) {
-                            return;
+                let mut subs = st.subs.borrow_mut();
+                if let Some(sub) = subs.get_mut(&f.id) {
+                    let wait = if has_data && !f.data.is_empty() {
+                        match &sub.kind {
+                            SubKind::Tcp(t) => t.enqueue(f.data),
+                            SubKind::Udp(udp) => {
+                                if let Some(u) = udp {
+                                    u.enqueue(&st.udp_queued, f.dest, f.data);
+                                }
+                                false
+                            }
                         }
-                        Some(*gen_id)
+                    } else {
+                        false
+                    };
+                    if f.status == STATUS_END {
+                        sub.kind.finish();
                     }
-                    Some(Sub {
-                        kind: SubKind::Udp { tx, dest },
-                        ..
-                    }) => {
-                        if let Some(sender) = tx
-                            && let Some((a, p)) = f.dest.or_else(|| dest.clone())
-                            && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
-                        {
-                            let _ = sender.try_send((a, p, f.data, c));
-                        }
+                    if !wait {
                         return;
                     }
+                    Some(sub.gen_id)
+                } else {
+                    None
                 }
             };
             if let Some(gen_id) = queued {
                 backpressure(st, dl_tx, f.id, gen_id).await;
-            } else {
+            } else if f.status == STATUS_KEEP {
                 send_end(dl_tx, f.id, 0).await;
-            }
-        }
-        STATUS_END => {
-            // A TCP sub-session with queued bytes must drain before its socket
-            // is shut: aborting the task here drops the client's final write.
-            // Forward any final OPT_DATA payload, then drop the sender so the
-            // task drains, shuts down, and reports Done.
-            let half_closed = {
-                let mut subs = st.subs.borrow_mut();
-                match subs.get_mut(&f.id).map(|s| &mut s.kind) {
-                    Some(SubKind::Tcp(t)) => {
-                        if has_data && !f.data.is_empty() {
-                            t.enqueue(f.data);
-                        }
-                        t.finish();
-                        true
-                    }
-                    Some(SubKind::Udp { tx, dest }) => {
-                        if has_data
-                            && !f.data.is_empty()
-                            && let Some(sender) = tx.as_ref()
-                            && let Some((a, p)) = f.dest.or_else(|| dest.clone())
-                            && let Some(c) = UdpCharge::take(&st.udp_queued, f.data.len())
-                        {
-                            let _ = sender.try_send((a, p, f.data, c));
-                        }
-                        *tx = None;
-                        false
-                    }
-                    None => false,
-                }
-            };
-            if !half_closed && let Some(s) = st.subs.borrow_mut().remove(&f.id) {
-                s.handle.abort();
             }
         }
         _ => {} // KeepAlive: nothing to do, data (if any) already consumed.
@@ -1238,13 +1209,14 @@ async fn tcp_task(
 
 async fn udp_task(
     _permit: SubPermit,
-    shared: Arc<Shared>,
+    closed: oneshot::Receiver<()>,
     id: u16,
     gen_id: u64,
     lease: Lease,
     mut data_rx: mpsc::Receiver<Datagram>,
     dl_tx: mpsc::Sender<Msg>,
 ) {
+    let shared = &lease.shared;
     let sock = &lease.sock;
     let hub = lease.hub.clone();
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
@@ -1326,12 +1298,21 @@ async fn udp_task(
             }
         }
     };
-    tokio::select! {
-        _ = up => {}
-        _ = down => {}
-    }
+    // End may arrive in the same read as New. Stop taking replies
+    // immediately, but let the uplink finish its bounded queue.
+    let reply_end = {
+        tokio::pin!(up);
+        tokio::select! {
+            biased;
+            _ = closed => { up.await; false }
+            () = &mut up => false,
+            () = down => true,
+        }
+    };
     drop(lease);
-    send_end(&dl_tx, id, 0).await;
+    if reply_end {
+        send_end(&dl_tx, id, 0).await;
+    }
     let _ = dl_tx.send(Msg::Done(id, gen_id)).await;
 }
 
@@ -2084,6 +2065,60 @@ mod tests {
             total += c.len();
         }
         assert_eq!(total, 8 * 1024 + 8, "every frame byte must be relayed");
+    }
+
+    #[tokio::test]
+    async fn end_includes_the_last_tcp_payload_in_backpressure() {
+        let ctx = test_ctx();
+        let st = empty_state();
+        let (_counters, go) = stuck_sub(&st, 1, MAX_TCP_BACKLOG, 0, false);
+        let (dl_tx, mut dl_rx) = mpsc::channel(8);
+        let end = Frame {
+            status: STATUS_END,
+            ..keep(1, 1)
+        };
+        let send = dispatch(&ctx, &st, &dl_tx, end);
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            () = &mut send => panic!("an End payload over budget must wait for a write"),
+            () = tokio::task::yield_now() => {}
+        }
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), send)
+            .await
+            .expect("writing the final payload must unblock the uplink");
+        assert!(dl_rx.try_recv().is_err(), "there should be no reply to End");
+    }
+
+    #[tokio::test]
+    async fn end_drains_accepted_udp_datagrams_before_closing() {
+        let ctx = test_ctx();
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (a, p) = v4(sink.local_addr().unwrap().port());
+        // Put the entire exchange in one read so the worker can't run
+        // between accepting the first datagram and seeing End.
+        let mut chunk = frame(7, STATUS_NEW, OPT_DATA, Some((NET_UDP, a, p)), &[], Some(b"one"));
+        chunk.extend(frame(7, STATUS_KEEP, OPT_DATA, None, &[], Some(b"two")));
+        chunk.extend(frame(7, STATUS_END, OPT_DATA, None, &[], Some(b"three")));
+        let (up, rx) = unbounded_channel();
+        up.send(chunk).unwrap();
+        drop(up);
+        let (tx, mut down) = unbounded_channel();
+        let mut rx = MockRx { rx, cur: vec![] };
+        tokio::time::timeout(Duration::from_secs(3), serve_mux(&ctx, &mut rx, &mut MockTx(tx)))
+            .await
+            .expect("the relay should finish after the last datagram")
+            .unwrap();
+        assert!(down.try_recv().is_err(), "there should be no reply to End");
+        let mut buf = [0; 16];
+        for payload in [&b"one"[..], b"two", b"three"] {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), sink.recv_from(&mut buf))
+                .await
+                .expect("each queued datagram must reach the destination")
+                .unwrap();
+            assert_eq!(&buf[..n], payload);
+        }
     }
 
     /// #3: End must drain the client's queued bytes, not abort the task.

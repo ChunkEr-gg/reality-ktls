@@ -251,8 +251,10 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   session and, process-wide, half the `RLIMIT_NOFILE` soft limit; a New
   past either is answered `End|Error` and logged `mux_subs_exhausted`. UDP never waits on
   a destination: datagrams are dropped when the queue is full, larger than 8192 bytes, or
-  past the session's 1 MiB UDP backlog (each queued datagram is charged until sent). The
-  downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
+  past the session's 1 MiB UDP backlog (each queued datagram is charged until sent).
+  On End, stop forwarding replies and drain the accepted datagrams before releasing
+  the lease. For both TCP and UDP, data on End uses the same queue limits as Keep.
+  The downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
   destination for 5 s. Named destinations honor the shared DNS cache TTL.
   Each queued TCP frame counts against the byte and message limits of its
   sub-session and the session as a whole. The frame owns this charge until
