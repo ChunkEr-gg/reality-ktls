@@ -89,6 +89,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --all-features --locked
+      - run: python3 tests/test_desktop_build.py
       - name: Build the desktop client and its pinned core
         run: |
           cargo build --locked --features desktop
