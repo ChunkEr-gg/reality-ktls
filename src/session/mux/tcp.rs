@@ -76,10 +76,10 @@ pub(super) struct TcpSub {
 impl TcpSub {
     /// Report whether the uplink needs to wait. Check here while it already
     /// has this sub-session, avoiding a second map lookup on every Keep.
-    pub(super) fn enqueue(&self, data: Vec<u8>) -> bool {
+    pub(super) fn enqueue(&self, data: &[u8]) -> bool {
         self.tx
             .as_ref()
-            .is_some_and(|tx| tx.send(self.counters.charge(data)).is_ok())
+            .is_some_and(|tx| tx.send(self.counters.charge(data.to_vec())).is_ok())
             && (self.counters.over_budget() || self.counters.session.over_budget())
     }
 
@@ -341,7 +341,7 @@ pub(super) fn open(
     worker: Worker,
     shared: Arc<Shared>,
     dest: (Address, u16),
-    payload: Option<Vec<u8>>,
+    payload: Option<&[u8]>,
 ) -> Sub {
     // The channel itself is unbounded. The counters bound queued bytes
     // and messages, including the opening payload and any pending write.

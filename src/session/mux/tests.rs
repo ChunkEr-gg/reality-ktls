@@ -165,6 +165,9 @@ fn frame_codec_round_trip() {
     codec::encode_udp(&mut out, 7, &a, p, None, b"hello");
     codec::encode_end(&mut out, 9, 0);
     let (f, n) = parse_frame(&out).unwrap().unwrap();
+    let (borrowed, size) = codec::parse_request(&out).unwrap().unwrap();
+    assert_eq!(size, n);
+    assert_eq!(borrowed.data.as_ptr(), out[n - 5..].as_ptr());
     assert_eq!(
         (f.id, f.status, f.network, f.data.as_slice()),
         (7, STATUS_KEEP, NET_UDP, &b"hello"[..])
