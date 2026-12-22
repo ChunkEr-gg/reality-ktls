@@ -397,9 +397,10 @@ impl Opened {
             tx.clear_activity();
         }
         if vision {
-            // Keep RX in userspace until the VLESS response header is stripped
-            // and the Vision decoder is attached.
+            // Keep RX and TX in userspace until the VLESS headers are exchanged
+            // and Vision framing is attached.
             rx.hold_kernel();
+            tx.hold_kernel();
         } else {
             // Enable kTLS TX before the first write to skip userspace AES setup.
             tx.kernel_now();
@@ -431,6 +432,7 @@ impl Opened {
         job.started(write_res).await?;
         if vision {
             tx.set_vision(profile.uuid);
+            tx.release_kernel();
         }
         match job {
             Job::Tcp { local, initial, .. } => {
