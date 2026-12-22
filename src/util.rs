@@ -401,9 +401,93 @@ pub fn random_below(upper: u32) -> u32 {
     }
 }
 
+/// How long `trim_heap_soon` waits for more streams to go quiet.
+#[cfg(target_env = "gnu")]
+const TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Gives freed memory back to the system a moment from now, once for all the
+/// streams that go quiet together. glibc keeps what their buffers took: a
+/// server stayed at 65 MiB after 400 downloads, and drops to 22 this way.
+pub fn trim_heap_soon() {
+    #[cfg(target_env = "gnu")]
+    {
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        /// Also clears the flag when the runtime drops the task early.
+        struct Pending;
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                PENDING.store(false, Ordering::Release);
+            }
+        }
+        if PENDING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = Pending;
+        tokio::spawn(async move {
+            tokio::time::sleep(TRIM_DELAY).await;
+            // What is freed from here on needs another trim.
+            drop(pending);
+            // It walks the whole heap, so it stays off the threads that relay.
+            // SAFETY: `malloc_trim` may be called from any thread at any time.
+            tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) });
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_env = "gnu")]
+    #[tokio::test]
+    async fn freed_buffers_leave_the_process_after_a_trim() {
+        // SAFETY: sysconf takes a constant and has no pointer arguments.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let resident = |buf: &[u8]| {
+            // Count only complete pages inside this allocation.
+            let base = buf.as_ptr() as usize;
+            let start = base.next_multiple_of(page);
+            let end = base + buf.len();
+            (start, end / page * page - start)
+        };
+        let in_core = |(start, len): (usize, usize)| {
+            let mut pages = vec![0_u8; len / page];
+            // SAFETY: only queries the range. The result has one byte per page.
+            let r = unsafe { libc::mincore(start as *mut _, len, pages.as_mut_ptr()) };
+            if r == 0 {
+                return pages.iter().filter(|p| **p & 1 == 1).count();
+            }
+            // A freed allocation may have been unmapped altogether.
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ENOMEM), "mincore: {error}");
+            0
+        };
+        // Leave every other block in place to keep the arena open. Allow for
+        // 16 or 64 KiB pages, even if the allocations are not page-aligned.
+        let size = (100 * 1024).max(3 * page);
+        let mut bufs: Vec<_> = (0..64).map(|_| vec![1_u8; size]).collect();
+        let ranges: Vec<_> = bufs.iter().step_by(2).map(|b| resident(b)).collect();
+        let count = || ranges.iter().map(|r| in_core(*r)).sum::<usize>();
+        let before = count();
+        assert!(before > 0, "no resident pages to measure");
+        for buf in bufs.iter_mut().step_by(2) {
+            *buf = Vec::new();
+        }
+        // A trim that another test asked for may end with that test's runtime.
+        let mut after = before;
+        for _ in 0..4 {
+            tokio::time::pause();
+            trim_heap_soon();
+            tokio::time::sleep(TRIM_DELAY).await;
+            tokio::time::resume();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            after = count();
+            if after < before / 2 {
+                return;
+            }
+        }
+        panic!("{after} of {before} pages still resident");
+    }
 
     #[test]
     fn hex_round_trips_all_bytes_and_rejects_every_non_hex_digit() {

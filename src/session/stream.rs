@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::io::{self, IoSlice};
 use std::os::fd::AsRawFd;
+use std::time::Duration;
 
 use tokio::net::TcpStream;
 
@@ -30,6 +31,11 @@ const RX_BUF: usize = MAX_RX_BATCH * (record::HEADER_LEN + record::MAX_CIPHERTEX
 /// Maximum userspace TLS records opened in one vectored batch.
 const MAX_RX_BATCH: usize = 16;
 
+/// Silence after which a stream gives back buffers that grew during a transfer.
+const IDLE: Duration = Duration::from_secs(1);
+/// First read size of a stream being sent; it grows while reads fill it.
+const READ_INIT: usize = 16 * 1024;
+
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         sock.readable().await?;
@@ -38,6 +44,12 @@ pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
             other => return other,
         }
     }
+}
+
+/// Runs a read into a buffer that has grown. `None` if nothing came for a
+/// while: time to go on with a small one.
+async fn unless_idle<T>(read: impl Future<Output = io::Result<T>>) -> io::Result<Option<T>> {
+    tokio::time::timeout(IDLE, read).await.map_or(Ok(None), |r| r.map(Some))
 }
 
 pub async fn write_all(sock: &TcpStream, data: &[u8]) -> io::Result<()> {
@@ -347,7 +359,7 @@ impl<'a> Rx<'a> {
             self.end -= self.start;
             self.start = 0;
         }
-        let limit = if self.kernel_ok && matches!(self.mode, RxMode::Pending(_) | RxMode::Soft(_)) {
+        let mut limit = if self.kernel_ok && matches!(self.mode, RxMode::Pending(_) | RxMode::Soft(_)) {
             let have = self.end - self.start;
             match record::record_len(&self.buf[self.start..self.end]) {
                 Ok(Some(total)) => {
@@ -369,18 +381,36 @@ impl<'a> Rx<'a> {
             }
             self.buf.len() - self.end
         };
+        if self.end == 0 && self.buf.len() > RX_BUF_INIT {
+            if let Some(n) = unless_idle(read_some(self.sock, &mut self.buf[..limit])).await? {
+                return Ok(self.filled(n));
+            }
+            self.shrink();
+            limit = limit.min(RX_BUF_INIT);
+        }
         let end = self.end;
         let n = read_some(self.sock, &mut self.buf[end..end + limit]).await?;
+        Ok(self.filled(n))
+    }
+
+    /// Goes back to a small buffer; the grown one must be empty.
+    fn shrink(&mut self) {
+        self.buf = vec![0; RX_BUF_INIT];
+        crate::util::trim_heap_soon();
+    }
+
+    /// Accounts for `n` bytes just read behind `end`.
+    fn filled(&mut self, n: usize) -> usize {
         self.end += n;
         if n > 0 {
             self.touch();
             // Grow lazily toward `RX_BUF` once a stream sustains bulk traffic.
-            if n == limit && !self.kernel_ok && self.buf.len() < RX_BUF {
+            if self.end == self.buf.len() && !self.kernel_ok && self.buf.len() < RX_BUF {
                 let next = (self.buf.len() * 2).min(RX_BUF);
                 self.buf.resize(next, 0);
             }
         }
-        Ok(n)
+        n
     }
 
     async fn next_chunk(&mut self) -> io::Result<bool> {
@@ -417,7 +447,20 @@ impl<'a> Rx<'a> {
                     return Ok(true);
                 }
                 RxMode::Kernel => {
-                    match sol::read_kernel_with_tickets(self.sock, &mut self.buf, self.allow_server_tickets).await? {
+                    let grown = self.buf.len() > RX_BUF_INIT;
+                    let read = sol::read_kernel_with_tickets(self.sock, &mut self.buf, self.allow_server_tickets);
+                    let read = if grown {
+                        // Nothing is lost: the kernel delivers whole records,
+                        // so a read that has begun does not wait again.
+                        let Some(read) = unless_idle(read).await? else {
+                            self.shrink();
+                            continue;
+                        };
+                        read
+                    } else {
+                        read.await?
+                    };
+                    match read {
                         KernelRead::Eof => {
                             self.eof = true;
                             return Ok(false);
@@ -709,6 +752,42 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// Sends what arrives on `from`, reporting each chunk to `sent`, until it
+    /// ends or the caller may splice the rest. Whether it ended; the stream is
+    /// closed then.
+    pub async fn send_from(&mut self, from: &TcpStream, sent: impl Fn(usize)) -> io::Result<bool> {
+        if self.bypasses_userspace() {
+            return Ok(false);
+        }
+        let mut buf = vec![0; self.max_read_chunk().min(READ_INIT)];
+        while !self.bypasses_userspace() {
+            let max = self.max_read_chunk();
+            let cap = buf.len().min(max);
+            let n = if buf.len() > READ_INIT {
+                let Some(n) = unless_idle(read_some(from, &mut buf[..cap])).await? else {
+                    buf = vec![0; READ_INIT];
+                    self.out = Vec::new();
+                    crate::util::trim_heap_soon();
+                    continue;
+                };
+                n
+            } else {
+                read_some(from, &mut buf[..cap]).await?
+            };
+            if n == 0 {
+                self.close().await?;
+                return Ok(true);
+            }
+            self.write_chunk(&buf[..n]).await?;
+            sent(n);
+            if n == cap && buf.len() < max {
+                let next = (buf.len() * 2).min(max);
+                buf.resize(next, 0);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn is_kernel(&self) -> bool {
         matches!(self.mode, TxMode::Kernel)
     }
@@ -984,7 +1063,6 @@ mod tests {
     use super::*;
     use crate::crypto::Hash;
     use crate::tls::record::Aead;
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
@@ -1090,6 +1168,83 @@ mod tests {
         );
         assert!(largest > 4, "largest batch: {largest}");
         drop(send.await.unwrap());
+    }
+
+    /// Runs `idle` with the clock paused for two seconds of silence.
+    async fn two_quiet_seconds(idle: impl Future) {
+        tokio::time::pause();
+        assert!(timeout(Duration::from_secs(2), idle).await.is_err());
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn an_idle_receiver_gives_its_grown_buffer_back() {
+        let (sock, mut peer) = socket_pair().await;
+        let len = MAX_PLAINTEXT;
+        let wire = records(128, len);
+        let send = tokio::spawn(async move {
+            peer.write_all(&wire).await.unwrap();
+            peer
+        });
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        for _ in 0..127 {
+            rx.read_chunk().await.unwrap().unwrap();
+        }
+        assert!(rx.buf.len() > RX_BUF_INIT);
+        assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![127; len]);
+        two_quiet_seconds(rx.read_chunk()).await;
+        assert_eq!(rx.buf.len(), RX_BUF_INIT);
+        // The next transfer finds a working stream.
+        let mut peer = send.await.unwrap();
+        let mut next = keys();
+        next.seq = 128;
+        let mut sealer = Sealer::new(next).unwrap();
+        let mut wire = Vec::new();
+        for i in 0..64 {
+            sealer.seal(CT_APPLICATION_DATA, &vec![i; len], 0, &mut wire).unwrap();
+        }
+        let send = tokio::spawn(async move { peer.write_all(&wire).await });
+        for i in 0..64 {
+            assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![i; len]);
+        }
+        send.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_idle_sender_gives_its_buffers_back() {
+        let (from, mut origin) = socket_pair().await;
+        let (sock, mut peer) = socket_pair().await;
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let drain = tokio::spawn(async move {
+            let mut wire = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire)
+                .await
+                .unwrap();
+            wire.len()
+        });
+        let sent = std::cell::Cell::new(0);
+        let count = |n| sent.set(sent.get() + n);
+        {
+            let send = tx.send_from(&from, count);
+            tokio::pin!(send);
+            let total = 4 << 20;
+            let data = vec![1; total];
+            tokio::select! {
+                r = &mut send => panic!("ended early: {r:?}"),
+                r = origin.write_all(&data) => r.unwrap(),
+            }
+            while sent.get() < total {
+                let _ = timeout(Duration::from_millis(10), &mut send).await;
+            }
+            two_quiet_seconds(&mut send).await;
+        }
+        assert_eq!(tx.out.capacity(), 0);
+        origin.write_all(b"more").await.unwrap();
+        drop(origin);
+        assert!(tx.send_from(&from, count).await.unwrap());
+        assert!(drain.await.unwrap() > sent.get());
     }
 
     #[cfg(feature = "client")]

@@ -230,6 +230,12 @@ when the downlink can switch to raw relay. The outer record payload grows
 with the record count, up to 16384 bytes. Frames can span consecutive
 records. The VLESS response header shares the first frame's record.
 
+`Rx` and `Tx::send_from` start with a small buffer and double it while reads
+fill it. After one second of silence the grown buffer is replaced by a small
+one, and `util::trim_heap_soon` returns the freed memory to the system: one
+`malloc_trim` on the blocking pool, five seconds later, for all streams that
+went quiet meanwhile. Streams whose buffer never grew arm no timer.
+
 ## Mux.Cool and XUDP — `src/session/mux.rs`
 
 The session owns the sub-session map and the only client writer. Dropping an
