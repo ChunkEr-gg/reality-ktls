@@ -4,6 +4,7 @@ mod monitor;
 
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -541,11 +542,27 @@ struct Job {
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
 
-struct ActiveGuard(Arc<AtomicUsize>);
+/// Connection tasks stay on the worker's LocalSet. Share these handles
+/// locally instead of changing four cross-thread reference counts per job.
+struct WorkerState {
+    load: Arc<AtomicUsize>,
+    current: Current,
+    handshakes: Arc<Limiter>,
+    covers: Arc<Limiter>,
+}
+
+struct ActiveGuard(Rc<WorkerState>);
+
+impl WorkerState {
+    fn start(self: &Rc<Self>) -> ActiveGuard {
+        self.load.fetch_add(1, Ordering::Relaxed);
+        ActiveGuard(Rc::clone(self))
+    }
+}
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.load.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -660,27 +677,25 @@ async fn spawn_workers(
     for i in 0..n {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(WORKER_QUEUE_CAPACITY);
         let load = Arc::new(AtomicUsize::new(0));
-        let worker_load = Arc::clone(&load);
-        let current = Arc::clone(current);
-        let handshakes = Arc::clone(handshakes);
-        let covers = Arc::clone(covers);
+        let worker = WorkerState {
+            load: Arc::clone(&load),
+            current: Arc::clone(current),
+            handshakes: Arc::clone(handshakes),
+            covers: Arc::clone(covers),
+        };
         let mut stop_rx = stopped.clone();
         let builder = std::thread::Builder::new().name(format!("worker-{i}"));
         let handle = spawn_worker(builder, move |runtime| {
             let local = tokio::task::LocalSet::new();
+            let worker = Rc::new(worker);
             let dispatch = async move {
                 while let Some(job) = rx.recv().await {
                     let Ok(sock) = TcpStream::from_std(job.sock) else {
                         continue;
                     };
-                    worker_load.fetch_add(1, Ordering::Relaxed);
-                    let guard = ActiveGuard(Arc::clone(&worker_load));
-                    let current = Arc::clone(&current);
-                    let handshakes = Arc::clone(&handshakes);
-                    let covers = Arc::clone(&covers);
+                    let guard = worker.start();
                     tokio::task::spawn_local(async move {
-                        let _active = guard;
-                        handle(job.shared, &current, sock, job.peer, &handshakes, &covers).await;
+                        handle(&guard.0, job.shared, sock, job.peer).await;
                         drop(job.permit);
                     });
                 }
@@ -823,14 +838,13 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
     }
 }
 
-async fn handle(
-    shared: Arc<Shared>,
-    current: &Current,
-    mut sock: TcpStream,
-    peer: SocketAddr,
-    handshakes: &Arc<Limiter>,
-    covers: &Arc<Limiter>,
-) {
+async fn handle(worker: &WorkerState, shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr) {
+    let WorkerState {
+        current,
+        handshakes,
+        covers,
+        ..
+    } = worker;
     crate::net::tune_stream(&sock);
     let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
         Ok(ReadHello::Hello(h)) => h,
@@ -858,21 +872,20 @@ async fn handle(
             }
         }
         Route::Reality => {
-            let Some(r) = shared.reality.clone() else { return };
+            let Some(r) = &shared.reality else { return };
             let Some(slot) = handshake_slot(&shared, handshakes).await else {
                 return net::set_linger_zero(&sock);
             };
             // A client that fails authentication takes its relay slot before
             // the cover is dialled, not after.
             let mut relay = None;
-            let outcome = reality::accept_with(&r, &mut sock, &hello, timeout, || {
+            let outcome = reality::accept_with(r, &mut sock, &hello, timeout, || {
                 relay = cover_slot(covers);
                 relay.is_some()
             })
             .await;
             drop(slot);
             drop(hello);
-            drop(r);
             match outcome {
                 Outcome::Established(est) => run::run_reality(shared, current, sock, est).await,
                 Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
@@ -1125,6 +1138,29 @@ mod tests {
         // this stack without consuming memory or changing process limits.
         let builder = std::thread::Builder::new().stack_size(1_usize << 62);
         assert!(spawn_worker(builder, |_| unreachable!()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_local_job_before_first_poll_releases_its_load() {
+        let worker = Rc::new(WorkerState {
+            load: Arc::new(AtomicUsize::new(0)),
+            current: Arc::new(RwLock::new(Arc::new(Shared::build(test_config(), true, None).unwrap()))),
+            handshakes: Limiter::new(1),
+            covers: Limiter::new(1),
+        });
+        let local = tokio::task::LocalSet::new();
+        let active = worker.start();
+        let guard = worker.start();
+        let pending = local.spawn_local(async move {
+            std::future::pending::<()>().await;
+            drop(guard);
+        });
+        assert_eq!(worker.load.load(Ordering::Relaxed), 2);
+        pending.abort();
+        assert!(local.run_until(pending).await.unwrap_err().is_cancelled());
+        assert_eq!(worker.load.load(Ordering::Relaxed), 1);
+        drop(active);
+        assert_eq!(worker.load.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
