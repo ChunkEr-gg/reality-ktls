@@ -285,7 +285,9 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   gets to run, so the count must not be the usual limit.
   On End, stop forwarding replies and drain the accepted datagrams before releasing
   the lease. For both TCP and UDP, data on End uses the same queue limits as Keep.
-  The downlink queue is 64 frames. A UDP sub-session reuses its last IPv4 literal
+  The downlink queue is 64 frames, and those of 2 KiB or more share 32 KiB of it: on a
+  slow client link the queue is always full, and a reply that joins it waits until all of
+  it is sent. Smaller frames pass the ones that wait for that room. A UDP sub-session reuses its last IPv4 literal
   destination for 5 s. Named destinations honor the shared DNS cache TTL.
   Each queued TCP frame counts against the byte and message limits of its
   sub-session and the session as a whole. The frame owns this charge until

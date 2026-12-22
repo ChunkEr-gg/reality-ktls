@@ -1,6 +1,7 @@
 use super::super::tests::{MockTx, empty_state, test_ctx, test_ctx_with, v4};
 use super::super::{
-    Frame, Msg, NET_TCP, OPT_DATA, STATUS_END, STATUS_KEEP, STATUS_NEW, dispatch, downlink, parse_frame,
+    DOWN_BYTES, Frame, Msg, NET_TCP, OPT_DATA, SMALL_FRAME, STATUS_END, STATUS_KEEP, STATUS_NEW, dispatch, downlink,
+    parse_frame,
 };
 use super::*;
 use tokio::net::TcpListener;
@@ -123,15 +124,22 @@ async fn queued_data_and_end_cannot_reach_a_reused_id() {
         id: 7,
         gen_id: 6,
         dl_tx,
+        room: Arc::clone(&st.down_room),
     };
     let mut data = Vec::new();
-    codec::encode_tcp(&mut data, 7, b"old");
+    codec::encode_tcp(&mut data, 7, &[0; SMALL_FRAME]);
     old.send(data).await.unwrap();
+    assert!(st.down_room.available_permits() < DOWN_BYTES);
     old.complete(Some(OPT_ERROR)).await;
     let (_counters, _go) = stuck_sub(&st, 7, 0, 0, false);
     let (out, mut frames) = unbounded_channel();
     downlink(&ctx, &mut MockTx(out), &st, dl_rx).await.unwrap();
     assert!(frames.try_recv().is_err(), "the new stream received a stale reply");
+    assert_eq!(
+        st.down_room.available_permits(),
+        DOWN_BYTES,
+        "a dropped frame gives its room back"
+    );
     assert_eq!(st.subs.borrow().get(&7).unwrap().gen_id, 7);
 }
 

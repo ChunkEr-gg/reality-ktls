@@ -18,7 +18,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use super::ctx::Ctx;
@@ -38,10 +38,14 @@ pub use udp::{XudpCache, serve_udp};
 /// Concurrent sub-sessions per Mux session.
 const MAX_SUBS: usize = 1024;
 
-/// Queued downlink messages for the writer: with frames of up to one writer
-/// chunk (~16 KiB) this is what one session can hold for a client that is not
-/// reading, so it is kept small.
+/// Queued downlink messages for the writer.
 const DOWN_QUEUE: usize = 64;
+/// How many bytes of them may be large frames. On a slow client link the queue
+/// is always full, and a reply that joins it waits for all of it to be sent.
+const DOWN_BYTES: usize = 32 * 1024;
+/// A frame below this is not large: it needs no room, so it passes the
+/// downloads that wait for theirs.
+const SMALL_FRAME: usize = 2048;
 
 enum Msg {
     /// A worker's reply is valid only for its own generation. Errors for
@@ -50,6 +54,7 @@ enum Msg {
         id: u16,
         gen_id: Option<u64>,
         data: Vec<u8>,
+        _room: Option<OwnedSemaphorePermit>,
     },
     /// A sub-session task finished (id, generation).
     Done(u16, u64),
@@ -62,7 +67,7 @@ impl Msg {
     /// but any messages it already put in the shared queue survive.
     fn apply(self, st: &State) -> Option<Vec<u8>> {
         match self {
-            Self::Frame { id, gen_id, data } => {
+            Self::Frame { id, gen_id, data, .. } => {
                 let current = st.subs.borrow().get(&id).map(|s| s.gen_id);
                 (current == gen_id).then_some(data)
             }
@@ -143,15 +148,24 @@ struct Worker {
     id: u16,
     gen_id: u64,
     dl_tx: mpsc::Sender<Msg>,
+    /// `DOWN_BYTES`, shared by the session.
+    room: Arc<Semaphore>,
 }
 
 impl Worker {
     async fn send(&self, data: Vec<u8>) -> Result<(), ()> {
+        let room = if data.len() < SMALL_FRAME {
+            None
+        } else {
+            let n = data.len().min(DOWN_BYTES) as u32;
+            Some(Arc::clone(&self.room).acquire_many_owned(n).await.map_err(|_| ())?)
+        };
         self.dl_tx
             .send(Msg::Frame {
                 id: self.id,
                 gen_id: Some(self.gen_id),
                 data,
+                _room: room,
             })
             .await
             .map_err(|_| ())
@@ -188,6 +202,7 @@ struct State {
     tcp: Arc<tcp::SessionBacklog>,
     /// Bytes queued across every UDP sub-session.
     udp_queued: Arc<AtomicUsize>,
+    down_room: Arc<Semaphore>,
 }
 
 impl State {
@@ -198,6 +213,7 @@ impl State {
             next_gen: Cell::new(0),
             tcp: tcp::SessionBacklog::new(cap),
             udp_queued: Arc::new(AtomicUsize::new(0)),
+            down_room: Arc::new(Semaphore::new(DOWN_BYTES)),
         }
     }
 }
@@ -379,6 +395,7 @@ async fn send_end(dl_tx: &mpsc::Sender<Msg>, id: u16, option: u8) {
             id,
             gen_id: None,
             data: end_frame(id, option),
+            _room: None,
         })
         .await;
 }
@@ -404,6 +421,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame) {
                 id: f.id,
                 gen_id,
                 dl_tx: dl_tx.clone(),
+                room: Arc::clone(&st.down_room),
             };
             let sub = if f.network == NET_TCP {
                 tcp::open(&st.tcp, worker, ctx.shared.clone(), dest, payload)
