@@ -775,7 +775,12 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
             ctx.count_up(chunk.len());
             let buf = pending.join(chunk);
             let mut start = 0;
-            let mut datagrams: Vec<&[u8]> = Vec::new();
+            // Equal-size datagrams usually fill the read. Reserve for one
+            // send at most, even if a tiny first packet skews the estimate.
+            let hint = buf
+                .first_chunk()
+                .map_or(0, |n| buf.len() / (2 + u16::from_be_bytes(*n) as usize));
+            let mut datagrams = Vec::with_capacity(hint.min(GSO_MAX));
             while buf.len() - start >= 2 {
                 let len = u16::from_be_bytes([buf[start], buf[start + 1]]) as usize;
                 if buf.len() - start < 2 + len {
@@ -784,6 +789,10 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
                 let datagram = &buf[start + 2..start + 2 + len];
                 if !bt.blocks(target, datagram) {
                     datagrams.push(datagram);
+                    if datagrams.len() == GSO_MAX {
+                        sock.send_all(&datagrams, target).await;
+                        datagrams.clear();
+                    }
                 }
                 start += 2 + len;
             }
