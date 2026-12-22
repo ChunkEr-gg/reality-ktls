@@ -56,24 +56,55 @@ async fn idle_associations_are_swept_without_another_acquire() {
 }
 
 #[test]
+fn a_queued_datagram_pays_for_its_domain() {
+    let name = "test.example".to_owned();
+    let q = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::channel(2);
+    let (end, _) = oneshot::channel();
+    let sub = UdpSub {
+        dest: (Address::Domain(name.clone()), 443),
+        tx,
+        _end: end,
+    };
+    let each = mem::size_of::<Datagram>() + name.len() + 1;
+    for dest in [None, Some((Address::Domain(name), 80))] {
+        q.store(MAX_UDP_BACKLOG - each + 1, Ordering::Relaxed);
+        sub.enqueue(&q, dest.clone(), vec![0]);
+        assert!(rx.try_recv().is_err(), "admitted a datagram one byte over the limit");
+        q.store(MAX_UDP_BACKLOG - each, Ordering::Relaxed);
+        sub.enqueue(&q, dest, vec![0]);
+        assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG);
+        drop(rx.try_recv().unwrap());
+        assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG - each);
+    }
+    q.store(0, Ordering::Relaxed);
+    for _ in 0..3 {
+        sub.enqueue(&q, None, vec![0]);
+    }
+    assert_eq!(q.load(Ordering::Relaxed), 2 * each, "full channel refunded the third");
+    drop(rx);
+    sub.enqueue(&q, None, vec![0]);
+    assert_eq!(q.load(Ordering::Relaxed), 0, "closed channel holds no charge");
+}
+
+#[test]
 fn udp_datagrams_are_charged_and_bounded() {
     let q = Arc::new(AtomicUsize::new(0));
+    let ip = Address::V4(std::net::Ipv4Addr::LOCALHOST);
     assert!(
-        UdpCharge::take(&q, MAX_UDP_PAYLOAD + 1).is_none(),
+        UdpCharge::take(&q, &ip, &vec![0; MAX_UDP_PAYLOAD + 1]).is_none(),
         "larger than a client sends"
     );
-    let mut held = Vec::new();
-    while let Some(c) = UdpCharge::take(&q, MAX_UDP_PAYLOAD) {
-        held.push(c);
+    for mut payload in [vec![], vec![0; 60], vec![0; MAX_UDP_PAYLOAD]] {
+        // Account for spare capacity separately from the wire size.
+        payload.reserve_exact(8);
+        let held: Vec<_> = std::iter::from_fn(|| UdpCharge::take(&q, &ip, &payload)).collect();
+        let each = mem::size_of::<Datagram>() + payload.capacity();
+        assert_eq!(held.len(), MAX_UDP_BACKLOG / each, "the session budget stops it");
+        assert!(UdpCharge::take(&q, &ip, &payload).is_none(), "full");
+        drop(held);
+        assert_eq!(q.load(Ordering::Relaxed), 0, "every charge is given back");
     }
-    assert_eq!(
-        held.len(),
-        MAX_UDP_BACKLOG / MAX_UDP_PAYLOAD,
-        "the session budget stops it"
-    );
-    assert!(UdpCharge::take(&q, 1).is_none(), "full, even for one byte");
-    held.clear();
-    assert_eq!(q.load(Ordering::Relaxed), 0, "every charge is given back");
 }
 
 /// Xray's client fails a packet frame over 8192 bytes, and with it the whole
