@@ -362,6 +362,9 @@ To time offline validation, pass one or more release binaries to
 `python3 tests/bench_config.py target/release/reality-ktls`. The benchmark
 uses temporary configurations with 10, 1,000 and 10,000 synthetic users,
 alternates binary order, and reports median wall time including process startup.
+Add `--menu` to measure the suggested name for a new user and the time to
+print everyone's links. This mode also checks that all binaries produce the
+same menu output and that the configuration stays unchanged.
 
 ```sh
 cargo test --locked

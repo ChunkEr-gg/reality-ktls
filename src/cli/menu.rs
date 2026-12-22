@@ -1,5 +1,6 @@
 //! `reality-ktls menu`: a numbered management menu.
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -218,17 +219,8 @@ fn toggle_boot<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
     Ok(())
 }
 
-fn users(c: &Config) -> Vec<String> {
-    c.users.iter().map(|u| u.name.clone()).collect()
-}
-
-fn pick_user<R: BufRead, W: Write>(t: &mut Term<R, W>, c: &Config, q: &str) -> Res<String> {
-    let names = users(c);
-    if names.len() == 1 {
-        return Ok(names[0].clone());
-    }
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    Ok(names[t.choose(q, &refs, 0)?].clone())
+fn user_names(c: &Config) -> Vec<&str> {
+    c.users.iter().map(|u| u.name.as_str()).collect()
 }
 
 fn list_users<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
@@ -263,32 +255,29 @@ fn link_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, c: &Confi
 
 fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let c = crate::config::load(path)?;
-    let mut names = users(&c);
-    if names.len() > 1 {
-        let mut refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        refs.push("Everyone");
-        let i = t.choose("Links for", &refs, 0)?;
-        if i < names.len() {
-            names = vec![names[i].clone()];
-        }
-    }
+    let mut names = user_names(&c);
+    let name = if names.len() > 1 {
+        names.push("Everyone");
+        let i = t.choose("Links for", &names, 0)?;
+        c.users.get(i).map(|u| u.name.as_str())
+    } else {
+        None
+    };
     let address = link_address(t, path, &c)?;
-    for n in &names {
-        actions::print_links(t, &c, n, address.as_deref());
-    }
+    actions::print_links(t, &c, name, address.as_deref());
     Ok(())
 }
 
 fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
-    let taken = users(&c);
+    let taken: HashSet<_> = c.users.iter().map(|u| u.name.as_str()).collect();
     let default = (1usize..)
         .map(|n| format!("user{n}"))
-        .find(|cand| !taken.iter().any(|n| n == cand))
+        .find(|cand| !taken.contains(cand.as_str()))
         .unwrap_or_else(|| "user".into());
     let name = t.ask_valid("Name", Some(&default), |s| {
         valid_user_name(s)?;
-        if taken.iter().any(|n| n == s) {
+        if taken.contains(s) {
             return Err(format!("`{s}` already exists"));
         }
         Ok(s.to_owned())
@@ -306,7 +295,7 @@ fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     actions::apply(t, path, action)?;
     let c = crate::config::load(path)?;
     let address = link_address(t, path, &c)?;
-    actions::print_links(t, &c, &name, address.as_deref());
+    actions::print_links(t, &c, Some(&name), address.as_deref());
     Ok(())
 }
 
@@ -315,11 +304,12 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     if c.users.len() == 1 {
         return Err("this is the only user; add another first".into());
     }
-    let name = pick_user(t, &c, "Remove which user")?;
+    let names = user_names(&c);
+    let name = names[t.choose("Remove which user", &names, 0)?];
     if !t.confirm(&format!("Remove {name}? Their links stop working"), false)? {
         return Ok(());
     }
-    if !doc.remove_user(&name) {
+    if !doc.remove_user(name) {
         return Err(format!("could not find `{name}` in the file"));
     }
     if let Some(action) = actions::save(t, path, &doc)? {
@@ -645,6 +635,42 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, text).unwrap();
         TempConfig { path }
+    }
+
+    #[test]
+    fn everyone_prints_the_same_links_as_individual_choices_in_file_order() {
+        let path = temp_config("everyone");
+        let (mut doc, _) = load(&path).unwrap();
+        doc.add_user("bob", &util::format_uuid(&util::random_uuid())).unwrap();
+        std::fs::write(&path, doc.text()).unwrap();
+        let select = |answer| {
+            let mut t = scripted(answer);
+            share(&mut t, &path).unwrap();
+            let text = output(&t);
+            text.split_once("Links for [1]: ").unwrap().1.to_owned()
+        };
+        let alice = select("1\n");
+        let bob = select("2\n");
+        assert!(alice.starts_with("alice (reality)\n  vless://"));
+        assert!(bob.starts_with("bob (reality)\n  vless://"));
+        assert_eq!(select("3\n"), format!("{alice}{bob}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
+    }
+
+    #[test]
+    fn default_user_name_fills_the_first_gap_and_rejects_a_taken_name() {
+        let path = temp_config("user-gap");
+        let (mut doc, _) = load(&path).unwrap();
+        for name in ["user3", "user1", "user02"] {
+            doc.add_user(name, &util::format_uuid(&util::random_uuid())).unwrap();
+        }
+        std::fs::write(&path, doc.text()).unwrap();
+        let mut t = scripted("user3\n");
+        assert!(add_user(&mut t, &path).is_err());
+        let text = output(&t);
+        assert_eq!(text.matches("Name [user2]").count(), 2, "{text}");
+        assert!(text.contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.text());
     }
 
     #[test]
