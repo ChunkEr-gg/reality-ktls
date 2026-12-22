@@ -1,9 +1,9 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{io, mem};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -231,18 +231,15 @@ impl Answers {
         self.ends.push(self.datagrams.len());
     }
 
+    #[cfg(test)]
     pub(super) fn list(&self) -> Vec<&[u8]> {
         let mut start = 0;
-        let one = |&end| &self.datagrams[mem::replace(&mut start, end)..end];
+        let one = |&end| &self.datagrams[std::mem::replace(&mut start, end)..end];
         self.ends.iter().map(one).collect()
     }
 
     pub async fn send(&mut self) {
-        match self.ends.len() {
-            0 => return,
-            1 => self.socket.send_all(&[self.datagrams.as_slice()], self.app).await,
-            _ => self.socket.send_all(&self.list(), self.app).await,
-        }
+        self.socket.send_packed(&self.datagrams, &self.ends, self.app).await;
         self.datagrams.clear();
         self.ends.clear();
     }
