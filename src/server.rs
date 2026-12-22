@@ -340,7 +340,7 @@ pub async fn serve(
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    let (workers, threads) = spawn_workers(&handshakes, &covers)?;
+    let (workers, threads) = spawn_workers(&handshakes, &covers).await?;
     let workers = Arc::new(workers);
 
     // Dropping the server future also cancels all listener and maintenance
@@ -576,9 +576,33 @@ impl WorkerThreads {
     }
 }
 
+/// Build the runtime on the worker itself. If spawning the thread fails,
+/// dropping a closure that already owns a runtime would panic in the
+/// caller's async context. Wait for initialization before reporting readiness.
+async fn spawn_worker(
+    builder: std::thread::Builder,
+    run: impl FnOnce(tokio::runtime::Runtime) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let worker = builder.spawn(
+        move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => {
+                if ready.send(Ok(())).is_ok() {
+                    run(runtime);
+                }
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+            }
+        },
+    )?;
+    started.await.map_err(std::io::Error::other)??;
+    Ok(worker)
+}
+
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
-fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<(Workers, WorkerThreads), String> {
+async fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<(Workers, WorkerThreads), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let (stop, stopped) = tokio::sync::watch::channel(());
     let mut handles = Vec::with_capacity(n);
@@ -590,44 +614,40 @@ fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<(Wo
         let worker_load = Arc::clone(&load);
         let handshakes = Arc::clone(handshakes);
         let covers = Arc::clone(covers);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
         let mut stop_rx = stopped.clone();
-        let handle = std::thread::Builder::new()
-            .name(format!("worker-{i}"))
-            .spawn(move || {
-                let local = tokio::task::LocalSet::new();
-                let dispatch = async move {
-                    while let Some(job) = rx.recv().await {
-                        let Ok(sock) = TcpStream::from_std(job.sock) else {
-                            continue;
-                        };
-                        worker_load.fetch_add(1, Ordering::Relaxed);
-                        let guard = ActiveGuard(Arc::clone(&worker_load));
-                        let handshakes = Arc::clone(&handshakes);
-                        let covers = Arc::clone(&covers);
-                        tokio::task::spawn_local(async move {
-                            let _active = guard;
-                            handle(job.shared, sock, job.peer, &handshakes, &covers).await;
-                            drop(job.permit);
-                        });
-                    }
-                };
-                local.block_on(&runtime, async {
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => {}
-                        () = dispatch => {}
-                    }
-                });
-                drop(local);
-                // An already running system lookup cannot be cancelled.
-                runtime.shutdown_background();
-                drop(stop_rx);
-            })
-            .map_err(|e| e.to_string())?;
+        let builder = std::thread::Builder::new().name(format!("worker-{i}"));
+        let handle = spawn_worker(builder, move |runtime| {
+            let local = tokio::task::LocalSet::new();
+            let dispatch = async move {
+                while let Some(job) = rx.recv().await {
+                    let Ok(sock) = TcpStream::from_std(job.sock) else {
+                        continue;
+                    };
+                    worker_load.fetch_add(1, Ordering::Relaxed);
+                    let guard = ActiveGuard(Arc::clone(&worker_load));
+                    let handshakes = Arc::clone(&handshakes);
+                    let covers = Arc::clone(&covers);
+                    tokio::task::spawn_local(async move {
+                        let _active = guard;
+                        handle(job.shared, sock, job.peer, &handshakes, &covers).await;
+                        drop(job.permit);
+                    });
+                }
+            };
+            local.block_on(&runtime, async {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {}
+                    () = dispatch => {}
+                }
+            });
+            drop(local);
+            // An already running system lookup cannot be cancelled.
+            runtime.shutdown_background();
+            drop(stop_rx);
+        })
+        .await
+        .map_err(|e| format!("starting connection worker {i}: {e}"))?;
         handles.push(handle);
         senders.push(tx);
         active.push(load);
@@ -982,9 +1002,18 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn a_failed_worker_spawn_returns_an_error_in_async_context() {
+        // Outside the Linux user address space. pthread_create rejects
+        // this stack without consuming memory or changing process limits.
+        let builder = std::thread::Builder::new().stack_size(1_usize << 62);
+        assert!(spawn_worker(builder, |_| unreachable!()).await.is_err());
+    }
+
     #[tokio::test]
     async fn workers_release_their_state_when_dispatch_stops() {
-        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).unwrap();
+        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).await.unwrap();
         let active: Vec<_> = workers.active.iter().map(Arc::downgrade).collect();
         assert!(!active.is_empty());
         drop(workers);
@@ -1001,7 +1030,7 @@ mod tests {
     #[tokio::test]
     async fn stopping_workers_releases_sessions_even_if_a_dispatcher_is_still_live() {
         use tokio::io::AsyncReadExt;
-        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).unwrap();
+        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (sock, peer) = listener.accept().await.unwrap();
