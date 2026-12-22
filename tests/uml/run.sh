@@ -12,16 +12,21 @@ case "$BIN" in /*) ;; *) BIN="$PWD/$BIN" ;; esac
 CLIENT_BIN=${CLIENT_BIN:-$BIN}
 case "$CLIENT_BIN" in /*) ;; *) CLIENT_BIN="$PWD/$CLIENT_BIN" ;; esac
 NATIVE_ONLY=${NATIVE_ONLY:-0}
+[[ "$NATIVE_ONLY" == [01] ]] || { echo "NATIVE_ONLY must be 0 or 1" >&2; exit 2; }
+case ${KERNEL:-1} in
+  1) ARGS=""; EXPECT=1 ;;
+  0) ARGS="--no-kernel-tls"; EXPECT=0 ;;
+  *) echo "KERNEL must be 0 or 1" >&2; exit 2 ;;
+esac
 # Forward an explicit Xray path: the guest inherits only PATH, so a binary
 # outside it would silently make the e2e fall back to whatever is on PATH.
 XRAY=${XRAY:-$(command -v xray || true)}
 if [ -n "$XRAY" ]; then case "$XRAY" in /*) ;; *) XRAY="$PWD/$XRAY" ;; esac; fi
 KERNEL_BIN="$UML_DIR/linux-$KVER/linux"
 [ -f "$KERNEL_BIN" ] || { echo "no kernel at $KERNEL_BIN (run tests/uml/build.sh)"; exit 2; }
-check_private_path "$UML_DIR"
+lock_cache --shared
 check_private_path "$UML_DIR/linux-$KVER"
 check_private_path "$KERNEL_BIN"
-if [ "${KERNEL:-1}" = 1 ]; then ARGS=""; EXPECT=1; else ARGS="--no-kernel-tls"; EXPECT=0; fi
 # Each run owns only its temporary tree. Never clear pre-existing work or
 # home directories, and never redirect the kernel through an old log link.
 run=$(mktemp -d -- "$UML_DIR/.guest-XXXXXXXX")
