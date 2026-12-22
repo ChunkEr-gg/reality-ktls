@@ -1,7 +1,7 @@
 //! Durable file updates shared by setup, service installation and the menu.
 use std::fs::{self, File, Metadata, Permissions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use tempfile::{NamedTempFile, TempPath};
@@ -24,12 +24,48 @@ pub fn backup_path(path: &Path) -> PathBuf {
 pub(super) fn open_regular(path: &Path) -> std::io::Result<File> {
     let file = File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("expected a regular file"));
     }
     Ok(file)
+}
+
+/// Compare a snapshot or an original file to the already open descriptor.
+/// Positional reads leave the descriptor usable for repeated checks under
+/// the same lock. In particular, never re-open the name to check its bytes.
+fn matches_bytes(file: &File, mut expected: impl BufRead) -> std::io::Result<bool> {
+    let mut buf = [0; 16 * 1024];
+    let mut offset = 0;
+    loop {
+        let bytes = expected.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(file.read_at(&mut buf[..1], offset)? == 0);
+        }
+        let len = bytes.len().min(buf.len());
+        let n = file.read_at(&mut buf[..len], offset)?;
+        if n == 0 || buf[..n] != bytes[..n] {
+            return Ok(false);
+        }
+        expected.consume(n);
+        offset += n as u64;
+    }
+}
+
+/// An original may be a link (a certbot lineage or /proc/self/exe). The
+/// installed copy must be a file in its own right.
+pub(super) fn same_copy(original: &Path, installed: &Path) -> std::io::Result<bool> {
+    let copy = open_regular(installed)?;
+    let source = crate::config::open_file(original)?;
+    let (a, b) = (source.metadata()?, copy.metadata()?);
+    if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+        return Ok(true);
+    }
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    matches_bytes(&copy, BufReader::new(source))
 }
 
 pub(super) fn read_draft(path: &Path) -> Res<String> {
@@ -139,7 +175,7 @@ impl ConfigLock {
         let file = File::options()
             .read(true)
             .write(writable)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(path)
             .map_err(|e| format!("not saved: {}: {e}", path.display()))?;
         file.try_lock()
@@ -174,12 +210,25 @@ fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
         Previous::Edit(s) => s.as_bytes(),
     };
     let target = fs::canonicalize(path).map_err(show)?;
+    let version = |m: &Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.uid(),
+            m.gid(),
+            m.mode(),
+            m.len(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
     let verify = || {
-        let now = fs::metadata(path).map_err(show)?;
-        if (now.dev(), now.ino(), now.uid(), now.gid(), now.mode())
-            != (meta.dev(), meta.ino(), meta.uid(), meta.gid(), meta.mode())
+        // Check the name last. A different writer may have replaced it or
+        // changed a block already read during a long comparison.
+        if meta.len() != expected.len() as u64
+            || !matches_bytes(&lock.0, expected).map_err(show)?
             || fs::canonicalize(path).map_err(show)? != target
-            || fs::read(&target).map_err(show)? != expected
+            || version(&fs::metadata(path).map_err(show)?) != version(&meta)
         {
             return Err(conflict());
         }
@@ -355,6 +404,54 @@ mod tests {
         assert_eq!(fs::read(&live).unwrap(), b"updated");
         assert_eq!(fs::canonicalize(&path).unwrap(), live);
         assert!(backup.is_symlink());
+    }
+
+    #[test]
+    fn repeated_comparisons_keep_the_locked_file_and_its_position() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut expected = vec![42; 32_769];
+        fs::write(&path, &expected).unwrap();
+        let mut lock = ConfigLock::acquire(&path, true).unwrap();
+        lock.0.seek(SeekFrom::Start(17)).unwrap();
+        fs::rename(&path, dir.path().join("old")).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        for _ in 0..2 {
+            assert!(matches_bytes(&lock.0, &expected[..]).unwrap());
+            assert!(!matches_bytes(&lock.0, &expected[..32_768]).unwrap());
+            assert!(!matches_bytes(&lock.0, &b"replacement"[..]).unwrap());
+            assert_eq!(lock.0.stream_position().unwrap(), 17);
+        }
+        expected.push(0);
+        assert!(!matches_bytes(&lock.0, &expected[..]).unwrap());
+        expected.pop();
+        *expected.last_mut().unwrap() += 1;
+        assert!(!matches_bytes(&lock.0, &expected[..]).unwrap());
+    }
+
+    #[test]
+    fn comparisons_follow_only_the_original_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current");
+        let link = dir.path().join("link");
+        let copy = dir.path().join("copy");
+        fs::write(&path, "pair").unwrap();
+        fs::write(&copy, "pair").unwrap();
+        symlink(&path, &link).unwrap();
+        assert!(same_copy(&link, &copy).unwrap());
+        assert!(same_copy(&copy, &link).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(same_copy(&link, &copy).is_err());
+        assert!(same_copy(&copy, &path).is_err());
     }
 
     #[test]

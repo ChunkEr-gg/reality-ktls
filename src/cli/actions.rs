@@ -186,20 +186,15 @@ pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, action: Edit
 /// Change the group and permissions on the same open file, even if a renewal
 /// replaces its directory entry in between.
 fn share_file<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+    use std::os::unix::fs::{MetadataExt, fchown};
 
     let share = || -> std::io::Result<()> {
-        let file = match std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)
-        {
+        let file = match files::open_regular(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
+        if file.metadata()?.nlink() != 1 {
             return Err(std::io::Error::other("expected a regular file with a single link"));
         }
         if system::is_root()
@@ -485,7 +480,7 @@ fn renew_args(lineage: &str, conf: Option<&str>) -> Vec<String> {
 }
 
 fn renewal_conf(lineage: &str) -> Option<String> {
-    std::fs::read_to_string(Path::new("/etc/letsencrypt/renewal").join(format!("{lineage}.conf"))).ok()
+    crate::config::read_file(&Path::new("/etc/letsencrypt/renewal").join(format!("{lineage}.conf"))).ok()
 }
 
 fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res<()> {
@@ -659,12 +654,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     t.ok(&format!("installed the renewal hook {HOOK_PATH}"));
     // `certbot renew` runs the hook itself after a renewal; a pair that is
     // already the lineage's is not copied (and the service reloaded) again.
-    let same = |name: &str| {
-        matches!(
-            (std::fs::read(live.join(name)), std::fs::read(cert_dir.join(name))),
-            (Ok(a), Ok(b)) if a == b
-        )
-    };
+    let same = |name: &str| files::same_copy(&live.join(name), &cert_dir.join(name)).unwrap_or(false);
     // The hook also gives the files to the service group (0640): a copy made
     // by hand that root alone can read still needs it.
     let in_place = same("fullchain.pem") && same("privkey.pem") && check_pair(k).is_ok();

@@ -1,7 +1,7 @@
 //! The host side of setup and the menu: systemd, files and permissions.
 
 use std::ffi::CString;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -570,30 +570,6 @@ fn check_bin_dir(dir: &Path, ok: &dyn Fn(&Path) -> bool) -> Res<()> {
     Ok(())
 }
 
-/// Compare in bounded space and bail out on the first different block.
-fn same_build(me: &Path, target: &Path) -> std::io::Result<bool> {
-    let mut other = files::open_regular(target)?;
-    let mut image = std::fs::File::open(me)?;
-    let (a, b) = (image.metadata()?, other.metadata()?);
-    if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
-        return Ok(true);
-    }
-    if a.len() != b.len() {
-        return Ok(false);
-    }
-    let (mut expected, mut found) = ([0; 16384], [0; 16384]);
-    loop {
-        let n = image.read(&mut expected)?;
-        if n == 0 {
-            return Ok(other.read(&mut found)? == 0);
-        }
-        other.read_exact(&mut found[..n])?;
-        if expected[..n] != found[..n] {
-            return Ok(false);
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum HookBinary {
     Use(PathBuf),
@@ -615,7 +591,7 @@ fn hook_binary(me: &Path, target: &Path, own: &Path, ok: &dyn Fn(&Path) -> bool)
     }
     // The resolved path is what the hook will actually run.
     match target.canonicalize() {
-        Ok(t) if in_safe_dir(&t) && ok(&t) && same_build(me, &t).unwrap_or(false) => HookBinary::Use(t),
+        Ok(t) if in_safe_dir(&t) && ok(&t) && files::same_copy(me, &t).unwrap_or(false) => HookBinary::Use(t),
         _ => own_copy(),
     }
 }
@@ -635,7 +611,7 @@ fn stage_binary(from: &Path, to: &Path, dir_ok: &dyn Fn(&Path) -> bool) -> Res<t
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         check_bin_dir(dir, dir_ok)?;
     }
-    let mut src = std::fs::File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut src = crate::config::open_file(from).map_err(|e| format!("{}: {e}", from.display()))?;
     files::stage_file(to, 0o755, |dst| std::io::copy(&mut src, dst).map(drop))
 }
 
@@ -944,13 +920,13 @@ mod tests {
         let mut image = vec![42; 32_769];
         std::fs::write(&me, &image).unwrap();
         std::fs::write(&target, &image).unwrap();
-        assert!(same_build(&me, &target).unwrap());
+        assert!(files::same_copy(&me, &target).unwrap());
         *image.last_mut().unwrap() += 1;
         std::fs::write(&target, &image).unwrap();
-        assert!(!same_build(&me, &target).unwrap());
+        assert!(!files::same_copy(&me, &target).unwrap());
         std::fs::write(&target, &image[..32_768]).unwrap();
-        assert!(!same_build(&me, &target).unwrap());
-        assert!(same_build(Path::new(RUNNING_IMAGE), &std::env::current_exe().unwrap()).unwrap());
+        assert!(!files::same_copy(&me, &target).unwrap());
+        assert!(files::same_copy(Path::new(RUNNING_IMAGE), &std::env::current_exe().unwrap()).unwrap());
     }
 
     #[test]
