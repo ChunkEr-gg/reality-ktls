@@ -10,7 +10,8 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
-use super::profile::{ClientOptions, Profile};
+use super::pool::Dialer;
+use super::profile::ClientOptions;
 use super::tunnel::{self, Job, TcpReply};
 use super::{Event, Reporter};
 use crate::session::vless::Address;
@@ -25,7 +26,7 @@ type Destination = (Address, u16);
 pub(super) async fn session(
     mut local: TcpStream,
     peer: SocketAddr,
-    profile: Rc<Profile>,
+    dialer: Rc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: &Reporter,
@@ -36,7 +37,7 @@ pub(super) async fn session(
     match request {
         Some((1, dest)) => {
             tunnel::run(
-                &profile,
+                &dialer,
                 opts,
                 Job::Tcp {
                     local,
@@ -47,7 +48,7 @@ pub(super) async fn session(
             )
             .await
         }
-        Some((3, (_, port))) => associate(local, peer, port, profile, opts, limit, report).await,
+        Some((3, (_, port))) => associate(local, peer, port, dialer, opts, limit, report).await,
         _ => Ok(()),
     }
 }
@@ -278,7 +279,7 @@ async fn associate(
     mut control: TcpStream,
     peer: SocketAddr,
     port: u16,
-    profile: Rc<Profile>,
+    dialer: Rc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: &Reporter,
@@ -352,10 +353,10 @@ async fn associate(
                 client: source,
                 buf: Vec::with_capacity(2048),
             };
-            let profile = Rc::clone(&profile);
+            let dialer = Rc::clone(&dialer);
             let report = Rc::clone(report);
             tasks.spawn_local(async move {
-                if let Err(e) = tunnel::run_xudp(&profile, opts, global_id, rx, receive).await {
+                if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, receive).await {
                     report(Event::SessionError(format!("SOCKS5 XUDP tunnel: {e}")));
                 }
             });
@@ -385,10 +386,10 @@ async fn associate(
             header_len,
             buf,
         };
-        let profile = Rc::clone(&profile);
+        let dialer = Rc::clone(&dialer);
         let report = Rc::clone(report);
         tasks.spawn_local(async move {
-            if let Err(e) = tunnel::run(&profile, opts, Job::Udp { send, receive }, &dest).await {
+            if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, receive }, &dest).await {
                 report(Event::SessionError(format!("SOCKS5 UDP tunnel: {e}")));
             }
         });

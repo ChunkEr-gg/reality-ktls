@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
+use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::{reality, socks};
 use crate::ktls::sol;
@@ -44,15 +46,15 @@ pub enum Job {
     },
 }
 
-pub async fn run(profile: &Profile, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
+pub async fn run(dialer: &Rc<Dialer>, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
-    match timeout_at(deadline, open(profile, allow_vision, deadline))
+    match timeout_at(deadline, dialer.open(allow_vision, deadline))
         .await
         .map_err(timed_out)
         .and_then(|r| r)
     {
-        Ok(opened) => opened.run(profile, opts, job, dest, deadline).await,
+        Ok(opened) => opened.run(dialer.uuid(), opts, job, dest, deadline).await,
         Err(e) => job.started(Err(e)).await,
     }
 }
@@ -60,7 +62,7 @@ pub async fn run(profile: &Profile, opts: ClientOptions, mut job: Job, dest: &(A
 /// Multiplexes all UDP destinations of one SOCKS5 UDP ASSOCIATE over a single
 /// VLESS Mux.Cool/XUDP session with a shared 8-byte GlobalID (full-cone NAT).
 pub async fn run_xudp(
-    profile: &Profile,
+    dialer: &Rc<Dialer>,
     opts: ClientOptions,
     global_id: [u8; 8],
     mut send: mpsc::Receiver<(Address, u16, Vec<u8>)>,
@@ -75,7 +77,7 @@ pub async fn run_xudp(
         }
     };
     let deadline = Instant::now() + opts.connect_timeout;
-    let opened = timeout_at(deadline, open(profile, false, deadline))
+    let opened = timeout_at(deadline, dialer.open(false, deadline))
         .await
         .map_err(timed_out)
         .and_then(|r| r)?;
@@ -104,7 +106,7 @@ pub async fn run_xudp(
     let last_dest: Rc<RefCell<Option<(Address, u16)>>> = Rc::new(RefCell::new(Some((first.0.clone(), first.1))));
 
     // Coalesce VLESS Mux header + first XUDP NEW frame into one TLS record.
-    let req = mux_request(&profile.uuid);
+    let req = mux_request(dialer.uuid());
     let mut first_frame = Vec::with_capacity(64 + first.2.len());
     codec::encode_udp(&mut first_frame, sub_id, &first.0, first.1, Some(&global_id), &first.2);
     timeout_at(deadline, tx.write_prefixed(&req, &first_frame))
@@ -211,7 +213,8 @@ pub async fn run_xudp(
     res
 }
 
-struct Opened {
+/// A tunnel past its TLS handshake that has not sent a request yet.
+pub struct Opened {
     sock: TcpStream,
     keys: reality::Keys,
     vision: bool,
@@ -255,7 +258,7 @@ async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStr
     }
 }
 
-async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
+pub async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
     let (mut sock, cached) = dial_server(profile, deadline).await?;
     let (keys, vision) = match &profile.transport {
         Transport::Reality {
@@ -348,9 +351,37 @@ async fn tls_handshake(
 }
 
 impl Opened {
-    async fn run(
+    /// Spares are opened before it is known what they will carry.
+    pub fn restrict_vision(mut self, allowed: bool) -> Self {
+        self.vision &= allowed;
+        self
+    }
+
+    /// Whether the server still holds its side open. Session tickets may be
+    /// waiting to be read, so this asks for the socket's state, not its data.
+    pub fn is_live(&self) -> bool {
+        let mut fd = libc::pollfd {
+            fd: self.sock.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of a call that does not block.
+        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+    }
+
+    /// Ends a tunnel that was never used: close_notify, then a FIN. Just dropping
+    /// it would send a reset when session tickets are waiting to be read.
+    pub async fn discard(self) {
+        let activity = Activity::new();
+        let traffic = RefCell::new(TrafficState::new());
+        if let Ok(mut tx) = Tx::new(&self.sock, self.keys.tx, false, &traffic, &activity) {
+            let _ = tokio::time::timeout(Duration::from_secs(1), tx.close()).await;
+        }
+    }
+
+    pub async fn run(
         self,
-        profile: &Profile,
+        uuid: &[u8; 16],
         opts: ClientOptions,
         mut job: Job,
         dest: &(Address, u16),
@@ -359,7 +390,7 @@ impl Opened {
         let vision = self.vision;
         let sock = self.sock;
         let is_udp = matches!(&job, Job::Udp { .. });
-        let request = request(&profile.uuid, dest, is_udp, vision);
+        let request = request(uuid, dest, is_udp, vision);
         let activity = Activity::new();
         let traffic = RefCell::new(TrafficState::new());
         let rx_ktls = opts.kernel_tls.supports(self.keys.rx.aead);
@@ -406,13 +437,13 @@ impl Opened {
         };
         job.started(write_res).await?;
         if vision {
-            tx.set_vision(profile.uuid);
+            tx.set_vision(*uuid);
             tx.release_kernel();
         }
         match job {
             Job::Tcp { local, initial, .. } => {
                 let r = tokio::select! {
-                    r = relay_tcp(&sock, &local, &mut rx, &mut tx, &activity, profile.uuid, vision, initial, sent_initial) => r,
+                    r = relay_tcp(&sock, &local, &mut rx, &mut tx, &activity, *uuid, vision, initial, sent_initial) => r,
                     _ = activity.idle_expired(opts.idle_timeout) => {
                         Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
                     }

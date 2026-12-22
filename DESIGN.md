@@ -46,7 +46,7 @@ pool can outlive the cancelled lookup and must not hold up process exit.
   frame limit aborts the session). Batchers must split at that boundary.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, idle_expired}`.
 - `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, kernel: KernelCaps, local: LocalAddrs, dns: Arc<Resolver>, outbound: Outbound, xudp: XudpCache, stats: Arc<Stats> }`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics`.
-- `client/`: native VLESS client (`mod.rs`, `profile.rs`, `reality.rs`, `tunnel.rs`, `socks.rs`, `http.rs`, and optional `desktop/` GUI) reusing `Rx`/`Tx`, kTLS `SOL_TLS`, Vision Direct splice, HTTP/1.1 proxy (`CONNECT` + forward), and full-cone XUDP.
+- `client/`: native VLESS client (`mod.rs`, `profile.rs`, `reality.rs`, `tunnel.rs`, `pool.rs`, `socks.rs`, `http.rs`, and optional `desktop/` GUI) reusing `Rx`/`Tx`, kTLS `SOL_TLS`, Vision Direct splice, HTTP/1.1 proxy (`CONNECT` + forward), and full-cone XUDP.
 - `util.rs`: base64, hex, uuid, `random_bytes::<N>()`, `random_below(n)`, lock-free stderr logging and rotating 0600 log file.
 
 ---
