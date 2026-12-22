@@ -36,7 +36,9 @@ impl<'a> Arguments<'a> {
                 self.words
                     .next()
                     .map(String::as_str)
-                    .filter(|s| *s == "-" || !s.starts_with('-'))
+                    // Leave negative numbers to the option's range check.
+                    // The empty suffix here also accepts a bare dash.
+                    .filter(|s| s.strip_prefix('-').is_none_or(|tail| tail.bytes().all(|b| b.is_ascii_digit())))
             })
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("{flag} needs a value"))
