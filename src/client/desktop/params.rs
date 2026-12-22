@@ -16,16 +16,21 @@ impl Params {
     pub fn from_profile(profile: &SavedProfile) -> Self {
         // Stored links have passed Profile::parse on load and import.
         let (link, fragment) = profile.link.split_once('#').unwrap_or((&profile.link, ""));
-        let (authority, query) = link.trim_start_matches("vless://").split_once('?').unwrap();
+        let without_scheme = link.strip_prefix("vless://").unwrap_or(link);
+        let (authority, query) = without_scheme.split_once('?').unwrap();
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
         let (uuid, address) = authority.split_once('@').unwrap();
         let (host, port) = crate::config::split_host_port(address).unwrap();
         let mut query: BTreeMap<_, _> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         let pin = profile
             .pin
             .clone()
-            .or_else(|| query.get("pinnedPeerCertSha256").cloned())
+            .or_else(|| query.get("pinnedPeerCertSha256").filter(|v| !v.is_empty()).cloned())
             .unwrap_or_default();
         query.remove("pinnedPeerCertSha256");
+        if query.get("sni").is_none_or(|s| s.trim().is_empty()) && !profile.details.sni.is_empty() {
+            query.insert("sni".into(), profile.details.sni.clone());
+        }
         Self {
             host: host.into(),
             port: port.to_string(),
@@ -44,7 +49,13 @@ impl Params {
         if crate::util::parse_uuid(self.uuid.trim()).is_none() {
             return Err("Invalid VLESS UUID.".into());
         }
-        let port: u16 = self.port.trim().parse().map_err(|_| "Invalid server port.")?;
+        let port: u16 = self
+            .port
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or("Invalid server port.")?;
         let authority = if host.contains(':') {
             format!("[{host}]")
         } else {
@@ -53,7 +64,11 @@ impl Params {
         let reality = self.query.get("security").is_some_and(|s| s == "reality");
         let mut query = form_urlencoded::Serializer::new(String::new());
         for (k, v) in &self.query {
-            if v.is_empty() || (!reality && matches!(k.as_str(), "pbk" | "sid" | "flow" | "fp")) {
+            let v = v.trim();
+            if v.is_empty()
+                || (reality && k == "alpn")
+                || (!reality && matches!(k.as_str(), "pbk" | "sid" | "flow" | "fp"))
+            {
                 continue;
             }
             query.append_pair(k, v);
@@ -116,4 +131,29 @@ fn field(ui: &mut Ui, name: &str, value: &mut String, secret: bool) {
             .desired_width(f32::INFINITY),
     )
     .labelled_by(label.id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_leading_e_uuid_trailing_slash_and_strips_alpn_for_reality() {
+        let uuid = "eeeeeeee-1111-4111-8111-111111111111";
+        let uri = format!("vless://{uuid}@example.com:443/?security=tls&alpn=h2&sni=example.com#Node");
+        let profile = SavedProfile::new("", &uri, "").unwrap();
+        let mut p = Params::from_profile(&profile);
+        assert_eq!(p.uuid, uuid);
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.port, "443");
+        // Switching to REALITY drops TLS-only `alpn`.
+        p.query.insert("security".into(), "reality".into());
+        p.query
+            .insert("pbk".into(), "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY".into());
+        let rebuilt = p.link().unwrap();
+        assert!(!rebuilt.contains("alpn="), "{rebuilt}");
+        assert!(rebuilt.starts_with(&format!("vless://{uuid}@example.com:443?")));
+        p.port = "0".into();
+        assert!(p.link().is_err());
+    }
 }

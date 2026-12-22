@@ -1,22 +1,52 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio_rustls::TlsConnector;
+use tokio::time::Instant;
 
 use crate::config::split_host_port;
+use crate::ktls::sol::KernelCaps;
 use crate::util;
+
+const SERVER_DNS_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClientOptions {
+    pub kernel_tls: KernelCaps,
+    pub connect_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub max_connections: usize,
+    pub xudp: bool,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            kernel_tls: KernelCaps::NONE,
+            connect_timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(300),
+            max_connections: 1024,
+            xudp: false,
+        }
+    }
+}
 
 pub struct Profile {
     pub host: String,
     pub port: u16,
     pub uuid: [u8; 16],
     pub transport: Transport,
+    /// Cached resolved addresses for `host:port`, avoiding per-connection DNS.
+    cached_addrs: RwLock<Option<(Vec<SocketAddr>, Instant)>>,
+    /// Serializes DNS refreshes on cache miss/expiry so concurrent dials do not
+    /// trigger a thundering herd of duplicate lookups.
+    dns_lock: tokio::sync::Mutex<()>,
 }
 
 pub enum Transport {
@@ -28,7 +58,7 @@ pub enum Transport {
     },
     Tls {
         name: ServerName<'static>,
-        connector: TlsConnector,
+        config: Arc<rustls::ClientConfig>,
     },
 }
 
@@ -44,6 +74,7 @@ impl Profile {
             .next()
             .and_then(|link| link.split_once('?'))
             .ok_or("VLESS link is missing its transport parameters")?;
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
         let (uuid, authority) = authority.split_once('@').ok_or("VLESS link is missing its UUID")?;
         let uuid = util::parse_uuid(uuid).ok_or("invalid VLESS UUID")?;
         let (host, port) = split_host_port(authority).ok_or("VLESS link needs a server host and port")?;
@@ -67,13 +98,22 @@ impl Profile {
         {
             return Err("the VLESS link must use unencrypted VLESS over raw TCP".into());
         }
-        let sni = param("sni", host);
+        let sni = params
+            .get("sni")
+            .map(|v| v.as_ref())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(host);
         let name = ServerName::try_from(sni.to_owned()).map_err(|_| "invalid VLESS server name")?;
         if !matches!(name, ServerName::DnsName(_)) {
             return Err("this backend requires a DNS name for TLS SNI".into());
         }
         let flow = param("flow", "");
-        let pin = pin.or_else(|| params.get("pinnedPeerCertSha256").map(|value| value.as_ref()));
+        let pin = pin.filter(|v| !v.is_empty()).or_else(|| {
+            params
+                .get("pinnedPeerCertSha256")
+                .map(|v| v.as_ref())
+                .filter(|v| !v.is_empty())
+        });
         let transport = match param("security", "") {
             "reality" => {
                 if pin.is_some() {
@@ -102,7 +142,7 @@ impl Profile {
             }
             "tls" if flow.is_empty() => Transport::Tls {
                 name,
-                connector: tls_connector(param("alpn", ""), pin)?,
+                config: tls_config(param("alpn", ""), pin)?,
             },
             "tls" => return Err("the TLS server path requires an empty VLESS flow".into()),
             _ => return Err("VLESS link security must be reality or tls".into()),
@@ -112,11 +152,61 @@ impl Profile {
             port,
             uuid,
             transport,
+            cached_addrs: RwLock::new(None),
+            dns_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Resolves `self.host:self.port` using a short-lived cache, returning
+    /// `(addrs, from_cache)`. IP literals bypass DNS completely.
+    pub async fn resolve_server(&self, deadline: Instant) -> std::io::Result<(Vec<SocketAddr>, bool)> {
+        if let Ok(ip) = self.host.parse::<IpAddr>() {
+            return Ok((vec![SocketAddr::new(ip, self.port)], false));
+        }
+        let now = Instant::now();
+        if let Ok(guard) = self.cached_addrs.read()
+            && let Some((addrs, expires)) = guard.as_ref()
+            && *expires > now
+            && !addrs.is_empty()
+        {
+            return Ok((addrs.clone(), true));
+        }
+        let _refresh = tokio::time::timeout_at(deadline, self.dns_lock.lock())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "server DNS lookup timed out"))?;
+        let now = Instant::now();
+        if let Ok(guard) = self.cached_addrs.read()
+            && let Some((addrs, expires)) = guard.as_ref()
+            && *expires > now
+            && !addrs.is_empty()
+        {
+            return Ok((addrs.clone(), true));
+        }
+        let resolved: Vec<SocketAddr> =
+            tokio::time::timeout_at(deadline, tokio::net::lookup_host((self.host.as_str(), self.port)))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "server DNS lookup timed out"))??
+                .collect();
+        if resolved.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "server DNS returned no addresses",
+            ));
+        }
+        if let Ok(mut guard) = self.cached_addrs.write() {
+            *guard = Some((resolved.clone(), Instant::now() + SERVER_DNS_TTL));
+        }
+        Ok((resolved, false))
+    }
+
+    pub fn invalidate_server_dns(&self) {
+        if let Ok(mut guard) = self.cached_addrs.write() {
+            *guard = None;
+        }
     }
 }
 
-fn tls_connector(alpn: &str, pin: Option<&str>) -> Result<TlsConnector, String> {
+fn tls_config(alpn: &str, pin: Option<&str>) -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let algorithms = provider.signature_verification_algorithms;
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
@@ -139,6 +229,7 @@ fn tls_connector(alpn: &str, pin: Option<&str>) -> Result<TlsConnector, String> 
         builder.with_root_certificates(store)
     };
     let mut config = builder.with_no_client_auth();
+    config.enable_secret_extraction = true;
     config.resumption = rustls::client::Resumption::disabled();
     if !alpn.is_empty() {
         for protocol in alpn.split(',') {
@@ -148,7 +239,7 @@ fn tls_connector(alpn: &str, pin: Option<&str>) -> Result<TlsConnector, String> 
             config.alpn_protocols.push(protocol.as_bytes().to_vec());
         }
     }
-    Ok(TlsConnector::from(Arc::new(config)))
+    Ok(Arc::new(config))
 }
 
 #[derive(Debug)]

@@ -108,10 +108,12 @@ fn ask_cover<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, port: u16) -> 
             let site = t.ask_valid("Site (host or host:port)", None, |s| {
                 let addr = if split_host_port(s).is_some() {
                     s.to_owned()
+                } else if s.parse::<std::net::Ipv6Addr>().is_ok() {
+                    format!("[{s}]:443")
                 } else {
                     format!("{s}:443")
                 };
-                let (host, _) = split_host_port(&addr).ok_or("not a host name")?;
+                let (host, _) = split_host_port(&addr).ok_or("not a valid host or host:port")?;
                 if host.is_empty() || host.contains(char::is_whitespace) {
                     return Err("not a host name".into());
                 }
@@ -120,8 +122,9 @@ fn ask_cover<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, port: u16) -> 
             let (host, _) = split_host_port(&site).unwrap_or_default();
             let sni = if host.parse::<IpAddr>().is_ok() {
                 t.ask_valid("Server name (SNI) clients should send", None, |s| {
-                    if s.contains('.') && !s.contains(char::is_whitespace) && s.parse::<IpAddr>().is_err() {
-                        Ok(s.to_ascii_lowercase())
+                    let s = s.to_ascii_lowercase();
+                    if s.contains('.') && !s.starts_with("*.") && crate::config::valid_server_name(&s) {
+                        Ok(s)
                     } else {
                         Err("enter a DNS name".into())
                     }
@@ -151,7 +154,7 @@ fn ask_ktls<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, reality_name: O
     t.note("kTLS needs a domain that points to this server and a certificate for it.");
     let domain = t.ask_valid("Domain", None, |s| {
         let s = s.to_ascii_lowercase();
-        if !s.contains('.') || s.starts_with("*.") || s.contains(char::is_whitespace) || s.parse::<IpAddr>().is_ok() {
+        if !s.contains('.') || s.starts_with("*.") || !crate::config::valid_server_name(&s) {
             return Err("enter a DNS name such as vpn.example.org".into());
         }
         if reality_name == Some(s.as_str()) {

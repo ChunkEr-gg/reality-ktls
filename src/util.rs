@@ -4,9 +4,10 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(2);
+static HAS_LOG_FILE: AtomicBool = AtomicBool::new(false);
 
 /// 0 = error, 1 = warn, 2 = info, 3 = debug.
 pub fn set_log_level(level: u8) {
@@ -76,6 +77,7 @@ pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
         }
     };
     let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+    HAS_LOG_FILE.store(sink.is_some(), Ordering::Release);
     *g = sink;
     Ok(())
 }
@@ -128,30 +130,42 @@ impl Sink {
 /// stderr without one (journald adds its own). If the file cannot be written
 /// the line still reaches stderr.
 pub fn emit(line: &str) {
-    let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(sink) = g.as_mut() {
-        let stamped = format!("{} {line}\n", rfc3339(std::time::SystemTime::now()));
-        if sink.write(&stamped).is_ok() {
-            return;
+    if HAS_LOG_FILE.load(Ordering::Acquire) {
+        let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sink) = g.as_mut() {
+            let mut stamped = String::with_capacity(26 + line.len());
+            write_rfc3339(&mut stamped, std::time::SystemTime::now());
+            stamped.push(' ');
+            stamped.push_str(line);
+            stamped.push('\n');
+            if sink.write(&stamped).is_ok() {
+                return;
+            }
         }
     }
-    drop(g);
     eprintln!("{line}");
 }
 
-/// `2026-11-21T16:12:42.225Z`.
-pub fn rfc3339(t: std::time::SystemTime) -> String {
+fn write_rfc3339(out: &mut String, t: std::time::SystemTime) {
     let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = d.as_secs();
     let (y, m, day) = civil_from_days((secs / 86_400) as i64);
     let rem = secs % 86_400;
-    format!(
+    let _ = write!(
+        out,
         "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
         rem / 3600,
         rem / 60 % 60,
         rem % 60,
         d.subsec_millis()
-    )
+    );
+}
+
+/// `2026-11-21T16:12:42.225Z`.
+pub fn rfc3339(t: std::time::SystemTime) -> String {
+    let mut s = String::with_capacity(24);
+    write_rfc3339(&mut s, t);
+    s
 }
 
 /// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
@@ -215,12 +229,19 @@ pub fn base64url_encode(input: &[u8]) -> String {
     out
 }
 
-/// Accepts URL-safe or standard alphabet, with or without padding.
+/// Accepts URL-safe or standard alphabet, with or without canonical `=` padding.
+/// Rejects impossible lengths (`len % 4 == 1`), excess padding, and non-zero
+/// trailing bits so mistyped keys fail validation cleanly.
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let body = input.trim_end_matches('=');
+    let pad = input.len() - body.len();
+    if pad > 2 || (pad > 0 && !input.len().is_multiple_of(4)) || body.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
     let mut acc = 0_u32;
-    let mut bits = 0;
-    for c in input.trim_end_matches('=').bytes() {
+    let mut bits = 0_u32;
+    for c in body.bytes() {
         let v = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
@@ -235,6 +256,9 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
             bits -= 8;
             out.push((acc >> bits) as u8);
         }
+    }
+    if bits > 0 && (acc & ((1 << bits) - 1)) != 0 {
+        return None;
     }
     Some(out)
 }
@@ -364,6 +388,11 @@ mod tests {
             assert_eq!(base64_decode(&base64url_encode(&data)).unwrap(), data);
         }
         assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
+        assert_eq!(base64_decode("-_8=").unwrap(), vec![0xfb, 0xff]);
+        assert!(base64_decode("A").is_none(), "len % 4 == 1");
+        assert!(base64_decode("====").is_none(), "padding only");
+        assert!(base64_decode("AB").is_none(), "non-zero trailing bits");
+        assert!(base64_decode("AA===").is_none(), "excess padding");
     }
 
     #[test]

@@ -289,7 +289,7 @@ pub fn check_monitor_bind(config: &Config) -> Result<(), String> {
 /// `public_address`: a host name or IP address, without a port. Shared with
 /// the setup prompts, so an answer they take is one the config takes.
 pub fn check_public_address(a: &str) -> Result<(), String> {
-    if a.is_empty() || a.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c)) {
+    if a.is_empty() || a.contains(|c: char| c.is_whitespace() || c.is_control() || "/?#@[]".contains(c)) {
         return Err(format!("`{a}` is not a host name or IP address"));
     }
     // Links add the port themselves (the listen port, or `share --port`).
@@ -299,6 +299,26 @@ pub fn check_public_address(a: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Validates a configured server name or domain (optional leading `*.`, valid
+/// RFC 1123 DNS labels, no IP literals, no trailing dot, no whitespace or shell
+/// metacharacters).
+pub fn valid_server_name(s: &str) -> bool {
+    let host = s.strip_prefix("*.").unwrap_or(s);
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
@@ -324,23 +344,31 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
     })?;
     let resolve = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
 
+    // Validate configured `listen` entries even on reload so a broken edit is
+    // surfaced immediately rather than on the next cold restart.
+    let parsed_listen = raw
+        .listen
+        .iter()
+        .map(|s| {
+            let addr: SocketAddr = s.parse().map_err(|_| format!("listen: `{s}` is not ip:port"))?;
+            if addr.port() == 0 {
+                return Err(format!("listen: `{s}` must use a nonzero port"));
+            }
+            Ok(addr)
+        })
+        .collect::<Result<Vec<SocketAddr>, _>>()?;
     let listen = if let Some(active) = active {
         active.to_vec()
     } else {
-        let listen = raw
-            .listen
-            .iter()
-            .map(|s| s.parse().map_err(|_| format!("listen: `{s}` is not ip:port")))
-            .collect::<Result<Vec<SocketAddr>, _>>()?;
-        if listen.is_empty() {
+        if parsed_listen.is_empty() {
             return Err("listen: at least one address is required".into());
         }
-        for (i, a) in listen.iter().enumerate() {
-            if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
+        for (i, a) in parsed_listen.iter().enumerate() {
+            if let Some(b) = parsed_listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
                 return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
             }
         }
-        listen
+        parsed_listen
     };
     if let Some(addr) = raw.metrics_listen
         && (!addr.ip().is_loopback() || addr.port() == 0)
@@ -381,6 +409,11 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             if r.server_names.is_empty() {
                 return Err("reality.server_names: at least one name is required".into());
             }
+            for name in &r.server_names {
+                if !valid_server_name(name) {
+                    return Err(format!("reality.server_names: `{name}` is not a valid server name"));
+                }
+            }
             let ms = r.max_time_diff_ms.unwrap_or(90_000);
             if !(1_000..=600_000).contains(&ms) {
                 return Err("reality.max_time_diff_ms: must be within 1000..=600000 (a window is \
@@ -403,6 +436,11 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             if k.domains.is_empty() {
                 return Err("ktls.domains: at least one domain is required".into());
             }
+            for domain in &k.domains {
+                if !valid_server_name(domain) {
+                    return Err(format!("ktls.domains: `{domain}` is not a valid domain"));
+                }
+            }
             for addr in [&k.fallback.http1, &k.fallback.h2c].into_iter().flatten() {
                 if split_host_port(addr).is_none() {
                     return Err(format!("ktls.fallback: `{addr}` is not host:port"));
@@ -415,14 +453,20 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
                 &["http/1.1"]
             };
             let alpn: Vec<Vec<u8>> = match k.alpn {
-                Some(list) => list
-                    .into_iter()
-                    .map(String::into_bytes)
-                    // An explicit list can offer h2 with nothing behind it. The
-                    // built-in responder speaks HTTP/1 only, so an h2 client
-                    // would be handed HTTP/1 bytes.
-                    .filter(|a| k.fallback.h2c.is_some() || a.as_slice() != b"h2")
-                    .collect(),
+                Some(list) => {
+                    for entry in &list {
+                        if entry.is_empty() || entry.len() > 255 {
+                            return Err("ktls.alpn: each protocol must be 1 to 255 bytes".into());
+                        }
+                    }
+                    list.into_iter()
+                        .map(String::into_bytes)
+                        // An explicit list can offer h2 with nothing behind it. The
+                        // built-in responder speaks HTTP/1 only, so an h2 client
+                        // would be handed HTTP/1 bytes.
+                        .filter(|a| k.fallback.h2c.is_some() || a.as_slice() != b"h2")
+                        .collect()
+                }
                 None => default_alpn.iter().map(|s| s.as_bytes().to_vec()).collect(),
             };
             if alpn.is_empty() {
@@ -451,6 +495,12 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
 
     let mut users = Vec::with_capacity(raw.users.len());
     for u in raw.users {
+        if u.name.is_empty() || u.name.starts_with('-') || u.name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "user `{}`: name must be non-empty, must not start with `-`, and must not contain whitespace or control characters",
+                u.name
+            ));
+        }
         let uuid = parse_uuid(&u.uuid).ok_or(format!("user `{}`: bad uuid", u.name))?;
         if uuid == [0; 16] || uuid == EXAMPLE_UUID {
             // Refusing both turns a copy-and-deploy with a publicly known
@@ -524,11 +574,19 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             return Err(format!("{key}: must be at least 1"));
         }
     }
-    let log_file = raw.log_file.map(|path| LogFile {
-        path: resolve(path),
-        max_bytes: raw.log_file_max_mb.unwrap_or(16).saturating_mul(1024 * 1024),
-        keep: raw.log_file_keep.unwrap_or(5),
-    });
+    let log_file = match raw.log_file {
+        Some(path) => {
+            if path.as_os_str().is_empty() {
+                return Err("log_file: path must not be empty".into());
+            }
+            Some(LogFile {
+                path: resolve(path),
+                max_bytes: raw.log_file_max_mb.unwrap_or(16).saturating_mul(1024 * 1024),
+                keep: raw.log_file_keep.unwrap_or(5),
+            })
+        }
+        None => None,
+    };
     let dns = parse_dns(raw.dns.unwrap_or_default())?;
     let mut outbound = parse_outbound(raw.outbound.unwrap_or_default())?;
     outbound.allow_private = raw.allow_private_destinations;
@@ -569,6 +627,9 @@ fn parse_dns(raw: RawDns) -> Result<DnsConfig, String> {
             .parse::<SocketAddr>()
             .or_else(|_| s.parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
             .map_err(|_| format!("dns.servers: `{s}` is not an IP address (with an optional :port)"))?;
+        if addr.port() == 0 {
+            return Err(format!("dns.servers: `{s}` must use a nonzero port"));
+        }
         servers.push(addr);
     }
     let secs = |v: Option<u64>, default: Duration| v.map_or(default, Duration::from_secs);
@@ -666,15 +727,32 @@ const MAX_DURATION_SECS: u64 = 7 * 86_400;
 /// would be taken for a port.
 pub fn split_host_port(s: &str) -> Option<(&str, u16)> {
     let (host, port) = s.rsplit_once(':')?;
-    let host = match host.strip_prefix('[') {
-        Some(h) => h.strip_suffix(']')?,
-        None if host.contains(':') => return None,
-        None => host,
-    };
-    if host.is_empty() {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((host, port.parse().ok()?))
+    let port: u16 = port.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let host = match host.strip_prefix('[') {
+        Some(h) => {
+            let inner = h.strip_suffix(']')?;
+            inner.parse::<std::net::Ipv6Addr>().ok()?;
+            inner
+        }
+        None => {
+            if host.is_empty()
+                || host.contains(':')
+                || host.contains('[')
+                || host.contains(']')
+                || host.bytes().any(|b| b <= b' ' || b == 0x7f)
+            {
+                return None;
+            }
+            host
+        }
+    };
+    Some((host, port))
 }
 
 #[cfg(test)]
@@ -891,5 +969,40 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         assert_eq!(split_host_port("2001:db8::1"), None, "an unbracketed IPv6 literal");
         assert_eq!(split_host_port("2001:db8::1:443"), None);
         assert_eq!(split_host_port("[2001:db8::1"), None);
+        assert_eq!(split_host_port("a.b:0"), None, "port 0 rejected");
+        assert_eq!(split_host_port("a.b:+443"), None, "signed port rejected");
+        assert_eq!(split_host_port("[not-v6]:443"), None, "non-IPv6 brackets rejected");
+        assert_eq!(split_host_port("bad host:443"), None, "whitespace rejected");
+    }
+
+    #[test]
+    fn validates_server_names_users_ports_and_alpn() {
+        assert!(valid_server_name("www.example.com"));
+        assert!(valid_server_name("*.example.com"));
+        assert!(valid_server_name("a"));
+        assert!(!valid_server_name(""));
+        assert!(!valid_server_name("*."));
+        assert!(!valid_server_name("*.*.example.com"));
+        assert!(!valid_server_name("a.*.example.com"));
+        assert!(!valid_server_name("example.com."));
+        assert!(!valid_server_name("bad host.com"));
+        assert!(!valid_server_name("1.2.3.4"));
+        assert!(!valid_server_name("example.com;rm"));
+
+        let base = format!(
+            "[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n\
+             [[users]]\nname=\"alice\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+        );
+        assert!(parse(&format!("listen=[\"[::]:0\"]\n{base}"), Path::new("/")).is_err());
+        assert!(parse(&format!("[dns]\nservers=[\"1.1.1.1:0\"]\n{base}"), Path::new("/")).is_err());
+        assert!(parse(&format!("log_file=\"\"\n{base}"), Path::new("/")).is_err());
+        let bad_user = format!(
+            "[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n\
+             [[users]]\nname=\"-flag\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"
+        );
+        assert!(parse(&bad_user, Path::new("/")).is_err());
+        let bad_alpn = "[ktls]\ndomains=[\"a.example\"]\ncert=\"c.pem\"\nkey=\"k.pem\"\nalpn=[\"\"]\n\
+             [[users]]\nname=\"alice\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n";
+        assert!(parse(bad_alpn, Path::new("/")).is_err());
     }
 }

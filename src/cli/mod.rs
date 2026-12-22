@@ -19,8 +19,12 @@ pub use term::stdin_is_tty;
 
 /// Names end up in share-link fragments and in `key=value` log lines.
 fn valid_user_name(s: &str) -> Result<(), String> {
-    if s.is_empty() || s.len() > 64 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-        return Err("use 1 to 64 letters, digits, dots, dashes or underscores".into());
+    if s.is_empty()
+        || s.len() > 64
+        || s.starts_with('-')
+        || !s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    {
+        return Err("use 1 to 64 letters, digits, dots, dashes or underscores (must not start with `-`)".into());
     }
     Ok(())
 }
@@ -52,6 +56,29 @@ fn show_cover_report<R: BufRead, W: Write>(t: &mut Term<R, W>, lines: &[Line]) -
     !failed
 }
 
+/// Whether `config_path` matches the config file referenced by the installed
+/// systemd unit (defaulting to `DEFAULT_CONFIG` if the unit file cannot be read).
+fn matches_service_config(config_path: &Path) -> bool {
+    let target = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let unit_cfg = std::fs::read_to_string(system::UNIT_PATH)
+        .ok()
+        .and_then(|unit| {
+            unit.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("ExecStart=")?;
+                let mut it = rest.split_whitespace();
+                while let Some(w) = it.next() {
+                    if w == "-c" || w == "--config" {
+                        return it.next().map(|p| p.trim_matches('"').to_owned());
+                    }
+                }
+                None
+            })
+        })
+        .unwrap_or_else(|| system::DEFAULT_CONFIG.to_owned());
+    let unit_target = std::fs::canonicalize(&unit_cfg).unwrap_or_else(|_| Path::new(&unit_cfg).to_path_buf());
+    target == unit_target
+}
+
 /// `reality-ktls user list | add NAME [UUID] | remove NAME`, for scripts.
 /// A running service is reloaded after a change when this runs as root.
 pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
@@ -61,41 +88,53 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
     let config = crate::config::parse(&text, base)?;
     let mut d = doc::Doc::new(&text);
     let exists = |n: &str| config.users.iter().any(|u| u.name == n);
-    match (args.first().map(String::as_str), args.get(1), args.get(2)) {
-        (Some("list") | None, None, None) => {
+    let action = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["list"] => {
             for u in &config.users {
                 println!("{}\t{}", u.name, crate::util::format_uuid(&u.uuid));
             }
             return Ok(());
         }
-        (Some("add"), Some(name), uuid) => {
+        ["add", name] => {
             valid_user_name(name)?;
             if exists(name) {
                 return Err(format!("user `{name}` already exists"));
             }
-            let uuid = match uuid {
-                Some(u) => crate::util::parse_uuid(u).ok_or(format!("`{u}` is not a UUID"))?,
-                None => crate::util::random_uuid(),
-            };
+            let uuid = crate::util::random_uuid();
             d.add_user(name, &crate::util::format_uuid(&uuid));
+            ("add", *name)
         }
-        (Some("remove"), Some(name), None) => {
+        ["add", name, uuid] => {
+            valid_user_name(name)?;
+            if exists(name) {
+                return Err(format!("user `{name}` already exists"));
+            }
+            let uuid = crate::util::parse_uuid(uuid).ok_or(format!("`{uuid}` is not a UUID"))?;
+            d.add_user(name, &crate::util::format_uuid(&uuid));
+            ("add", *name)
+        }
+        ["remove", name] => {
             if !d.remove_user(name) {
                 return Err(format!("no user `{name}`"));
             }
+            ("remove", *name)
         }
         _ => return Err("user: list | add NAME [UUID] | remove NAME".into()),
-    }
+    };
     let new = crate::config::parse(&d.text(), base)?;
     crate::server::Shared::build(new.clone(), true, None)?;
     actions::unchanged_since(config_path, &d)?;
-    system::write_config(config_path, &d.text())?;
-    if args[0] == "add" {
-        actions::print_links(&mut t, &new, &args[1], None);
+    let backup = actions::editor_backup(config_path, d.source())?;
+    system::write_config_with_backup(config_path, &d.text(), &backup)?;
+    if action.0 == "add" {
+        actions::print_links(&mut t, &new, action.1, None);
     } else {
-        t.ok(&format!("removed {}", args[1]));
+        t.ok(&format!("removed {}", action.1));
     }
-    if system::is_root() && system::status().is_some_and(|s| s.active == "active") {
+    if system::is_root()
+        && matches_service_config(config_path)
+        && system::status().is_some_and(|s| s.active == "active")
+    {
         system::systemctl(&["reload", system::SERVICE])?;
         // The unit's reload only sends SIGHUP: the server applies it on its
         // own and says so in its log, so success here is only "asked".

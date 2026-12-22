@@ -8,11 +8,12 @@ use std::io;
 use tokio::net::TcpStream;
 
 use super::ctx::Activity;
-use super::io::{PlainRead, PlainWrite};
-use super::stream::{Rx, Tx, read_some, shutdown_write, write_all_counted};
+use super::io::PlainWrite;
+use super::stream::{Rx, Tx, read_some, shutdown_write, write_vectored_all_counted};
 use crate::ktls::sol;
 
-const DOWNLINK_READ: usize = 16 * 1024;
+const DOWNLINK_READ_INIT: usize = 16 * 1024;
+const DOWNLINK_READ: usize = 64 * 1024;
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Totals {
@@ -45,8 +46,11 @@ pub async fn relay(
     let uplink = async {
         let mut sniff = crate::outbound::BtTcpSniff::new(sniff_bt);
         loop {
-            if rx.raw_drained() {
+            if rx.raw_drained() && !sniff.active() {
                 rx.release_splice_buffers();
+                // Restore the host low-water default on the destination socket
+                // before splicing raw TCP, matching the downlink splice path.
+                crate::net::restore_default_notsent_lowat(dest);
                 // `spliced` means bytes actually moved through splice(2): a
                 // splice that hits EOF immediately proves nothing, and the
                 // e2e suite asserts on this flag. Counted as they move, so a
@@ -60,13 +64,19 @@ pub async fn relay(
                 .await?;
                 break;
             }
-            match rx.read_chunk().await? {
-                Some(data) => {
-                    if sniff.blocks(data) {
-                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
+            match rx.read_batch().await? {
+                Some(batch) => {
+                    let slices = batch.as_slices();
+                    for slice in slices {
+                        if sniff.blocks(slice) {
+                            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
+                        }
                     }
-                    write_all_counted(dest, data, |n| add(&|t| t.up += n)).await?;
-                    activity.touch();
+                    write_vectored_all_counted(dest, slices, |n| {
+                        add(&|t| t.up += n);
+                        activity.touch();
+                    })
+                    .await?;
                 }
                 None => break,
             }
@@ -76,16 +86,21 @@ pub async fn relay(
     };
     let downlink = async {
         if !tx.bypasses_userspace() {
-            let mut buf = vec![0_u8; DOWNLINK_READ];
+            let initial_cap = tx.max_read_chunk().min(DOWNLINK_READ_INIT);
+            let mut buf = vec![0_u8; initial_cap];
             while !tx.bypasses_userspace() {
-                let cap = tx.max_chunk().min(buf.len());
+                let max_cap = tx.max_read_chunk().min(DOWNLINK_READ);
+                let cap = buf.len().min(max_cap);
                 let n = read_some(dest, &mut buf[..cap]).await?;
                 if n == 0 {
                     return tx.close().await;
                 }
-                activity.touch();
                 tx.write_chunk(&buf[..n]).await?;
                 add(&|t| t.down += n as u64);
+                if n == cap && buf.len() < max_cap {
+                    let next = (buf.len() * 2).min(max_cap);
+                    buf.resize(next, 0);
+                }
             }
         }
         tx.release_splice_buffers();
@@ -111,6 +126,8 @@ pub async fn relay(
 
 /// Byte-for-byte splice between two plain TCP connections (cover fallback).
 pub async fn splice_pair(a: &TcpStream, b: &TcpStream, activity: &Activity) -> io::Result<(u64, u64)> {
+    crate::net::restore_default_notsent_lowat(a);
+    crate::net::restore_default_notsent_lowat(b);
     let ab = async {
         let n = sol::splice(a, b, activity).await?;
         shutdown_write(b);

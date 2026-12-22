@@ -9,8 +9,10 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 use crate::config;
+use crate::reality::cover::{ReadErr, RecReader};
 use crate::tls::hello::ClientHello;
 use crate::tls::record::{DirectionKeys, Version, record_len};
 
@@ -95,6 +97,7 @@ fn load_chain(path: &std::path::Path, domains: &[String]) -> Result<Vec<Certific
 
 /// Whether the certificate chain at `path` loads, covers every domain and
 /// has not expired.
+#[cfg(test)]
 pub fn cert_covers(path: &std::path::Path, domains: &[String]) -> Result<(), String> {
     check_cert(path, domains).map_err(|e| match e {
         CertIssue::Unusable(e) | CertIssue::Expired(e) => e,
@@ -108,6 +111,7 @@ pub enum CertIssue {
     Expired(String),
 }
 
+#[cfg(test)]
 pub fn check_cert(path: &std::path::Path, domains: &[String]) -> Result<(), CertIssue> {
     let certs = load_chain(path, domains).map_err(CertIssue::Unusable)?;
     still_valid(&certs[0], unix_now()).map_err(|e| CertIssue::Expired(format!("{}: {e}", path.display())))
@@ -143,31 +147,39 @@ pub struct KtlsEstablished {
     pub tx: DirectionKeys,
     /// Negotiated ALPN protocol, if any.
     pub alpn: Option<Vec<u8>>,
+    /// Any application bytes read past the client's Finished record when using
+    /// buffered handshake reads (when kTLS RX is unavailable or TLS 1.2).
+    pub leftover: Vec<u8>,
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// Writes everything rustls has queued.
-async fn flush(conn: &mut rustls::ServerConnection, client: &mut TcpStream) -> io::Result<()> {
-    let mut out = Vec::new();
+/// Writes everything rustls has queued using a reusable buffer.
+async fn flush(conn: &mut rustls::ServerConnection, client: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
+    out.clear();
     while conn.wants_write() {
-        conn.write_tls(&mut out)?;
+        conn.write_tls(out)?;
     }
     if !out.is_empty() {
-        client.write_all(&out).await?;
+        client.write_all(out).await?;
     }
     Ok(())
 }
 
 /// Feeds `data` (whole records) to rustls and processes it. On a protocol
 /// error the alert rustls queued is sent (best effort) before returning.
-async fn feed(conn: &mut rustls::ServerConnection, client: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
+async fn feed(
+    conn: &mut rustls::ServerConnection,
+    client: &mut TcpStream,
+    mut data: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
     while !data.is_empty() {
         let n = conn.read_tls(&mut data)?;
         if let Err(e) = conn.process_new_packets() {
-            let _ = flush(conn, client).await;
+            let _ = flush(conn, client, out).await;
             return Err(invalid(format!("tls: {e}")));
         }
         if n == 0 {
@@ -178,17 +190,24 @@ async fn feed(conn: &mut rustls::ServerConnection, client: &mut TcpStream, mut d
 }
 
 /// Completes the handshake. `hello.wire` holds the ClientHello records
-/// already read from `client`. Never reads past the client's Finished
-/// record, so on return the socket's receive queue starts at a record
-/// boundary (required for TLS_RX). All rustls output, including
-/// NewSessionTickets, has been written before returning.
+/// already read from `client`. When `exact_boundary` is true (kTLS RX active
+/// on TLS 1.3), reads one record at a time so the socket's receive queue ends
+/// on a record boundary; otherwise uses buffered reads to cut syscalls and
+/// returns any trailing bytes in `KtlsEstablished::leftover`.
 pub async fn handshake(
     state: &KtlsState,
     client: &mut TcpStream,
     hello: &ClientHello,
     timeout: Duration,
+    exact_boundary: bool,
 ) -> io::Result<KtlsEstablished> {
-    match tokio::time::timeout(timeout, handshake_inner(state, client, hello)).await {
+    let deadline = Instant::now() + timeout;
+    match tokio::time::timeout_at(
+        deadline,
+        handshake_inner(state, client, hello, deadline, exact_boundary),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "tls handshake timed out")),
     }
@@ -198,27 +217,50 @@ async fn handshake_inner(
     state: &KtlsState,
     client: &mut TcpStream,
     hello: &ClientHello,
+    deadline: Instant,
+    exact_boundary: bool,
 ) -> io::Result<KtlsEstablished> {
     let mut conn =
         rustls::ServerConnection::new(state.server_config.clone()).map_err(|e| invalid(format!("tls: {e}")))?;
-    feed(&mut conn, client, &hello.wire).await?;
-    let mut record = Vec::new();
-    loop {
-        flush(&mut conn, client).await?;
-        if !conn.is_handshaking() {
-            break;
+    let mut out = Vec::with_capacity(4096);
+    feed(&mut conn, client, &hello.wire, &mut out).await?;
+    let use_exact = exact_boundary && conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+    let mut leftover = Vec::new();
+    if use_exact {
+        let mut record = Vec::with_capacity(512);
+        loop {
+            flush(&mut conn, client, &mut out).await?;
+            if !conn.is_handshaking() {
+                break;
+            }
+            // Exactly one record: header, then body.
+            record.clear();
+            record.resize(5, 0);
+            client.read_exact(&mut record).await?;
+            let total = match record_len(&record) {
+                Ok(Some(t)) => t,
+                _ => return Err(invalid("tls: bad record header")),
+            };
+            record.resize(total, 0);
+            client.read_exact(&mut record[5..]).await?;
+            feed(&mut conn, client, &record, &mut out).await?;
         }
-        // Exactly one record: header, then body.
-        record.clear();
-        record.resize(5, 0);
-        client.read_exact(&mut record).await?;
-        let total = match record_len(&record) {
-            Ok(Some(t)) => t,
-            _ => return Err(invalid("tls: bad record header")),
-        };
-        record.resize(total, 0);
-        client.read_exact(&mut record[5..]).await?;
-        feed(&mut conn, client, &record).await?;
+    } else {
+        let mut rd = RecReader::default();
+        loop {
+            flush(&mut conn, client, &mut out).await?;
+            if !conn.is_handshaking() {
+                break;
+            }
+            let rec = rd.next_slice(client, deadline).await.map_err(|e| match e {
+                ReadErr::Timeout => io::Error::new(io::ErrorKind::TimedOut, "tls handshake timed out"),
+                ReadErr::Eof => io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed during tls handshake"),
+                ReadErr::Io => io::Error::other("tls handshake read error"),
+                ReadErr::Bad => invalid("tls: bad record header"),
+            })?;
+            feed(&mut conn, client, rec, &mut out).await?;
+        }
+        leftover = rd.into_remaining();
     }
     let version = match conn.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => Version::Tls13,
@@ -231,7 +273,7 @@ async fn handshake_inner(
         .map_err(|e| invalid(format!("tls: extract: {e}")))?;
     let tx = DirectionKeys::from_rustls(version, secrets.tx).ok_or_else(|| invalid("tls: unsupported cipher suite"))?;
     let rx = DirectionKeys::from_rustls(version, secrets.rx).ok_or_else(|| invalid("tls: unsupported cipher suite"))?;
-    Ok(KtlsEstablished { rx, tx, alpn })
+    Ok(KtlsEstablished { rx, tx, alpn, leftover })
 }
 
 #[cfg(test)]
@@ -388,19 +430,26 @@ mod tests {
         let (mut sock, _) = listener.accept().await.unwrap();
         let hello = match read_client_hello(&mut sock, Duration::from_secs(5)).await.unwrap() {
             ReadHello::Hello(h) => h,
-            ReadHello::NotHello(_) => panic!("not a hello"),
+            ReadHello::NotHello(_) | ReadHello::Closed => panic!("not a hello"),
         };
         assert_eq!(hello.server_name.as_deref(), Some("test.local"));
-        let est = handshake(&st, &mut sock, &hello, Duration::from_secs(5)).await.unwrap();
+        let est = handshake(&st, &mut sock, &hello, Duration::from_secs(5), true)
+            .await
+            .unwrap();
         assert_eq!(est.alpn.as_deref(), Some(&b"h2"[..]));
         let version = est.rx.version;
 
-        // Read one record (the client's "ping") from the socket and open it.
-        let mut hdr = [0_u8; 5];
-        sock.read_exact(&mut hdr).await.unwrap();
-        let mut rec = hdr.to_vec();
-        rec.resize(record_len(&hdr).unwrap().unwrap(), 0);
-        sock.read_exact(&mut rec[5..]).await.unwrap();
+        // Read one record (the client's "ping") from leftover or the socket and open it.
+        let mut rec = if !est.leftover.is_empty() {
+            est.leftover
+        } else {
+            let mut hdr = [0_u8; 5];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let mut r = hdr.to_vec();
+            r.resize(record_len(&hdr).unwrap().unwrap(), 0);
+            sock.read_exact(&mut r[5..]).await.unwrap();
+            r
+        };
         let mut opener = Opener::new(est.rx).unwrap();
         let (ct, range) = opener.open(&mut rec).unwrap();
         assert_eq!(ct, CT_APPLICATION_DATA);
@@ -467,7 +516,7 @@ mod tests {
         let ReadHello::Hello(hello) = read_client_hello(&mut sock, Duration::from_secs(5)).await.unwrap() else {
             panic!()
         };
-        let err = handshake(&st, &mut sock, &hello, Duration::from_secs(5))
+        let err = handshake(&st, &mut sock, &hello, Duration::from_secs(5), true)
             .await
             .err()
             .unwrap();
@@ -497,7 +546,7 @@ mod tests {
         let ReadHello::Hello(hello) = read_client_hello(&mut sock, Duration::from_secs(5)).await.unwrap() else {
             panic!()
         };
-        let err = handshake(&st, &mut sock, &hello, Duration::from_millis(200))
+        let err = handshake(&st, &mut sock, &hello, Duration::from_millis(200), true)
             .await
             .err()
             .unwrap();

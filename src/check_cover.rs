@@ -12,8 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, NamedGroup, ProtocolVersion, RootCertStore};
 
 use crate::net::LocalAddrs;
@@ -28,12 +27,6 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(1500);
 const FAR: Duration = Duration::from_millis(150);
-const ROOT_BUNDLES: [&str; 4] = [
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-];
 
 pub struct Target {
     /// `host:port` to connect to (IPv6 as `[::1]:443`).
@@ -71,8 +64,33 @@ pub struct Own<'a> {
 
 impl Own<'_> {
     fn is_self(&self, a: SocketAddr) -> bool {
+        let a_ip = a.ip().to_canonical();
+        let target_is_local = match a_ip {
+            // Connecting to 0.0.0.0 / [::] on Linux targets loopback of that family.
+            std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback() || self.addrs.contains(a_ip),
+            std::net::IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback() || self.addrs.contains(a_ip),
+        };
         self.listen.iter().any(|l| {
-            l.port() == a.port() && (l.ip() == a.ip() || (l.ip().is_unspecified() && self.addrs.contains(a.ip())))
+            if l.port() != a.port() {
+                return false;
+            }
+            let l_ip = l.ip().to_canonical();
+            if l_ip == a_ip {
+                return true;
+            }
+            match l_ip {
+                // Dual-stack `[::]` covers both IPv4 and IPv6 local addresses.
+                std::net::IpAddr::V6(v6) if v6.is_unspecified() => target_is_local,
+                // `0.0.0.0` covers IPv4 local addresses only.
+                std::net::IpAddr::V4(v4) if v4.is_unspecified() => a_ip.is_ipv4() && target_is_local,
+                std::net::IpAddr::V4(v4) if v4.is_loopback() => {
+                    matches!(a_ip, std::net::IpAddr::V4(t) if t.is_unspecified())
+                }
+                std::net::IpAddr::V6(v6) if v6.is_loopback() => {
+                    matches!(a_ip, std::net::IpAddr::V6(t) if t.is_unspecified())
+                }
+                _ => false,
+            }
         })
     }
 }
@@ -92,13 +110,23 @@ pub fn targets_from_config(r: &crate::config::Reality, sni: Option<&str>) -> Vec
     let mut targets = Vec::new();
     for cover in &r.covers {
         if names.is_empty() {
-            // Only wildcards: the cover's own name is the best guess.
+            // Only wildcards: use the cover's own DNS name, or synthesize a
+            // concrete subdomain from the first wildcard when the cover is an IP.
             let host = crate::config::split_host_port(cover)
-                .map(|(h, _)| h.to_owned())
+                .map(|(h, _)| h)
                 .unwrap_or_default();
+            let fallback_sni = if host.parse::<std::net::IpAddr>().is_ok() {
+                r.server_names
+                    .iter()
+                    .find_map(|n| n.strip_prefix("*."))
+                    .map(|suffix| format!("www.{suffix}"))
+                    .unwrap_or_else(|| host.to_owned())
+            } else {
+                host.to_owned()
+            };
             targets.push(Target {
                 addr: cover.clone(),
-                sni: host,
+                sni: fallback_sni,
             });
         }
         for n in &names {
@@ -141,24 +169,33 @@ pub fn run(targets: &[Target], own: &Own) -> bool {
 /// one, certificates are not checked for trust).
 pub fn check(targets: &[Target], own: &Own) -> (bool, Vec<Vec<Line>>) {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let roots = load_roots();
+    let verifier: Option<Arc<dyn ServerCertVerifier>> = load_roots().and_then(|roots| {
+        WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
+            .build()
+            .ok()
+            .map(|v| v as Arc<dyn ServerCertVerifier>)
+    });
     let reports = targets
         .iter()
-        .map(|t| probe(t, own, roots.clone(), &provider))
+        .map(|t| probe(t, own, verifier.as_ref(), &provider))
         .collect();
-    (roots.is_some(), reports)
+    (verifier.is_some(), reports)
 }
 
 fn load_roots() -> Option<Arc<RootCertStore>> {
-    let path = ROOT_BUNDLES.iter().find(|p| std::path::Path::new(p).exists())?;
     let mut store = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(path).ok()?.flatten() {
+    for cert in rustls_native_certs::load_native_certs().certs {
         let _ = store.add(cert);
     }
     (!store.is_empty()).then(|| Arc::new(store))
 }
 
-fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Arc<CryptoProvider>) -> Vec<Line> {
+fn probe(
+    t: &Target,
+    own: &Own,
+    verifier: Option<&Arc<dyn ServerCertVerifier>>,
+    provider: &Arc<CryptoProvider>,
+) -> Vec<Line> {
     let mut out = Vec::new();
     // The server's cover dial spends one budget on the lookup and the
     // connects together; so does this check.
@@ -203,37 +240,35 @@ fn probe(t: &Target, own: &Own, roots: Option<Arc<RootCertStore>>, provider: &Ar
     });
 
     let no_verify: Arc<dyn ServerCertVerifier> = Arc::new(NoVerify(Arc::clone(provider)));
-    let conn = match roots {
-        Some(roots) => {
-            let verifier: Arc<dyn ServerCertVerifier> =
-                match WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(provider)).build() {
-                    Ok(v) => v,
-                    Err(e) => {
-                        out.push(line(Verdict::Fail, format!("certificate verifier: {e}")));
-                        return out;
-                    }
-                };
-            match handshake(sock, &t.sni, verifier, provider) {
-                Ok(c) => {
-                    out.push(line(
-                        Verdict::Ok,
-                        format!("certificate is trusted and valid for {}", t.sni),
-                    ));
-                    c
+    let conn = match verifier {
+        Some(verifier) => match handshake(sock, &t.sni, Arc::clone(verifier), provider) {
+            Ok(c) => {
+                out.push(line(
+                    Verdict::Ok,
+                    format!("certificate is trusted and valid for {}", t.sni),
+                ));
+                c
+            }
+            Err(e) => {
+                let is_cert_err = e
+                    .get_ref()
+                    .and_then(|r| r.downcast_ref::<rustls::Error>())
+                    .is_some_and(|re| matches!(re, rustls::Error::InvalidCertificate(_)));
+                if !is_cert_err {
+                    out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
+                    return out;
                 }
-                Err(e) => {
-                    out.push(line(Verdict::Fail, format!("certificate: {e}")));
-                    // Run the remaining checks anyway, without trust.
-                    match connect(first, IO_TIMEOUT).and_then(|s| handshake(s, &t.sni, no_verify, provider)) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
-                            return out;
-                        }
+                out.push(line(Verdict::Fail, format!("certificate: {e}")));
+                // Run the remaining checks anyway, without trust.
+                match connect(first, IO_TIMEOUT).and_then(|s| handshake(s, &t.sni, no_verify, provider)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
+                        return out;
                     }
                 }
             }
-        }
+        },
         None => match handshake(sock, &t.sni, no_verify, provider) {
             Ok(c) => c,
             Err(e) => {
@@ -399,7 +434,11 @@ fn handshake(
     let flush = |conn: &mut ClientConnection, sock: &mut TcpStream| -> io::Result<()> {
         while conn.wants_write() {
             let t = arm(sock)?;
-            conn.write_tls(sock).map_err(timed_out(t))?;
+            match conn.write_tls(sock) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(timed_out(t)(e)),
+            }
         }
         Ok(())
     };
@@ -408,8 +447,15 @@ fn handshake(
     while conn.is_handshaking() {
         flush(&mut conn, &mut sock)?;
         if conn.is_handshaking() && conn.wants_read() {
-            let t = arm(&sock)?;
-            if conn.read_tls(&mut sock).map_err(timed_out(t))? == 0 {
+            let n = loop {
+                let t = arm(&sock)?;
+                match conn.read_tls(&mut sock) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(timed_out(t)(e)),
+                }
+            };
+            if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             conn.process_new_packets().map_err(|e| {
@@ -512,7 +558,8 @@ fn parse_time(tag: u8, s: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     const CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIBlzCCAT2gAwIBAgIULcPH2X1ojVKMm9QY1NCKewitj6UwCgYIKoZIzj0EAwIw
@@ -642,8 +689,11 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
         // Trusting the certificate itself: it passes for its name.
         let mut roots = RootCertStore::empty();
         roots.add(cert()).unwrap();
-        let roots = Arc::new(roots);
-        let lines = probe(&target, &none, Some(Arc::clone(&roots)), &provider);
+        let verifier: Arc<dyn ServerCertVerifier> =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .unwrap();
+        let lines = probe(&target, &none, Some(&verifier), &provider);
         assert_eq!(verdict(&lines, "trusted and valid"), Some(Verdict::Ok), "{lines:?}");
         assert!(!lines.iter().any(|l| l.verdict == Verdict::Fail), "{lines:?}");
 
@@ -652,7 +702,7 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
             addr: addr.to_string(),
             sni: "other.test".into(),
         };
-        let lines = probe(&other, &none, Some(roots), &provider);
+        let lines = probe(&other, &none, Some(&verifier), &provider);
         assert_eq!(verdict(&lines, "certificate:"), Some(Verdict::Fail), "{lines:?}");
         assert_eq!(verdict(&lines, "TLS 1.3"), Some(Verdict::Ok), "{lines:?}");
         assert_eq!(verdict(&lines, "ALPN h2"), Some(Verdict::Ok), "{lines:?}");
@@ -676,6 +726,23 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
             listen: &[elsewhere],
         };
         assert_eq!(verdict(&probe(&target, &own, None, &provider), "loop"), None);
+
+        // Family and unspecified checks in Own::is_self.
+        let v4_any: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let v6_any: SocketAddr = "[::]:443".parse().unwrap();
+        let own_v4 = Own {
+            addrs: &nobody,
+            listen: &[v4_any],
+        };
+        assert!(own_v4.is_self("127.0.0.2:443".parse().unwrap()));
+        assert!(own_v4.is_self("0.0.0.0:443".parse().unwrap()));
+        assert!(!own_v4.is_self("[::1]:443".parse().unwrap()));
+        let own_v6 = Own {
+            addrs: &nobody,
+            listen: &[v6_any],
+        };
+        assert!(own_v6.is_self("127.0.0.1:443".parse().unwrap()));
+        assert!(own_v6.is_self("[::1]:443".parse().unwrap()));
     }
 
     #[test]

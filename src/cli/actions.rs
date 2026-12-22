@@ -10,7 +10,7 @@ use super::term::{Color, Res, Term};
 use crate::config::Config;
 
 const CERTBOT_HOOK: &str = include_str!("../../deploy/certbot-deploy-hook.sh");
-const HOOK_PATH: &str = "/etc/letsencrypt/renewal-hooks/deploy/reality-ktls.sh";
+pub const HOOK_PATH: &str = "/etc/letsencrypt/renewal-hooks/deploy/reality-ktls.sh";
 const CERT_DIR: &str = "/etc/reality-ktls";
 
 /// Prints a user's links, coloured and labelled.
@@ -150,9 +150,9 @@ pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
     if standalone { 3 } else { 2 }
 }
 
-/// Validates `doc` like `check` does and writes it. False when the user
-/// chose not to save a config that fails the full check.
-pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
+/// Outcome of `save_for_apply`: `None` if cancelled, `Some(true)` if saved and
+/// passes full server validation, `Some(false)` if saved after "Save anyway?".
+pub fn save_for_apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<bool>> {
     let text = doc.text();
     let base = path.parent().unwrap_or(Path::new("."));
     let config = crate::config::parse(&text, base).map_err(|e| format!("not saved: {e}"))?;
@@ -160,12 +160,16 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
         return Err("use the editor to stage this repair and check the live listeners before restarting".into());
     }
     unchanged_since(path, doc)?;
-    if let Err(e) = crate::server::Shared::build(config, true, None) {
-        t.warn(&format!("the server would refuse this config: {e}"));
-        if !t.confirm("Save anyway?", false)? {
-            return Ok(false);
+    let runnable = match crate::server::Shared::build(config, true, None) {
+        Ok(_) => true,
+        Err(e) => {
+            t.warn(&format!("the server would refuse this config: {e}"));
+            if !t.confirm("Save anyway?", false)? {
+                return Ok(None);
+            }
+            false
         }
-    }
+    };
     let backup = editor_backup(path, doc.source())?;
     system::write_config_with_backup(path, &text, &backup)?;
     t.ok(&format!(
@@ -173,7 +177,13 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
         path.display(),
         backup.display()
     ));
-    Ok(true)
+    Ok(Some(runnable))
+}
+
+/// Validates `doc` like `check` does and writes it. False when the user
+/// chose not to save a config that fails the full check.
+pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<bool> {
+    Ok(save_for_apply(t, path, doc)?.is_some())
 }
 
 /// Refuses to save over a file that changed after `doc` was read from it: a
@@ -185,7 +195,9 @@ pub fn unchanged_since(path: &Path, doc: &Doc) -> Res<()> {
             "not saved: {} changed since it was read; nothing was written, so read it again and redo the change",
             path.display()
         )),
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("not saved: could not re-read {}: {e}", path.display())),
     }
 }
 
@@ -265,15 +277,27 @@ pub fn install_service<R: BufRead, W: Write>(
             ));
         }
     }
+    // Only regroup/chmod key and certificate files that live inside our own
+    // config directory (or /etc/reality-ktls); never alter permissions on files
+    // managed by another service elsewhere on the host.
+    let owned_file = |p: &Path| {
+        let dir = p.parent();
+        dir == config_path.parent() || dir == Some(Path::new(CERT_DIR))
+    };
     if let Some(f) = config
         .and_then(|c| c.reality.as_ref())
         .and_then(|r| r.private_key_file.as_ref())
+        && owned_file(f)
     {
         share_file(t, f);
     }
     if let Some(k) = config.and_then(|c| c.ktls.as_ref()) {
-        share_file(t, &k.cert);
-        share_file(t, &k.key);
+        if owned_file(&k.cert) {
+            share_file(t, &k.cert);
+        }
+        if owned_file(&k.key) {
+            share_file(t, &k.key);
+        }
     }
     system::write_unit(&bin, &config_path)?;
     t.ok(&format!("installed {}", system::UNIT_PATH));
@@ -362,16 +386,36 @@ fn lineage_name(domains: &[String]) -> Option<&str> {
         .map(|d| d.strip_prefix("*.").unwrap_or(d))
 }
 
+/// Shell-safe representation of a word: bare if strictly `[A-Za-z0-9._-]`,
+/// otherwise single-quoted with embedded single quotes escaped.
+fn shell_word(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// The certbot command that requests one certificate for every domain into
 /// the `lineage`; wildcards make it a manual DNS-01 request.
 fn request_command(lineage: &str, domains: &[String]) -> String {
-    let names: Vec<String> = request_names(domains).iter().map(|d| format!("-d '{d}'")).collect();
+    let names: Vec<String> = request_names(domains)
+        .iter()
+        .map(|d| format!("-d '{}'", d.replace('\'', "'\\''")))
+        .collect();
     let how = if domains.iter().any(|d| d.starts_with("*.")) {
         "--manual --preferred-challenges dns"
     } else {
         "--standalone"
     };
-    format!("certbot certonly {how} --cert-name {lineage} {}", names.join(" "))
+    format!(
+        "certbot certonly {how} --cert-name {} {}",
+        shell_word(lineage),
+        names.join(" ")
+    )
 }
 
 /// The names to request: Let's Encrypt refuses an order with an exact name
@@ -466,7 +510,7 @@ fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> String {
     // Absolute: certbot runs hooks from its own working directory.
     let config_path = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let quote = |p: &Path| p.display().to_string().replace('\'', "'\\''");
-    let (config, bin) = (quote(&config_path), quote(bin));
+    let (domain, config, bin) = (shell_word(domain), quote(&config_path), quote(bin));
     CERTBOT_HOOK.replacen(
         "set -eu\n",
         &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\nBIN=${{BIN:-'{bin}'}}\n"),
@@ -480,7 +524,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
     config_path: &Path,
     renew: bool,
 ) -> Res<()> {
-    use crate::ktls::accept::{CertIssue, cert_covers, check_cert, check_pair};
+    use crate::ktls::accept::{CertIssue, check_pair};
     let Some(k) = &config.ktls else { return Ok(()) };
     let Some(domain) = lineage_name(&k.domains) else {
         return Ok(());
@@ -549,14 +593,13 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
             return Err("certbot did not produce a certificate".into());
         }
     } else {
-        let chain = live.join("fullchain.pem");
-        match check_cert(&chain, &k.domains) {
+        let mut lineage = k.clone();
+        lineage.cert = live.join("fullchain.pem");
+        lineage.key = live.join("privkey.pem");
+        match check_pair(&lineage) {
             // certbot decides whether it is due, so this renews only when it
             // should; the copy below deploys whatever the lineage holds.
             Ok(()) if renew => {
-                let mut lineage = k.clone();
-                lineage.cert = chain;
-                lineage.key = live.join("privkey.pem");
                 let renewal = renew_lineage(t, domain);
                 check_pair(&lineage).map_err(|e| match e {
                     CertIssue::Expired(e) | CertIssue::Unusable(e) => format!("not usable after renewal: {e}"),
@@ -576,7 +619,9 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
                     return Ok(());
                 }
                 renew_lineage(t, domain)?;
-                cert_covers(&chain, &k.domains).map_err(|e| format!("still not usable after renewal: {e}"))?;
+                check_pair(&lineage).map_err(|e| match e {
+                    CertIssue::Expired(e) | CertIssue::Unusable(e) => format!("still not usable after renewal: {e}"),
+                })?;
             }
             // Renewal keeps the lineage's names, so it cannot add a missing
             // one: the certificate has to be requested again for them all.
@@ -601,20 +646,48 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
             bin.display()
         ));
     }
-    // The hook installs into CERT_DIR; the config may live elsewhere, so it
-    // need not exist yet.
+    // The hook installs into CERT_DIR; ensure it exists and is searchable by
+    // the service group even if created earlier as root:root.
     let cert_dir = Path::new(CERT_DIR);
     if !cert_dir.exists() {
         std::fs::create_dir_all(cert_dir).map_err(|e| format!("{CERT_DIR}: {e}"))?;
         std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
         system::give_group(cert_dir, system::ACCOUNT)?;
+    } else if std::fs::metadata(cert_dir).is_ok_and(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.uid() == 0 && (m.gid() == 0 || m.mode() & 0o010 == 0)
+    }) {
+        system::give_group(cert_dir, system::ACCOUNT)?;
+        let _ = std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750));
     }
     let hook = hook_for(domain, config_path, &bin);
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::write(HOOK_PATH, hook).map_err(|e| format!("{HOOK_PATH}: {e}"))?;
-    std::fs::set_permissions(HOOK_PATH, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = Path::new(HOOK_PATH).with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            crate::util::hex(&crate::util::random_bytes::<4>())
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&tmp)
+            .map_err(|e| format!("{HOOK_PATH}: {e}"))?;
+        let res = (|| -> std::io::Result<()> {
+            f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            f.write_all(hook.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, HOOK_PATH)
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{HOOK_PATH}: {e}"));
+        }
+    }
     t.ok(&format!("installed the renewal hook {HOOK_PATH}"));
     // `certbot renew` runs the hook itself after a renewal; a pair that is
     // already the lineage's is not copied (and the service reloaded) again.

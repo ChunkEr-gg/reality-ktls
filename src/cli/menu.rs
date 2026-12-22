@@ -201,7 +201,7 @@ fn service<R: BufRead, W: Write>(t: &mut Term<R, W>, verb: &str) -> Res<()> {
 
 fn logs(path: &Path) -> Res<()> {
     match load(path).ok().and_then(|(_, c)| c.log_file) {
-        Some(f) => system::run_foreground("tail", &["-n", "50", "-F", &f.path.display().to_string()]),
+        Some(f) => system::run_foreground("tail", &["-n", "50", "-F", "--", &f.path.display().to_string()]),
         None => system::run_foreground("journalctl", &["-u", SERVICE, "-n", "50", "-f", "-o", "cat"]),
     }
 }
@@ -282,7 +282,11 @@ fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
     let taken = users(&c);
-    let name = t.ask_valid("Name", Some(&format!("user{}", taken.len() + 1)), |s| {
+    let default = (1usize..)
+        .map(|n| format!("user{n}"))
+        .find(|cand| !taken.iter().any(|n| n == cand))
+        .unwrap_or_else(|| "user".into());
+    let name = t.ask_valid("Name", Some(&default), |s| {
         valid_user_name(s)?;
         if taken.iter().any(|n| n == s) {
             return Err(format!("`{s}` already exists"));
@@ -296,10 +300,12 @@ fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
             .ok_or_else(|| "not a UUID".to_owned())
     })?;
     doc.add_user(&name, &uuid);
-    if !actions::save(t, path, &doc)? {
+    let Some(runnable) = actions::save_for_apply(t, path, &doc)? else {
         return Ok(());
+    };
+    if runnable {
+        actions::apply(t, false)?;
     }
-    actions::apply(t, false)?;
     let (_, c) = load(path)?;
     let address = link_address(t, path, &c)?;
     actions::print_links(t, &c, &name, address.as_deref());
@@ -318,7 +324,7 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     if !doc.remove_user(&name) {
         return Err(format!("could not find `{name}` in the file"));
     }
-    if actions::save(t, path, &doc)? {
+    if actions::save_for_apply(t, path, &doc)? == Some(true) {
         actions::apply(t, false)?;
     }
     Ok(())
@@ -372,11 +378,16 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         Some(t.choose("Change which listener", &refs, 0)?)
     };
-    let current = c.listen[which.unwrap_or(0)].port().to_string();
+    let current_port = c.listen[which.unwrap_or(0)].port();
+    let current = current_port.to_string();
     let port = t.ask_valid("New port", Some(&current), |s| match s.parse::<u16>() {
         Ok(p) if p > 0 => Ok(p),
         _ => Err("enter a port from 1 to 65535".into()),
     })?;
+    if port == current_port {
+        t.note("Port unchanged.");
+        return Ok(());
+    }
     for (i, address) in c.listen.iter_mut().enumerate() {
         if which.is_none_or(|w| w == i) {
             address.set_port(port);
@@ -384,7 +395,7 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     }
     let listen: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
     doc.set(None, "listen", &strings(&listen));
-    if actions::save(t, path, &doc)? {
+    if actions::save_for_apply(t, path, &doc)? == Some(true) {
         t.note("Remember to open the new port in the firewall.");
         actions::apply(t, true)?;
     }
@@ -402,6 +413,10 @@ fn change_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<
             valid_address(s).map(|()| s.to_owned())
         }
     })?;
+    if a == current {
+        t.note("Public address unchanged.");
+        return Ok(());
+    }
     if a.is_empty() {
         doc.unset(None, "public_address");
     } else {
@@ -419,8 +434,12 @@ fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Re
         &["error", "warn", "info (one line per session)", "debug"],
         usize::from(c.log_level),
     )?;
+    if i == usize::from(c.log_level) {
+        t.note("Log level unchanged.");
+        return Ok(());
+    }
     doc.set(None, "log_level", &string(levels[i]));
-    if actions::save(t, path, &doc)? {
+    if actions::save_for_apply(t, path, &doc)? == Some(true) {
         actions::apply(t, false)?;
     }
     Ok(())
@@ -450,11 +469,13 @@ fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> R
         block.push("bittorrent".into());
     }
     if block.is_empty() {
-        doc.unset(Some("outbound"), "block");
+        if !doc.unset(Some("outbound"), "block") {
+            return Err("could not update `outbound.block` automatically (inline table?); edit the config file".into());
+        }
     } else {
         doc.set(Some("outbound"), "block", &strings(&block));
     }
-    if actions::save(t, path, &doc)? {
+    if actions::save_for_apply(t, path, &doc)? == Some(true) {
         actions::apply(t, false)?;
     }
     Ok(())
@@ -464,6 +485,7 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .ok()
+        .map(|e| e.trim().to_owned())
         .filter(|e| !e.is_empty())
         .or_else(|| {
             ["nano", "vim", "vi"]
@@ -554,6 +576,9 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
         path.display(),
         system::BIN_PATH
     ));
+    if Path::new(actions::HOOK_PATH).exists() {
+        t.note(&format!("The certbot renewal hook {} is kept too.", actions::HOOK_PATH));
+    }
     if Path::new(system::HOOK_BIN_PATH).exists() {
         t.note(&format!(
             "The certbot renewal hook's copy {} is kept too.",

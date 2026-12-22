@@ -12,9 +12,11 @@ use super::auth::Authed;
 use super::cert::CertTemplate;
 use super::cover::{CoverFlight, Covers, RecReader, Shape, TicketProfile};
 use super::{Established, Outcome};
-use crate::crypto::{self, Hash};
+use crate::crypto::{self, Hash, SecretBuf, TranscriptHash};
 use crate::tls::hello::ClientHello;
-use crate::tls::record::{Aead, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, DirectionKeys, HEADER_LEN, Opener, Sealer};
+use crate::tls::record::{
+    Aead, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, DirectionKeys, HEADER_LEN, MAX_CIPHERTEXT, MAX_PLAINTEXT, Opener, Sealer,
+};
 use crate::util::random_bytes;
 
 const HRR_RANDOM: [u8; 32] = [
@@ -69,20 +71,25 @@ impl ServerHelloTemplate {
             return None;
         }
         let (mut at, end) = (p + 5, msg.len());
-        let (mut seen, mut tls13, mut key) = (Vec::new(), false, None);
+        let (mut seen_sv, mut seen_ks, mut key) = (false, false, None);
         let mut group = 0;
         while at < end {
             let t = u16::from_be_bytes(msg.get(at..at + 2)?.try_into().ok()?);
             let l = usize::from(u16::from_be_bytes(msg.get(at + 2..at + 4)?.try_into().ok()?));
             let body = at + 4..at + 4 + l;
             let b = msg.get(body.clone())?;
-            if seen.contains(&t) {
-                return None;
-            }
-            seen.push(t);
             match t {
-                0x002b => tls13 = b == [3, 4],
+                0x002b => {
+                    if seen_sv || b != [3, 4] {
+                        return None;
+                    }
+                    seen_sv = true;
+                }
                 0x0033 => {
+                    if seen_ks {
+                        return None;
+                    }
+                    seen_ks = true;
                     group = u16::from_be_bytes(b.get(..2)?.try_into().ok()?);
                     let kl = usize::from(u16::from_be_bytes(b.get(2..4)?.try_into().ok()?));
                     if kl + 4 != b.len() || crypto::server_share_len(group)? != kl || hello.key_share(group).is_none() {
@@ -90,12 +97,13 @@ impl ServerHelloTemplate {
                     }
                     key = Some(body.start + 4..body.end);
                 }
-                0x0029 => return None,
-                _ => {}
+                // Reject pre_shared_key (0x0029) and any unknown extensions so we
+                // never echo cover-specific state into our ServerHello.
+                _ => return None,
             }
             at = body.end;
         }
-        tls13.then_some(())?;
+        seen_sv.then_some(())?;
         Some(ServerHelloTemplate {
             msg: msg.to_vec(),
             suite,
@@ -114,11 +122,6 @@ impl ServerHelloTemplate {
         out[self.sid.clone()].copy_from_slice(session_id);
         out[self.key.clone()].copy_from_slice(key_exchange);
         Some(out)
-    }
-
-    #[cfg(feature = "client")]
-    pub fn key_share(&self) -> &[u8] {
-        &self.msg[self.key.clone()]
     }
 }
 
@@ -152,27 +155,22 @@ pub(crate) fn handshake_msg(ty: u8, body: &[u8]) -> Vec<u8> {
 /// RFC 8446 section 7.1 schedule for a (EC)DHE-only handshake.
 pub struct Schedule {
     hash: Hash,
-    master: Vec<u8>,
-    pub client_hs: Vec<u8>,
-    pub server_hs: Vec<u8>,
-}
-
-fn derive_secret(hash: Hash, secret: &[u8], label: &[u8], th: &[u8]) -> Vec<u8> {
-    crypto::hkdf_expand_label(hash, secret, label, th, hash.len())
+    master: SecretBuf,
+    pub client_hs: SecretBuf,
+    pub server_hs: SecretBuf,
 }
 
 impl Schedule {
     /// `th` = Hash(ClientHello .. ServerHello).
     pub fn new(hash: Hash, shared: &[u8], th: &[u8]) -> Self {
-        let zeros = vec![0_u8; hash.len()];
-        let empty = crypto::digest(hash, &[]);
-        let early = crypto::hkdf_extract(hash, &zeros, &zeros);
-        let derived = derive_secret(hash, &early, b"derived", &empty);
-        let hs = crypto::hkdf_extract(hash, &derived, shared);
-        let client_hs = derive_secret(hash, &hs, b"c hs traffic", th);
-        let server_hs = derive_secret(hash, &hs, b"s hs traffic", th);
-        let derived = derive_secret(hash, &hs, b"derived", &empty);
-        let master = crypto::hkdf_extract(hash, &derived, &zeros);
+        let len = hash.len();
+        let zeros = [0_u8; 48];
+        let hs = crypto::hkdf_extract_buf(hash, hash.derived_early_secret(), shared);
+        let hs_key = aws_lc_rs::hmac::Key::new(hash.hmac(), &hs);
+        let client_hs = crypto::hkdf_expand_label_with_key_buf(&hs_key, b"c hs traffic", th, len);
+        let server_hs = crypto::hkdf_expand_label_with_key_buf(&hs_key, b"s hs traffic", th, len);
+        let derived = crypto::hkdf_expand_label_with_key_buf(&hs_key, b"derived", hash.empty_hash(), len);
+        let master = crypto::hkdf_extract_buf(hash, &derived, &zeros[..len]);
         Schedule {
             hash,
             master,
@@ -182,16 +180,18 @@ impl Schedule {
     }
 
     /// Finished verify_data for `base` (a handshake traffic secret).
-    pub fn finished(hash: Hash, base: &[u8], th: &[u8]) -> Vec<u8> {
-        let key = crypto::hkdf_expand_label(hash, base, b"finished", &[], hash.len());
-        crypto::hmac(hash, &key, &[th])
+    pub fn finished(hash: Hash, base: &[u8], th: &[u8]) -> SecretBuf {
+        let key = crypto::hkdf_expand_label_buf(hash, base, b"finished", &[], hash.len());
+        crypto::hmac_buf(hash, &key, &[th])
     }
 
     /// (client, server) application traffic secrets; `th` runs through the server Finished.
-    pub fn app_secrets(&self, th: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub fn app_secrets(&self, th: &[u8]) -> (SecretBuf, SecretBuf) {
+        let len = self.hash.len();
+        let master_key = aws_lc_rs::hmac::Key::new(self.hash.hmac(), &self.master);
         (
-            derive_secret(self.hash, &self.master, b"c ap traffic", th),
-            derive_secret(self.hash, &self.master, b"s ap traffic", th),
+            crypto::hkdf_expand_label_with_key_buf(&master_key, b"c ap traffic", th, len),
+            crypto::hkdf_expand_label_with_key_buf(&master_key, b"s ap traffic", th, len),
         )
     }
 }
@@ -202,7 +202,7 @@ pub struct ServerFlight {
     /// Everything to send in one write.
     pub wire: Vec<u8>,
     /// Kept for tests that decrypt the flight.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub server_hs: DirectionKeys,
     pub client_hs: DirectionKeys,
     /// Full Finished handshake message the client must send.
@@ -210,58 +210,55 @@ pub struct ServerFlight {
     pub rx: DirectionKeys,
     /// Seq already counts a pre-Finished NewSessionTicket, if one was sent.
     pub tx: DirectionKeys,
+    /// Reusable Sealer if a pre-Finished ticket already expanded `tx`'s AEAD key.
+    tx_sealer: Option<Sealer>,
 }
 
 fn encrypted_extensions(alpn: Option<&[u8]>) -> Vec<u8> {
     match alpn {
         None => handshake_msg(8, &[0, 0]),
         Some(p) => {
-            let mut ext = vec![0x00, 0x10];
+            let mut ext = Vec::with_capacity(7 + p.len());
+            ext.extend_from_slice(&[0x00, 0x10]);
             ext.extend_from_slice(&((p.len() + 3) as u16).to_be_bytes());
             ext.extend_from_slice(&((p.len() + 1) as u16).to_be_bytes());
             ext.push(p.len() as u8);
             ext.extend_from_slice(p);
-            let mut body = (ext.len() as u16).to_be_bytes().to_vec();
+            let mut body = Vec::with_capacity(2 + ext.len());
+            body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
             body.extend_from_slice(&ext);
             handshake_msg(8, &body)
         }
     }
 }
 
-fn certificate_msg(der: &[u8]) -> Vec<u8> {
-    let entry_len = 3 + der.len() + 2;
-    let mut body = vec![0, (entry_len >> 16) as u8, (entry_len >> 8) as u8, entry_len as u8];
-    body.extend_from_slice(&[(der.len() >> 16) as u8, (der.len() >> 8) as u8, der.len() as u8]);
-    body.extend_from_slice(der);
-    body.extend_from_slice(&[0, 0]);
-    handshake_msg(11, &body)
-}
-
 pub(crate) fn plain_record(ct: u8, body: &[u8]) -> Vec<u8> {
-    let mut v = vec![ct, 3, 3, (body.len() >> 8) as u8, body.len() as u8];
+    let mut v = Vec::with_capacity(HEADER_LEN + body.len());
+    v.extend_from_slice(&[ct, 3, 3, (body.len() >> 8) as u8, body.len() as u8]);
     v.extend_from_slice(body);
     v
 }
 
 /// A NewSessionTicket handshake message. `wire_len` (0 = natural) is the
-/// exact record length to hit with no padding.
+/// exact record length to hit with no padding (or inner zero padding if
+/// `wire_len` exceeds `MAX_PLAINTEXT + TLS13_OVERHEAD`).
 fn new_session_ticket(wire_len: usize) -> (Vec<u8>, usize) {
+    let wire_len = wire_len.min(HEADER_LEN + MAX_CIPHERTEXT);
+    let max_ticket = MAX_PLAINTEXT - NST_FIXED;
     let ticket_len = if wire_len > TLS13_OVERHEAD + NST_FIXED {
-        wire_len - TLS13_OVERHEAD - NST_FIXED
+        (wire_len - TLS13_OVERHEAD - NST_FIXED).min(max_ticket)
     } else {
         NST_DEFAULT_TICKET
     };
-    let mut body = 7200_u32.to_be_bytes().to_vec();
+    let mut body = Vec::with_capacity(4 + 4 + 1 + 8 + 2 + ticket_len + 2);
+    body.extend_from_slice(&7200_u32.to_be_bytes());
     body.extend_from_slice(&random_bytes::<4>());
     body.push(8);
     body.extend_from_slice(&random_bytes::<8>());
     body.extend_from_slice(&(ticket_len as u16).to_be_bytes());
-    let mut ticket = vec![0_u8; ticket_len];
-    for chunk in ticket.chunks_mut(32) {
-        let r = random_bytes::<32>();
-        chunk.copy_from_slice(&r[..chunk.len()]);
-    }
-    body.extend_from_slice(&ticket);
+    let ticket_start = body.len();
+    body.resize(ticket_start + ticket_len, 0);
+    aws_lc_rs::rand::fill(&mut body[ticket_start..]).expect("system randomness");
     body.extend_from_slice(&[0, 0]);
     let msg = handshake_msg(4, &body);
     let pad = wire_len.saturating_sub(msg.len() + TLS13_OVERHEAD);
@@ -338,101 +335,123 @@ pub fn build_flight(
     };
     let (aead, hash) = suite_hash(suite)?;
 
-    let mut transcript = hello.raw().to_vec();
-    transcript.extend_from_slice(&sh);
-    let sched = Schedule::new(hash, &secret, &crypto::digest(hash, &transcript));
+    let mut transcript = TranscriptHash::new(hash);
+    transcript.update(hello.raw());
+    transcript.update(&sh);
+    let sched = Schedule::new(hash, &secret, &transcript.current());
     let server_hs = DirectionKeys::tls13(aead, hash, &sched.server_hs);
     let client_hs = DirectionKeys::tls13(aead, hash, &sched.client_hs);
 
     // ALPN: under Positional the first client protocol whose EE fits slot 0.
+    // An EncryptedExtensions with one ALPN protocol of length `n` is 13 + n bytes.
     let alpn = match shape {
-        Shape::Positional { wire_lens, .. } => hello.alpn.iter().find(|p| {
-            !p.is_empty() && p.len() < 256 && encrypted_extensions(Some(p)).len() + TLS13_OVERHEAD <= wire_lens[0]
-        }),
+        Shape::Positional { wire_lens, .. } => hello
+            .alpn
+            .iter()
+            .find(|p| !p.is_empty() && p.len() < 256 && 13 + p.len() + TLS13_OVERHEAD <= wire_lens[0]),
         _ => hello.alpn.first().filter(|p| !p.is_empty() && p.len() < 256),
     };
     let ee = encrypted_extensions(alpn.map(Vec::as_slice));
-    let cert_msg = certificate_msg(&cert.der_for(&authed.auth_key));
-    transcript.extend_from_slice(&ee);
-    transcript.extend_from_slice(&cert_msg);
-    let cv = handshake_msg(15, &cert.certificate_verify_body(&crypto::digest(hash, &transcript)));
-    transcript.extend_from_slice(&cv);
-    let fin = handshake_msg(
-        20,
-        &Schedule::finished(hash, &sched.server_hs, &crypto::digest(hash, &transcript)),
-    );
-    transcript.extend_from_slice(&fin);
-    let th_fin = crypto::digest(hash, &transcript);
+    let cert_msg = cert.cert_msg_for(&authed.auth_key);
+    transcript.update(&ee);
+    transcript.update(&cert_msg);
+    let cv = cert.certificate_verify_msg(&transcript.current());
+    transcript.update(&cv);
+    let fin = handshake_msg(20, &Schedule::finished(hash, &sched.server_hs, &transcript.current()));
+    transcript.update(&fin);
+    let th_fin = transcript.current();
     let expected_client_finished = handshake_msg(20, &Schedule::finished(hash, &sched.client_hs, &th_fin));
     let (c_ap, s_ap) = sched.app_secrets(&th_fin);
 
-    let msgs = [ee, cert_msg, cv, fin];
+    let msgs: [&[u8]; 4] = [&ee, &cert_msg, &cv, &fin];
     let lens = [msgs[0].len(), msgs[1].len(), msgs[2].len(), msgs[3].len()];
-    let plan = plan_records(lens, shape).unwrap_or_else(|| vec![(0..4, 0)]);
-    let shaped = plan_records(lens, shape).is_some();
+    let plan_opt = plan_records(lens, shape);
+    let shaped = plan_opt.is_some();
+    let plan = plan_opt.unwrap_or_else(|| vec![(0..4, 0)]);
 
     let mut wire = plain_record(CT_HANDSHAKE, &sh);
     if emit_ccs {
         wire.extend_from_slice(&CCS_RECORD);
     }
-    let mut hs_sealer = Sealer::new(server_hs.clone())?;
+    let mut hs_sealer = Sealer::new(server_hs)?;
     for (range, pad) in plan {
-        let plaintext: Vec<u8> = msgs[range].concat();
-        hs_sealer.seal(CT_HANDSHAKE, &plaintext, pad, &mut wire).ok()?;
+        hs_sealer.seal_slices(CT_HANDSHAKE, &msgs[range], pad, &mut wire).ok()?;
     }
 
-    let mut tx_sealer = Sealer::new(DirectionKeys::tls13(aead, hash, &s_ap))?;
+    let mut tx = DirectionKeys::tls13(aead, hash, &s_ap);
+    let mut tx_sealer = None;
     if shaped
         && let Shape::Positional {
             pre_cfin_nst: Some(len),
             ..
         } = shape
     {
+        let mut sealer = Sealer::new(tx)?;
         let (nst, pad) = new_session_ticket(len);
-        tx_sealer.seal(CT_HANDSHAKE, &nst, pad, &mut wire).ok()?;
+        sealer.seal(CT_HANDSHAKE, &nst, pad, &mut wire).ok()?;
+        tx = *sealer.keys();
+        tx_sealer = Some(sealer);
     }
     Some(ServerFlight {
         wire,
+        #[cfg(test)]
         server_hs,
         client_hs,
         expected_client_finished,
         rx: DirectionKeys::tls13(aead, hash, &c_ap),
-        tx: tx_sealer.keys().clone(),
+        tx,
+        tx_sealer,
     })
 }
 
-/// Seals the post-ClientFinished tickets, advancing `tx`.
-pub fn post_tickets(tx: &mut DirectionKeys, profile: &TicketProfile) -> Option<Vec<u8>> {
-    let mut sealer = Sealer::new(tx.clone())?;
+/// Seals the post-ClientFinished tickets, advancing `tx`. Reuses `sealer` if
+/// already constructed during `build_flight`.
+fn post_tickets_with(tx: &mut DirectionKeys, sealer: &mut Option<Sealer>, profile: &TicketProfile) -> Option<Vec<u8>> {
+    if profile.wire_lens.is_empty() {
+        return Some(Vec::new());
+    }
+    let s = match sealer {
+        Some(s) => s,
+        None => sealer.insert(Sealer::new(*tx)?),
+    };
     let mut out = Vec::new();
     for &len in &profile.wire_lens {
         let (nst, pad) = new_session_ticket(len);
-        sealer.seal(CT_HANDSHAKE, &nst, pad, &mut out).ok()?;
+        s.seal(CT_HANDSHAKE, &nst, pad, &mut out).ok()?;
     }
-    *tx = sealer.keys().clone();
+    *tx = *s.keys();
     Some(out)
+}
+
+/// Seals the post-ClientFinished tickets, advancing `tx`.
+#[cfg(test)]
+pub fn post_tickets(tx: &mut DirectionKeys, profile: &TicketProfile) -> Option<Vec<u8>> {
+    let mut sealer = None;
+    post_tickets_with(tx, &mut sealer, profile)
 }
 
 // ---------------------------------------------------------------------- run
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 /// Reads the client's (optional CCS and) Finished. Returns the bytes read past it.
 async fn read_client_finished(client: &mut TcpStream, flight: &ServerFlight, deadline: Instant) -> Option<Vec<u8>> {
     let mut rd = RecReader::default();
-    let mut rec = rd.next(client, deadline).await.ok()?;
-    if rec[0] == CT_CHANGE_CIPHER_SPEC {
+    let mut opener = Opener::new(flight.client_hs)?;
+    let rec = rd.next_mut(client, deadline).await.ok()?;
+    let rec = if rec[0] == CT_CHANGE_CIPHER_SPEC {
         if rec[HEADER_LEN..] != [1] {
             return None;
         }
-        rec = rd.next(client, deadline).await.ok()?;
-    }
-    let mut opener = Opener::new(flight.client_hs.clone())?;
-    let (ct, range) = opener.open(&mut rec).ok()?;
+        rd.next_mut(client, deadline).await.ok()?
+    } else {
+        rec
+    };
+    let (ct, range) = opener.open(rec).ok()?;
     (ct == CT_HANDSHAKE && ct_eq(&rec[range], &flight.expected_client_finished)).then_some(())?;
-    Some(rd.buf)
+    Some(rd.into_remaining())
 }
 
 pub async fn run(
@@ -455,7 +474,8 @@ pub async fn run(
         crate::log!(1, "reality_client_finished_failed");
         return Outcome::Closed;
     };
-    let Some(tickets) = post_tickets(&mut flight.tx, &covers.ticket_profile()) else {
+    let profile = covers.ticket_profile();
+    let Some(tickets) = post_tickets_with(&mut flight.tx, &mut flight.tx_sealer, &profile) else {
         return Outcome::Closed;
     };
     if !tickets.is_empty() && !matches!(timeout_at(deadline, client.write_all(&tickets)).await, Ok(Ok(()))) {
@@ -515,10 +535,10 @@ pub(crate) mod tests {
             h("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
         );
         let sk = DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &s.server_hs);
-        assert_eq!(sk.key, h("3fce516009c21727d0f2e4e86ee403bc"));
+        assert_eq!(sk.key_bytes(), h("3fce516009c21727d0f2e4e86ee403bc").as_slice());
         assert_eq!(sk.iv.to_vec(), h("5d313eb2671276ee13000b30"));
         let ck = DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &s.client_hs);
-        assert_eq!(ck.key, h("dbfaa693d1762c5b666af5d950258d01"));
+        assert_eq!(ck.key_bytes(), h("dbfaa693d1762c5b666af5d950258d01").as_slice());
         assert_eq!(ck.iv.to_vec(), h("5bd3c71b836e0b76bb73265f"));
 
         let th = h("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13");
@@ -533,7 +553,7 @@ pub(crate) mod tests {
             h("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
         );
         let sk = DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &srv);
-        assert_eq!(sk.key, h("9f02283b6c9c07efc26bb9f2ac92e356"));
+        assert_eq!(sk.key_bytes(), h("9f02283b6c9c07efc26bb9f2ac92e356").as_slice());
         assert_eq!(sk.iv.to_vec(), h("cf782b88dd83549aadf1e984"));
     }
 
@@ -591,7 +611,7 @@ pub(crate) mod tests {
 
     /// Decrypts the handshake records and returns the message types in order.
     fn message_types(f: &ServerFlight, recs: &[Vec<u8>]) -> Vec<u8> {
-        let mut opener = Opener::new(f.server_hs.clone()).unwrap();
+        let mut opener = Opener::new(f.server_hs).unwrap();
         let mut types = Vec::new();
         for r in recs {
             let mut r = r.clone();
@@ -639,13 +659,13 @@ pub(crate) mod tests {
         assert_eq!(message_types(&f, &recs[1..5]), vec![8, 11, 15, 20]);
         assert_eq!(f.tx.seq, 1);
         // The ticket opens under the server application key at seq 0.
-        let mut tx0 = f.tx.clone();
+        let mut tx0 = f.tx;
         tx0.seq = 0;
         let mut nst = recs[5].clone();
         let (ct, range) = Opener::new(tx0).unwrap().open(&mut nst).unwrap();
         assert_eq!((ct, nst[range.start]), (CT_HANDSHAKE, 4));
         // ALPN "h2" fits slot 0 (60 >= 22 + 6 + 7).
-        let mut o = Opener::new(f.server_hs.clone()).unwrap();
+        let mut o = Opener::new(f.server_hs).unwrap();
         let mut ee = recs[1].clone();
         let (_, r) = o.open(&mut ee).unwrap();
         assert!(ee[r].windows(2).any(|w| w == b"h2"));
@@ -662,7 +682,7 @@ pub(crate) mod tests {
             true,
         );
         let recs = records(&f.wire);
-        let mut o = Opener::new(f.server_hs.clone()).unwrap();
+        let mut o = Opener::new(f.server_hs).unwrap();
         let mut ee = recs[2].clone();
         let (_, r) = o.open(&mut ee).unwrap();
         assert_eq!(ee[r].len(), 6);
@@ -721,15 +741,17 @@ pub(crate) mod tests {
     fn post_tickets_advance_sequence_and_match_profile() {
         let (mut f, _, _) = flight_with(Shape::None, true);
         let profile = TicketProfile {
-            wire_lens: vec![230, 0, 312],
+            wire_lens: vec![230, 0, 312, HEADER_LEN + MAX_CIPHERTEXT],
         };
         let wire = post_tickets(&mut f.tx, &profile).unwrap();
         let recs = records(&wire);
-        assert_eq!(recs.len(), 3);
+        assert_eq!(recs.len(), 4);
         assert_eq!(recs[0].len(), 230);
         assert_eq!(recs[2].len(), 312);
         assert_eq!(recs[1].len(), 5 + NST_FIXED + NST_DEFAULT_TICKET + 17);
-        assert_eq!(f.tx.seq, 3);
+        // Oversized cover NST uses inner padding so plaintext stays <= MAX_PLAINTEXT.
+        assert_eq!(recs[3].len(), HEADER_LEN + MAX_CIPHERTEXT);
+        assert_eq!(f.tx.seq, 4);
     }
 
     #[test]
