@@ -369,14 +369,28 @@ impl Opened {
         unsafe { libc::poll(&mut fd, 1, 0) == 0 }
     }
 
-    /// Ends a tunnel that was never used: close_notify, then a FIN. Just dropping
-    /// it would send a reset when session tickets are waiting to be read.
+    /// Ends a tunnel that was never used: close_notify, then a FIN. Session
+    /// tickets may be waiting or still on their way, and a socket closed on
+    /// unread data sends a reset, so they are read until the server closes too.
     pub async fn discard(self) {
-        let activity = Activity::new();
-        let traffic = RefCell::new(TrafficState::new());
-        if let Ok(mut tx) = Tx::new(&self.sock, self.keys.tx, false, &traffic, &activity) {
-            let _ = tokio::time::timeout(Duration::from_secs(1), tx.close()).await;
-        }
+        const WAIT: Duration = Duration::from_secs(1);
+        const MAX_UNREAD: usize = 64 * 1024;
+        let Opened { sock, keys, .. } = self;
+        let end = async {
+            let activity = Activity::new();
+            let traffic = RefCell::new(TrafficState::new());
+            Tx::new(&sock, keys.tx, false, &traffic, &activity)?.close().await?;
+            let mut buf = [0; 1024];
+            let mut unread = 0;
+            while unread < MAX_UNREAD {
+                match read_some(&sock, &mut buf).await? {
+                    0 => break,
+                    n => unread += n,
+                }
+            }
+            io::Result::Ok(())
+        };
+        let _ = tokio::time::timeout(WAIT, end).await;
     }
 
     pub async fn run(
@@ -711,7 +725,52 @@ fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Hash;
+    use crate::tls::record::Aead;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    /// A tunnel nobody used, and the server's side of its connection.
+    async fn unused() -> (Opened, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sock, (peer, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let keys = || DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7; 32]);
+        let keys = reality::Keys {
+            rx: keys(),
+            tx: keys(),
+            buffered: Vec::new(),
+        };
+        let vision = false;
+        (Opened { sock, keys, vision }, peer)
+    }
+
+    #[tokio::test]
+    async fn a_discarded_tunnel_takes_what_the_server_still_sends() {
+        let (tunnel, mut peer) = unused().await;
+        let server = async {
+            peer.read_to_end(&mut Vec::new()).await.unwrap();
+            // Tickets that crossed the close. A closed socket answers the
+            // first with a reset, which fails the second.
+            for _ in 0..2 {
+                peer.write_all(&[0; 64]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            drop(peer);
+        };
+        tokio::join!(tunnel.discard(), server);
+    }
+
+    #[tokio::test]
+    async fn a_discarded_tunnel_does_not_wait_for_a_server_that_keeps_it_open() {
+        let limit = Duration::from_secs(3);
+        let (tunnel, silent) = unused().await;
+        let (busy, mut peer) = unused().await;
+        let flood = async { while peer.write_all(&[0; 16 * 1024]).await.is_ok() {} };
+        let both = async { tokio::join!(tunnel.discard(), busy.discard(), flood) };
+        tokio::time::timeout(limit, both).await.unwrap();
+        drop(silent);
+    }
 
     #[tokio::test]
     async fn a_failed_handshake_invalidates_cached_server_addresses() {
