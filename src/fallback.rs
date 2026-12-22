@@ -12,7 +12,7 @@ use crate::net;
 use crate::server::Shared;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
-use crate::session::stream::{Rx, Tx, write_all, write_vectored_all_counted};
+use crate::session::stream::{Rx, Tx, write_all, write_pair_counted};
 use crate::session::tcp;
 
 #[allow(clippy::too_many_arguments)]
@@ -57,7 +57,7 @@ pub async fn serve(
             let r = async {
                 if k.fallback.proxy_protocol {
                     let hdr = net::proxy_v2_header(peer, local);
-                    write_vectored_all_counted(&dest, &[&hdr, &first], |_| activity.touch()).await?;
+                    write_pair_counted(&dest, &hdr, &first, |_| activity.touch()).await?;
                 } else {
                     write_all(&dest, &first).await?;
                 }

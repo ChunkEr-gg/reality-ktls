@@ -21,7 +21,7 @@ use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
 use crate::session::mux::codec;
 pub(crate) use crate::session::mux::codec::MAX_UDP_PAYLOAD as MAX_XUDP_PAYLOAD;
-use crate::session::stream::{Rx, Tx, read_some, shutdown_write, write_all, write_vectored_all_counted};
+use crate::session::stream::{Rx, Tx, read_some, shutdown_write, write_all};
 use crate::session::vision::TrafficState;
 use crate::session::vless::{Address, RESPONSE_HEADER, write_port_addr};
 use crate::tls::record::{DirectionKeys, Version};
@@ -555,7 +555,7 @@ async fn relay_tcp(
             }
             match rx.read_batch().await? {
                 Some(batch) => {
-                    write_vectored_all_counted(local, batch.as_slices(), |_| {}).await?;
+                    batch.write_to(local, |_| {}).await?;
                 }
                 None => break,
             }
