@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::dns::Resolver;
+use crate::dns::{Family, Resolver};
 use crate::net::{self, LocalAddrs};
 use crate::session::vless::Address;
 
@@ -53,6 +53,15 @@ impl IpPolicy {
             IpPolicy::PreferV6 => addrs.sort_by_key(|a| a.ip().to_canonical().is_ipv4()),
         }
         addrs
+    }
+
+    /// The one family whose addresses are of use, if it is one.
+    fn only(self) -> Option<Family> {
+        match self {
+            IpPolicy::V4Only => Some(Family::V4),
+            IpPolicy::V6Only => Some(Family::V6),
+            _ => None,
+        }
     }
 
     fn allows_family(self, ip: IpAddr) -> bool {
@@ -291,7 +300,7 @@ impl Outbound {
             Some(ip) => vec![SocketAddr::new(ip.to_canonical(), port)],
             None => self
                 .resolver
-                .lookup(bare)
+                .lookup(bare, self.cfg.ip.only())
                 .await?
                 .iter()
                 .map(|ip| SocketAddr::new(ip.to_canonical(), port))
@@ -415,7 +424,8 @@ async fn resolve_proxy_addrs(
         return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
     }
     if let Some(resolver) = resolver {
-        let ips = tokio::time::timeout_at(deadline, resolver.lookup(host))
+        // `IpPolicy` is about destinations. The proxy may be on the other family.
+        let ips = tokio::time::timeout_at(deadline, resolver.lookup(host, None))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         return Ok(ips.iter().map(|ip| SocketAddr::new(ip.to_canonical(), port)).collect());
@@ -824,6 +834,50 @@ mod tests {
             panic!("expected direct route");
         };
         assert_eq!(targets, [direct]);
+    }
+
+    /// Whatever the proxy's own address looks like, IPv4 answers do not cut
+    /// the wait for the IPv6 ones short where only those are of use.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_of_the_only_family_allowed_is_waited_for() {
+        let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let servers = vec![sock.local_addr().unwrap()];
+        tokio::spawn(async move {
+            let mut buf = [0; 1024];
+            loop {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                let qtype = crate::dns::tests::qtype_of(&buf[..n]);
+                let (ip, delay) = if qtype == 1 {
+                    (vec![192, 0, 2, 7], 0)
+                } else {
+                    (vec![0x20; 16], 100)
+                };
+                let answer = crate::dns::tests::reply(&buf[..n], 0, false, &[(qtype, 300, ip)]);
+                let sock = Arc::clone(&sock);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let _ = sock.send_to(&answer, from).await;
+                });
+            }
+        });
+        let cfg = OutboundConfig {
+            ip: IpPolicy::V6Only,
+            proxy: Some(Proxy {
+                addr: "proxy.example:1080".into(),
+                auth: None,
+            }),
+            ..OutboundConfig::default()
+        };
+        let dns = DnsConfig {
+            servers,
+            ..DnsConfig::default()
+        };
+        let out = Outbound::new(cfg, Arc::new(Resolver::new(dns)));
+        let addrs = out.resolve("a.example", 443, &LocalAddrs::new(), None).await.unwrap();
+        assert_eq!(
+            addrs,
+            ["[2020:2020:2020:2020:2020:2020:2020:2020]:443".parse().unwrap()]
+        );
     }
 
     #[tokio::test]
