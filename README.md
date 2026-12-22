@@ -261,7 +261,7 @@ If you manage your profiles with symlinks, link the whole `reality-ktls` directo
 so all windows share its lock. The app can read a linked `client.toml` but
 declines edits that would break the link.
 
-The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Test results appear beside the profile name and are saved locally.
+The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Direct domain suffixes apply to both DNS and routing. They match the domain and its subdomains regardless of capitalization or a final dot. Test results appear beside the profile name and are saved locally.
 
 ### Command line
 
@@ -415,7 +415,8 @@ XRAY=/usr/local/bin/xray tests/e2e/run.sh
 The desktop unit tests run without a display. To exercise the actual patched
 core, run the following commands from the repository root. The integration
 test uses ephemeral loopback ports. It checks the SOCKS5 listener, traffic
-counters, both a valid and an incorrect TLS pin, and shutdown.
+counters, direct domain exceptions, both a valid and an incorrect TLS pin,
+and shutdown.
 
 ```sh
 cargo test --locked --all-features

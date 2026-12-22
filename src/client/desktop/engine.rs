@@ -1,4 +1,5 @@
 //! Generate configuration for the pinned desktop build of sing-box.
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -67,7 +68,17 @@ fn config(profile: &SavedProfile, hosts: &[IpAddr], listen: SocketAddr, settings
             rules.push(json!({"inbound":"system","action":"sniff"}));
         }
     }
-    let domains: Vec<_> = settings.direct_domains.split_whitespace().collect();
+    // The core lowercases requests but compares suffixes literally. SOCKS
+    // names may have a final root dot, and both spellings need the same rule.
+    let domains: BTreeSet<_> = settings
+        .direct_domains
+        .split_whitespace()
+        .flat_map(|domain| {
+            let name = domain.trim_end_matches('.').to_ascii_lowercase();
+            let absolute = format!("{name}.");
+            [name, absolute]
+        })
+        .collect();
     let mut dns_servers = vec![json!({"type":"tcp","tag":"tunnel-dns","server":settings.dns,"detour":"proxy"})];
     let mut dns_rules = Vec::new();
     let direct_resolver = if !domains.is_empty() {
@@ -200,10 +211,15 @@ async fn run_core(
     let mut hosts: Vec<_> = resolved.map(|addr| addr.ip()).collect();
     hosts.dedup();
     let payload = serde_json::to_vec(&config(&profile, &hosts, listen, &settings)?).map_err(|e| e.to_string())?;
+    let child = spawn_core(binary)?;
+    supervise(child, &payload, listen, cancel, emit).await
+}
+
+fn spawn_core(binary: &std::path::Path) -> Result<Child, String> {
     let mut command = Command::new(binary);
     #[cfg(target_os = "linux")]
     super::stop_with_parent(command.as_std_mut());
-    let child = command
+    command
         .args(["run", "--disable-color", "-c", "stdin"])
         .env("RK_DESKTOP_EVENTS", "1")
         .stdin(Stdio::piped())
@@ -211,8 +227,7 @@ async fn run_core(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("Starting reality-sing-box: {e}. Build the desktop core beside the client."))?;
-    supervise(child, &payload, listen, cancel, emit).await
+        .map_err(|e| format!("Starting reality-sing-box: {e}. Build the desktop core beside the client."))
 }
 
 async fn supervise(
@@ -364,6 +379,32 @@ mod tests {
         assert_eq!(tls["certificate_leaf_sha256"], "ab".repeat(32));
         assert_eq!(tls["alpn"], json!(["h2", "http/1.1"]));
         assert!(tls.get("reality").is_none());
+    }
+
+    #[test]
+    fn direct_domain_exceptions_cover_dns_and_routing_in_both_name_forms() {
+        let profile = SavedProfile::new(
+            "",
+            "vless://eeeeeeee-1111-4111-8111-111111111111@edge.test:443?security=tls&sni=tls.test",
+            "",
+        )
+        .unwrap();
+        let settings = Settings {
+            direct_domains: "Direct.Test.\nDIRECT.TEST\nexample.COM".into(),
+            ..Settings::default()
+        };
+        settings.validate().unwrap();
+        let cfg = config(
+            &profile,
+            &["192.0.2.10".parse().unwrap()],
+            "127.0.0.1:0".parse().unwrap(),
+            &settings,
+        )
+        .unwrap();
+        let suffixes = json!(["direct.test", "direct.test.", "example.com", "example.com."]);
+        assert_eq!(cfg["dns"]["rules"][0]["domain_suffix"], suffixes);
+        assert_eq!(cfg["route"]["rules"][0]["domain_suffix"], suffixes);
+        assert_eq!(settings.direct_domains, "Direct.Test.\nDIRECT.TEST\nexample.COM");
     }
 
     #[test]
