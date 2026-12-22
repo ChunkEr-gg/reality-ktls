@@ -1,6 +1,8 @@
 //! TOML configuration: schema, defaults and validation into [`Config`].
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -209,25 +211,71 @@ pub fn load(path: &Path) -> Result<Config, String> {
     load_with_listeners(path, None)
 }
 
+const MIB: u64 = 1024 * 1024;
+const CONFIG_LIMIT: u64 = 64 * MIB;
+const CREDENTIAL_LIMIT: u64 = 4 * MIB;
+
+fn check_size(bytes: u64, limit: u64) -> io::Result<()> {
+    if bytes > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds the {} MiB limit", limit / MIB),
+        ));
+    }
+    Ok(())
+}
+
+// Reject oversized regular files before allocating. A pipe has no known
+// length and even a regular file can grow after the metadata check.
+fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    check_size(size, limit)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size as usize)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    check_size(bytes.len() as u64, limit)?;
+    Ok(bytes)
+}
+
+/// A replacement must still be readable on the next load.
+pub fn check_config_size(text: &str) -> Result<(), String> {
+    check_size(text.len() as u64, CONFIG_LIMIT).map_err(|e| e.to_string())
+}
+
+/// Setup and recovery preserve the exact source, even when it isn't UTF-8.
+pub fn config_bytes(file: File) -> io::Result<Vec<u8>> {
+    read_bounded(file, CONFIG_LIMIT)
+}
+
+pub fn config_text(file: File) -> io::Result<String> {
+    String::from_utf8(config_bytes(file)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+}
+
+pub fn credential_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    open_file(path)
+        .and_then(|file| read_bounded(file, CREDENTIAL_LIMIT))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Settings and credentials reopened by the running service must be files.
 /// Follow links (including certbot's), but check the opened descriptor so a
 /// replacement with a FIFO cannot stall reload, shutdown or a pending edit.
-pub fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let file = std::fs::File::options()
+    let file = File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("expected a regular file"));
+        return Err(io::Error::other("expected a regular file"));
     }
     Ok(file)
 }
 
 pub fn read_file(path: &Path) -> Result<String, String> {
     open_file(path)
-        .and_then(std::io::read_to_string)
+        .and_then(config_text)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -241,7 +289,9 @@ pub fn snapshot(path: &Path, active: Option<&[SocketAddr]>) -> Result<(String, C
 /// Already-open sockets are authoritative on activation and reload. Their
 /// bind properties (including IPV6_V6ONLY) are enforced by the kernel.
 pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = File::open(path)
+        .and_then(config_text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     parse_with_listeners(&text, path.parent().unwrap_or(Path::new(".")), active)
 }
 
@@ -408,10 +458,13 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             let key_file = r.private_key_file.clone().map(resolve);
             let encoded = match (r.private_key, &key_file) {
                 (Some(k), None) => k,
-                (None, Some(f)) => read_file(f)
-                    .map_err(|e| format!("reality.private_key_file {e}"))?
-                    .trim()
-                    .to_owned(),
+                (None, Some(f)) => {
+                    let bytes = credential_bytes(f).map_err(|e| format!("reality.private_key_file {e}"))?;
+                    std::str::from_utf8(&bytes)
+                        .map_err(|_| format!("reality.private_key_file {}: invalid UTF-8", f.display()))?
+                        .trim()
+                        .to_owned()
+                }
                 _ => return Err("reality: set exactly one of private_key, private_key_file".into()),
             };
             let private_key: [u8; 32] = base64_decode(&encoded)
@@ -784,6 +837,39 @@ mod tests {
     use super::*;
 
     const KEY: &str = "B2eE9Deuok5C6DjgTz5T7T94AaUQixm-CCg2bz-NiTY";
+
+    #[test]
+    fn a_stream_at_the_limit_is_complete_and_one_extra_byte_is_an_error() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let stream = |data| {
+            let (mut input, output) = UnixStream::pair().unwrap();
+            input.write_all(data).unwrap();
+            File::from(OwnedFd::from(output))
+        };
+        assert_eq!(read_bounded(stream(b"data"), 4).unwrap(), b"data");
+        let e = read_bounded(stream(b"extra"), 4).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let e = config_text(stream(&[0xff])).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(config_bytes(stream(&[0xff])).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn oversized_configs_and_credentials_fail_before_parsing() {
+        let dir = crate::test_dir();
+        let path = dir.path().join("sparse");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((64 << 20) + 1).unwrap();
+        assert!(matches!(read_file(&path), Err(e) if e.contains("64 MiB")));
+        assert!(matches!(load(&path), Err(e) if e.contains("64 MiB")));
+        file.set_len((4 << 20) + 1).unwrap();
+        let text = "[reality]\nprivate_key_file='sparse'\ncovers=['a.example:443']\nserver_names=['a.example']\n";
+        assert!(matches!(parse(text, dir.path()), Err(e) if e.contains("4 MiB") && e.contains("private_key_file")));
+        assert!(matches!(crate::ktls::accept::cert_covers(&path, &[]), Err(e) if e.contains("4 MiB")));
+    }
 
     #[test]
     fn a_settings_link_must_still_point_to_a_file_on_reload() {

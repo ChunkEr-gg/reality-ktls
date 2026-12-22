@@ -396,9 +396,8 @@ pub fn command(config_path: &Path) -> Res<()> {
         .try_exists()
         .map_err(|e| format!("{}: {e}", config_path.display()))?
     {
-        let mut before = Vec::new();
-        crate::config::open_file(config_path)
-            .and_then(|mut f| std::io::Read::read_to_end(&mut f, &mut before))
+        let before = crate::config::open_file(config_path)
+            .and_then(crate::config::config_bytes)
             .map_err(|e| format!("{}: {e}", config_path.display()))?;
         t.warn(&format!("{} already exists.", config_path.display()));
         match t.choose(
