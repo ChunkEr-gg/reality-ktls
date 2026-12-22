@@ -21,10 +21,19 @@ def start(stack, *args, cwd):
     return proc
 
 
+def free_port():
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        return s.getsockname()[1]
+
+
 def stop(proc):
     if proc.poll() is None:
         proc.terminate()
-        proc.wait(timeout=10)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def wait_port(proc, port):
@@ -46,10 +55,9 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"standalone round trip")
 
 
-def check_socket_activation(binary, work):
+def check_socket_activation(binary, work, port, monitor):
     config = work / "config.toml"
-    monitor = 19108
-    config.write_text(config.read_text().replace('listen = ["127.0.0.1:19443"]',
+    config.write_text(config.read_text().replace(f'listen = ["127.0.0.1:{port}"]',
                                                  f'listen = ["[::]:{monitor}"]'))
     # Hand fd 3 to check/run exactly as systemd does, with its PID guard.
     launcher = """
@@ -125,7 +133,9 @@ def smoke(work, archive, client_binary):
                     "-addext", "subjectAltName=DNS:standalone.test"], cwd=work, check=True)
     cert = ssl.PEM_cert_to_DER_cert((work / "cert.pem").read_text())
     pin = hashlib.sha256(cert).hexdigest()
-    port, socks = 19443, 19080
+    port, socks, fresh_socks, monitor = free_port(), free_port(), free_port(), free_port()
+    while len({port, socks, fresh_socks, monitor}) < 4:
+        port, socks, fresh_socks, monitor = free_port(), free_port(), free_port(), free_port()
     config = work / "config.toml"
     def write_config(uuid, extra=""):
         config.write_text(f'''listen = ["127.0.0.1:{port}"]
@@ -174,7 +184,7 @@ uuid = "{uuid}"
             raise RuntimeError("authenticated standalone transfer failed")
         # A deferred monitoring change must still install the credential revocation.
         write_config("22222222-2222-4222-8222-222222222222",
-                     'allow_private_destinations = true\nmetrics_listen = "127.0.0.1:19108"')
+                     f'allow_private_destinations = true\nmetrics_listen = "127.0.0.1:{monitor}"')
         server.send_signal(signal.SIGHUP)
         for _ in range(30):
             if subprocess.run(request, capture_output=True).returncode != 0:
@@ -184,7 +194,6 @@ uuid = "{uuid}"
             raise RuntimeError("revoked standalone user retained access")
         fresh_link = work / "replacement-profile"
         fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
-        fresh_socks = socks + 1
         fresh_client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{fresh_socks}",
                              "--link-file", fresh_link, "--tls-pin", pin, cwd=work)
         wait_port(fresh_client, fresh_socks)
@@ -192,7 +201,7 @@ uuid = "{uuid}"
         assert subprocess.check_output(fresh_request) == b"standalone round trip"
         assert subprocess.run(request, capture_output=True).returncode != 0
     print("Standalone package passed userspace TLS, authenticated transfer, private egress and revocation checks.")
-    check_socket_activation(binary, work)
+    check_socket_activation(binary, work, port, monitor)
 
 
 if __name__ == "__main__":

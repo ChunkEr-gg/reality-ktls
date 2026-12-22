@@ -20,9 +20,10 @@ RestartMaxDelaySec=60s
 # A static account, so it can read the private key. A DynamicUser gets a
 # transient uid that cannot open root-owned key material without making that
 # material world-readable. Create it once:
-#   useradd --system --no-create-home --shell /usr/sbin/nologin reality-ktls
-#   chown root:reality-ktls /etc/reality-ktls/{config.toml,x25519.key,privkey.pem}
-#   chmod 640 /etc/reality-ktls/{config.toml,x25519.key,privkey.pem}
+#   useradd --system --no-create-home --user-group --shell /usr/sbin/nologin reality-ktls
+#   chown root:reality-ktls /etc/reality-ktls /etc/reality-ktls/{config.toml,x25519.key,fullchain.pem,privkey.pem}
+#   chmod 750 /etc/reality-ktls
+#   chmod 640 /etc/reality-ktls/{config.toml,x25519.key,fullchain.pem,privkey.pem}
 User=reality-ktls
 Group=reality-ktls
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -35,8 +36,14 @@ Environment=MALLOC_ARENA_MAX=2
 UMask=0077
 RestrictSUIDSGID=yes
 ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictRealtime=yes
 RestrictNamespaces=yes
-SystemCallFilter=~@mount @reboot @swap @raw-io @obsolete
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @reboot @swap @raw-io @obsolete
 NoNewPrivileges=yes
 ProtectSystem=strict
 # The only writable place under ProtectSystem=strict: /var/log/reality-ktls,
