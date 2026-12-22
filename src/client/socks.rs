@@ -257,7 +257,51 @@ struct App {
     max_payload: usize,
 }
 
-type UdpRequest = (Destination, Vec<u8>);
+/// Adjacent requests for one destination. Store the VLESS length before
+/// each payload so plain UDP can write the bytes directly and XUDP can
+/// still iterate individual packets, including empty ones.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Datagrams {
+    pub(super) wire: Vec<u8>,
+    stride: usize,
+}
+
+impl Datagrams {
+    /// The first packet has passed all source, header and length checks.
+    /// Only include packets matching all three, even in a GRO aggregate.
+    pub(super) fn take(batch: &[(&[u8], SocketAddr)], header: usize) -> (Self, usize) {
+        let (first, source) = batch[0];
+        let payload = first.len() - header;
+        let stride = payload + 2;
+        // One queue slot stays bounded by the previous single-packet byte
+        // limit. Plain UDP still accepts a single larger datagram.
+        let limit = (tunnel::MAX_XUDP_PAYLOAD / stride).clamp(1, 64);
+        let more = batch[1..]
+            .iter()
+            .take(limit - 1)
+            .take_while(|&&(packet, peer)| {
+                peer == source && packet.len() == first.len() && packet.starts_with(&first[..header])
+            })
+            .count();
+        let count = 1 + more;
+        let mut wire = Vec::with_capacity(stride * count);
+        for &(packet, _) in &batch[..count] {
+            wire.extend_from_slice(&(payload as u16).to_be_bytes());
+            wire.extend_from_slice(&packet[header..]);
+        }
+        (Self { wire, stride }, count)
+    }
+
+    pub(super) fn payload_len(&self) -> usize {
+        self.stride - 2
+    }
+
+    pub(super) fn packets(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.wire.chunks_exact(self.stride).map(|p| &p[2..])
+    }
+}
+
+type UdpRequest = (Destination, Datagrams);
 
 impl App {
     /// An established XUDP tunnel with room takes an entire receive burst
@@ -270,8 +314,10 @@ impl App {
         pending: &mut Vec<UdpRequest>,
     ) {
         debug_assert!(pending.is_empty());
-        let mut room = xudp.and_then(|tx| tx.try_reserve_many(batch.len()).ok());
-        for &(datagram, source) in batch {
+        let mut i = 0;
+        while i < batch.len() {
+            let (datagram, source) = batch[i];
+            i += 1;
             match self.source {
                 Some(owner) if owner != source => continue,
                 None if source.ip() != self.ip || (self.port != 0 && self.port != source.port()) => continue,
@@ -289,11 +335,16 @@ impl App {
                 continue;
             }
             self.source.get_or_insert(source);
-            let request = (dest, data.to_vec());
-            if let Some(slot) = room.as_mut().and_then(Iterator::next) {
+            let (packets, count) = Datagrams::take(&batch[i - 1..], 3 + consumed);
+            i += count - 1;
+            pending.push((dest, packets));
+        }
+        if !pending.is_empty()
+            && let Some(tx) = xudp
+            && let Ok(room) = tx.try_reserve_many(pending.len())
+        {
+            for (slot, request) in room.zip(pending.drain(..)) {
                 slot.send(request);
-            } else {
-                pending.push(request);
             }
         }
     }
@@ -321,7 +372,7 @@ async fn offer<T>(tunnel: &mpsc::Sender<T>, datagram: T) -> Result<(), T> {
 /// others here so closing any tunnel returns a slot, even the first one.
 #[derive(Default)]
 struct UdpTargets {
-    senders: HashMap<Destination, mpsc::Sender<Vec<u8>>>,
+    senders: HashMap<Destination, mpsc::Sender<Datagrams>>,
     extra: Vec<OwnedSemaphorePermit>,
 }
 
@@ -331,7 +382,12 @@ impl UdpTargets {
         self.extra.truncate(self.senders.len().saturating_sub(1));
     }
 
-    fn open(&mut self, dest: &Destination, first: Vec<u8>, limit: &Arc<Semaphore>) -> Option<mpsc::Receiver<Vec<u8>>> {
+    fn open(
+        &mut self,
+        dest: &Destination,
+        first: Datagrams,
+        limit: &Arc<Semaphore>,
+    ) -> Option<mpsc::Receiver<Datagrams>> {
         // A packet can run before the join notification of a closed tunnel.
         self.prune();
         if self.senders.len() >= MAX_UDP_DESTINATIONS {
@@ -505,6 +561,13 @@ mod tests {
         }
     }
 
+    fn unpack(requests: &[UdpRequest]) -> Vec<(Destination, Vec<u8>)> {
+        requests
+            .iter()
+            .flat_map(|(dest, batch)| batch.packets().map(|p| (dest.clone(), p.to_vec())))
+            .collect()
+    }
+
     #[test]
     fn a_relay_serves_whole_requests_of_one_source() {
         let request = |to_port: u8, data: &[u8]| [&[0, 0, 0, 1, 192, 0, 2, 1, 0, to_port][..], data].concat();
@@ -533,7 +596,7 @@ mod tests {
         let mut any = app(0);
         let mut pending = Vec::new();
         any.receive(&batch, None, &mut pending);
-        assert_eq!(pending, [(to(53), b"good".to_vec()), (to(55), vec![])]);
+        assert_eq!(unpack(&pending), [(to(53), b"good".to_vec()), (to(55), vec![])]);
         assert_eq!(any.source, Some(source(1, 5000)), "the first valid one decides");
         pending.clear();
         any.receive(&batch[5..6], None, &mut pending);
@@ -541,7 +604,7 @@ mod tests {
 
         let mut announced = app(5001);
         announced.receive(&batch, None, &mut pending);
-        assert_eq!(pending, [(to(53), b"good".to_vec())]);
+        assert_eq!(unpack(&pending), [(to(53), b"good".to_vec())]);
         assert_eq!(announced.source, Some(source(1, 5001)));
     }
 
@@ -586,7 +649,49 @@ mod tests {
             expected.push(((Address::V4(Ipv4Addr::new(192, 0, 2, 1)), port.into()), data));
         }
         assert_eq!(app.source, Some(sender.sock.local_addr().unwrap()));
-        assert_eq!(got, expected);
+        assert_eq!(unpack(&got), expected);
+    }
+
+    #[test]
+    fn udp_batches_stop_at_peer_header_size_and_queue_limits() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 50));
+        let other = SocketAddr::from(([127, 0, 0, 1], 51));
+        let a = [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, 1];
+        let mut b = a;
+        b[10] = 2;
+        let mut invalid = b;
+        invalid[2] = 1;
+        let mut changed = b;
+        changed[9] += 1;
+        let input: &[(&[u8], _)] = &[
+            (&a, peer),
+            (&b, peer),
+            (&b, other),
+            (&invalid, peer),
+            (&changed, peer),
+            (&a[..10], peer),
+            (&a[..10], peer),
+            (&b, peer),
+        ];
+        let mut app = App {
+            ip: peer.ip(),
+            port: 0,
+            source: None,
+            max_payload: 1,
+        };
+        let mut pending = Vec::new();
+        app.receive(input, None, &mut pending);
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending[0].1.wire, [0, 1, 1, 0, 1, 2]);
+        assert_eq!(pending[1].0.1, 54);
+        assert_eq!(pending[2].1.wire, [0; 4]);
+        assert_eq!(pending[2].1.packets().len(), 2);
+        assert_eq!(pending[3].1.wire, [0, 1, 2]);
+        let empty = [(&a[..10], peer); 128];
+        assert_eq!(Datagrams::take(&empty, 10).1, 64);
+        let large = [0; 4106];
+        let pair = [(&large[..], peer); 2];
+        assert_eq!(Datagrams::take(&pair, 10).1, 1);
     }
 
     #[test]
@@ -610,7 +715,7 @@ mod tests {
         assert_eq!(tx.capacity(), 1, "no partial reservation");
         assert_eq!(pending.len(), 2);
         for (i, request) in pending.drain(..).enumerate() {
-            assert_eq!(request.1, [i as u8 + 1]);
+            assert_eq!(request.1.packets().next().unwrap(), [i as u8 + 1]);
             assert_eq!(rx.try_recv().unwrap(), request);
         }
         drop(rx);
