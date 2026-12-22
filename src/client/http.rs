@@ -66,14 +66,32 @@ pub(super) async fn session(mut local: TcpStream, dialer: Rc<Dialer>, opts: Clie
     }
 }
 
-fn is_hop_by_hop(name: &str, nominated: &[&str]) -> bool {
-    name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || name.eq_ignore_ascii_case("proxy-connection")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("upgrade")
-        || nominated.iter().any(|n| name.eq_ignore_ascii_case(n))
+/// Most requests have at most a couple of Connection tokens. With many
+/// tokens and fields, sort the borrowed tokens once to avoid a quadratic scan.
+fn hop_by_hop(mut nominated: Vec<&str>, fields: usize) -> impl Fn(&str) -> bool {
+    fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+        let lower = |c: u8| c.to_ascii_lowercase();
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.bytes().map(lower).cmp(b.bytes().map(lower)))
+    }
+    let sorted = nominated.len() >= 16 && fields >= 16;
+    if sorted {
+        nominated.sort_unstable_by(|a, b| compare(a, b));
+    }
+    move |name| {
+        name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("keep-alive")
+            || name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("te")
+            || name.eq_ignore_ascii_case("upgrade")
+            || if sorted {
+                nominated.binary_search_by(|n| compare(n, name)).is_ok()
+            } else {
+                nominated.iter().any(|n| name.eq_ignore_ascii_case(n))
+            }
+    }
 }
 
 async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Option<ParsedRequest>> {
@@ -158,10 +176,11 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
 
     let mut content_length = None;
     let mut transfer_encoding = false;
+    let is_hop_by_hop = hop_by_hop(nominated, headers.len());
     for (name, line) in headers {
         // The stream forwards body bytes unchanged. Dropping a framing
         // field here would give the recipient a different message length.
-        let skip = is_hop_by_hop(name, &nominated);
+        let skip = is_hop_by_hop(name);
         if name.eq_ignore_ascii_case("content-length") {
             let value = line[name.len() + 1..].trim_matches([' ', '\t']);
             if skip || transfer_encoding || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -291,6 +310,38 @@ mod tests {
             rewritten,
             b"POST /upload HTTP/1.1\r\nContent-Length: 4\r\nHost: [::1]:8181\r\nConnection: close\r\n\r\n\xffxyz"
         );
+    }
+
+    #[tokio::test]
+    async fn long_connection_lists_filter_mixed_case_and_still_protect_framing() {
+        let mut headers = String::from("POST http://example.org/ HTTP/1.1\r\n");
+        for i in 0..80 {
+            headers.push_str(&format!("X-Test-{i}: value\r\n"));
+        }
+        for start in [0, 40] {
+            let tokens: Vec<_> = (start..start + 40)
+                .step_by(2)
+                .rev()
+                .map(|i| format!("x-TeST-{i}"))
+                .collect();
+            headers.push_str(&format!("Connection: {}, X-TEST-0\r\n", tokens.join(", ")));
+        }
+        let req = format!("{headers}Content-Length: 0\r\n\r\n");
+        let Some(ParsedRequest::Forward { rewritten, .. }) = parse_raw(req.as_bytes()).await.unwrap() else {
+            panic!("expected Forward");
+        };
+        let head = String::from_utf8(rewritten).unwrap();
+        for i in 0..80 {
+            assert_eq!(head.contains(&format!("X-Test-{i}: value\r\n")), i % 2 != 0);
+        }
+        assert!(head.contains("Content-Length: 0\r\n"));
+        for (token, field) in [
+            ("CONTENT-length", "Content-Length: 0"),
+            ("TRANSFER-encoding", "Transfer-Encoding: chunked"),
+        ] {
+            let req = format!("{headers}{field}\r\nConnection: {token}\r\n\r\n");
+            assert!(parse_raw(req.as_bytes()).await.is_err());
+        }
     }
 
     #[tokio::test]
