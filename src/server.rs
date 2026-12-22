@@ -339,10 +339,11 @@ pub async fn serve(
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    let workers = Arc::new(spawn_workers(&handshakes, &covers)?);
+    let (workers, threads) = spawn_workers(&handshakes, &covers)?;
+    let workers = Arc::new(workers);
 
     // Dropping the server future also cancels all listener and maintenance
-    // tasks. The workers exit when the last dispatcher drops its senders.
+    // tasks. Dropping the thread owner wakes all workers independently.
     let mut tasks = JoinSet::new();
     let mut prober = shared
         .reality
@@ -447,7 +448,7 @@ pub async fn serve(
     net::sd_notify("STOPPING=1");
     crate::log!(2, "stopping");
     tasks.shutdown().await;
-    outcome
+    outcome.and(threads.shutdown().await)
 }
 
 fn log_ready(shared: &Shared, no_kernel: bool) {
@@ -552,10 +553,34 @@ impl Workers {
     }
 }
 
+/// The server owns the threads independently of references to the dispatcher.
+/// Dropping the sender on cancellation also wakes every worker.
+struct WorkerThreads {
+    stop: tokio::sync::watch::Sender<()>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl WorkerThreads {
+    async fn shutdown(self) -> Result<(), String> {
+        self.stop.send_replace(());
+        // Each receiver lives through the teardown of its worker runtime.
+        // Bound the wait even if a worker is stuck in a synchronous call.
+        tokio::time::timeout(Duration::from_secs(2), self.stop.closed())
+            .await
+            .map_err(|_| "timed out stopping connection workers")?;
+        for handle in self.handles {
+            handle.join().map_err(|_| "connection worker panicked")?;
+        }
+        Ok(())
+    }
+}
+
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
-fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<Workers, String> {
+fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<(Workers, WorkerThreads), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let mut handles = Vec::with_capacity(n);
     let mut senders = Vec::with_capacity(n);
     let mut active = Vec::with_capacity(n);
     for i in 0..n {
@@ -568,11 +593,12 @@ fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<Wor
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        std::thread::Builder::new()
+        let mut stop_rx = stopped.clone();
+        let handle = std::thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
                 let local = tokio::task::LocalSet::new();
-                local.block_on(&runtime, async move {
+                let dispatch = async move {
                     while let Some(job) = rx.recv().await {
                         let Ok(sock) = TcpStream::from_std(job.sock) else {
                             continue;
@@ -587,17 +613,30 @@ fn spawn_workers(handshakes: &Arc<Limiter>, covers: &Arc<Limiter>) -> Result<Wor
                             drop(job.permit);
                         });
                     }
+                };
+                local.block_on(&runtime, async {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {}
+                        () = dispatch => {}
+                    }
                 });
+                drop(local);
+                // An already running system lookup cannot be cancelled.
+                runtime.shutdown_background();
+                drop(stop_rx);
             })
             .map_err(|e| e.to_string())?;
+        handles.push(handle);
         senders.push(tx);
         active.push(load);
     }
-    Ok(Workers {
+    let workers = Workers {
         senders,
         active,
         rejected: AtomicU64::new(0),
-    })
+    };
+    Ok((workers, WorkerThreads { stop, handles }))
 }
 
 /// Accepts one connection directly into a nonblocking `std::net::TcpStream`
@@ -930,7 +969,7 @@ mod tests {
 
     #[tokio::test]
     async fn workers_release_their_state_when_dispatch_stops() {
-        let workers = spawn_workers(&Limiter::new(1), &Limiter::new(1)).unwrap();
+        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).unwrap();
         let active: Vec<_> = workers.active.iter().map(Arc::downgrade).collect();
         assert!(!active.is_empty());
         drop(workers);
@@ -941,6 +980,37 @@ mod tests {
         })
         .await
         .expect("a worker retained its session state after the last dispatcher left");
+        threads.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_workers_releases_sessions_even_if_a_dispatcher_is_still_live() {
+        use tokio::io::AsyncReadExt;
+        let (workers, threads) = spawn_workers(&Limiter::new(1), &Limiter::new(1)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (sock, peer) = listener.accept().await.unwrap();
+        let limiter = Limiter::new(1);
+        let job = Job {
+            sock: sock.into_std().unwrap(),
+            peer,
+            shared: Arc::new(Shared::build(test_config(), true, None).unwrap()),
+            permit: limiter.admit().await,
+        };
+        workers.dispatch(job, &mut 0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while workers.active[0].load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker never received the connection");
+
+        threads.shutdown().await.unwrap();
+        assert!(workers.senders.iter().all(|tx| tx.is_closed()));
+        assert_eq!(workers.active[0].load(Ordering::Relaxed), 0);
+        assert_eq!(limiter.available(), 1);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
     }
 
     #[tokio::test]
