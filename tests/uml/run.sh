@@ -66,8 +66,15 @@ fi
 grep -vE "^PASS" "$run/guest.log" || true
 echo "passes: $(grep -c '^PASS' "$run/guest.log" || true)"
 if [ "$status" -eq 0 ]; then
-  grep -q '^EXIT=0$' "$run/guest.log" && grep -q '^RESULT: 0 failure(s)$' "$run/guest.log" \
-    && grep -q '^PASS ' "$run/guest.log" || status=1
+  # A single successful summary must follow the checks and precede the
+  # guest exit. poweroff can still print diagnostics after the exit marker.
+  awk '
+    /^PASS /   { if (summary) bad = 1; passed = 1 }
+    /^FAIL /   { bad = 1 }
+    /^RESULT:/ { if (!passed || summary || $0 != "RESULT: 0 failure(s)") bad = 1; summary = 1 }
+    /^EXIT=/   { if (!summary || done || $0 != "EXIT=0") bad = 1; done = 1 }
+    END        { exit (bad || !done) }
+  ' "$run/guest.log" || status=1
 fi
 mv -fT -- "$run/guest.log" "$UML_DIR/guest.log"
 mv -fT -- "$run/console.log" "$UML_DIR/console.log"

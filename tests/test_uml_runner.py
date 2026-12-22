@@ -136,6 +136,20 @@ cp "$ARCHIVE" "$2" """
     def test_a_late_kernel_failure_cannot_be_a_pass(self):
         self.assertNotEqual(self.boot(status=17).returncode, 0)
 
+    def test_guest_reports_one_consistent_result_before_exit(self):
+        result = "RESULT: 0 failure(s)"
+        success = f"PASS fixture\n{result}\nEXIT=0"
+        self.assertEqual(self.boot(success + "\nPowering off.").returncode, 0)
+        for output in [
+            f"PASS one\nFAIL two\n{result}\nEXIT=0",
+            f"PASS one\nRESULT: 1 failure(s)\n{result}\nEXIT=0",
+            f"PASS one\nEXIT=0\n{result}",
+            success + "\nEXIT=2",
+            success + "\nPASS another test",
+        ]:
+            with self.subTest(output=output):
+                self.assertNotEqual(self.boot(output).returncode, 0)
+
     def test_invalid_modes_cannot_silently_skip_kernel_checks(self):
         for name in ("KERNEL", "NATIVE_ONLY"):
             result = self.boot(**{name: "typo"})
