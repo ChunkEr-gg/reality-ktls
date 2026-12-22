@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 
 use crate::session::ctx::Activity;
 use crate::tls::record::{Aead, DirectionKeys, MAX_PLAINTEXT, Version};
+use crate::util::turn;
 
 pub const SOL_TLS: libc::c_int = 282;
 pub const TCP_ULP: libc::c_int = 31;
@@ -286,6 +287,7 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
     }
     let fd = sock.as_raw_fd();
     loop {
+        turn::next().await;
         sock.readable().await?;
         let (n, ty, eor) = match sock.try_io(Interest::READABLE, || recv_with_type(fd, buf)) {
             Ok(v) => v,
@@ -299,7 +301,10 @@ pub async fn read_kernel_with_tickets(sock: &TcpStream, buf: &mut [u8], allow_ti
         match ty {
             // Legal empty TLS 1.3 application data (e.g. padding-only record): skip.
             Some(CT_APPLICATION_DATA) if n == 0 => continue,
-            Some(CT_APPLICATION_DATA) => return Ok(KernelRead::Data(n)),
+            Some(CT_APPLICATION_DATA) => {
+                turn::spend(n / turn::BYTES);
+                return Ok(KernelRead::Data(n));
+            }
             None => {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "missing kTLS record type"));
             }
@@ -567,6 +572,7 @@ pub async fn splice_counted(
     let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
     let mut total = 0_u64;
     loop {
+        turn::next().await;
         from.readable().await?;
         let n = match from.try_io(Interest::READABLE, || splice_raw(from_fd, pw, cap, flags)) {
             Ok(0) => return Ok(total),
@@ -591,12 +597,18 @@ pub async fn splice_counted(
             }
         }
         lease.dirty = false;
+        // Nothing is decrypted or copied here, so a byte is much cheaper.
+        turn::spend(n / (4 * turn::BYTES));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
+    use crate::util::fairness;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -713,6 +725,46 @@ mod tests {
             POOL.with(|p| !p.borrow().is_empty()),
             "a fully drained pipe must be returned to the pool"
         );
+    }
+
+    /// Neither a long splice nor a read from a socket that has more keeps
+    /// the worker to itself.
+    #[tokio::test]
+    async fn a_busy_connection_lets_others_run() {
+        const TOTAL: usize = 512 * 1024 * 1024;
+        let ((from, source), (to, sink)) = (pair().await, pair().await);
+        let blocking = |sock: TcpStream| {
+            let sock = sock.into_std().unwrap();
+            sock.set_nonblocking(false).unwrap();
+            sock
+        };
+        let (mut source, mut sink) = (blocking(source), blocking(sink));
+        std::thread::spawn(move || {
+            let block = vec![7; 1024 * 1024];
+            for _ in 0..TOTAL / block.len() {
+                std::io::Write::write_all(&mut source, &block).unwrap();
+            }
+        });
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 1024 * 1024];
+            while std::io::Read::read(&mut sink, &mut buf).unwrap() > 0 {}
+        });
+        let moved = Rc::new(Cell::new(0));
+        let count = Rc::clone(&moved);
+        let activity = Activity::new();
+        let work = async {
+            let add = |n| count.set(count.get() + n);
+            splice_counted(&from, &to, &activity, &add).await.unwrap()
+        };
+        let longest = fairness::longest(Rc::clone(&moved), work).await;
+        assert_eq!(moved.get(), TOTAL);
+        assert!(longest <= 4 * 1024 * 1024, "{longest} bytes in one turn");
+
+        let (sock, mut peer) = pair().await;
+        peer.write_all(b"data").await.unwrap();
+        sock.readable().await.unwrap();
+        let mut buf = [0; 64];
+        assert!(fairness::ends_with_the_budget(read_kernel(&sock, &mut buf)).await);
     }
 
     #[tokio::test]

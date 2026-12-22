@@ -21,6 +21,7 @@ use super::io::{PlainRead, PlainWrite};
 use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncoder};
 use crate::ktls::sol::{self, Direction, KernelRead};
 use crate::tls::record::{self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, Sealer, Version};
+use crate::util::turn;
 
 /// Initial receive buffer size: fits VLESS headers and small requests without
 /// zero-filling the full buffer on short connections. Grows lazily up to `RX_BUF`.
@@ -38,10 +39,15 @@ const READ_INIT: usize = 16 * 1024;
 
 pub async fn read_some(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     loop {
+        turn::next().await;
         sock.readable().await?;
         match sock.try_read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            other => return other,
+            Err(e) => return Err(e),
+            Ok(n) => {
+                turn::spend(n / turn::BYTES);
+                return Ok(n);
+            }
         }
     }
 }
@@ -1060,12 +1066,17 @@ impl PlainWrite for Tx<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
     use crate::crypto::Hash;
     use crate::tls::record::Aead;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    use crate::util::fairness;
 
     fn keys() -> DirectionKeys {
         DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7u8; 32])
@@ -1168,6 +1179,57 @@ mod tests {
         );
         assert!(largest > 4, "largest batch: {largest}");
         drop(send.await.unwrap());
+    }
+
+    /// Threads that keep both ends of a relay busy: one sends `wire`, one
+    /// takes whatever comes.
+    fn busy_ends(source: TcpStream, wire: Vec<u8>, sink: TcpStream) {
+        let blocking = |sock: TcpStream| {
+            let sock = sock.into_std().unwrap();
+            sock.set_nonblocking(false).unwrap();
+            sock
+        };
+        let (mut source, mut sink) = (blocking(source), blocking(sink));
+        std::thread::spawn(move || std::io::Write::write_all(&mut source, &wire));
+        std::thread::spawn(move || std::io::copy(&mut sink, &mut std::io::sink()));
+    }
+
+    const BUSY: usize = 64 * 1024 * 1024;
+    /// Most a connection may move before the others get their turn.
+    const TURN: usize = 1024 * 1024;
+
+    #[tokio::test]
+    async fn a_busy_download_lets_others_run() {
+        let ((from, source), (sock, sink)) = (socket_pair().await, socket_pair().await);
+        busy_ends(source, vec![7; BUSY], sink);
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let sent = Rc::new(Cell::new(0));
+        let count = Rc::clone(&sent);
+        let work = async { tx.send_from(&from, |n| count.set(count.get() + n)).await.unwrap() };
+        let longest = fairness::longest(Rc::clone(&sent), work).await;
+        assert_eq!(sent.get(), BUSY);
+        assert!(longest <= TURN, "{longest} bytes in one turn");
+    }
+
+    #[tokio::test]
+    async fn a_busy_upload_lets_others_run() {
+        let ((sock, source), (out, sink)) = (socket_pair().await, socket_pair().await);
+        let total = BUSY / MAX_PLAINTEXT * MAX_PLAINTEXT;
+        busy_ends(source, records(BUSY / MAX_PLAINTEXT, MAX_PLAINTEXT), sink);
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let sent = Rc::new(Cell::new(0));
+        let count = Rc::clone(&sent);
+        let work = async {
+            while count.get() < total {
+                let batch = rx.read_batch().await.unwrap().unwrap();
+                let add = |n| count.set(count.get() + n as usize);
+                write_vectored_all_counted(&out, batch.as_slices(), add).await.unwrap();
+            }
+        };
+        let longest = fairness::longest(Rc::clone(&sent), work).await;
+        assert!(longest <= TURN, "{longest} bytes in one turn");
     }
 
     /// Runs `idle` with the clock paused for two seconds of silence.

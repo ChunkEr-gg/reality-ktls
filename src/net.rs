@@ -15,6 +15,8 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
+use crate::util::turn;
+
 /// Addresses the server itself owns (all interfaces), refreshed periodically,
 /// so authenticated users cannot hairpin into local services.
 pub struct LocalAddrs {
@@ -605,6 +607,7 @@ impl DualUdp {
         }
         let fd = self.sock.as_raw_fd();
         loop {
+            turn::next().await;
             self.sock.readable().await?;
             let received = self.sock.try_io(Interest::READABLE, || {
                 SLOTS.with_borrow_mut(|slots| {
@@ -644,6 +647,7 @@ impl DualUdp {
                         let len = msgs[i].msg_len as usize;
                         *out = (&slots[i * SLOT..][..len.min(SLOT)], from_sockaddr(&names[i]));
                     }
+                    turn::spend(n);
                     Ok(take(&batch[..n]))
                 })
             });
@@ -1392,6 +1396,16 @@ mod tests {
             limit,
             "the refused sizes are not tried again"
         );
+    }
+
+    #[tokio::test]
+    async fn a_flooded_udp_socket_lets_others_run() {
+        let sock = DualUdp::bind().unwrap();
+        let to = SocketAddr::from(([127, 0, 0, 1], sock.sock.local_addr().unwrap().port()));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"data", to).await.unwrap();
+        sock.sock.readable().await.unwrap();
+        assert!(crate::util::fairness::ends_with_the_budget(sock.recv_batch(|_| {})).await);
     }
 
     #[tokio::test]

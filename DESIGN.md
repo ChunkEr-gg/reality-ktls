@@ -21,6 +21,13 @@ the uplink and downlink futures in that task and share local state through
 `Cell` and `RefCell`. On abort, the relay sets zero linger so the socket closes
 with a reset.
 
+A connection gives way to the others on its worker after about 256 KiB, or 128
+datagrams (`util::turn`). Relays wait with `readable()` and then try, which uses
+none of tokio's task budget, so while both ends keep up they would otherwise hold
+the worker until the transfer ends. They charge what they moved to that budget and
+wait for the next turn before a read, never after one, so a dropped future loses
+no data. New loops around `try_read` or `try_io` need the same.
+
 Logs use `crate::log!(level, "event", key = value, ...)`. Levels 0 through 3
 are error, warning, info, and debug. Session logs omit client IP addresses.
 
