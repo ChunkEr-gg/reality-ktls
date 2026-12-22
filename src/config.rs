@@ -674,6 +674,11 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             return Err(format!("{key}: must be at least 1"));
         }
     }
+    let max_bytes = raw
+        .log_file_max_mb
+        .unwrap_or(16)
+        .checked_mul(1024 * 1024)
+        .ok_or("log_file_max_mb: size in bytes is too large")?;
     let log_file = match raw.log_file {
         Some(path) => {
             if path.as_os_str().is_empty() {
@@ -682,7 +687,7 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             Some(LogFile {
                 inputs: Vec::new(),
                 path: resolve(path),
-                max_bytes: raw.log_file_max_mb.unwrap_or(16).saturating_mul(1024 * 1024),
+                max_bytes,
                 keep: raw.log_file_keep.unwrap_or(5),
             })
         }
@@ -919,6 +924,29 @@ mod tests {
             error.contains("private_key_file") && error.contains("regular file"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn log_rotation_size_must_fit_in_bytes() {
+        let config = |size, path| {
+            let text = format!(
+                "{path}\nlog_file_max_mb = {size}\n\
+                 [reality]\nprivate_key = '{KEY}'\ncovers = ['a:443']\nserver_names = ['a']\n\
+                 [[users]]\nname = 'alice'\nuuid = 'b831381d-6324-4d53-ad4f-8cda48b30811'\n"
+            );
+            parse(&text, Path::new("/"))
+        };
+        let max = u64::MAX / (1024 * 1024);
+        let path = "log_file = 'service.log'";
+        assert_eq!(
+            config(max, path).unwrap().log_file.unwrap().max_bytes,
+            max * 1024 * 1024
+        );
+        for path in ["", path] {
+            for size in [0, max + 1, i64::MAX as u64] {
+                assert!(matches!(config(size, path), Err(e) if e.contains("log_file_max_mb")));
+            }
+        }
     }
 
     #[test]
