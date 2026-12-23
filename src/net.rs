@@ -373,18 +373,24 @@ pub fn try_write_more(s: &TcpStream, parts: &[io::IoSlice<'_>]) -> io::Result<us
 
 pub const MAX_PARALLEL_DIALS: usize = 4;
 
-/// Happy-Eyeballs connect over already-vetted addresses.
+/// Happy-Eyeballs connect over already-vetted addresses, for a stream that is
+/// going to be relayed.
 pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
-    let stream = race_addresses(
+    let stream = race_dial(addrs, he_delay, overall).await?;
+    tune_stream(&stream);
+    enable_keepalive(&stream);
+    Ok(stream)
+}
+
+/// `race_connect` without the options of a relayed stream.
+pub async fn race_dial(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
+    race_addresses(
         &interleave(addrs),
         Instant::now() + overall,
         he_delay,
         TcpStream::connect,
     )
-    .await?;
-    tune_stream(&stream);
-    enable_keepalive(&stream);
-    Ok(stream)
+    .await
 }
 
 /// Stagger launches under one deadline. Only retire an attempt when all slots
@@ -1153,10 +1159,10 @@ pub fn sd_notify(state: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn getsockopt_int(fd: RawFd, level: i32, name: i32) -> i32 {
+    pub(crate) fn getsockopt_int(fd: RawFd, level: i32, name: i32) -> i32 {
         let mut v: i32 = 0;
         let mut len = mem::size_of::<i32>() as libc::socklen_t;
         // SAFETY: `v` and `len` are valid for the call.

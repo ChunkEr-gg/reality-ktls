@@ -921,6 +921,7 @@ async fn to_cover(shared: &Shared, sock: TcpStream, already_read: Vec<u8>, cover
 
 /// `_slot`: the cover-relay slot, held until the relay ends.
 async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream, _slot: Admission) {
+    net::enable_keepalive(&cover);
     let activity = Activity::new();
     let idle = shared.config.idle_timeout;
     let r = tokio::select! {
@@ -951,6 +952,28 @@ mod tests {
             std::path::Path::new("."),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_relayed_cover_is_watched_for_a_dead_peer() {
+        use crate::net::tests::getsockopt_int;
+        use std::os::fd::AsRawFd;
+
+        let shared = Shared::build(test_config(), true, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _) = (
+            TcpStream::connect(addr).await.unwrap(),
+            listener.accept().await.unwrap(),
+        );
+        let seen = TcpStream::connect(addr).await.unwrap().into_std().unwrap();
+        let cover = TcpStream::from_std(seen.try_clone().unwrap()).unwrap();
+        let slot = Limiter::new(1).admit().await;
+        let relay = splice_cover(&shared, client, cover, slot);
+        let _ = tokio::time::timeout(Duration::from_millis(50), relay).await;
+        let option = |level, name| getsockopt_int(seen.as_raw_fd(), level, name);
+        assert_eq!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT), 30_000);
     }
 
     #[tokio::test(start_paused = true)]
