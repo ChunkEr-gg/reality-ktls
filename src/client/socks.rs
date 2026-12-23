@@ -204,14 +204,10 @@ fn encode_destination(bytes: &mut Vec<u8>, address: &Address, port: u16) {
     bytes.extend_from_slice(&port.to_be_bytes());
 }
 
-/// Answers for the app, sent together. Each goes behind a SOCKS5 header that
-/// names where it came from.
+/// The only app socket and address that may receive this tunnel's replies.
 pub struct Answers {
     socket: Rc<DualUdp>,
     app: SocketAddr,
-    datagrams: Vec<u8>,
-    /// Where in `datagrams` each one ends.
-    ends: Vec<usize>,
 }
 
 impl Answers {
@@ -219,12 +215,47 @@ impl Answers {
         Self {
             socket: Rc::clone(socket),
             app,
-            datagrams: Vec::new(),
-            ends: Vec::new(),
         }
     }
 
-    pub fn add(&mut self, from: &Destination, data: &[u8]) {
+    pub(super) async fn send(&self, batch: &AnswerBatch) {
+        self.socket.send_packed(&batch.datagrams, &batch.ends, self.app).await;
+    }
+}
+
+/// A tunnel only needs these allocations between decoding a read and
+/// sending it. Own the batch across the send, so another association on
+/// the same worker can run and cancellation simply drops the buffers.
+#[derive(Default)]
+pub(super) struct AnswerBatch {
+    datagrams: Vec<u8>,
+    /// Where in `datagrams` each reply ends.
+    ends: Vec<usize>,
+}
+
+thread_local! {
+    static SPARE: std::cell::Cell<AnswerBatch> = const {
+        std::cell::Cell::new(AnswerBatch { datagrams: Vec::new(), ends: Vec::new() })
+    };
+}
+
+impl AnswerBatch {
+    pub(super) fn take() -> Self {
+        SPARE.take()
+    }
+
+    pub(super) fn give(mut self) {
+        // One ordinary burst per worker. A run of empty datagrams or
+        // unusually long source names can expand well beyond that.
+        if self.datagrams.capacity() <= 64 * 1024 && self.ends.capacity() <= 2048 {
+            self.datagrams.clear();
+            self.ends.clear();
+            SPARE.set(self);
+        }
+    }
+
+    /// Each reply has its own SOCKS5 header naming where it came from.
+    pub(super) fn add(&mut self, from: &Destination, data: &[u8]) {
         self.datagrams.extend_from_slice(&[0; 3]);
         encode_destination(&mut self.datagrams, &from.0, from.1);
         self.datagrams.extend_from_slice(data);
@@ -236,12 +267,6 @@ impl Answers {
         let mut start = 0;
         let one = |&end| &self.datagrams[std::mem::replace(&mut start, end)..end];
         self.ends.iter().map(one).collect()
-    }
-
-    pub async fn send(&mut self) {
-        self.socket.send_packed(&self.datagrams, &self.ends, self.app).await;
-        self.datagrams.clear();
-        self.ends.clear();
     }
 }
 
@@ -526,6 +551,35 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_answers_never_share_an_in_flight_buffer() {
+        let mut a = AnswerBatch::take();
+        let addr = (Address::V4(Ipv4Addr::LOCALHOST), 1234);
+        a.add(&addr, b"first");
+        let first = a.datagrams.as_ptr();
+        let mut b = AnswerBatch::take();
+        b.add(&addr, b"other");
+        assert_ne!(first, b.datagrams.as_ptr());
+        assert!(a.list()[0].ends_with(b"first"));
+        a.give();
+        let mut c = AnswerBatch::take();
+        assert_eq!(first, c.datagrams.as_ptr());
+        assert!(c.datagrams.is_empty() && c.ends.is_empty());
+        c.add(&addr, b"");
+        assert_eq!(c.list()[0].len(), 10);
+        assert!(b.list()[0].ends_with(b"other"));
+
+        // Neither a dropped send nor a large outlier populates the spare.
+        drop(b);
+        c.datagrams.reserve(128 * 1024);
+        c.give();
+        assert_eq!(AnswerBatch::take().datagrams.capacity(), 0);
+        let mut many = AnswerBatch::take();
+        many.ends.reserve(2049);
+        many.give();
+        assert_eq!(AnswerBatch::take().ends.capacity(), 0);
+    }
 
     #[tokio::test]
     async fn negotiation_keeps_the_payload_at_every_read_boundary() {
