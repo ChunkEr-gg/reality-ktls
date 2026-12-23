@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
+use crate::check_cover::not_after;
 use crate::config::split_host_port;
 use crate::host::HostAddrs;
 use crate::ktls::sol::KernelCaps;
@@ -266,12 +269,13 @@ fn cipher_suites(aes: bool) -> Vec<rustls::SupportedCipherSuite> {
 }
 
 fn tls_config(alpn: Vec<String>, pin: Option<[u8; 32]>) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = rustls::crypto::CryptoProvider {
+    let provider = CryptoProvider {
         cipher_suites: cipher_suites(has_aes()),
         ..rustls::crypto::aws_lc_rs::default_provider()
     };
     let algorithms = provider.signature_verification_algorithms;
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let provider = Arc::new(provider);
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| e.to_string())?;
     let builder = if let Some(sha256) = pin {
@@ -285,7 +289,12 @@ fn tls_config(alpn: Vec<String>, pin: Option<[u8; 32]>) -> Result<Arc<rustls::Cl
         if store.is_empty() {
             return Err(format!("no trusted TLS roots found: {:?}", native.errors));
         }
-        builder.with_root_certificates(store)
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(store), provider)
+            .build()
+            .map_err(|e| e.to_string())?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(KnownChain::new(verifier)))
     };
     let mut config = builder.with_no_client_auth();
     config.enable_secret_extraction = true;
@@ -338,10 +347,104 @@ impl ServerCertVerifier for PinnedCert {
     }
 }
 
+/// Keeps the last certificate chain a verifier accepted and does not have it
+/// verified again: checking the signatures of a public CA costs a client as
+/// much as all the rest of a connection. The verifier's roots never change, so
+/// the answer could only change by a certificate running out. That the server
+/// holds the certificate's key is still checked for each connection.
+#[derive(Debug)]
+struct KnownChain {
+    verifier: Arc<dyn ServerCertVerifier>,
+    accepted: Mutex<Option<Accepted>>,
+}
+
+#[derive(Debug)]
+struct Accepted {
+    leaf: CertificateDer<'static>,
+    intermediates: Vec<CertificateDer<'static>>,
+    name: ServerName<'static>,
+    /// When it was verified, and the last second all of it is valid.
+    valid: RangeInclusive<u64>,
+}
+
+impl KnownChain {
+    fn new(verifier: Arc<dyn ServerCertVerifier>) -> Self {
+        KnownChain {
+            verifier,
+            accepted: Mutex::new(None),
+        }
+    }
+
+    fn accepted(&self) -> MutexGuard<'_, Option<Accepted>> {
+        self.accepted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ServerCertVerifier for KnownChain {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let known = self.accepted().as_ref().is_some_and(|known| {
+            known.valid.contains(&now.as_secs())
+                && known.name == *name
+                && known.leaf == *leaf
+                && known.intermediates == intermediates
+        });
+        if known {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let verified = self.verifier.verify_server_cert(leaf, intermediates, name, ocsp, now)?;
+        // `None` is the least: with one unreadable date nothing is kept.
+        let end = std::iter::once(leaf)
+            .chain(intermediates)
+            .map(|cert| u64::try_from(not_after(cert)?).ok())
+            .min()
+            .flatten();
+        if let Some(end) = end {
+            *self.accepted() = Some(Accepted {
+                leaf: leaf.clone().into_owned(),
+                intermediates: intermediates.iter().map(|c| c.clone().into_owned()).collect(),
+                name: name.to_owned(),
+                valid: now.as_secs()..=end,
+            });
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier.verify_tls12_signature(message, cert, sig)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier.verify_tls13_signature(message, cert, sig)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.verifier.supported_verify_schemes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustls::CipherSuite;
+    use rustls::pki_types::pem::PemObject;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn the_cheapest_cipher_comes_first() {
@@ -459,5 +562,158 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             assert_eq!(vision, expected);
             assert!(Profile::parse(&link, Some(&"ab".repeat(32))).is_err());
         }
+    }
+
+    // CN=Root -> CN=Issuer -> server.test, and a second leaf that expires long
+    // after its issuer.
+    const ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBdTCCARugAwIBAgIUOEcJ2UpAbohrlx3kM381tA08TskwCgYIKoZIzj0EAwIw
+DzENMAsGA1UEAwwEUm9vdDAgFw0yNjEyMjMyMTM2NDlaGA8yMTI2MTEyOTIxMzY0
+OVowDzENMAsGA1UEAwwEUm9vdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABL/+
+azjN7pkMS+ooo1fcUHCMJAAe/QhTeTY5PMDXEq7Uca0vxN1Tjkt7lBj9c1PAmDrp
+PlmrutxSoJEHKw88IYCjUzBRMB0GA1UdDgQWBBSrrImvBqIYVWudnZgBHemjB5gG
+KjAfBgNVHSMEGDAWgBSrrImvBqIYVWudnZgBHemjB5gGKjAPBgNVHRMBAf8EBTAD
+AQH/MAoGCCqGSM49BAMCA0gAMEUCIEWi6gHHPSBfRjr+Y8UhhtEh1g9A15gIlSto
+lqxCUmWNAiEAnf9ZNLnFSteC4KsNmRC6k1NRq4RWJUltYVUds0yFoMo=
+-----END CERTIFICATE-----";
+    const ISSUER: &str = "-----BEGIN CERTIFICATE-----
+MIIBYjCCAQigAwIBAgIBAjAKBggqhkjOPQQDAjAPMQ0wCwYDVQQDDARSb290MB4X
+DTI2MTIyMzIxNDU0MFoXDTI3MDMyMzIxNDU0MFowETEPMA0GA1UEAwwGSXNzdWVy
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEArf9x5SyJzZ2o1uBmHtA5MHOVZ50
+UyjOt781+/iBnHHSQamB/xrOk7CvTo1v3bghifWP1Jo5ZkrPFgcY/DYqQ6NTMFEw
+DwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQU3naPNNIR7/0P4nMbm3C7atUohcQw
+HwYDVR0jBBgwFoAUq6yJrwaiGFVrnZ2YAR3poweYBiowCgYIKoZIzj0EAwIDSAAw
+RQIhAIp1k8cDMbzDcVQDBoKF3QzCo9jGmdPJVBxp8+6pSaxJAiBhE38EjLhTYIe4
+TAMKMorf7oe1FSH6FMZotJ7OnHxLMw==
+-----END CERTIFICATE-----";
+    const LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIIBcDCCARagAwIBAgIBAzAKBggqhkjOPQQDAjARMQ8wDQYDVQQDDAZJc3N1ZXIw
+HhcNMjYxMjIzMjE0NTQwWhcNMjcwMjIxMjE0NTQwWjAWMRQwEgYDVQQDDAtzZXJ2
+ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABPmEeikDHOEEHj5G1XpB
+2+IPpAD2wMPBxGyH1VajK1GDNP965+QgsXgDR3ExSYVnb25SqYawGl0+hbdV//GV
+FQajWjBYMBYGA1UdEQQPMA2CC3NlcnZlci50ZXN0MB0GA1UdDgQWBBQJu0YOaXkk
+MVagfaDqVETEfQwDezAfBgNVHSMEGDAWgBTedo800hHv/Q/icxubcLtq1SiFxDAK
+BggqhkjOPQQDAgNIADBFAiB8Me7+dzo9oLs9ui6BQz5SAwM6mXZLQOpcx0HAdgML
+kwIhAM3fX4s9GDEgUeN+jIqiRQgbgrQt8Sc1YO140NEtygHD
+-----END CERTIFICATE-----";
+    const LONG_LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIIBcjCCARigAwIBAgIBBDAKBggqhkjOPQQDAjARMQ8wDQYDVQQDDAZJc3N1ZXIw
+IBcNMjYxMjIzMjE0NTQwWhgPMjEyNjExMjkyMTQ1NDBaMBYxFDASBgNVBAMMC3Nl
+cnZlci50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+YR6KQMc4QQePkbV
+ekHb4g+kAPbAw8HEbIfVVqMrUYM0/3rn5CCxeANHcTFJhWdvblKphrAaXT6Ft1X/
+8ZUVBqNaMFgwFgYDVR0RBA8wDYILc2VydmVyLnRlc3QwHQYDVR0OBBYEFAm7Rg5p
+eSQxVqB9oOpURMR9DAN7MB8GA1UdIwQYMBaAFN52jzTSEe/9D+JzG5twu2rVKIXE
+MAoGCCqGSM49BAMCA0gAMEUCICckjLOvnBGpNkXTzcazDz9QOcQZjwl6V2xQLwwZ
+S+9eAiEAm+ytz0Au8uh2kcxJ6XedqTGbzf7rroi2edbGWr20sn0=
+-----END CERTIFICATE-----";
+    const LEAF_ENDS: u64 = 1_803_246_340;
+    const ISSUER_ENDS: u64 = 1_805_838_340;
+
+    /// Verifies like the client does without a pin, and counts how often.
+    #[derive(Debug)]
+    struct Counted(Arc<WebPkiServerVerifier>, AtomicUsize);
+
+    impl ServerCertVerifier for Counted {
+        fn verify_server_cert(
+            &self,
+            leaf: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.verify_server_cert(leaf, intermediates, name, ocsp, now)
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            sig: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls12_signature(message, cert, sig)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            sig: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls13_signature(message, cert, sig)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.supported_verify_schemes()
+        }
+    }
+
+    /// Asks a `KnownChain` about chains; tells whether each was accepted and
+    /// whether it had to be verified for that.
+    fn chain_check() -> impl Fn(&[&str], &str, u64) -> (bool, bool) {
+        let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der(ROOT)).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let real = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+        let counted = Arc::new(Counted(real, AtomicUsize::new(0)));
+        let known = KnownChain::new(Arc::clone(&counted) as Arc<dyn ServerCertVerifier>);
+        move |chain, name, now| {
+            let chain: Vec<_> = chain.iter().map(|pem| der(pem)).collect();
+            let name = ServerName::try_from(name).unwrap();
+            let now = UnixTime::since_unix_epoch(Duration::from_secs(now));
+            let before = counted.1.load(Ordering::Relaxed);
+            let accepted = known
+                .verify_server_cert(&chain[0], &chain[1..], &name, &[], now)
+                .is_ok();
+            (accepted, counted.1.load(Ordering::Relaxed) > before)
+        }
+    }
+
+    const ACCEPTED: (bool, bool) = (true, true);
+    const KNOWN: (bool, bool) = (true, false);
+    const REFUSED: (bool, bool) = (false, true);
+
+    #[test]
+    fn an_accepted_chain_is_known_until_a_certificate_in_it_expires() {
+        for (leaf, ends) in [(LEAF, LEAF_ENDS), (LONG_LEAF, ISSUER_ENDS)] {
+            let check = chain_check();
+            assert_eq!(check(&[leaf, ISSUER], "server.test", ends - 86_400), ACCEPTED);
+            assert_eq!(check(&[leaf, ISSUER], "server.test", ends - 1), KNOWN);
+            assert_eq!(check(&[leaf, ISSUER], "server.test", ends), KNOWN);
+            assert_eq!(check(&[leaf, ISSUER], "server.test", ends + 1), REFUSED);
+        }
+    }
+
+    #[test]
+    fn only_the_very_chain_that_was_accepted_is_known() {
+        let check = chain_check();
+        let now = LEAF_ENDS - 86_400;
+        assert_eq!(check(&[LEAF, ISSUER], "server.test", LEAF_ENDS + 1), REFUSED);
+        assert_eq!(
+            check(&[LEAF, ISSUER], "server.test", now),
+            ACCEPTED,
+            "a refusal is not kept"
+        );
+        assert_eq!(check(&[LEAF, ISSUER], "other.test", now), REFUSED);
+        assert_eq!(check(&[LEAF], "server.test", now), REFUSED);
+        assert_eq!(check(&[LEAF, ROOT], "server.test", now), REFUSED);
+        assert_eq!(check(&[ISSUER, ISSUER], "server.test", now), REFUSED);
+        assert_eq!(
+            check(&[LEAF, ISSUER], "server.test", now),
+            KNOWN,
+            "refusals change nothing"
+        );
+        // Set back, the clock may be before a certificate's first day.
+        assert_eq!(check(&[LEAF, ISSUER], "server.test", now - 86_400 * 365), REFUSED);
+        assert_eq!(
+            check(&[LONG_LEAF, ISSUER], "server.test", now),
+            ACCEPTED,
+            "a renewed leaf"
+        );
+        assert_eq!(check(&[LONG_LEAF, ISSUER], "server.test", now), KNOWN);
     }
 }
