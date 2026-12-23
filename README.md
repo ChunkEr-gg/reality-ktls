@@ -61,7 +61,8 @@ that run and its full commit SHA for `--source-digest`.
 
 ## Build
 
-Run the build from the repository root with the pinned Rust toolchain.
+Run the build from the repository root with the pinned Rust toolchain
+([`rust-toolchain.toml`](rust-toolchain.toml), MSRV 1.99).
 
 ```sh
 cargo build --locked --release --no-default-features  # target/release/reality-ktls
@@ -173,13 +174,16 @@ assuming a change took effect.
 ## Use
 
 ```sh
-reality-ktls setup | menu | user ...
+reality-ktls setup  [-c CONFIG]
+reality-ktls menu   [-c CONFIG]
+reality-ktls user   [-c CONFIG] list | add NAME [UUID] | remove NAME
 reality-ktls generate x25519 | uuid | short-id
-reality-ktls check -c /etc/reality-ktls/config.toml [--ignore-bind-overlap]
+reality-ktls check  -c /etc/reality-ktls/config.toml [--ignore-bind-overlap]
 reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
-reality-ktls share -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--port PORT] [--format xray]
-reality-ktls run   -c /etc/reality-ktls/config.toml [--no-kernel-tls]
+reality-ktls share  -c /etc/reality-ktls/config.toml alice --address 203.0.113.7 [--sni NAME] [--port PORT] [--format uri|xray]
+reality-ktls run    -c /etc/reality-ktls/config.toml [--no-kernel-tls]
 reality-ktls reload -c /etc/reality-ktls/config.toml
+reality-ktls version
 ```
 
 Options that take a value accept either `--option value` or `--option=value`.
@@ -307,7 +311,7 @@ The client listens on `127.0.0.1:1080` by default. Options:
   them after 3 s unused, keeps one warm for that half minute, and holds none while
   idle. Unused spares are extra handshakes the server and the cover see; 0 turns this
   off.
-- `--max-connections N`, `--connect-timeout SECS`, `--idle-timeout SECS`: bound local concurrency (1..=65536, default 1024), handshake deadline (default 15 s) and idle TCP tunnel lifetime (default 300 s).
+- `--max-connections N`, `--connect-timeout SECS`, `--idle-timeout SECS`: bound local concurrency (1..=65536, default 1024), handshake deadline (1..=3600, default 15 s) and idle TCP tunnel lifetime (1..=86400, default 300 s).
 
 Configure applications to resolve destination names through SOCKS5 (or HTTP `CONNECT`) so that the backend performs the DNS lookup. SOCKS5 supports TCP CONNECT and UDP ASSOCIATE. TCP can use Vision on REALITY, including Direct splice for compatible inner TLS sessions, and kernel TLS when available. The backend sends its TCP response header with the destination's first bytes, so a destination dial failure closes the stream after the SOCKS5 CONNECT reply.
 
@@ -350,9 +354,9 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
   Relays to the cover (probes, unknown SNIs, failed authentication) may use at most half
   of `max_connections`; past that they are reset without dialling the cover.
 - **Destinations:** names are resolved through a shared cache (`[dns]`, optionally with
-  your own servers), and `[outbound] ip` selects or prefers an address family. Through
-  the system resolver, names are looked up as absolute (no search domains, so
-  `/etc/hosts` is not consulted), and `localhost` resolves to loopback.
+  your own servers), and `[outbound] ip` selects or prefers an address family. `localhost`
+  and `*.localhost` always resolve to loopback; through the system resolver, other names
+  are looked up as absolute (no search domains, so `/etc/hosts` is not consulted).
   `connect_timeout_ms` bounds each dial.
 - **Rules:** `[outbound] block` refuses domains (and their subdomains), IPs/CIDRs, ports,
   and BitTorrent. An IPv4-mapped destination or rule counts as IPv4; other IPv6 rules,
@@ -398,8 +402,11 @@ four concurrent attempts per request.
 - On Linux 6.0+ the receive side sets `TLS_RX_EXPECT_NO_PAD`: clients do not pad TLS 1.3
   records, so the kernel decrypts straight into the reader's buffer.
 - Relayed sockets (client, destination, cover, fallback) start with `TCP_NODELAY`
-  and `TCP_NOTSENT_LOWAT` (128 KiB). When Vision Direct starts splicing the
-  downlink, the client socket returns to the kernel's low-water setting.
+  and `TCP_NOTSENT_LOWAT` (128 KiB); authenticated client and outbound
+  destination sockets also enable TCP keepalive (60 s idle, 15 s interval, 4
+  probes) and `TCP_USER_TIMEOUT` (30 s). Before any `splice(2)` handoff
+  (Vision Direct in either direction, kTLS downlink splice, or cover fallback
+  splice), the spliced target socket returns to the kernel's low-water setting.
   The optional [sysctl profile](deploy/sysctl.conf) sets that host default to
   128 KiB, so with the profile applied the effective threshold stays the same.
   Listeners do not use `TCP_DEFER_ACCEPT`: it would delay
@@ -408,7 +415,9 @@ four concurrent attempts per request.
 ## Tuning the host
 
 The shipped unit sets `MALLOC_ARENA_MAX=2`, which keeps glibc's memory use flat under
-connection churn. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide
+connection churn; on glibc builds both the server and native client also return freed
+heap pages via `malloc_trim(0)` after grown stream buffers shrink or large drops in
+live connections. [`deploy/sysctl.conf`](deploy/sysctl.conf) holds system-wide
 settings for a proxy server: BBR with the fq qdisc, socket buffers up to 16 MiB,
 `tcp_notsent_lowat`, no slow start after idle, MTU probing, longer accept queues and room
 for more full-sized pipes.
@@ -471,7 +480,12 @@ or configuration files. Each run generates fresh test identities, verifies
 the download size against `BIG_MB` and updates the checksum. A second run
 cannot change those fixtures while the directory is in use.
 
-CI runs the userspace suite against a checksum-pinned Xray-core release.
+CI runs the userspace suite against a checksum-pinned Xray-core release, plus
+`python3 tests/standalone.py` (which unpacks the server-only release archive
+into an empty directory with `PATH=""` and verifies closed-pipe exits, socket
+activation, clean client shutdown, and an end-to-end round trip) and Python
+self-tests for the harnesses (`tests/test_e2e_fixtures.py`,
+`tests/test_uml_runner.py`, `tests/test_desktop_build.py`).
 
 The e2e suite drives the built-in client and Xray-core against one port, with
 nginx as the cover. It covers:
@@ -479,6 +493,7 @@ nginx as the cover. It covers:
 - downloads, both plain and HTTPS-in-tunnel, plus a checksum-verified
   bidirectional TLS transfer that reaches Vision Direct splice;
 - large first writes;
+- the built-in client's HTTP/1.1 proxy (`CONNECT` and plain `http://` forward);
 - cover and fallback probes;
 - negatives: wrong short id, key or UUID, stale timestamp, Vision on kTLS, garbage;
 - plain UDP and XUDP;
