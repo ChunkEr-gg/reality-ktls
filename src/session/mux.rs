@@ -289,9 +289,15 @@ async fn idle_expired(ctx: &Ctx, st: &State) {
 }
 
 async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: mpsc::Receiver<Msg>) -> io::Result<()> {
-    let mut batch: Vec<u8> = Vec::new();
+    // Most bursts need this allocation only until the next write.
+    // Keep one empty coalescing buffer per thread, never one per idle
+    // session. A suspended writer owns its buffer through the last await.
+    thread_local! {
+        static SPARE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
     loop {
         let Some(first) = dl_rx.recv().await else { return Ok(()) };
+        let mut batch = SPARE.take();
         let mut cap = st.tcp.update_cap(tx)?;
         let mut next = Some(first);
         while let Some(m) = next.take() {
@@ -346,6 +352,9 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
             ctx.count_down(batch.len());
             ctx.activity.touch();
             batch.clear();
+        }
+        if (1..=32 * 1024).contains(&batch.capacity()) {
+            SPARE.set(batch);
         }
         if st.eof.get() && st.subs.borrow().is_empty() && dl_rx.is_empty() {
             return Ok(());

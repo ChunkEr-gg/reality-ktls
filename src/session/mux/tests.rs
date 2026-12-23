@@ -1208,6 +1208,47 @@ impl PlainWrite for GatedTx {
     }
 }
 
+/// One blocked downlink must not lend its pending bytes to another session
+/// running on the same worker. A returned buffer starts empty.
+#[tokio::test]
+async fn interleaved_writers_keep_their_own_batches() {
+    fn frames(b: u8) -> mpsc::Receiver<Msg> {
+        let (tx, rx) = mpsc::channel(2);
+        for len in [7000, 5000] {
+            tx.try_send(Msg::Frame {
+                id: 1,
+                gen_id: None,
+                data: vec![b; len],
+                _room: None,
+            })
+            .unwrap();
+        }
+        rx
+    }
+
+    let ctx = test_ctx();
+    let st = empty_state();
+    let (out, mut first) = unbounded_channel();
+    let open = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut slow = GatedTx {
+        open: Arc::clone(&open),
+        out,
+    };
+    let mut blocked = std::pin::pin!(downlink(&ctx, &mut slow, &st, frames(1)));
+    assert!(crate::util::turn::at_once(&mut blocked).await.is_none());
+    for b in [2, 3] {
+        let (out, mut received) = unbounded_channel();
+        downlink(&ctx, &mut MockTx(out), &empty_state(), frames(b))
+            .await
+            .unwrap();
+        assert_eq!(received.try_recv().unwrap(), vec![b; 12_000]);
+        assert!(received.try_recv().is_err());
+    }
+    open.add_permits(1);
+    blocked.await.unwrap();
+    assert_eq!(first.try_recv().unwrap(), vec![1; 12_000]);
+}
+
 /// With a client link slower than the destinations the queue is always full,
 /// and all of it goes out before a reply that comes now.
 #[tokio::test]
