@@ -68,6 +68,7 @@ fn a_queued_datagram_pays_for_its_domain() {
     let (tx, mut rx) = mpsc::channel(2);
     let (end, _) = oneshot::channel();
     let sub = UdpSub {
+        budget: UdpBudget::new(&q),
         dest: (Address::Domain(name.clone()), 443),
         tx,
         _end: end,
@@ -75,24 +76,24 @@ fn a_queued_datagram_pays_for_its_domain() {
     let each = mem::size_of::<Datagram>() + name.len() + 1;
     for dest in [None, Some((Address::Domain(name), 80))] {
         q.store(MAX_UDP_BACKLOG - each + 1, Ordering::Relaxed);
-        sub.enqueue(&q, dest.clone(), &[0]);
+        sub.enqueue(dest.clone(), &[0]);
         assert!(rx.try_recv().is_err(), "admitted a datagram one byte over the limit");
         q.store(MAX_UDP_BACKLOG - each, Ordering::Relaxed);
-        sub.enqueue(&q, dest, &[0]);
+        sub.enqueue(dest, &[0]);
         assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG);
         drop(rx.try_recv().unwrap());
         assert_eq!(q.load(Ordering::Relaxed), MAX_UDP_BACKLOG - each);
     }
     q.store(0, Ordering::Relaxed);
-    sub.enqueue(&q, None, &[0; MAX_UDP_PAYLOAD + 1]);
+    sub.enqueue(None, &[0; MAX_UDP_PAYLOAD + 1]);
     assert_eq!(q.load(Ordering::Relaxed), 0);
     assert_eq!(sub.tx.capacity(), 2);
     for _ in 0..3 {
-        sub.enqueue(&q, None, &[0]);
+        sub.enqueue(None, &[0]);
     }
     assert_eq!(q.load(Ordering::Relaxed), 2 * each, "full channel dropped the third");
     drop(rx);
-    sub.enqueue(&q, None, &[0]);
+    sub.enqueue(None, &[0]);
     assert_eq!(q.load(Ordering::Relaxed), 0, "closed channel holds no charge");
 }
 
@@ -103,6 +104,7 @@ fn a_udp_burst_stops_at_the_first_frame_it_does_not_own() {
     let (end, _) = oneshot::channel();
     let sub = UdpSub {
         dest: v4(53),
+        budget: UdpBudget::new(&queued),
         tx,
         _end: end,
     };
@@ -125,7 +127,7 @@ fn a_udp_burst_stops_at_the_first_frame_it_does_not_own() {
     ] {
         let input = [&burst[..], tail].concat();
         let mut rest = &input[..];
-        sub.enqueue_keeps(&queued, 7, &mut rest);
+        sub.enqueue_keeps(7, &mut rest);
         assert_eq!(rest, tail);
         assert_eq!(sub.tx.capacity(), GSO_MAX - 2);
         for (expected, data) in [(53, b"one"), (54, b"two")] {
@@ -138,22 +140,66 @@ fn a_udp_burst_stops_at_the_first_frame_it_does_not_own() {
     assert!(codec::parse_request(incomplete).unwrap().is_none());
     assert!(codec::parse_request(malformed).is_err());
 
-    let run = one.repeat(GSO_MAX + 1);
+    let run = one.repeat(GSO_MAX);
     let mut rest = &run[..];
-    sub.enqueue_keeps(&queued, 7, &mut rest);
+    sub.enqueue_keeps(7, &mut rest);
     assert_eq!(rest, one, "the first unreserved frame stays in the input");
-    for _ in 0..GSO_MAX {
-        assert_eq!(rx.try_recv().unwrap().2, b"one");
-    }
+    assert_eq!(sub.room(), 1);
+    sub.enqueue(None, b"last");
+    assert_eq!(sub.room(), 0);
+    let (_, _, data, charge) = rx.try_recv().unwrap();
+    assert_eq!(charge.count, GSO_MAX - 1);
+    assert_eq!(data, b"one".repeat(GSO_MAX - 1));
+    assert_eq!(rx.try_recv().unwrap().2, b"last");
+    drop(charge);
+    assert_eq!(sub.room(), GSO_MAX);
     assert_eq!(queued.load(Ordering::Relaxed), 0);
 
     // If there is not room for a whole burst, leave it to single admissions.
-    sub.enqueue(&queued, None, b"first");
+    sub.enqueue(None, b"first");
     let mut rest = &burst[..];
-    sub.enqueue_keeps(&queued, 7, &mut rest);
+    sub.enqueue_keeps(7, &mut rest);
     assert_eq!(rest, burst);
     assert_eq!(rx.try_recv().unwrap().2, b"first");
     assert_eq!(queued.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_packed_run_respects_the_remaining_session_budget() {
+    let name = String::from("example.test");
+    let used = MAX_UDP_BACKLOG - mem::size_of::<Datagram>() - name.len() - 6;
+    let queued = Arc::new(AtomicUsize::new(used));
+    let (tx, mut rx) = mpsc::channel(GSO_MAX);
+    let (end, _) = oneshot::channel();
+    let sub = UdpSub {
+        dest: (Address::Domain(name), 53),
+        tx,
+        budget: UdpBudget::new(&queued),
+        _end: end,
+    };
+    let wire: Vec<_> = [b"one", b"two", b"tri"]
+        .into_iter()
+        .flat_map(|d| frame(7, codec::STATUS_KEEP, OPT_DATA, None, &[], Some(d)))
+        .collect();
+    let mut rest = &wire[..];
+    sub.enqueue_keeps(7, &mut rest);
+    assert!(rest.is_empty());
+    assert_eq!(sub.room(), GSO_MAX - 2);
+    assert_eq!(queued.load(Ordering::Relaxed), MAX_UDP_BACKLOG);
+    let packet = rx.try_recv().unwrap();
+    assert_eq!(packet.2, b"onetwo");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(sub.room(), GSO_MAX - 2, "in-flight packets remain charged");
+    drop(packet);
+    assert_eq!(sub.room(), GSO_MAX);
+    assert_eq!(queued.load(Ordering::Relaxed), used);
+
+    // A worker can also go away with the run still in its channel.
+    sub.enqueue_keeps(7, &mut &wire[..]);
+    assert_eq!(queued.load(Ordering::Relaxed), MAX_UDP_BACKLOG);
+    drop(rx);
+    assert_eq!(sub.room(), GSO_MAX);
+    assert_eq!(queued.load(Ordering::Relaxed), used);
 }
 
 /// The input to the dispatcher can already contain several queues' worth
@@ -183,9 +229,11 @@ async fn a_long_run_of_keeps_gives_the_sender_a_turn_without_waiting_for_it() {
             let mut got = 0;
             let mut buffer = Vec::new();
             while rx.recv_many(&mut buffer, GSO_MAX).await != 0 {
-                for (_, _, packet, _charge) in buffer.drain(..) {
-                    assert_eq!(packet, usize::to_be_bytes(got));
-                    got += 1;
+                for (_, _, data, charge) in buffer.drain(..) {
+                    for packet in data.chunks_exact(data.len() / charge.count) {
+                        assert_eq!(packet, usize::to_be_bytes(got));
+                        got += 1;
+                    }
                 }
             }
             done.send(got).unwrap();
@@ -196,6 +244,7 @@ async fn a_long_run_of_keeps_gives_the_sender_a_turn_without_waiting_for_it() {
                 gen_id: 1,
                 kind: SubKind::Udp(Some(UdpSub {
                     tx,
+                    budget: UdpBudget::new(&st.udp_queued),
                     dest: v4(53),
                     _end: end,
                 })),
@@ -227,17 +276,15 @@ async fn a_long_run_of_keeps_gives_the_sender_a_turn_without_waiting_for_it() {
 fn udp_datagrams_are_charged_and_bounded() {
     let q = Arc::new(AtomicUsize::new(0));
     let ip = Address::V4(std::net::Ipv4Addr::LOCALHOST);
-    assert!(
-        UdpCharge::take(&q, &ip, &vec![0; MAX_UDP_PAYLOAD + 1]).is_none(),
-        "larger than a client sends"
-    );
+    let budget = UdpBudget::new(&q);
+    assert!(UdpCharge::take(&budget, &ip, &vec![0; MAX_UDP_PAYLOAD + 1], 1).is_none());
     for mut payload in [vec![], vec![0; 60], vec![0; MAX_UDP_PAYLOAD]] {
         // Account for spare capacity separately from the wire size.
         payload.reserve_exact(8);
-        let held: Vec<_> = std::iter::from_fn(|| UdpCharge::take(&q, &ip, &payload)).collect();
+        let held: Vec<_> = std::iter::from_fn(|| UdpCharge::take(&budget, &ip, &payload, 1)).collect();
         let each = mem::size_of::<Datagram>() + payload.capacity();
         assert_eq!(held.len(), MAX_UDP_BACKLOG / each, "the session budget stops it");
-        assert!(UdpCharge::take(&q, &ip, &payload).is_none(), "full");
+        assert!(UdpCharge::take(&budget, &ip, &payload, 1).is_none(), "full");
         drop(held);
         assert_eq!(q.load(Ordering::Relaxed), 0, "every charge is given back");
     }
@@ -453,6 +500,32 @@ async fn the_hub_batches_per_sub_session() {
 }
 
 #[tokio::test]
+async fn the_filter_sees_each_packet_in_one_run() {
+    let ctx = test_ctx_with(30, "[outbound]\nblock = [\"bittorrent\"]\n");
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (addr, port) = v4(peer.local_addr().unwrap().port());
+    let mut wire = Vec::new();
+    codec::encode_udp(&mut wire, 7, &addr, port, Some(&[0; 8]), b"open");
+    // A standalone Keep, then three equal-length packets. A DHT packet in
+    // the middle blocks itself and the following packet to the same peer.
+    for data in [b"next".as_slice(), b"0123456789", b"d1:1:y1:qe", b"abcdefghij"] {
+        codec::encode_udp(&mut wire, 7, &addr, port, None, data);
+    }
+    codec::encode_end(&mut wire, 7, 0);
+    run_mux(&ctx, |up, _| async move { up.send(wire).unwrap() }).await;
+
+    let mut buf = [0; 32];
+    for expected in [b"open".as_slice(), b"next", b"0123456789"] {
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], expected);
+    }
+    assert_eq!(peer.try_recv(&mut buf).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[tokio::test]
 async fn a_queued_burst_preserves_destinations_order_and_the_last_datagram_on_end() {
     let ctx = test_ctx();
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -510,10 +583,11 @@ async fn an_idle_udp_sub_session_holds_no_budget() {
         dl_tx,
         room: Arc::new(Semaphore::new(DOWN_BYTES)),
     };
+    let budget = UdpBudget::new(&queued);
     let task = tokio::spawn(udp_task(worker, closed, lease, rx));
     for burst in [vec![b"hello".to_vec(); 5], vec![b"d1:1:y1:qe".to_vec(); 5]] {
         for data in burst {
-            let charge = UdpCharge::take(&queued, &addr, &data).unwrap();
+            let charge = UdpCharge::take(&budget, &addr, &data, 1).unwrap();
             tx.try_send((addr.clone(), port, data, charge)).ok().unwrap();
         }
         assert!(queued.load(Ordering::Relaxed) > 0);
@@ -524,6 +598,7 @@ async fn an_idle_udp_sub_session_holds_no_budget() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(queued.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.packets.load(Ordering::Relaxed), 0);
     }
     task.abort();
 }

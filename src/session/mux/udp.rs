@@ -387,102 +387,149 @@ fn socket_address(sa: SocketAddr) -> (Address, u16) {
 pub(super) struct UdpSub {
     dest: (Address, u16),
     tx: mpsc::Sender<Datagram>,
+    budget: Arc<UdpBudget>,
     /// Dropped on End so the worker stops forwarding replies while draining.
     _end: oneshot::Sender<()>,
 }
 
 impl UdpSub {
-    pub(super) fn enqueue(&self, queued: &Arc<AtomicUsize>, dest: Option<(Address, u16)>, data: &[u8]) {
-        if !Self::fits(queued, data) {
+    pub(super) fn enqueue(&self, dest: Option<(Address, u16)>, data: &[u8]) {
+        if self.room() == 0 || self.fit(dest.as_ref(), data) == 0 {
             return;
         }
         let Ok(slot) = self.tx.try_reserve() else { return };
-        self.send(slot, queued, dest, data);
+        self.send(slot, dest, data.to_vec(), 1);
     }
 
-    /// Following Keeps for the same live sub-session need only one lookup
-    /// and one channel reservation. Leave other IDs, control frames and
-    /// incomplete or malformed input for the main decoder.
-    /// Return true when a burst left less than two batches of headroom.
-    /// A full queue may be stalled: never wait on it or yield per drop.
-    pub(super) fn enqueue_keeps(&self, queued: &Arc<AtomicUsize>, id: u16, rest: &mut &[u8]) -> bool {
+    fn room(&self) -> usize {
+        self.tx
+            .max_capacity()
+            .saturating_sub(self.budget.packets.load(Ordering::Relaxed))
+    }
+
+    /// Maximum packets of this size we can afford before making a copy.
+    /// The final charge uses the actual capacities of both allocations.
+    fn fit(&self, dest: Option<&(Address, u16)>, data: &[u8]) -> usize {
+        if data.is_empty() || data.len() > MAX_UDP_PAYLOAD {
+            return 0;
+        }
+        let overhead = UdpCharge::overhead(&dest.unwrap_or(&self.dest).0);
+        MAX_UDP_BACKLOG.saturating_sub(self.budget.bytes.load(Ordering::Relaxed) + overhead) / data.len()
+    }
+
+    /// Following Keeps for the same live sub-session need only one lookup.
+    /// Leave other IDs, control frames and incomplete or malformed input for
+    /// the main decoder. Count logical packets even when one channel slot
+    /// holds a whole run. A stalled queue must never block the dispatcher.
+    pub(super) fn enqueue_keeps(&self, id: u16, rest: &mut &[u8]) -> bool {
+        if self.room() < GSO_MAX {
+            return false;
+        }
         let Ok(mut slots) = self.tx.try_reserve_many(GSO_MAX) else {
             return false;
         };
-        while let Ok(Some((frame, n))) = codec::parse_request(rest) {
+        // The dispatcher already handled the first Keep. Leave room for
+        // that packet in the same GSO send as the rest of the burst.
+        let mut left = GSO_MAX - 1;
+        while left != 0
+            && let Ok(Some((frame, n))) = codec::parse_request(rest)
+        {
             if frame.id != id || frame.status != codec::STATUS_KEEP {
                 break;
             }
-            if !frame.data.is_empty() && Self::fits(queued, frame.data) {
-                let Some(slot) = slots.next() else { break };
-                self.send(slot, queued, frame.dest, frame.data);
+            let limit = left.min(self.fit(frame.dest.as_ref(), frame.data));
+            if limit == 0 {
+                *rest = &rest[n..];
+                continue;
             }
-            *rest = &rest[n..];
+            // The validated header includes both lengths, ID, options and
+            // destination. Pack only whole frames with that exact header.
+            let header = &rest[..n - frame.data.len()];
+            let count = 1 + rest[n..]
+                .chunks_exact(n)
+                .take(limit - 1)
+                .take_while(|chunk| chunk.starts_with(header))
+                .count();
+            let (run, tail) = rest.split_at(n * count);
+            let mut data = Vec::with_capacity(frame.data.len() * count);
+            for chunk in run.chunks_exact(n) {
+                data.extend_from_slice(&chunk[header.len()..]);
+            }
+            let Some(slot) = slots.next() else { break };
+            self.send(slot, frame.dest, data, count);
+            *rest = tail;
+            left -= count;
         }
-        let sent = slots.len() < GSO_MAX;
-        drop(slots);
-        sent && self.tx.capacity() < 2 * GSO_MAX
+        // Yield only after a successful burst, never per dropped packet.
+        left != GSO_MAX - 1 && self.room() < 2 * GSO_MAX
     }
 
-    /// Reject a full backlog before copying. The final charge includes
-    /// any domain allocation and the actual capacity of the copied data.
-    fn fits(queued: &AtomicUsize, data: &[u8]) -> bool {
-        data.len() <= MAX_UDP_PAYLOAD
-            && queued.load(Ordering::Relaxed) + mem::size_of::<Datagram>() + data.len() <= MAX_UDP_BACKLOG
-    }
-
-    fn send(
-        &self,
-        slot: mpsc::Permit<'_, Datagram>,
-        queued: &Arc<AtomicUsize>,
-        dest: Option<(Address, u16)>,
-        data: &[u8],
-    ) {
+    fn send(&self, slot: mpsc::Permit<'_, Datagram>, dest: Option<(Address, u16)>, data: Vec<u8>, count: usize) {
         let address = &dest.as_ref().unwrap_or(&self.dest).0;
-        let data = data.to_vec();
-        if let Some(c) = UdpCharge::take(queued, address, &data) {
+        if let Some(c) = UdpCharge::take(&self.budget, address, &data, count) {
             let (a, p) = dest.unwrap_or_else(|| self.dest.clone());
             slot.send((a, p, data, c));
         }
     }
 }
 
-/// One queued uplink datagram and its charge against `MAX_UDP_BACKLOG`.
+/// One or more equal-sized packets to the same destination.
 type Datagram = (Address, u16, Vec<u8>, UdpCharge);
 
-/// What a queued datagram takes, given back when it is sent or dropped.
+/// Bytes are shared across the Mux session, packet slots are per sub-session.
+struct UdpBudget {
+    bytes: Arc<AtomicUsize>,
+    packets: AtomicUsize,
+}
+
+impl UdpBudget {
+    fn new(queued: &Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Arc::clone(queued),
+            packets: AtomicUsize::new(0),
+        })
+    }
+}
+
 struct UdpCharge {
-    queued: Arc<AtomicUsize>,
-    n: usize,
+    budget: Arc<UdpBudget>,
+    bytes: usize,
+    count: usize,
 }
 
 impl UdpCharge {
-    /// `None` (drop the datagram) when it is too large for the client side's
-    /// own limit or the session's UDP backlog is full.
-    fn take(queued: &Arc<AtomicUsize>, addr: &Address, data: &Vec<u8>) -> Option<Self> {
-        if data.len() > MAX_UDP_PAYLOAD {
+    fn overhead(addr: &Address) -> usize {
+        mem::size_of::<Datagram>()
+            + match addr {
+                Address::Domain(name) => name.capacity(),
+                _ => 0,
+            }
+    }
+
+    fn take(budget: &Arc<UdpBudget>, addr: &Address, data: &Vec<u8>, count: usize) -> Option<Self> {
+        if !(1..=GSO_MAX).contains(&count) || data.len() > count * MAX_UDP_PAYLOAD {
             return None;
         }
-        // The channel owns both allocations until the datagram is sent or dropped.
-        let domain = match addr {
-            Address::Domain(name) => name.capacity(),
-            _ => 0,
-        };
-        let n = mem::size_of::<Datagram>() + data.capacity() + domain;
-        if queued.fetch_add(n, Ordering::Relaxed) + n > MAX_UDP_BACKLOG {
-            queued.fetch_sub(n, Ordering::Relaxed);
+        let bytes = Self::overhead(addr) + data.capacity();
+        if budget.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_UDP_BACKLOG {
+            budget.bytes.fetch_sub(bytes, Ordering::Relaxed);
             return None;
         }
+        // The dispatcher is the only producer. The worker can only return
+        // packet slots between the room check and this reservation.
+        budget.packets.fetch_add(count, Ordering::Relaxed);
         Some(UdpCharge {
-            queued: Arc::clone(queued),
-            n,
+            budget: Arc::clone(budget),
+            bytes,
+            count,
         })
     }
 }
 
 impl Drop for UdpCharge {
     fn drop(&mut self) {
-        self.queued.fetch_sub(self.n, Ordering::Relaxed);
+        self.budget.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget.packets.fetch_sub(self.count, Ordering::Relaxed);
     }
 }
 
@@ -515,9 +562,14 @@ pub(super) fn open(
     let lease = open_udp(ctx, global_id)?;
     let (tx, rx) = mpsc::channel(UPLINK_QUEUE);
     let (end, closed) = oneshot::channel();
-    let udp = UdpSub { tx, dest, _end: end };
+    let udp = UdpSub {
+        tx,
+        dest,
+        budget: UdpBudget::new(queued),
+        _end: end,
+    };
     if let Some(data) = payload {
-        udp.enqueue(queued, None, data);
+        udp.enqueue(None, data);
     }
     Ok(Sub {
         gen_id: worker.gen_id,
@@ -546,8 +598,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
         // and IPv6 literals go through the full embedded-address policy.
         let mut last: Option<(Address, u16, SocketAddr, tokio::time::Instant)> = None;
         // What goes out together: datagrams already waiting for one destination.
-        let mut batch: Vec<Vec<u8>> = Vec::new();
-        let mut charges: Vec<UdpCharge> = Vec::new();
+        let mut batch = Vec::new();
         // Take only what's ready. Return channel slots in one operation
         // per burst, but keep each datagram charged through its send.
         let mut ready = Vec::new();
@@ -579,16 +630,37 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                     }
                 };
                 let Ok(sa) = resolved else { continue };
-                batch.push(data);
-                charges.push(charge);
-                while let Some((_, _, data, charge)) = requests.next_if(|(a, p, ..)| *a == addr && *p == port) {
-                    batch.push(data);
-                    charges.push(charge);
+                let mut count = charge.count;
+                batch.push((data, charge));
+                while let Some((_, _, data, charge)) =
+                    requests.next_if(|(a, p, _, c)| *a == addr && *p == port && count + c.count <= GSO_MAX)
+                {
+                    count += charge.count;
+                    batch.push((data, charge));
                 }
-                if bt.on {
-                    batch.retain(|data| !bt.blocks(sa, data));
+                let mut packets = [&[][..]; GSO_MAX];
+                let mut len = 0;
+                let segment = batch[0].0.len() / batch[0].1.count;
+                // A batch of equal-sized packets needs only one iovec per
+                // packed run. Inspect individual packets when filtering.
+                let packed = !bt.on
+                    && count > batch.len()
+                    && count * segment <= crate::net::GSO_BYTES
+                    && batch.iter().all(|(d, c)| d.len() == c.count * segment);
+                for (data, charge) in &batch {
+                    if packed {
+                        packets[len] = data;
+                        len += 1;
+                        continue;
+                    }
+                    for packet in data.chunks_exact(data.len() / charge.count) {
+                        if !bt.blocks(sa, packet) {
+                            packets[len] = packet;
+                            len += 1;
+                        }
+                    }
                 }
-                if !batch.is_empty()
+                if len != 0
                     && let Some(h) = &hub
                     && (h.epoch.load(Ordering::Acquire) != seen || !routed.contains(&sa))
                 {
@@ -600,9 +672,12 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                     routed.insert(sa);
                     seen = after;
                 }
-                sock.send_all(&batch, sa).await;
+                if packed {
+                    sock.send_equal(&packets[..len], segment, sa).await;
+                } else {
+                    sock.send_all(&packets[..len], sa).await;
+                }
                 batch.clear();
-                charges.clear();
             }
         }
     };

@@ -516,7 +516,7 @@ const RECV_BATCH: usize = 32;
 /// Most datagrams one GSO send may carry (`UDP_MAX_SEGMENTS`).
 pub const GSO_MAX: usize = 64;
 /// Most payload one GSO send may carry: the IPv4 limit for the whole packet.
-const GSO_BYTES: usize = 65_507;
+pub const GSO_BYTES: usize = 65_507;
 
 /// How many datagrams from the front one GSO send can carry: equal sizes, of
 /// which the last may be shorter.
@@ -645,6 +645,25 @@ impl DualUdp {
             }
             for datagram in run {
                 let _ = self.send_to(datagram.as_ref(), to).await;
+            }
+        }
+    }
+
+    /// Up to `GSO_MAX` equal-sized packets in contiguous runs. Each run
+    /// starts on a packet boundary, including on the non-GSO path.
+    pub async fn send_equal(&self, runs: &[&[u8]], segment: usize, to: SocketAddr) {
+        let bytes: usize = runs.iter().map(|r| r.len()).sum();
+        debug_assert!(runs.iter().all(|r| !r.is_empty() && r.len().is_multiple_of(segment)));
+        if segment < self.gso_limit.load(Ordering::Relaxed)
+            && bytes <= GSO_BYTES
+            && bytes <= segment * GSO_MAX
+            && self.send_gso(runs, segment, to).await
+        {
+            return;
+        }
+        for run in runs {
+            for packet in run.chunks_exact(segment) {
+                let _ = self.send_to(packet, to).await;
             }
         }
     }
@@ -1533,6 +1552,30 @@ mod tests {
             );
             let limit = if gso_known(&sock.sock) { usize::MAX } else { 0 };
             assert_eq!(sock.gso_limit.load(Ordering::Relaxed), limit, "GSO was refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_runs_survive_gso_refusal_and_fallback() {
+        let sent: Vec<_> = (0..GSO_MAX).map(|i| vec![i as u8; 64]).collect();
+        let bytes = sent.concat();
+        let runs = [&bytes[..64], &bytes[64..64 * 17], &bytes[64 * 17..]];
+        for reject in [false, true] {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sock = DualUdp::bind().unwrap();
+            if reject {
+                setsockopt_int(sock.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+            }
+            // A refusal on the first attempt disables GSO for the next.
+            for _ in 0..2 {
+                let ((), ()) = tokio::join!(
+                    sock.send_equal(&runs, 64, peer.local_addr().unwrap()),
+                    assert_receives(&peer, &sent)
+                );
+                if reject {
+                    assert!(sock.gso_limit.load(Ordering::Relaxed) <= 64);
+                }
+            }
         }
     }
 
