@@ -1,4 +1,4 @@
-//! The interactive side: `setup`, `menu` and `user`.
+//! The interactive and service-management CLI: `setup`, `menu`, `user` and `reload`.
 
 mod actions;
 mod args;

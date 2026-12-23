@@ -66,7 +66,7 @@ pool can outlive the cancelled lookup and must not hold up process exit.
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.
 - `fallback.rs`: ALPN-aware kTLS fallback relay (`http1`/`h2c`, optional PROXY v2) or built-in nginx-style HTTP/1 responder.
 - `share.rs`: `vless://` URI and Xray outbound JSON export (`links`, `prepare`, `MAX_LINK_SIZE = 16 KiB`).
-- `client/`: native VLESS client on `LocalRuntime` (`mod.rs`, `profile.rs`, `reality.rs`, `tunnel.rs`, `pool.rs`, `socks.rs`, `http.rs`, and optional `desktop/` eframe GUI backed by patched sing-box in `desktop-core/`): up to four threads (`worker.rs`, shared with the server) carry sessions—the accepting thread first, then the one with the fewest—sharing one demand-driven spare-tunnel pool (`pool.rs`, O(1) FIFO waiter delivery; a tunnel opened by another thread moves its socket to the runtime that uses it), `Rx`/`Tx`, kTLS `SOL_TLS`, Vision Direct splice, inline 19-byte Mux header, HTTP/1.1 proxy (`CONNECT` + forward), SOCKS5 UDP/XUDP with GRO/GSO and ingress framing, and glibc `trim_after_drains`.
+- `client/`: native VLESS client on `LocalRuntime` (`mod.rs`, `profile.rs`, `reality.rs`, `tunnel.rs`, `pool.rs`, `socks.rs`, `http.rs`, and optional `desktop/` eframe GUI backed by patched sing-box in `desktop-core/`): up to four threads (`worker.rs`, shared with the server) carry sessions—the accepting thread first, then the one with the fewest—sharing one demand-driven spare-tunnel pool (`pool.rs`, O(1) FIFO waiter delivery; a tunnel opened by another thread moves its socket to the runtime that uses it), TLS certificate-chain verification caching until the earliest certificate's `not_after` (`profile.rs`), single-packet TLS ChangeCipherSpec+Finished flight (`tunnel.rs`), `Rx`/`Tx`, kTLS `SOL_TLS`, Vision Direct splice, inline 19-byte Mux header, HTTP/1.1 proxy (`CONNECT` + forward), SOCKS5 UDP/XUDP with GRO/GSO, ingress framing and pooled idle reply storage, and glibc `trim_after_drains`.
 - `util.rs`: base64, hex, uuid, `random_bytes::<N>()`, `random_below(n)`, lock-free stderr logging and rotating 0600 log file, `turn` cooperative budgeting, `spare` per-worker buffer pools, and glibc `trim_heap_soon`/`trim_after_drains`.
 
 ---
@@ -300,6 +300,8 @@ one record. When a read filled one record or more and `FIONREAD` says more is
 there, `MSG_MORE` lets the end share a packet with the next write. Only bytes that are certain to follow count: not the end of the stream,
 and on the way in not a next record, which may turn out to be empty.
 
+`Tx` reuses one empty flushed record buffer (`SPARE_RECORDS`, up to `4 * MAX_PLAINTEXT`) per worker between non-Vision bursts so idle Mux/UDP tunnels do not each retain a write buffer, and in userspace TLS lets the TCP `FIN` carry the closing alert (`MSG_MORE` before shutdown) so close sends one fewer packet.
+
 `Rx` starts with a small buffer (4 KiB, `spare::SMALL`) and doubles it while
 reads fill it. In userspace TLS (`!kernel_ok`), read-ahead beyond one record
 (`MAX_RECORD`) can grow up to `SOFT_BUF` (16 typical TLS 1.3 records), gated by
@@ -361,10 +363,12 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   entry, payload allocation and destination name until the datagram is sent or dropped.
   One read from the client can bring hundreds of small datagrams before a sub-session
   gets to run, so consecutive `Keep` frames for the same live UDP sub-session
-  reserve up to `GSO_MAX` (64) channel slots in one call, and if a burst leaves
-  less than `2 * GSO_MAX` (128) slots of headroom the uplink yields once
-  (`yield_now`) so the UDP sender can drain before dropping packets, without
-  blocking on a full queue.
+  pack matching equal-sized payloads into shared runs while preserving per-packet
+  and `GSO_MAX` (64) limits, reserve up to `GSO_MAX` channel slots in one call,
+  and if a burst leaves less than `2 * GSO_MAX` (128) slots of headroom the uplink
+  yields once (`yield_now`) so the UDP sender can drain before dropping packets,
+  without blocking on a full queue. The Mux writer returns its reply coalescing
+  buffer to a per-worker spare slot between bursts so idle sessions do not retain it.
   On End, stop forwarding replies and drain the accepted datagrams before releasing
   the lease. For both TCP and UDP, data on End uses the same queue limits as Keep.
   The downlink queue is 64 frames, and those of 2 KiB or more share 32 KiB of it: on a

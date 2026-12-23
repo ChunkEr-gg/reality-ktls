@@ -28,7 +28,7 @@ pub enum Address {
 }
 
 impl Address {
-    /// Host string suitable for `net::dial_tcp` (no brackets).
+    /// Host string suitable for `Outbound::dial_tcp` (no brackets).
     pub fn host(&self) -> String {
         match self {
             Address::V4(a) => a.to_string(),
