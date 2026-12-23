@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "reality-ktls"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "aws-lc-rs",
  "eframe",

@@ -12,7 +12,7 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 
 ## Download
 
-The [`v2.0.0-alpha.2` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.2)
+The [`v2.0.0-alpha.3` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.3)
 ships a Linux x86-64 server-only binary. Download both the tarball and its
 detached Sigstore bundle from the release while signed in with access to this
 repository. The release notes list the archive checksum. For an upgrade, see
@@ -22,7 +22,7 @@ Verify the archive before extracting it. The bundle identifies the original
 build on `main` at the commit tagged by the prerelease:
 
 ```sh
-release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.2 --jq .sha) &&
+release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.3 --jq .sha) &&
 gh attestation verify reality-ktls-linux-x86_64.tar.gz --bundle provenance.sigstore.json \
   --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main \
   --source-digest "${release_commit:?}" \
