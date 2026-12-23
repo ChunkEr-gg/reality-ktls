@@ -250,16 +250,15 @@ fn new_session_ticket(wire_len: usize) -> (Vec<u8>, usize) {
     } else {
         NST_DEFAULT_TICKET
     };
-    let mut body = Vec::with_capacity(4 + 4 + 1 + 8 + 2 + ticket_len + 2);
-    body.extend_from_slice(&7200_u32.to_be_bytes());
-    body.extend_from_slice(&random_bytes::<4>());
-    body.push(8);
-    body.extend_from_slice(&random_bytes::<8>());
-    body.extend_from_slice(&(ticket_len as u16).to_be_bytes());
-    let ticket_start = body.len();
-    body.resize(ticket_start + ticket_len, 0);
-    aws_lc_rs::rand::fill(&mut body[ticket_start..]).expect("system randomness");
-    body.extend_from_slice(&[0, 0]);
+    // Every fill is a system call, so one covers all that is random: the age
+    // offset, the nonce and the ticket.
+    let mut body = vec![0; NST_FIXED - 4 + ticket_len];
+    let ticket_start = 19;
+    let end = ticket_start + ticket_len;
+    aws_lc_rs::rand::fill(&mut body[4..end]).expect("system randomness");
+    body[..4].copy_from_slice(&7200_u32.to_be_bytes());
+    body[8] = 8;
+    body[17..ticket_start].copy_from_slice(&(ticket_len as u16).to_be_bytes());
     let msg = handshake_msg(4, &body);
     let pad = wire_len.saturating_sub(msg.len() + TLS13_OVERHEAD);
     (msg, pad)
@@ -735,6 +734,28 @@ pub(crate) mod tests {
         };
         let expected = handshake_msg(20, &Schedule::finished(Hash::Sha256, &s.client_hs, &th));
         assert_eq!(expected, f.expected_client_finished);
+    }
+
+    #[test]
+    fn a_session_ticket_is_well_formed_and_random() {
+        let parts = |message: Vec<u8>| {
+            assert_eq!(message[0], 4);
+            let body = &message[4..];
+            assert_eq!(message[1..4], (body.len() as u32).to_be_bytes()[1..]);
+            assert_eq!(body[..4], 7200_u32.to_be_bytes());
+            assert_eq!(body[8], 8);
+            assert_eq!(body[17..19], (NST_DEFAULT_TICKET as u16).to_be_bytes());
+            let ticket = 19..19 + NST_DEFAULT_TICKET;
+            assert_eq!(body[ticket.end..], [0, 0]);
+            [body[4..8].to_vec(), body[9..17].to_vec(), body[ticket].to_vec()]
+        };
+        // Four tickets, as a pair may well draw the same four-byte offset.
+        let tickets: Vec<_> = (0..4).map(|_| parts(new_session_ticket(0).0)).collect();
+        let differ = |part: fn(&[Vec<u8>; 3]) -> &[u8]| tickets.iter().any(|t| part(t) != part(&tickets[0]));
+        assert!(differ(|t| &t[0]));
+        assert!(differ(|t| &t[1]));
+        assert!(differ(|t| &t[2][..16]));
+        assert!(differ(|t| &t[2][NST_DEFAULT_TICKET - 16..]));
     }
 
     #[test]

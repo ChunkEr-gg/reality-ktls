@@ -402,15 +402,19 @@ impl Covers {
         None
     }
 
+    /// Most covers only answer one ClientHello, whose end must not wait for an
+    /// acknowledgement. `splice_cover` turns on keepalive for the others.
     async fn connect_index(&self, i: usize) -> Option<TcpStream> {
         let host = self.inner.addrs[i].as_ref()?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let (addrs, _) = host.get(deadline).await.ok()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        crate::net::race_connect(addrs.to_vec(), COVER_HE_DELAY, remaining)
+        let cover = crate::net::race_dial(addrs.to_vec(), COVER_HE_DELAY, remaining)
             .await
             .inspect_err(|_| host.forget(&addrs))
-            .ok()
+            .ok()?;
+        let _ = cover.set_nodelay(true);
+        Some(cover)
     }
 
     /// The server owns this task and cancels it whenever it retires
@@ -603,7 +607,11 @@ mod tests {
         let covers = Covers::new(&[format!("localhost:{port}"), "no-port".into()], &["a.example".into()]);
         let host = covers.inner.addrs[0].as_ref().unwrap();
         let cached = async || host.get(Instant::now() + CONNECT_TIMEOUT).await.unwrap().1;
-        assert!(covers.connect_index(0).await.is_some());
+        let cover = covers.connect_index(0).await.unwrap();
+        assert!(
+            cover.nodelay().unwrap(),
+            "a long ClientHello would wait for an acknowledgement"
+        );
         assert!(cached().await);
         drop(l);
         assert!(covers.connect_index(0).await.is_none());
