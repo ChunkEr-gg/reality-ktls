@@ -475,11 +475,9 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
                     let wait = match (&sub.kind, payload) {
                         (SubKind::Tcp(t), Some(data)) => t.enqueue(data).then_some(Pressure::Tcp(sub.gen_id)),
                         (SubKind::Udp(Some(u)), Some(data)) => {
-                            u.enqueue(&st.udp_queued, f.dest, data);
-                            (f.status == STATUS_KEEP
-                                && codec::starts_keep(rest, f.id)
-                                && u.enqueue_keeps(&st.udp_queued, f.id, rest))
-                            .then_some(Pressure::Udp)
+                            u.enqueue(f.dest, data);
+                            (f.status == STATUS_KEEP && codec::starts_keep(rest, f.id) && u.enqueue_keeps(f.id, rest))
+                                .then_some(Pressure::Udp)
                         }
                         _ => None,
                     };
