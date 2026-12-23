@@ -737,6 +737,13 @@ impl PlainRead for Rx<'_> {
     }
 }
 
+thread_local! {
+    // The writer owns the vector until all its records are on the socket.
+    // Keep one empty allocation per worker between bursts, including when
+    // many Mux or UDP sessions stay open after the burst.
+    static SPARE_RECORDS: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 enum TxMode {
     /// Keys ready, userspace `Sealer` not yet constructed (avoids AES key
     /// expansion if `TLS_TX` takes over before the first write).
@@ -1010,6 +1017,9 @@ impl<'a> Tx<'a> {
         };
         let total = prefix.len() + data.len();
         let records = total.div_ceil(MAX_PLAINTEXT).max(1);
+        if self.out.capacity() == 0 {
+            self.out = SPARE_RECORDS.take();
+        }
         self.out.reserve(total + records * 32);
         let rest = if !prefix.is_empty() {
             let take = data.len().min(MAX_PLAINTEXT - prefix.len());
@@ -1032,6 +1042,10 @@ impl<'a> Tx<'a> {
         if !self.out.is_empty() {
             self.write_wire(&self.out, false, |_| {}).await?;
             self.out.clear();
+            // Vision framing appends directly into its own output.
+            if self.vision.is_none() && self.out.capacity() <= 4 * MAX_PLAINTEXT {
+                SPARE_RECORDS.set(std::mem::take(&mut self.out));
+            }
         }
         Ok(())
     }
@@ -1412,6 +1426,30 @@ mod tests {
         let longest = fairness::longest(Rc::clone(&sent), work).await;
         assert_eq!(sent.get(), BUSY);
         assert!(longest <= TURN, "{longest} bytes in one turn");
+    }
+
+    #[tokio::test]
+    async fn only_an_empty_flushed_record_buffer_can_be_reused() {
+        let ((sock, _peer), (other, _other_peer)) = (socket_pair().await, socket_pair().await);
+        let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+        let mut first = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let mut second = Tx::new(&other, keys(), false, &traffic, &activity).unwrap();
+        first.seal_records(b"", &[19; 8192]).unwrap();
+        let ptr = first.out.as_ptr();
+        let original = first.out.clone();
+        second.seal_records(b"", b"second").unwrap();
+        assert_ne!(ptr, second.out.as_ptr());
+        assert_eq!(first.out, original);
+        drop(second);
+        assert!(SPARE_RECORDS.take().is_empty());
+        first.flush().await.unwrap();
+        assert_eq!(first.out.capacity(), 0);
+        first.seal_records(b"", b"third").unwrap();
+        assert_eq!(ptr, first.out.as_ptr());
+        assert!(first.out.len() < 128);
+        first.out.reserve(4 * MAX_PLAINTEXT + 1);
+        first.flush().await.unwrap();
+        assert_eq!(SPARE_RECORDS.take().capacity(), 0);
     }
 
     #[tokio::test]
