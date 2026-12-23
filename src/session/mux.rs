@@ -356,10 +356,20 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
 /// Mux frames and length-prefixed UDP datagrams may cross plaintext reads.
 /// Borrow a whole read directly unless the previous one ended mid-frame.
 #[derive(Default)]
-struct Fragments(Vec<u8>);
+pub(crate) struct Fragments(Vec<u8>);
 
 impl Fragments {
-    fn join<'a>(&'a mut self, chunk: &'a [u8]) -> &'a [u8] {
+    #[cfg(feature = "client")]
+    pub(crate) fn from_first_read(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn join<'a>(&'a mut self, chunk: &'a [u8]) -> &'a [u8] {
         if self.0.is_empty() {
             chunk
         } else {
@@ -370,7 +380,7 @@ impl Fragments {
 
     /// Keep just the incomplete suffix of the joined input. A suffix moved
     /// to the front stays there until the frame is complete.
-    fn consumed(&mut self, chunk: &[u8], n: usize) {
+    pub(crate) fn consumed(&mut self, chunk: &[u8], n: usize) {
         if self.0.is_empty() {
             self.0.extend_from_slice(&chunk[n..]);
         } else if n != 0 {

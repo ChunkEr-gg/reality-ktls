@@ -15,7 +15,7 @@ use tokio::time::{Instant, timeout_at};
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
-use super::socks::{self, Answers, Datagrams, Destination};
+use super::socks::{self, AnswerBatch, Answers, Datagrams, Destination};
 use crate::ktls::sol;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
@@ -66,7 +66,7 @@ pub async fn run_xudp(
     opts: ClientOptions,
     global_id: [u8; 8],
     mut send: mpsc::Receiver<(Destination, Datagrams)>,
-    mut answers: Answers,
+    answers: Answers,
 ) -> io::Result<()> {
     let first = loop {
         let Some(pkt) = send.recv().await else {
@@ -159,36 +159,9 @@ pub async fn run_xudp(
         }
     };
 
-    let download = async {
-        let mut pending = read_response(&mut rx).await?;
-        let mut start = 0_usize;
-        loop {
-            let (read, end) = take_answers(&pending[start..], &last_dest.borrow(), &mut answers);
-            if read > 0 {
-                idle.touch();
-                answers.send().await;
-            }
-            if let Some(end) = end {
-                return end;
-            }
-            start += read;
-            if start == pending.len() {
-                pending.clear();
-                start = 0;
-            } else if start >= 32 * 1024 {
-                pending.drain(..start);
-                start = 0;
-            }
-            let Some(chunk) = rx.read_chunk().await? else {
-                return if start < pending.len() {
-                    Err(io::ErrorKind::UnexpectedEof.into())
-                } else {
-                    Ok(())
-                };
-            };
-            pending.extend_from_slice(chunk);
-        }
-    };
+    let download = forward_answers(&mut rx, &answers, &idle, |frames, answers| {
+        take_answers(frames, &last_dest.borrow(), answers)
+    });
 
     let res = tokio::select! {
         r = upload => r,
@@ -201,10 +174,41 @@ pub async fn run_xudp(
     res
 }
 
+/// Process complete replies directly from the decrypted read. Copy only a
+/// suffix that straddles reads, preserving complete answers before an End
+/// or a framing error.
+async fn forward_answers(
+    rx: &mut impl PlainRead,
+    answers: &Answers,
+    idle: &Activity,
+    mut decode: impl FnMut(&[u8], &mut AnswerBatch) -> (usize, Option<io::Result<()>>),
+) -> io::Result<()> {
+    let mut pending = crate::session::mux::Fragments::from_first_read(read_response(rx).await?);
+    let mut chunk = &[][..];
+    loop {
+        let mut batch = AnswerBatch::take();
+        let (read, end) = decode(pending.join(chunk), &mut batch);
+        pending.consumed(chunk, read);
+        if read != 0 {
+            idle.touch();
+            answers.send(&batch).await;
+        }
+        batch.give();
+        if let Some(end) = end {
+            return end;
+        }
+        match rx.read_chunk().await? {
+            Some(bytes) => chunk = bytes,
+            None if pending.is_empty() => return Ok(()),
+            None => return Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+    }
+}
+
 /// Collects the answers in complete XUDP `frames`, `last` being the source of
 /// those that name none. Returns the length of what it read, and how the
 /// session ended if it did.
-fn take_answers(frames: &[u8], last: &Destination, answers: &mut Answers) -> (usize, Option<io::Result<()>>) {
+fn take_answers(frames: &[u8], last: &Destination, answers: &mut AnswerBatch) -> (usize, Option<io::Result<()>>) {
     let mut read = 0;
     loop {
         let (frame, consumed) = match codec::parse_reply(&frames[read..]) {
@@ -556,7 +560,7 @@ async fn relay_udp(
     tx: &mut Tx<'_>,
     send: &mut mpsc::Receiver<Datagrams>,
     dest: &Destination,
-    answers: &mut Answers,
+    answers: &Answers,
 ) -> io::Result<()> {
     let idle = Activity::new();
     let upload = async {
@@ -583,34 +587,19 @@ async fn relay_udp(
             idle.touch();
         }
     };
-    let download = async {
-        let mut pending = read_response(rx).await?;
-        loop {
-            let mut start = 0;
-            while let Some(size) = pending.get(start..).and_then(|p| p.first_chunk()) {
-                let size = usize::from(u16::from_be_bytes(*size));
-                let end = start + 2 + size;
-                let Some(packet) = pending.get(start + 2..end) else {
-                    break;
-                };
-                answers.add(dest, packet);
-                start = end;
-            }
-            if start > 0 {
-                idle.touch();
-                answers.send().await;
-                pending.drain(..start);
-            }
-            let Some(chunk) = rx.read_chunk().await? else {
-                return if pending.is_empty() {
-                    Ok(())
-                } else {
-                    Err(io::ErrorKind::UnexpectedEof.into())
-                };
+    let download = forward_answers(rx, answers, &idle, |bytes, answers| {
+        let mut start = 0;
+        while let Some(size) = bytes[start..].first_chunk() {
+            let size = usize::from(u16::from_be_bytes(*size));
+            let end = start + 2 + size;
+            let Some(packet) = bytes.get(start + 2..end) else {
+                break;
             };
-            pending.extend_from_slice(chunk);
+            answers.add(dest, packet);
+            start = end;
         }
-    };
+        (start, None)
+    });
     tokio::select! {
         r = upload => r,
         r = download => r,
@@ -813,10 +802,49 @@ mod tests {
         assert!(req.dest.is_none());
     }
 
+    #[tokio::test]
+    async fn reply_fragments_and_truncated_eof() {
+        struct Reads<'a>(std::vec::IntoIter<&'a [u8]>);
+        impl PlainRead for Reads<'_> {
+            async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
+                Ok(self.0.next())
+            }
+        }
+
+        let last = (Address::V4([192, 0, 2, 12].into()), 53);
+        let mut wire = RESPONSE_HEADER.to_vec();
+        for packet in [b"one", b"two", b"tri"] {
+            codec::encode_udp(&mut wire, 1, &last.0, last.1, None, packet);
+        }
+        for truncated in [false, true] {
+            let input = &wire[..wire.len() - usize::from(truncated)];
+            for size in [1, 2, 7, 19, 24, wire.len()] {
+                let mut rx = Reads(input.chunks(size).collect::<Vec<_>>().into_iter());
+                let answers = Answers::for_test();
+                let mut got = Vec::new();
+                let result = forward_answers(&mut rx, &answers, &Activity::new(), |frames, out| {
+                    let status = take_answers(frames, &last, out);
+                    for packet in out.list() {
+                        got.extend_from_slice(&packet[10..]);
+                    }
+                    status
+                })
+                .await;
+                if truncated {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    assert_eq!(got, b"onetwo");
+                } else {
+                    result.unwrap();
+                    assert_eq!(got, b"onetwotri");
+                }
+            }
+        }
+    }
+
     /// The server can answer and end the session in one record. What came
     /// before the end still goes to the app.
-    #[tokio::test]
-    async fn answers_before_the_end_of_the_session_are_kept() {
+    #[test]
+    fn answers_before_the_end_of_the_session_are_kept() {
         let v4 = |last| Address::V4([192, 0, 2, last].into());
         let last = (v4(1), 53);
         let mut wire = Vec::new();
@@ -827,7 +855,7 @@ mod tests {
         let open = wire.len();
         codec::encode_end(&mut wire, 1, 0);
 
-        let mut answers = Answers::for_test();
+        let mut answers = AnswerBatch::default();
         let (read, end) = take_answers(&wire[..open + 3], &last, &mut answers);
         assert_eq!(read, open, "a frame cut short stays");
         assert!(end.is_none());
@@ -837,14 +865,14 @@ mod tests {
         ];
         assert_eq!(answers.list(), expected);
 
-        let mut answers = Answers::for_test();
+        let mut answers = AnswerBatch::default();
         let (read, end) = take_answers(&wire, &last, &mut answers);
         assert_eq!(read, wire.len());
         end.unwrap().unwrap();
         assert_eq!(answers.list(), expected);
 
         wire[open..open + 2].copy_from_slice(&[0, 1]);
-        let mut answers = Answers::for_test();
+        let mut answers = AnswerBatch::default();
         let (_, end) = take_answers(&wire, &last, &mut answers);
         end.unwrap().unwrap_err();
         assert_eq!(answers.list(), expected);
