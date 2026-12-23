@@ -3,7 +3,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,7 +23,7 @@ enum ParsedRequest {
     Forward { dest: (Address, u16), rewritten: Vec<u8> },
 }
 
-pub(super) async fn session(mut local: TcpStream, dialer: Rc<Dialer>, opts: ClientOptions) -> io::Result<()> {
+pub(super) async fn session(mut local: TcpStream, dialer: Arc<Dialer>, opts: ClientOptions) -> io::Result<()> {
     let parsed = match tokio::time::timeout(NEGOTIATION_TIMEOUT, read_http_request(&mut local)).await {
         Ok(Ok(Some(req))) => req,
         Ok(Ok(None)) => return Ok(()),

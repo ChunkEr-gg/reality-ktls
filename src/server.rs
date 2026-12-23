@@ -25,6 +25,7 @@ use crate::session::ctx::Activity;
 use crate::session::mux::XudpCache;
 use crate::session::{run, stream, tcp};
 use crate::tls::hello::{self, ClientHello, ReadHello};
+use crate::worker::WorkerThreads;
 
 /// Process-wide lightweight counters exposed on `/metrics`, carried across reloads.
 #[derive(Default)]
@@ -654,55 +655,6 @@ impl Workers {
     }
 }
 
-/// The server owns the threads independently of references to the dispatcher.
-/// Dropping the sender on cancellation also wakes every worker.
-struct WorkerThreads {
-    stop: tokio::sync::watch::Sender<()>,
-    handles: Vec<std::thread::JoinHandle<()>>,
-}
-
-impl WorkerThreads {
-    async fn shutdown(self) -> Result<(), String> {
-        self.stop.send_replace(());
-        // Each receiver lives through the teardown of its worker runtime.
-        // Bound the wait even if a worker is stuck in a synchronous call.
-        tokio::time::timeout(Duration::from_secs(2), self.stop.closed())
-            .await
-            .map_err(|_| "timed out stopping connection workers")?;
-        for handle in self.handles {
-            handle.join().map_err(|_| "connection worker panicked")?;
-        }
-        Ok(())
-    }
-}
-
-/// Build the runtime on the worker itself. If spawning the thread fails,
-/// dropping a closure that already owns a runtime would panic in the
-/// caller's async context. Wait for initialization before reporting readiness.
-async fn spawn_worker(
-    builder: std::thread::Builder,
-    run: impl FnOnce(tokio::runtime::LocalRuntime) + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let worker = builder.spawn(move || {
-        match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build_local(Default::default())
-        {
-            Ok(runtime) => {
-                if ready.send(Ok(())).is_ok() {
-                    run(runtime);
-                }
-            }
-            Err(e) => {
-                let _ = ready.send(Err(e));
-            }
-        }
-    })?;
-    started.await.map_err(std::io::Error::other)??;
-    Ok(worker)
-}
-
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
 async fn spawn_workers(
@@ -711,8 +663,7 @@ async fn spawn_workers(
     covers: &Arc<Limiter>,
 ) -> Result<(Workers, WorkerThreads), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let (stop, stopped) = tokio::sync::watch::channel(());
-    let mut handles = Vec::with_capacity(n);
+    let mut threads = WorkerThreads::new();
     let mut senders = Vec::with_capacity(n);
     let mut active = Vec::with_capacity(n);
     for i in 0..n {
@@ -724,11 +675,9 @@ async fn spawn_workers(
             handshakes: Arc::clone(handshakes),
             covers: Arc::clone(covers),
         };
-        let mut stop_rx = stopped.clone();
-        let builder = std::thread::Builder::new().name(format!("worker-{i}"));
-        let handle = spawn_worker(builder, move |runtime| {
-            let worker = Rc::new(worker);
-            let dispatch = async move {
+        threads
+            .spawn(format!("worker-{i}"), move || async move {
+                let worker = Rc::new(worker);
                 while let Some(job) = rx.recv().await {
                     let Ok(sock) = TcpStream::from_std(job.sock) else {
                         continue;
@@ -739,21 +688,9 @@ async fn spawn_workers(
                         drop(job.permit);
                     });
                 }
-            };
-            runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => {}
-                    () = dispatch => {}
-                }
-            });
-            // An already running system lookup cannot be cancelled.
-            runtime.shutdown_background();
-            drop(stop_rx);
-        })
-        .await
-        .map_err(|e| format!("starting connection worker {i}: {e}"))?;
-        handles.push(handle);
+            })
+            .await
+            .map_err(|e| format!("starting connection worker {i}: {e}"))?;
         senders.push(tx);
         active.push(load);
     }
@@ -762,12 +699,12 @@ async fn spawn_workers(
         active,
         rejected: AtomicU64::new(0),
     };
-    Ok((workers, WorkerThreads { stop, handles }))
+    Ok((workers, threads))
 }
 
 /// Accepts one connection directly into a nonblocking `std::net::TcpStream`
 /// without registering/unregistering it on the main runtime's epoll instance.
-fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net::TcpStream, SocketAddr)> {
+pub fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net::TcpStream, SocketAddr)> {
     // SAFETY: sockaddr_storage is plain data; accept4 fills it and updates `len`.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -808,7 +745,7 @@ fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net::Tcp
     Ok((stream, peer))
 }
 
-fn register_listener(listener: std::net::TcpListener) -> Result<AsyncFd<std::net::TcpListener>, String> {
+pub fn register_listener(listener: std::net::TcpListener) -> Result<AsyncFd<std::net::TcpListener>, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     // SAFETY: the listener owns its socket fd and stays alive inside AsyncFd.
     unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }.map_err(|e| e.to_string())
@@ -1170,15 +1107,6 @@ mod tests {
             prepare_reload(std::thread::Builder::new(), || Ok(42)).await.unwrap(),
             42
         );
-    }
-
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    #[tokio::test]
-    async fn a_failed_worker_spawn_returns_an_error_in_async_context() {
-        // Outside the Linux user address space. pthread_create rejects
-        // this stack without consuming memory or changing process limits.
-        let builder = std::thread::Builder::new().stack_size(1_usize << 62);
-        assert!(spawn_worker(builder, |_| unreachable!()).await.is_err());
     }
 
     #[tokio::test]

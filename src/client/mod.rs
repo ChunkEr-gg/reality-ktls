@@ -12,17 +12,21 @@ mod tunnel;
 use std::future::Future;
 use std::io::{self, Read};
 use std::net::SocketAddr;
-use std::rc::Rc;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pool::Dialer;
 use profile::{ClientOptions, Profile};
-use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::io::Interest;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::ktls::sol::KernelCaps;
+use crate::server::{accept_raw, register_listener};
 use crate::share::MAX_LINK_SIZE;
+use crate::worker::WorkerThreads;
 
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1080));
 const MAX_CONNECTIONS_CAP: usize = 65_536;
@@ -159,7 +163,7 @@ fn parse_listen(flag: &str, listen: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-type Reporter = Rc<dyn Fn(Event)>;
+type Reporter = Arc<dyn Fn(Event) + Send + Sync>;
 
 enum Event {
     Listening(SocketAddr),
@@ -173,22 +177,73 @@ enum Protocol {
     Http,
 }
 
+impl Protocol {
+    fn label(self) -> &'static str {
+        match self {
+            Protocol::Socks => "SOCKS5",
+            Protocol::Http => "HTTP proxy",
+        }
+    }
+}
+
+/// What every session shares, whichever thread carries it.
 #[derive(Clone)]
 struct LocalProxy {
-    dialer: Rc<Dialer>,
+    dialer: Arc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: Reporter,
 }
 
+/// An app's connection on its way to the thread that will carry it.
+struct Accepted {
+    sock: std::net::TcpStream,
+    peer: SocketAddr,
+    protocol: Protocol,
+    _permit: OwnedSemaphorePermit,
+    _load: Load,
+}
+
 impl LocalProxy {
-    async fn serve(&self, listener: TcpListener, protocol: Protocol) -> io::Result<()> {
-        let label = match protocol {
-            Protocol::Socks => "SOCKS5",
-            Protocol::Http => "HTTP proxy",
-        };
+    /// Carries a session on the current thread.
+    fn start(&self, accepted: Accepted) {
+        let proxy = self.clone();
+        tokio::task::spawn_local(async move {
+            let label = accepted.protocol.label();
+            if let Err(e) = proxy.session(accepted).await {
+                (proxy.report)(Event::SessionError(format!("{label} session: {e}")));
+            }
+        });
+    }
+
+    async fn session(&self, accepted: Accepted) -> io::Result<()> {
+        // The permit and the load count last as long as the session.
+        let Accepted {
+            sock,
+            peer,
+            protocol,
+            _permit,
+            _load,
+        } = accepted;
+        let sock = TcpStream::from_std(sock)?;
+        crate::net::tune_stream(&sock);
+        let dialer = Arc::clone(&self.dialer);
+        match protocol {
+            Protocol::Socks => {
+                socks::session(sock, peer, dialer, self.opts, Arc::clone(&self.limit), &self.report).await
+            }
+            Protocol::Http => http::session(sock, dialer, self.opts).await,
+        }
+    }
+
+    async fn serve(&self, listener: TcpListener, protocol: Protocol, threads: &Threads) -> io::Result<()> {
+        let listener = register_listener(listener.into_std()?).map_err(io::Error::other)?;
         loop {
-            let (sock, peer) = match listener.accept().await {
+            // Not registered with this runtime: another may get the socket.
+            let accepted = listener
+                .async_io(Interest::READABLE, |listener| accept_raw(listener.as_raw_fd()))
+                .await;
+            let (sock, peer) = match accepted {
                 Ok(v) => v,
                 Err(e)
                     if matches!(
@@ -199,7 +254,7 @@ impl LocalProxy {
                     continue;
                 }
                 Err(e) => {
-                    (self.report)(Event::SessionError(format!("{label} accept: {e}")));
+                    (self.report)(Event::SessionError(format!("{} accept: {e}", protocol.label())));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -210,20 +265,85 @@ impl LocalProxy {
                 .acquire_owned()
                 .await
                 .map_err(io::Error::other)?;
-            let proxy = self.clone();
-            tokio::task::spawn_local(async move {
-                let _permit = permit;
-                crate::net::tune_stream(&sock);
-                let result = match protocol {
-                    Protocol::Socks => {
-                        socks::session(sock, peer, proxy.dialer, proxy.opts, proxy.limit, &proxy.report).await
-                    }
-                    Protocol::Http => http::session(sock, proxy.dialer, proxy.opts).await,
-                };
-                if let Err(e) = result {
-                    (proxy.report)(Event::SessionError(format!("{label} session: {e}")));
-                }
+            threads.carry(self, |load| Accepted {
+                sock,
+                peer,
+                protocol,
+                _permit: permit,
+                _load: load,
             });
+        }
+    }
+}
+
+/// Counts one session on a thread for as long as it exists.
+struct Load(Arc<AtomicUsize>);
+
+impl Load {
+    fn new(sessions: &Arc<AtomicUsize>) -> Self {
+        sessions.fetch_add(1, Ordering::Relaxed);
+        Load(Arc::clone(sessions))
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How many threads carry sessions. A thread moves more than a gigabyte per
+/// second, so past a few they would only cost an app's machine memory.
+fn thread_count() -> usize {
+    const MOST: usize = 4;
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST))
+}
+
+/// The threads that carry sessions: the one that accepts, then the others.
+#[derive(Default)]
+struct Threads {
+    here: Arc<AtomicUsize>,
+    others: Vec<(Arc<AtomicUsize>, mpsc::UnboundedSender<Accepted>)>,
+}
+
+impl Threads {
+    /// Starts up to `extra` threads. Where the system allows no more of them,
+    /// those there are carry everything.
+    async fn start(extra: usize, proxy: &LocalProxy, workers: &mut WorkerThreads) -> Self {
+        let mut others = Vec::with_capacity(extra);
+        for i in 1..=extra {
+            // The connection limit bounds the queue.
+            let (send, mut accepted) = mpsc::unbounded_channel();
+            let proxy = proxy.clone();
+            let serve = move || async move {
+                while let Some(next) = accepted.recv().await {
+                    proxy.start(next);
+                }
+            };
+            if workers.spawn(format!("client-{i}"), serve).await.is_err() {
+                break;
+            }
+            others.push((Arc::default(), send));
+        }
+        Threads {
+            here: Arc::default(),
+            others,
+        }
+    }
+
+    /// Gives a session to the thread with the fewest. This one comes first: it
+    /// needs no other to wake up, so light use stays on one core.
+    fn carry(&self, proxy: &LocalProxy, accepted: impl FnOnce(Load) -> Accepted) {
+        let count = |sessions: &Arc<AtomicUsize>| sessions.load(Ordering::Relaxed);
+        let least = self.others.iter().min_by_key(|(sessions, _)| count(sessions));
+        match least {
+            Some((sessions, send)) if count(sessions) < count(&self.here) => {
+                if let Err(lost) = send.send(accepted(Load::new(sessions))) {
+                    // That thread is gone.
+                    proxy.start(lost.0);
+                }
+            }
+            _ => proxy.start(accepted(Load::new(&self.here))),
         }
     }
 }
@@ -233,13 +353,13 @@ fn run_proxy(
     opts: ClientOptions,
     listen: SocketAddr,
     http_listen: Option<SocketAddr>,
-    report: impl Fn(Event) + 'static,
+    report: impl Fn(Event) + Send + Sync + 'static,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build_local(Default::default())?;
-    let serve = async {
+    let serve = async |workers: &mut WorkerThreads| {
         // Bind all listeners up front so a port conflict on --http-listen fails
         // cleanly before announcing SOCKS5 as listening.
         let socks_listener = TcpListener::bind(listen).await?;
@@ -254,7 +374,7 @@ fn run_proxy(
         let proxy = LocalProxy {
             dialer: Dialer::new(profile, &opts),
             opts,
-            report: Rc::new(report),
+            report: Arc::new(report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
         };
         // This runtime lives exactly as long as the proxy. Both listeners and
@@ -266,21 +386,24 @@ fn run_proxy(
                 opts.max_connections - limit.available_permits()
             }));
         }
-        let socks = proxy.serve(socks_listener, Protocol::Socks);
+        let threads = Threads::start(thread_count() - 1, &proxy, workers).await;
+        let socks = proxy.serve(socks_listener, Protocol::Socks, &threads);
         if let Some(listener) = http_listener {
-            tokio::try_join!(socks, proxy.serve(listener, Protocol::Http)).map(|((), ())| ())
+            tokio::try_join!(socks, proxy.serve(listener, Protocol::Http, &threads)).map(|((), ())| ())
         } else {
             socks.await
         }
     };
     let result = runtime.block_on(async {
+        let mut workers = WorkerThreads::new();
         // Signal registration happens on the first poll. Do that before
         // opening or announcing either listener, even on an immediate bind.
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             r = shutdown => r,
-            r = serve => r,
-        }
+            r = serve(&mut workers) => r,
+        };
+        result.and(workers.shutdown().await.map_err(io::Error::other))
     });
     runtime.shutdown_timeout(Duration::from_millis(100));
     result
@@ -462,6 +585,73 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
     }
 
     #[tokio::test]
+    async fn sessions_spread_over_the_threads_and_shutdown_ends_them_all() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (listening, mut addr) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, cancel) = tokio::sync::oneshot::channel();
+        let client = std::thread::spawn(move || {
+            run_proxy(
+                loopback_profile(),
+                ClientOptions::default(),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+                move |event| match event {
+                    Event::Listening(at) => listening.send(at).unwrap(),
+                    // Reported by the thread that carried the session.
+                    _ => tx.send(std::thread::current().id()).unwrap(),
+                },
+                async move {
+                    let _ = cancel.await;
+                    Ok(())
+                },
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let socks = addr.recv().await.unwrap();
+            let greet = async || {
+                let mut app = TcpStream::connect(socks).await.unwrap();
+                app.write_all(&[5, 1, 0]).await.unwrap();
+                let mut reply = [0; 2];
+                app.read_exact(&mut reply).await.unwrap();
+                app
+            };
+            let n = thread_count();
+            for _ in 0..3 {
+                let mut apps = Vec::new();
+                for _ in 0..n {
+                    apps.push(greet().await);
+                }
+                // Ends each session with an error: half a request.
+                for app in &mut apps {
+                    app.write_all(&[5]).await.unwrap();
+                }
+                drop(apps);
+                let mut used = std::collections::HashSet::new();
+                for _ in 0..n {
+                    used.insert(rx.recv().await.unwrap());
+                }
+                assert_eq!(used.len(), n, "one session on each thread");
+            }
+            // One at a time, they stay on the thread that accepts them.
+            for _ in 0..3 {
+                greet().await.write_all(&[5]).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), client.thread().id());
+            }
+            let mut apps = Vec::new();
+            for _ in 0..n {
+                apps.push(greet().await);
+            }
+            stop.send(()).unwrap();
+            for app in &mut apps {
+                assert!(matches!(app.read(&mut [0]).await, Ok(0) | Err(_)));
+            }
+        })
+        .await
+        .unwrap();
+        client.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn a_udp_association_reuses_the_first_slot_whichever_tunnel_ends() {
         // The remote listener holds each handshake open until we close that
         // tunnel. No application data or destination lookup is needed.
@@ -479,7 +669,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             dialer: Dialer::new(profile, &opts),
             opts,
             limit: Arc::new(Semaphore::new(opts.max_connections)),
-            report: Rc::new(|_| {}),
+            report: Arc::new(|_| {}),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socks = listener.local_addr().unwrap();
@@ -519,8 +709,9 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         };
         tokio::task::LocalSet::new()
             .run_until(async {
+                let threads = Threads::default();
                 tokio::select! {
-                    r = proxy.serve(listener, Protocol::Socks) => r.unwrap(),
+                    r = proxy.serve(listener, Protocol::Socks, &threads) => r.unwrap(),
                     r = tokio::time::timeout(Duration::from_secs(6), test) => r.unwrap(),
                 }
             })
@@ -631,7 +822,7 @@ uuid = "{uuid}"
                     dialer: Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts),
                     opts,
                     limit: Arc::new(Semaphore::new(8)),
-                    report: Rc::new(|_| {}),
+                    report: Arc::new(|_| {}),
                 };
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let socks = listener.local_addr().unwrap();
@@ -667,8 +858,9 @@ uuid = "{uuid}"
                 };
                 tokio::task::LocalSet::new()
                     .run_until(async {
+                        let threads = Threads::default();
                         tokio::select! {
-                            r = proxy.serve(listener, Protocol::Socks) => r.unwrap(),
+                            r = proxy.serve(listener, Protocol::Socks, &threads) => r.unwrap(),
                             () = test => {}
                         }
                     })

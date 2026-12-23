@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::rc::Rc;
 use std::sync::Arc;
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -47,7 +47,7 @@ pub enum Job {
     },
 }
 
-pub async fn run(dialer: &Rc<Dialer>, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
+pub async fn run(dialer: &Arc<Dialer>, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
     match dialer.open(allow_vision, deadline).await {
@@ -62,7 +62,7 @@ pub(super) const XUDP_ID: u16 = 1;
 /// Multiplexes all UDP destinations of one SOCKS5 UDP ASSOCIATE over a single
 /// VLESS Mux.Cool/XUDP session with a shared 8-byte GlobalID (full-cone NAT).
 pub async fn run_xudp(
-    dialer: &Rc<Dialer>,
+    dialer: &Arc<Dialer>,
     opts: ClientOptions,
     global_id: [u8; 8],
     mut send: mpsc::Receiver<(Destination, Datagrams)>,
@@ -229,6 +229,8 @@ fn take_answers(frames: &[u8], last: &Destination, answers: &mut AnswerBatch) ->
 /// A tunnel past its TLS handshake that has not sent a request yet.
 pub struct Opened {
     sock: TcpStream,
+    /// Whose runtime watches the socket.
+    thread: ThreadId,
     keys: reality::Keys,
     vision: bool,
 }
@@ -298,7 +300,12 @@ async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::R
             profile.addrs.forget(&addrs);
         }
     })?;
-    Ok(Opened { sock, keys, vision })
+    Ok(Opened {
+        sock,
+        thread: std::thread::current().id(),
+        keys,
+        vision,
+    })
 }
 
 async fn flush_rustls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
@@ -371,10 +378,16 @@ async fn tls_handshake(
 }
 
 impl Opened {
-    /// Spares are opened before it is known what they will carry.
-    pub fn restrict_vision(mut self, allowed: bool) -> Self {
-        self.vision &= allowed;
-        self
+    /// Readies it for a connection of this thread. Spares are opened before it
+    /// is known what they will carry, and maybe on another thread.
+    pub fn adopt(mut self, allow_vision: bool) -> io::Result<Self> {
+        self.vision &= allow_vision;
+        let here = std::thread::current().id();
+        if self.thread != here {
+            self.sock = TcpStream::from_std(self.sock.into_std()?)?;
+            self.thread = here;
+        }
+        Ok(self)
     }
 
     /// Whether the server still holds its side open. Session tickets may be
@@ -717,8 +730,13 @@ mod tests {
             tx: keys(),
             buffered: Vec::new(),
         };
-        let vision = false;
-        (Opened { sock, keys, vision }, peer)
+        let opened = Opened {
+            sock,
+            thread: std::thread::current().id(),
+            keys,
+            vision: false,
+        };
+        (opened, peer)
     }
 
     #[tokio::test]
