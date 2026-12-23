@@ -434,9 +434,9 @@ async fn tcp_task(
                     .saturating_sub(8)
                     .clamp(1, 16 * 1024 - 8);
                 let mut buf = spare::take();
-                let read = sock.try_read(&mut buf[..payload]).map(|n| {
+                let read = sock.try_read(&mut buf.bytes[..payload]).map(|n| {
                     let mut f = Vec::with_capacity(8 + n);
-                    codec::encode_tcp(&mut f, id, &buf[..n]);
+                    codec::encode_tcp(&mut f, id, &buf.bytes[..n]);
                     (n, f)
                 });
                 spare::give(buf);

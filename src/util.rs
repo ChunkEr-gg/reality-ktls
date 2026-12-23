@@ -521,12 +521,39 @@ pub mod turn {
 /// connections hold none and busy ones share memory that is still in the cache.
 pub mod spare {
     use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
     use crate::tls::record::{MAX_OVERHEAD, MAX_PLAINTEXT};
 
-    /// Full TLS records that fit.
-    pub const RECORDS: usize = 4;
-    const LEN: usize = RECORDS * (MAX_PLAINTEXT + MAX_OVERHEAD);
+    const INITIAL: usize = 4;
+    pub const RECORDS: usize = 8;
+    const RECORD: usize = MAX_PLAINTEXT + MAX_OVERHEAD;
+    /// Slow readers can hold a send buffer across a blocked write. Limit
+    /// the extra space for longer batches to about 512 KiB per worker.
+    const LARGE: usize = 8;
+
+    #[derive(Default)]
+    pub struct Buffer {
+        pub bytes: Box<[u8]>,
+        large: Option<OwnedSemaphorePermit>,
+    }
+
+    impl Buffer {
+        /// Only grow between writes, after filling the original buffer
+        /// with more plaintext already queued. Never wait for a permit.
+        pub fn grow(&mut self, read: usize) {
+            if read >= INITIAL * MAX_PLAINTEXT
+                && self.large.is_none()
+                && let Ok(permit) = WIDE.with(|slots| Arc::clone(slots).try_acquire_owned())
+            {
+                self.large = Some(permit);
+                self.bytes = vec![0; RECORDS * RECORD].into_boxed_slice();
+            }
+        }
+    }
+
     /// Bytes of a small one: enough for what most streams receive at once.
     pub const SMALL: usize = 4096;
     /// Streams whose reader is slow keep theirs while they write, so a worker
@@ -534,21 +561,25 @@ pub mod spare {
     const KEEP: usize = 4;
 
     thread_local! {
-        static FREE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+        static WIDE: Arc<Semaphore> = Arc::new(Semaphore::new(LARGE));
+        static FREE: RefCell<Vec<Buffer>> = const { RefCell::new(Vec::new()) };
         static FREE_SMALL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub fn take() -> Vec<u8> {
-        FREE.with_borrow_mut(Vec::pop).unwrap_or_else(|| vec![0; LEN])
+    pub fn take() -> Buffer {
+        FREE.with_borrow_mut(Vec::pop).unwrap_or_else(|| Buffer {
+            bytes: vec![0; INITIAL * RECORD].into_boxed_slice(),
+            large: None,
+        })
     }
 
-    pub fn give(buf: Vec<u8>) {
+    pub fn give(buf: Buffer) {
         if !FREE.with_borrow_mut(|free| keep(free, buf)) {
             super::trim_heap_soon();
         }
     }
 
-    fn keep(free: &mut Vec<Vec<u8>>, buf: Vec<u8>) -> bool {
+    fn keep<T>(free: &mut Vec<T>, buf: T) -> bool {
         let room = free.len() < KEEP;
         if room {
             free.push(buf);
@@ -565,6 +596,29 @@ pub mod spare {
         if (buf.len(), buf.capacity()) == (SMALL, SMALL) {
             FREE_SMALL.with_borrow_mut(|free| keep(free, buf));
         }
+    }
+
+    #[test]
+    fn large_batches_are_bounded_reused_and_released_on_drop() {
+        let full = INITIAL * MAX_PLAINTEXT;
+        let mut first = take();
+        first.grow(full - 1);
+        assert_eq!(first.bytes.len(), INITIAL * RECORD);
+        first.grow(full);
+        let ptr = first.bytes.as_ptr();
+        give(first);
+        let mut held: Vec<_> = (0..LARGE).map(|_| take()).collect();
+        assert_eq!(held[0].bytes.as_ptr(), ptr);
+        for buf in &mut held {
+            buf.grow(full);
+            assert_eq!(buf.bytes.len(), RECORDS * RECORD);
+        }
+        let mut extra = take();
+        extra.grow(full);
+        assert_eq!(extra.bytes.len(), INITIAL * RECORD);
+        drop(held.pop());
+        extra.grow(full);
+        assert_eq!(extra.bytes.len(), RECORDS * RECORD);
     }
 
     #[cfg(test)]
