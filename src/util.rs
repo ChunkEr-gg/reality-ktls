@@ -206,7 +206,13 @@ pub fn emit(line: &str) {
 
 /// The log collector can close its pipe while the service is still running.
 pub fn diagnostic(line: impl std::fmt::Display) {
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
+    write_line(&mut std::io::stderr(), line);
+}
+
+/// In one write: stderr has no buffer, so the collector would wake up for the
+/// text and once more for the line end.
+fn write_line(out: &mut impl std::io::Write, line: impl std::fmt::Display) {
+    let _ = out.write_all(format!("{line}\n").as_bytes());
 }
 
 fn write_rfc3339(out: &mut String, t: std::time::SystemTime) {
@@ -681,6 +687,23 @@ pub mod fairness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_line_and_its_end_are_one_write() {
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Writes(Vec::new());
+        write_line(&mut out, format_args!("info session user={}", "a"));
+        assert_eq!(out.0, [b"info session user=a\n"]);
+    }
 
     #[cfg(target_env = "gnu")]
     #[test]
