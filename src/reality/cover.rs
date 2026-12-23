@@ -15,6 +15,8 @@ use super::handshake::ServerHelloTemplate;
 use crate::config::split_host_port;
 use crate::host::HostAddrs;
 use crate::tls::hello::ClientHello;
+#[cfg(feature = "client")]
+use crate::tls::record::record_len;
 use crate::tls::record::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, HEADER_LEN, MAX_CIPHERTEXT};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,6 +99,12 @@ impl RecReader {
 
     pub fn remaining(&self) -> &[u8] {
         &self.buf[self.pos..self.filled]
+    }
+
+    /// Whether the next record can be had without reading.
+    #[cfg(feature = "client")]
+    pub fn has_record(&self) -> bool {
+        matches!(record_len(self.remaining()), Ok(Some(len)) if len <= self.remaining().len())
     }
 
     pub fn into_remaining(mut self) -> Vec<u8> {

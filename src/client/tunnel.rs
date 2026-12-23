@@ -335,7 +335,10 @@ async fn tls_handshake(
     let mut out = Vec::with_capacity(4096);
     let mut reader = crate::reality::cover::RecReader::default();
     loop {
-        flush_rustls(&mut conn, sock, &mut out).await?;
+        // One answer to all that has arrived, not one to each record.
+        if !conn.is_handshaking() || !reader.has_record() {
+            flush_rustls(&mut conn, sock, &mut out).await?;
+        }
         if !conn.is_handshaking() {
             break;
         }
@@ -764,6 +767,24 @@ mod tests {
         let both = async { tokio::join!(tunnel.discard(), busy.discard(), flood) };
         tokio::time::timeout(limit, both).await.unwrap();
         drop(silent);
+    }
+
+    #[tokio::test]
+    async fn the_tls_handshake_answers_the_server_in_one_packet() {
+        crate::client::tests::with_test_server(async |_, link, pin| {
+            let profile = Profile::parse(&link, Some(&pin)).unwrap();
+            // A thread held up for 200 ms would send one of them twice.
+            let mut packets = Vec::new();
+            for _ in 0..3 {
+                let tunnel = open(&profile, false, Instant::now() + Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                packets.push(crate::net::tests::tcp_info(&tunnel.sock, 156));
+            }
+            // The ClientHello, and all that follows the server's Finished.
+            assert!(packets.contains(&2), "{packets:?}");
+        })
+        .await;
     }
 
     #[tokio::test]
