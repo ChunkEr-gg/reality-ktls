@@ -194,10 +194,18 @@ impl<'a> RxBatch<'a> {
 }
 
 pub fn shutdown_write(sock: &TcpStream) {
+    let _ = try_shutdown_write(sock);
+}
+
+/// Mux uses the shutdown result to choose the End frame's error flag.
+pub(super) fn try_shutdown_write(sock: &TcpStream) -> io::Result<()> {
     // SAFETY: shutdown(2) on a descriptor we borrow; it only changes socket
     // state and never invalidates the fd.
-    unsafe {
-        libc::shutdown(sock.as_raw_fd(), libc::SHUT_WR);
+    let rc = unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_WR) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
