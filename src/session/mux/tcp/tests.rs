@@ -77,10 +77,10 @@ async fn a_drain_before_the_uplink_waits_leaves_a_permit() {
     let st = empty_state();
     let counters = Counters::new(&st.tcp);
     let other = Counters::new(&st.tcp);
-    let held: Vec<_> = (0..MAX_TCP_QUEUE).map(|_| counters.charge(vec![1])).collect();
-    let last = counters.charge(vec![2]);
+    let held: Vec<_> = (0..MAX_TCP_QUEUE).map(|_| counters.charge(Ok(vec![1]))).collect();
+    let last = counters.charge(Ok(vec![2]));
     assert!(counters.over_budget());
-    drop(other.charge(vec![3]));
+    drop(other.charge(Ok(vec![3])));
     assert!(
         tokio::time::timeout(Duration::from_millis(1), st.tcp.drained.notified())
             .await
@@ -109,16 +109,16 @@ fn frame_charges_follow_failed_sends_writes_and_queue_shutdown() {
         assert_eq!(counters.depth.counts(), (bytes, msgs));
     };
 
-    tx.send(counters.charge(vec![1; 10])).unwrap();
+    tx.send(counters.charge(Ok(vec![1; 10]))).unwrap();
     let writing = rx.try_recv().unwrap();
     assert!(rx.try_recv().is_err());
     // Race ordering that used to leak: the sender enqueues after the
     // receiver's last empty poll and before the channel is closed.
-    tx.send(counters.charge(vec![2; 20])).unwrap();
+    tx.send(counters.charge(Ok(vec![2; 20]))).unwrap();
     check(30, 2);
     drop(rx);
     check(10, 1);
-    assert!(tx.send(counters.charge(vec![3; 30])).is_err());
+    assert!(tx.send(counters.charge(Ok(vec![3; 30]))).is_err());
     check(10, 1);
     drop(writing);
     check(0, 0);
@@ -139,7 +139,7 @@ fn stuck_sub(
     let (tx, mut rx) = unbounded_channel();
     let counters = Counters::new(&st.tcp);
     if backlog > 0 {
-        tx.send(counters.charge(vec![0u8; backlog])).unwrap();
+        tx.send(counters.charge(Ok(vec![0u8; backlog]))).unwrap();
     }
     counters
         .moved
@@ -497,4 +497,94 @@ async fn an_opening_payload_that_crosses_the_budget_waits_and_is_delivered() {
         assert!(dl_rx.try_recv().is_err(), "no End may be sent");
         assert_eq!(st.tcp.depth.counts(), (bytes, msgs));
     }
+}
+#[tokio::test]
+async fn only_an_empty_write_queue_can_forward_a_small_frame_directly() {
+    let st = empty_state();
+    let counters = Counters::new(&st.tcp);
+    let (tx, mut rx) = unbounded_channel();
+    let mut sub = TcpSub {
+        tx: Some(tx),
+        counters: counters.clone(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sock = Arc::new(TcpStream::connect(listener.local_addr().unwrap()).await.unwrap());
+    let (mut peer, _) = listener.accept().await.unwrap();
+    sock.writable().await.unwrap();
+
+    // The worker owns a frame outside the channel. Publishing the socket
+    // must not let the producer skip the in-flight write.
+    assert!(!sub.enqueue(b"first"));
+    let first = rx.try_recv().unwrap();
+    assert!(rx.is_empty());
+    counters.ready.set(Arc::downgrade(&sock)).unwrap();
+    assert!(!sub.enqueue(b"second"));
+    assert_eq!(st.tcp.depth.counts(), (11, 2));
+    let second = rx.try_recv().unwrap();
+    for frame in [first, second] {
+        stream::write_all(&sock, frame.data.as_deref().unwrap()).await.unwrap();
+    }
+    assert!(!sub.enqueue(b"third"));
+    assert!(rx.is_empty());
+    assert_eq!(st.tcp.depth.counts(), (0, 0));
+    sub.finish();
+    assert!(!sub.enqueue(b"fourth"));
+    assert!(rx.is_empty());
+    drop(sock);
+    assert!(counters.ready.get().unwrap().upgrade().is_none());
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, b"firstsecondthird");
+}
+
+#[tokio::test]
+async fn the_prefix_check_stays_in_charge_until_it_has_a_decision() {
+    let ctx = test_ctx_with(30, "[outbound]\nblock = [\"bittorrent\"]\n");
+    let st = empty_state();
+    let (dl_tx, mut dl_rx) = mpsc::channel(8);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut new = keep(9, 0);
+    new.status = STATUS_NEW;
+    new.dest = Some(v4(listener.local_addr().unwrap().port()));
+    new.data = b"\x13Bit".to_vec();
+    dispatch(&ctx, &st, &dl_tx, new).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut first = [0; 4];
+        peer.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, *b"\x13Bit");
+        let mut rest = keep(9, 0);
+        rest.data = b"Torrent protocol".to_vec();
+        dispatch(&ctx, &st, &dl_tx, rest).await;
+        let Msg::Frame { data, .. } = dl_rx.recv().await.unwrap() else {
+            panic!("expected End")
+        };
+        let (end, _) = parse_frame(&data).unwrap().unwrap();
+        assert_eq!((end.id, end.status, end.option), (9, STATUS_END, OPT_ERROR));
+        let mut leaked = Vec::new();
+        let _ = peer.read_to_end(&mut leaked).await;
+        assert!(leaked.is_empty());
+        assert_eq!(st.tcp.depth.counts(), (0, 0));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn a_short_inline_write_only_queues_the_unsent_bytes() {
+    let st = empty_state();
+    let counters = Counters::new(&st.tcp);
+    let pending = |n| counters.unsent(b"abcdef", n);
+    assert_eq!(pending(Ok(2)).unwrap(), b"cdef");
+    assert_eq!(pending(Ok(6)).unwrap(), b"");
+    assert_eq!(pending(Err(io::ErrorKind::WouldBlock.into())).unwrap(), b"abcdef");
+    assert_eq!(pending(Ok(0)).unwrap_err().kind(), io::ErrorKind::WriteZero);
+    let frame = counters.charge(pending(Err(io::ErrorKind::BrokenPipe.into())).map(<[u8]>::to_vec));
+    assert_eq!(frame.data.as_ref().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(st.tcp.depth.counts(), (0, 1));
+    drop(frame);
+    assert!(st.tcp.depth.is_empty());
 }

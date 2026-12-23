@@ -4,7 +4,8 @@
 //! Layout of one Mux session (the uplink and downlink share one task):
 //!
 //! * an *uplink* future reads plaintext chunks, parses frames and dispatches
-//!   them to the TCP or UDP queues;
+//!   them to the TCP or UDP queues. A short TCP request can go straight
+//!   to the socket once prefix filtering is complete and the queue is empty;
 //! * a *downlink* future owns the writer: every sub-session task sends its
 //!   encoded frames into one bounded `mpsc`, and the writer batches whatever
 //!   is ready (up to ~16 KiB) into a single `write_chunk`;

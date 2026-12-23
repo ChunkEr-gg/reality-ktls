@@ -1,16 +1,17 @@
 //! TCP relay and queue limits for one Mux session. The uplink can wait
 //! for a slow destination without holding a borrow of the sub-session map.
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 
 use super::codec::OPT_ERROR;
 use super::{Msg, PlainWrite, State, Sub, SubKind, Worker, codec, send_end};
 use crate::server::Shared;
+use crate::session::stream;
 use crate::session::vless::Address;
 use crate::util::{spare, turn};
 
@@ -77,9 +78,21 @@ impl TcpSub {
     /// Report whether the uplink needs to wait. Check here while it already
     /// has this sub-session, avoiding a second map lookup on every Keep.
     pub(super) fn enqueue(&self, data: &[u8]) -> bool {
-        self.tx
-            .as_ref()
-            .is_some_and(|tx| tx.send(self.counters.charge(data.to_vec())).is_ok())
+        let Some(tx) = &self.tx else { return false };
+        // The uplink is the sole producer. Skip the worker wakeup for
+        // short requests only after it has drained every earlier write.
+        let pending = if data.len() < super::SMALL_FRAME
+            && self.counters.depth.is_empty()
+            && let Some(sock) = self.counters.ready.get().and_then(Weak::upgrade)
+        {
+            match self.counters.unsent(data, sock.try_write(data)) {
+                Ok([]) => return false,
+                rest => rest.map(<[u8]>::to_vec),
+            }
+        } else {
+            Ok(data.to_vec())
+        };
+        tx.send(self.counters.charge(pending)).is_ok()
             && (self.counters.over_budget() || self.counters.session.over_budget())
     }
 
@@ -107,9 +120,14 @@ impl QueueDepth {
 
     /// True only when this release brings a count back within its limit.
     fn remove(&self, bytes: usize, max_bytes: usize, max_msgs: usize) -> bool {
-        let previous = self.0.fetch_sub(Self::FRAME + bytes as u64, Ordering::Relaxed);
+        let previous = self.0.fetch_sub(Self::FRAME + bytes as u64, Ordering::Release);
         let (total, messages) = Self::unpack(previous);
         messages == max_msgs + 1 || (total > max_bytes && total - bytes <= max_bytes)
+    }
+
+    // Pair with remove: a frame stays charged through its last write.
+    fn is_empty(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
     }
 
     fn counts(&self) -> (usize, usize) {
@@ -180,6 +198,9 @@ struct Counters {
     /// `now_ms()` when the backlog last moved: a write completed, or the queue
     /// went from empty to non-empty.
     moved: AtomicU64,
+    /// The worker publishes this after the prefix check. A weak reference
+    /// lets the worker close the socket independently of the sub-session map.
+    ready: OnceLock<Weak<TcpStream>>,
 }
 
 impl Counters {
@@ -187,12 +208,13 @@ impl Counters {
         Arc::new(Self {
             depth: QueueDepth::default(),
             moved: AtomicU64::new(now_ms()),
+            ready: OnceLock::new(),
             session: Arc::clone(session),
         })
     }
 
-    fn charge(self: &Arc<Self>, data: Vec<u8>) -> QueuedFrame {
-        let n = data.len();
+    fn charge(self: &Arc<Self>, data: io::Result<Vec<u8>>) -> QueuedFrame {
+        let n = data.as_ref().map_or(0, Vec::len);
         if self.depth.add(n) {
             self.moved.store(now_ms(), Ordering::Relaxed);
         }
@@ -200,6 +222,20 @@ impl Counters {
         QueuedFrame {
             data,
             counters: Arc::clone(self),
+        }
+    }
+
+    /// A blocked socket queues the whole frame. A terminal error also
+    /// goes through the worker so it sends the usual error End.
+    fn unsent<'a>(&self, data: &'a [u8], write: io::Result<usize>) -> io::Result<&'a [u8]> {
+        match write {
+            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                self.wrote();
+                Ok(&data[n..])
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(data),
+            Err(e) => Err(e),
         }
     }
 
@@ -233,13 +269,13 @@ impl Counters {
 /// Dropping a failed send, a pending write or the whole queue releases each
 /// frame exactly once.
 struct QueuedFrame {
-    data: Vec<u8>,
+    data: io::Result<Vec<u8>>,
     counters: Arc<Counters>,
 }
 
 impl Drop for QueuedFrame {
     fn drop(&mut self) {
-        self.counters.release(self.data.len());
+        self.counters.release(self.data.as_ref().map_or(0, Vec::len));
     }
 }
 
@@ -369,34 +405,28 @@ async fn tcp_task(
     let id = worker.id;
     let result: io::Result<()> = async {
         let stream = shared.outbound.dial_tcp(&dest.0.host(), dest.1, &shared.local).await?;
-        let (r, mut w) = stream.into_split();
+        let sock = Arc::new(stream);
         let up = async {
             let mut sniff = crate::outbound::BtTcpSniff::new(shared.outbound.block_bittorrent());
             while let Some(frame) = data_rx.recv().await {
-                if sniff.blocks(&frame.data) {
+                let data = frame.data.as_ref().map_err(|e| e.kind())?;
+                if sniff.blocks(data) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked: bittorrent"));
                 }
-                // Stamped after every partial write, not once per frame: a
-                // destination taking a large frame a little at a time is slow,
-                // not stalled, and `reap` must not cut off the rest.
-                let mut rest = &frame.data[..];
-                while !rest.is_empty() {
-                    let n = w.write(rest).await?;
-                    if n == 0 {
-                        return Err(io::ErrorKind::WriteZero.into());
-                    }
-                    rest = &rest[n..];
-                    counters.wrote();
+                // Keep the frame charged until the last byte is written.
+                // Each partial write restarts the stall timer.
+                stream::write_all_counted(&sock, data, |_| counters.wrote()).await?;
+                if !sniff.active() && counters.ready.get().is_none() {
+                    let _ = counters.ready.set(Arc::downgrade(&sock));
                 }
             }
-            // Channel closed: the sub-session was ended by the client.
-            w.shutdown().await
+            stream::try_shutdown_write(&sock)
         };
         let down = async {
             // Read up to the writer's current chunk cap (scaling from 8 KiB
             // during Vision to 16 KiB once Vision finishes).
             loop {
-                turn::readable(r.as_ref()).await?;
+                turn::readable(&sock).await?;
                 let payload = counters
                     .session
                     .cap
@@ -404,7 +434,7 @@ async fn tcp_task(
                     .saturating_sub(8)
                     .clamp(1, 16 * 1024 - 8);
                 let mut buf = spare::take();
-                let read = r.try_read(&mut buf[..payload]).map(|n| {
+                let read = sock.try_read(&mut buf[..payload]).map(|n| {
                     let mut f = Vec::with_capacity(8 + n);
                     codec::encode_tcp(&mut f, id, &buf[..n]);
                     (n, f)
