@@ -29,7 +29,7 @@ pub(super) type Destination = (Address, u16);
 pub(super) async fn session(
     mut local: TcpStream,
     peer: SocketAddr,
-    dialer: Rc<Dialer>,
+    dialer: Arc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: &Reporter,
@@ -451,7 +451,7 @@ async fn associate(
     mut control: TcpStream,
     peer: SocketAddr,
     port: u16,
-    dialer: Rc<Dialer>,
+    dialer: Arc<Dialer>,
     opts: ClientOptions,
     limit: Arc<Semaphore>,
     report: &Reporter,
@@ -508,8 +508,8 @@ async fn associate(
                 let _ = tx.try_send(request);
                 xudp_tx = Some(tx);
                 let answers = Answers::new(&socket, source);
-                let dialer = Rc::clone(&dialer);
-                let report = Rc::clone(report);
+                let dialer = Arc::clone(&dialer);
+                let report = Arc::clone(report);
                 tasks.spawn_local(async move {
                     if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
                         report(Event::SessionError(format!("SOCKS5 XUDP tunnel: {e}")));
@@ -529,8 +529,8 @@ async fn associate(
                 continue;
             };
             let answers = Answers::new(&socket, source);
-            let dialer = Rc::clone(&dialer);
-            let report = Rc::clone(report);
+            let dialer = Arc::clone(&dialer);
+            let report = Arc::clone(report);
             tasks.spawn_local(async move {
                 if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, answers }, &dest).await {
                     report(Event::SessionError(format!("SOCKS5 UDP tunnel: {e}")));

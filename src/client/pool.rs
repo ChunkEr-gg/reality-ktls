@@ -12,10 +12,9 @@
 //! A connection that finds no spare opens a tunnel and takes whichever one is
 //! ready first: that may be a refill started for an earlier connection.
 
-use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::oneshot;
@@ -81,6 +80,8 @@ struct Spares<T> {
     /// Connections per second of recent use: (start of the second, count).
     demand: VecDeque<(Instant, usize)>,
     retry_at: Option<Instant>,
+    /// Whether the task that ages spares out is running.
+    kept: bool,
 }
 
 impl<T> Spares<T> {
@@ -92,6 +93,7 @@ impl<T> Spares<T> {
             opening: 0,
             demand: VecDeque::new(),
             retry_at: None,
+            kept: false,
         }
     }
 
@@ -198,21 +200,22 @@ impl<T> Spares<T> {
     }
 }
 
+/// Shared by all threads that carry connections. Each opens tunnels for its own
+/// connections and for the pool, and may be handed one opened by another.
 pub struct Dialer {
     profile: Profile,
     connect_timeout: Duration,
-    spares: RefCell<Spares<Opened>>,
-    /// Whether the task that ages spares out is running.
-    kept: Cell<bool>,
+    max: usize,
+    spares: Mutex<Spares<Opened>>,
 }
 
 impl Dialer {
-    pub fn new(profile: Profile, opts: &ClientOptions) -> Rc<Self> {
-        Rc::new(Dialer {
+    pub fn new(profile: Profile, opts: &ClientOptions) -> Arc<Self> {
+        Arc::new(Dialer {
             profile,
             connect_timeout: opts.connect_timeout,
-            spares: RefCell::new(Spares::new(opts.spare_tunnels)),
-            kept: Cell::new(false),
+            max: opts.spare_tunnels,
+            spares: Mutex::new(Spares::new(opts.spare_tunnels)),
         })
     }
 
@@ -220,25 +223,32 @@ impl Dialer {
         &self.profile.uuid
     }
 
+    fn spares(&self) -> MutexGuard<'_, Spares<Opened>> {
+        self.spares.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// A tunnel ready for its request, at the latest by `deadline`: a spare if
     /// there is one, else the first to open.
-    pub async fn open(self: &Rc<Self>, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
-        if self.spares.borrow().max == 0 {
+    pub async fn open(self: &Arc<Self>, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
+        if self.max == 0 {
             return tunnel::open_by(&self.profile, allow_vision, deadline).await;
         }
+        // Under one lock, so that no tunnel another thread opens slips in
+        // between. The clock is read inside it as well: a spare must not look
+        // as if it came from the future.
         let (spare, peak) = {
+            let mut spares = self.spares();
             let now = Now::get();
-            let mut spares = self.spares.borrow_mut();
             spares.used(now);
-            (spares.take(now, Opened::is_live), spares.peak(now))
+            let spare = spares.take(now, Opened::is_live).ok_or_else(|| spares.wait());
+            (spare, spares.peak(now))
         };
         let opened = match spare {
-            Some(spare) => {
+            Ok(spare) => {
                 self.fill(peak);
                 Ok(spare)
             }
-            None => {
-                let first = self.spares.borrow_mut().wait();
+            Err(first) => {
                 self.dial(deadline);
                 self.fill(peak);
                 match timeout_at(deadline + GRACE, first).await {
@@ -247,13 +257,13 @@ impl Dialer {
                 }
             }
         };
-        opened.map(|tunnel| tunnel.restrict_vision(allow_vision))
+        opened?.adopt(allow_vision)
     }
 
     /// Opens tunnels in the background until there are `want` spares.
-    fn fill(self: &Rc<Self>, want: usize) {
+    fn fill(self: &Arc<Self>, want: usize) {
         let missing = {
-            let mut spares = self.spares.borrow_mut();
+            let mut spares = self.spares();
             let missing = spares.shortfall(want, Now::get());
             spares.opening += missing;
             missing
@@ -264,38 +274,38 @@ impl Dialer {
     }
 
     /// Opens one tunnel in the background, already counted in `opening`.
-    fn dial(self: &Rc<Self>, deadline: Instant) {
-        let this = Rc::clone(self);
+    fn dial(self: &Arc<Self>, deadline: Instant) {
+        let this = Arc::clone(self);
         tokio::task::spawn_local(async move {
             let opened = tunnel::open_by(&this.profile, true, deadline).await;
-            let surplus = this.spares.borrow_mut().settle(Now::get(), opened);
+            let surplus = this.spares().settle(Now::get(), opened);
             if let Some(tunnel) = surplus {
                 tunnel.discard().await;
             }
         });
-        if !self.kept.replace(true) {
-            tokio::task::spawn_local(Rc::clone(self).keep());
+        if !std::mem::replace(&mut self.spares().kept, true) {
+            tokio::task::spawn_local(Arc::clone(self).keep());
         }
     }
 
     /// Closes spares that aged out and keeps one warm while demand is recent.
-    async fn keep(self: Rc<Self>) {
+    async fn keep(self: Arc<Self>) {
         loop {
             tokio::time::sleep(TICK).await;
-            let now = Now::get();
-            let (old, warm, idle) = {
-                let mut spares = self.spares.borrow_mut();
+            let (old, warm) = {
+                let mut spares = self.spares();
+                let now = Now::get();
                 let old = spares.expire(now);
                 let warm = spares.peak(now).min(1);
-                (old, warm, warm == 0 && spares.ready.is_empty() && spares.opening == 0)
+                // Decided under the lock: a dial on another thread starts a
+                // new task from here on.
+                spares.kept = warm > 0 || !spares.ready.is_empty() || spares.opening > 0;
+                (old, spares.kept.then_some(warm))
             };
             for spare in old {
                 tokio::task::spawn_local(spare.discard());
             }
-            if idle {
-                self.kept.set(false);
-                return;
-            }
+            let Some(warm) = warm else { return };
             self.fill(warm);
         }
     }
@@ -305,7 +315,9 @@ impl Dialer {
 mod tests {
     use super::*;
     use crate::client::tests::with_test_server;
+    use std::cell::{Cell, RefCell};
     use std::net::SocketAddr;
+    use std::rc::Rc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;
@@ -602,7 +614,7 @@ mod tests {
     }
 
     /// Runs `test` with a dialer whose server connections pass through a relay.
-    async fn with_dialer<F: Future<Output = ()>>(spare_tunnels: usize, test: impl FnOnce(Rc<Dialer>, Relay) -> F) {
+    async fn with_dialer<F: Future<Output = ()>>(spare_tunnels: usize, test: impl FnOnce(Arc<Dialer>, Relay) -> F) {
         LocalSet::new()
             .run_until(async {
                 with_test_server(async |server, link, pin| {
@@ -624,8 +636,8 @@ mod tests {
         Instant::now() + Duration::from_secs(5)
     }
 
-    fn ready(d: &Rc<Dialer>) -> usize {
-        d.spares.borrow().ready.len()
+    fn ready(d: &Dialer) -> usize {
+        d.spares().ready.len()
     }
 
     /// Sends one proxied connection through `tunnel` and checks its answer.
@@ -676,12 +688,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spare_opened_on_another_thread_does_not_depend_on_it() {
+        with_dialer(4, |dialer, _relay| async move {
+            let (blocked, go_on) = std::sync::mpsc::channel::<()>();
+            let (stopping, stopped) = std::sync::mpsc::channel();
+            let theirs = Arc::clone(&dialer);
+            let opener = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build_local(Default::default())
+                    .unwrap();
+                runtime.block_on(async {
+                    let _ = theirs.open(true, soon()).await.unwrap();
+                    until("a spare is ready", || ready(&theirs) == 1).await;
+                });
+                // Its runtime still exists, but nothing drives it.
+                stopping.send(()).unwrap();
+                let _ = go_on.recv();
+            });
+            until("the other thread opened a spare", || stopped.try_recv().is_ok()).await;
+            let tunnel = dialer.open(true, soon()).await.unwrap();
+            assert_carries_traffic(tunnel, &dialer).await;
+            drop(blocked);
+            opener.join().unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_spare_the_server_closed_is_skipped() {
         with_dialer(4, |dialer, relay| async move {
             let _ = dialer.open(true, soon()).await.unwrap();
             until("a spare is ready", || ready(&dialer) == 1).await;
             relay.cut.notify_waiters();
-            until("its close arrives", || !dialer.spares.borrow().ready[0].1.is_live()).await;
+            until("its close arrives", || !dialer.spares().ready[0].1.is_live()).await;
             let before = *relay.accepted.borrow();
             let tunnel = dialer.open(true, soon()).await.unwrap();
             assert!(*relay.accepted.borrow() > before);
@@ -707,7 +747,7 @@ mod tests {
             with_dialer(spares, |mut dialer, relay| async move {
                 relay.stall.set(usize::MAX);
                 let limit = Duration::from_millis(200);
-                Rc::get_mut(&mut dialer).unwrap().connect_timeout = limit;
+                Arc::get_mut(&mut dialer).unwrap().connect_timeout = limit;
                 let start = Instant::now();
                 let error = dialer.open(true, start + limit).await.err().unwrap();
                 assert!(start.elapsed() < 3 * limit);
@@ -715,7 +755,7 @@ mod tests {
                 assert_eq!(error.to_string(), "TLS handshake timed out", "with {spares} spares");
                 // Even when a later tunnel is still being opened.
                 if spares > 0 {
-                    dialer.spares.borrow_mut().opening += 1;
+                    dialer.spares().opening += 1;
                     let start = Instant::now();
                     let late = dialer.open(true, start + limit).await.err().unwrap();
                     assert!(start.elapsed() < 3 * limit);

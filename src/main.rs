@@ -20,6 +20,7 @@ mod session;
 mod share;
 mod tls;
 mod util;
+mod worker;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
