@@ -244,11 +244,15 @@ when there is something to read and gives it back before it waits, so an idle
 stream holds none and busy streams share memory that is still in the cache. So
 does the download of a Mux TCP sub-session. In userspace TLS
 without Vision framing it reads straight into the place the plaintext has on
-the wire and seals it there: one record at a time until a read fills one, then
-up to four at once. Four records are a little longer than the largest packet
-(64 KiB). When a read filled one record or more and `FIONREAD` says that more
-is there, the write has `MSG_MORE`, so that their end shares a packet with the next
-write. Only bytes that are certain to follow count: not the end of the stream,
+the wire and seals it there. The first read takes one record. After a full
+record the next read may fill the buffer, initially four records. A full
+four-record read with more data already queued can grow the buffer to eight
+records between writes. At most eight buffers per worker can grow, including
+those waiting on writes and those in the spare pool. Dropping a buffer returns
+its permit even on cancellation. This adds at most about 512 KiB per worker.
+Vision keeps its 8 KiB framing limit and a pending kernel handoff still reads
+one record. When a read filled one record or more and `FIONREAD` says more is
+there, `MSG_MORE` lets the end share a packet with the next write. Only bytes that are certain to follow count: not the end of the stream,
 and on the way in not a next record, which may turn out to be empty.
 
 `Rx` starts with a small buffer (4 KiB, also from the spares) and doubles it
@@ -304,6 +308,11 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   slow client link the queue is always full, and a reply that joins it waits until all of
   it is sent. Smaller frames pass the ones that wait for that room. A UDP sub-session reuses its last IPv4 literal
   destination for 5 s. Named destinations honor the shared DNS cache TTL.
+  Short TCP requests under 2 KiB can use one nonblocking write from the
+  dispatcher once the worker finishes prefix filtering and all earlier
+  writes. The worker owns the socket. A blocked write queues the full frame,
+  a short write queues the remaining suffix, and a terminal error goes to
+  the worker for the usual error response.
   Each queued TCP frame counts against the byte and message limits of its
   sub-session and the session as a whole. The frame owns this charge until
   its write completes or the frame is dropped, including failed sends and
