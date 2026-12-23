@@ -488,9 +488,9 @@ pub mod turn {
         coop::consume_budget().await;
     }
 
-    /// `next`, then waits until `sock` may have something to read. For one
-    /// task per socket: only the last one to wait is woken. That is what makes
-    /// it cheaper than `TcpStream::readable`, which keeps a list.
+    /// Waits until `sock` may have something to read. For one task per socket:
+    /// only the last one to wait is woken. That is what makes it cheaper than
+    /// `TcpStream::readable`, which keeps a list.
     pub async fn readable(sock: &TcpStream) -> io::Result<()> {
         poll_fn(|cx| sock.poll_read_ready(cx)).await
     }

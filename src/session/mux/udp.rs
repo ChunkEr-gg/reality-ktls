@@ -249,7 +249,7 @@ impl XudpCache {
     }
 
     /// Takes a lease on the association for `key`, creating it if needed.
-    /// The bool is whether the socket is cached (and so must be `release`d).
+    /// `Some(hub)` means the socket is cached (and so must be `release`d).
     fn acquire(&self, key: CacheKey) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
         self.acquire_at(key, Instant::now())
     }

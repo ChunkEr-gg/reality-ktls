@@ -1,4 +1,4 @@
-//! XTLS Vision padding (server side), behaviourally
+//! XTLS Vision padding (shared by server and client), behaviourally
 //! matching Xray-core proxy/proxy.go. See DESIGN.md "Vision".
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

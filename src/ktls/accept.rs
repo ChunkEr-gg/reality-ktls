@@ -1,5 +1,6 @@
-//! rustls (aws-lc-rs, X25519MLKEM768 first, TLS 1.3 +
-//! 1.2) handshake driven one TLS record at a time.
+//! rustls (aws-lc-rs, X25519MLKEM768 first, TLS 1.3 + 1.2) handshake.
+//! Uses single-record reads when kTLS RX may take over on TLS 1.3, and
+//! buffered `RecReader` reads otherwise.
 
 use std::io;
 use std::sync::Arc;
