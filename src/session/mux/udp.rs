@@ -734,6 +734,13 @@ fn append_udp_reply(message: &mut Vec<u8>, id: u16, src: SocketAddr, data: &[u8]
 
 // ------------------------------------------------------------ plain UDP
 
+/// A full batch from the configured peer shows that a single scheduling
+/// delay can fill this socket. Other sources cannot trigger the increase.
+fn reply_burst(target: SocketAddr, batch: &[(&[u8], SocketAddr)]) -> bool {
+    const BURST: usize = 32;
+    batch.len() >= BURST && batch.iter().filter(|(_, src)| *src == target).nth(BURST - 1).is_some()
+}
+
 /// The datagrams that came from `target`, each behind its length.
 fn plain_replies(target: SocketAddr, batch: &[(&[u8], SocketAddr)]) -> Vec<u8> {
     let ours = || batch.iter().filter(|(_, src)| *src == target).map(|&(data, _)| data);
@@ -802,8 +809,17 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
         Ok::<(), io::Error>(())
     };
     let down = async {
+        let mut burst = false;
         loop {
-            let replies = sock.recv_batch(|batch| plain_replies(target, batch)).await?;
+            let replies = sock
+                .recv_batch(|batch| {
+                    if !burst && reply_burst(target, batch) {
+                        burst = true;
+                        sock.allow_reply_burst();
+                    }
+                    plain_replies(target, batch)
+                })
+                .await?;
             // A datagram has one length prefix, however many writes it takes.
             // The stream's cap can change after each.
             let mut rest = &replies[..];

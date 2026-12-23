@@ -585,6 +585,17 @@ impl DualUdp {
         }
     }
 
+    /// A private VLESS socket may pause for a slow tunnel. For a busy
+    /// responder allow one more default queue of scheduling slack, capped
+    /// at 512 KiB after Linux doubles the requested size.
+    pub fn allow_reply_burst(&self) {
+        let current = self.receive_buffer();
+        let request = current.min(256 * 1024);
+        if current > 0 && current < request * 2 {
+            let _ = setsockopt_int(self.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, request);
+        }
+    }
+
     pub fn receive_buffer(&self) -> i32 {
         getsockopt_i32(self.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap_or(0)
     }
