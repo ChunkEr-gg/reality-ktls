@@ -842,15 +842,17 @@ impl<'a> Tx<'a> {
 
     /// Optimal read buffer chunk for TCP relays feeding `write_chunk`: 8 KiB
     /// while Vision is framing, 16 KiB for the single record before kernel
-    /// takeover, and 64 KiB in userspace TLS so up to 4 records are sealed and
-    /// flushed in one write syscall.
+    /// takeover, and up to eight records in one write once userspace TLS
+    /// has a full batch with more queued behind it.
     pub fn max_read_chunk(&self) -> usize {
         if self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed) {
             8192
-        } else if self.kernel_ok && matches!(self.mode, TxMode::Pending(_) | TxMode::Soft(_)) {
-            16 * 1024
-        } else {
+        } else if matches!(self.mode, TxMode::Raw | TxMode::Kernel) {
             64 * 1024
+        } else if self.kernel_ok {
+            MAX_PLAINTEXT
+        } else {
+            spare::RECORDS * MAX_PLAINTEXT
         }
     }
 
@@ -862,28 +864,29 @@ impl<'a> Tx<'a> {
             return Ok(false);
         }
         // Empty while there is nothing to send.
-        let mut buf = Vec::new();
+        let mut buf = spare::Buffer::default();
         let mut records = 1;
         while !self.bypasses_userspace() {
             let mut waiting = pin!(turn::readable(from));
             match turn::at_once(&mut waiting).await {
                 Some(ready) => ready?,
                 None => {
-                    if !buf.is_empty() {
+                    if !buf.bytes.is_empty() {
                         spare::give(std::mem::take(&mut buf));
                     }
                     self.out = Vec::new();
                     waiting.await?;
                 }
             }
-            if buf.is_empty() {
+            if buf.bytes.is_empty() {
                 buf = spare::take();
             }
             let framed = self.vision.as_ref().is_some_and(|v| v.mode() == VisionMode::Framed);
             let read = if framed || matches!(self.mode, TxMode::Kernel | TxMode::Raw) {
-                from.try_read(&mut buf[..self.max_read_chunk()]).map(|n| (n, 0, false))
+                from.try_read(&mut buf.bytes[..self.max_read_chunk()])
+                    .map(|n| (n, 0, false))
             } else {
-                self.read_records(from, &mut buf, records)
+                self.read_records(from, &mut buf.bytes, records)
             };
             let (n, wire, more) = match read {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -901,19 +904,22 @@ impl<'a> Tx<'a> {
                 // As it goes, not at the end: the caller may be dropped with
                 // several records on their way.
                 let mut left = n;
-                self.write_wire(&buf[..wire], more, |written| {
+                self.write_wire(&buf.bytes[..wire], more, |written| {
                     let part = left.min(written);
                     left -= part;
                     sent(part);
                 })
                 .await?;
+                if more {
+                    buf.grow(n);
+                }
                 self.try_kernel();
             } else {
-                self.write_chunk(&buf[..n]).await?;
+                self.write_chunk(&buf.bytes[..n]).await?;
                 sent(n);
             }
         }
-        if !buf.is_empty() {
+        if !buf.bytes.is_empty() {
             spare::give(buf);
         }
         Ok(false)
@@ -932,14 +938,15 @@ impl<'a> Tx<'a> {
         let size = sealer.overhead() + MAX_PLAINTEXT;
         let prefix = self.prefix.as_ref().map_or(&[][..], |p| p);
         buf[lead..][..prefix.len()].copy_from_slice(prefix);
-        let mut taken = prefix.len();
-        let mut places: [_; spare::RECORDS] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
-        for (place, record) in places.iter_mut().zip(buf.chunks_exact_mut(size)) {
-            *place = IoSliceMut::new(&mut record[lead..][..MAX_PLAINTEXT][std::mem::take(&mut taken)..]);
-        }
         let n = if records == 1 {
-            from.try_read(&mut places[0])?
+            from.try_read(&mut buf[lead..][prefix.len()..MAX_PLAINTEXT])?
         } else {
+            let mut taken = prefix.len();
+            let records = records.min(buf.len() / size);
+            let mut places: [_; spare::RECORDS] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
+            for (place, record) in places.iter_mut().zip(buf.chunks_exact_mut(size)).take(records) {
+                *place = IoSliceMut::new(&mut record[lead..][..MAX_PLAINTEXT][std::mem::take(&mut taken)..]);
+            }
             from.try_read_vectored(&mut places[..records])?
         };
         if n == 0 {
@@ -1858,11 +1865,35 @@ mod tests {
                 tx.set_prefix(prefix);
             }
             let mut buf = spare::take();
-            let (n, wire, _) = tx.read_records(&from, &mut buf, spare::RECORDS).unwrap();
+            let (n, wire, _) = tx.read_records(&from, &mut buf.bytes, spare::RECORDS).unwrap();
             assert_eq!(n, data.len());
-            let (got, lens) = opened(buf[..wire].to_vec());
+            let (got, lens) = opened(buf.bytes[..wire].to_vec());
             assert!(got == [prefix, &data].concat());
             assert_eq!(lens, [MAX_PLAINTEXT, 100 + prefix.len()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_record_count_respects_both_buffer_sizes_and_the_response_prefix() {
+        let data: Vec<_> = (0..spare::RECORDS * MAX_PLAINTEXT).map(|i| (i % 251) as u8).collect();
+        for large in [false, true] {
+            let ((sock, _peer), (from, _origin)) = (socket_pair().await, holding(&data).await);
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            let prefix = [1, 0];
+            tx.set_prefix(prefix);
+            let mut buf = spare::take();
+            if large {
+                buf.grow(data.len());
+            }
+            let records = if large { spare::RECORDS } else { 4 };
+            let (n, wire, more) = tx.read_records(&from, &mut buf.bytes, spare::RECORDS).unwrap();
+            assert_eq!(n + prefix.len(), records * MAX_PLAINTEXT);
+            assert!(more);
+            let (got, sizes) = opened(buf.bytes[..wire].to_vec());
+            assert_eq!(sizes, vec![MAX_PLAINTEXT; records]);
+            assert_eq!(got[..2], prefix);
+            assert_eq!(got[2..], data[..n]);
         }
     }
 
