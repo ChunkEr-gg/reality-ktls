@@ -1171,6 +1171,25 @@ pub(crate) mod tests {
         v
     }
 
+    /// The field at `offset` of `struct tcp_info`: 136 is `tcpi_segs_out`,
+    /// 156 `tcpi_data_segs_out`.
+    pub(crate) fn tcp_info(sock: &TcpStream, offset: usize) -> u32 {
+        let mut info = [0_u8; 256];
+        let mut len = info.len() as libc::socklen_t;
+        // SAFETY: `info` and `len` are valid for the call.
+        let r = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        assert!(r == 0 && len as usize >= offset + 4);
+        u32::from_ne_bytes(info[offset..offset + 4].try_into().unwrap())
+    }
+
     /// Listeners accept on connect (no TCP_DEFER_ACCEPT); relayed streams
     /// get TCP_NODELAY and TCP_NOTSENT_LOWAT.
     #[tokio::test]

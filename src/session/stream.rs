@@ -1245,7 +1245,9 @@ impl PlainWrite for Tx<'_> {
                 sealer
                     .seal(CT_ALERT, &[1, 0], 0, &mut self.out)
                     .map_err(|e| io::Error::other(format!("seal: {e:?}")))?;
-                self.flush().await?;
+                // The FIN below follows at once and takes the alert along.
+                self.write_wire(&self.out, true, |_| {}).await?;
+                self.out.clear();
             }
             TxMode::Kernel => sol::send_close_notify(self.sock).await?,
             TxMode::Raw => {}
@@ -1332,6 +1334,28 @@ mod tests {
             }
         }
         assert_eq!(seen, (0..40).collect::<Vec<u8>>());
+    }
+
+    #[tokio::test]
+    async fn the_closing_alert_and_the_fin_share_a_packet() {
+        let sent = |sock: &TcpStream| crate::net::tests::tcp_info(sock, 136);
+        // A thread held up for 200 ms between the two would send them apart.
+        let mut packets = Vec::new();
+        for _ in 0..3 {
+            let (out, mut peer) = socket_pair().await;
+            out.set_nodelay(true).unwrap();
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut tx = Tx::new(&out, keys(), false, &traffic, &activity).unwrap();
+            let before = sent(&out);
+            tx.close().await.unwrap();
+            let mut wire = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire)
+                .await
+                .unwrap();
+            assert_eq!(wire.len(), record::HEADER_LEN + 2 + 1 + 16);
+            packets.push(sent(&out) - before);
+        }
+        assert!(packets.contains(&1), "{packets:?}");
     }
 
     #[tokio::test]
