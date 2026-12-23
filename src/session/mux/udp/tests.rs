@@ -551,3 +551,17 @@ async fn a_peer_answering_from_an_unregistered_address_is_delivered() {
     assert_eq!(frame.data, b"hello");
     assert_eq!(frame.dest, Some(socket_address(peer.local_addr().unwrap())));
 }
+
+#[test]
+fn only_replies_from_the_target_trigger_the_larger_receive_window() {
+    let peer: SocketAddr = "127.0.0.1:53".parse().unwrap();
+    let other: SocketAddr = "127.0.0.1:54".parse().unwrap();
+    let mut batch = [(&b"x"[..], peer); 33];
+    assert!(!reply_burst(peer, &batch[..31]));
+    assert!(reply_burst(peer, &batch[..32]));
+    batch[0].1 = other;
+    assert!(!reply_burst(peer, &batch[..32]));
+    assert!(reply_burst(peer, &batch));
+    assert!(!reply_burst(other, &batch));
+    assert_eq!(plain_replies(peer, &batch), [0, 1, b'x'].repeat(32));
+}
