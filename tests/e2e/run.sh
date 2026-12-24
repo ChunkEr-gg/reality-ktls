@@ -283,6 +283,27 @@ xray_client reality 11080 "$(reality_out r $PORT $RUUID "$PUB" $SID xtls-rprx-vi
 xray_client ktls    11081 "$(ktls_out k $PORT $KUUID '')" || exit 2
 xray_client reality-novision 11091 "$(reality_out r $PORT $RUUID "$PUB" $SID '')" || exit 2
 
+# --- the built-in client with a REALITY server of Xray ----------------------------
+cat > xray-server.json <<EOF || exit 2
+{"log": {"loglevel": "info"},
+ "inbounds": [{"listen": "127.0.0.1", "port": 18454, "protocol": "vless",
+   "settings": {"clients": [{"id": "$RUUID", "flow": "xtls-rprx-vision"}], "decryption": "none"},
+   "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
+     "dest": "127.0.0.1:$COVER_PORT", "serverNames": ["cover.test"], "privateKey": "$PK", "shortIds": ["$SID"]}}}],
+ "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]}
+EOF
+"$XRAY" run -c xray-server.json > xray-server.log 2>&1 &
+wait_port 18454 "$!" || exit 2
+sed "s/:$PORT?/:18454?/" native-reality.link > native-xray.link || exit 2
+native_client xray 11109 native-xray.link || exit 2
+expect_small C 11109 http://127.0.0.1:18080/small.txt \
+  && pass "native client with an Xray server" || fail "native client with an Xray server"
+if got=$(C 11109 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1) && [ "$got" = "$want" ]; then
+  pass "native client with an Xray server, Vision download"
+else
+  fail "native client with an Xray server, Vision download"
+fi
+
 # --- 1. small file over IP and domain destinations --------------------------------
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
   expect_small C "$p" http://127.0.0.1:18080/small.txt && pass "$n small file (IPv4 dest)" || fail "$n small file (IPv4)"

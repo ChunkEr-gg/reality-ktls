@@ -281,11 +281,7 @@ fn parse_server_hello<'a>(msg: &'a [u8], expected_session_id: &[u8; 32]) -> Opti
     let mut got_version = false;
     let mut key_share: Option<(u16, &'a [u8])> = None;
     while !exts.is_empty() {
-        let header = exts.get(..4)?;
-        let kind = u16::from_be_bytes([header[0], header[1]]);
-        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        let (data, rest) = exts.get(4..)?.split_at_checked(len)?;
-        exts = rest;
+        let (kind, data) = extension(&mut exts)?;
         match kind {
             0x002b => {
                 if got_version || data != [3, 4] {
@@ -361,7 +357,11 @@ fn handshake_message(buf: &[u8], kind: u8) -> io::Result<Option<&[u8]>> {
         return Ok(None);
     }
     if buf[0] != kind {
-        return Err(invalid("unexpected REALITY handshake message"));
+        // Websites may compress their certificate or ask for one.
+        return Err(match kind {
+            8 | 11 => unauthenticated(),
+            _ => invalid("unexpected REALITY handshake message"),
+        });
     }
     let Some(len) = u24(&buf[1..]) else {
         return Ok(None);
@@ -372,20 +372,34 @@ fn handshake_message(buf: &[u8], kind: u8) -> io::Result<Option<&[u8]>> {
     Ok(buf.get(..4 + len))
 }
 
+fn extension<'a>(input: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
+    let (&[k0, k1, l0, l1], rest) = input.split_first_chunk()?;
+    let (data, rest) = rest.split_at_checked(u16::from_be_bytes([l0, l1]).into())?;
+    *input = rest;
+    Some((u16::from_be_bytes([k0, k1]), data))
+}
+
 fn check_extensions(body: &[u8]) -> io::Result<()> {
-    // This backend sends either no extensions or one selected ALPN.
-    match body {
-        b"\x00\x00" | b"\x00\x09\x00\x10\x00\x05\x00\x03\x02h2" | b"\x00\x0f\x00\x10\x00\x0b\x00\x09\x08http/1.1" => {
-            Ok(())
+    let harmless = || {
+        let (len, mut exts) = body.split_first_chunk()?;
+        if usize::from(u16::from_be_bytes(*len)) != exts.len() {
+            return None;
         }
-        _ => Err(invalid("invalid REALITY EncryptedExtensions")),
-    }
+        while !exts.is_empty() {
+            match extension(&mut exts)? {
+                // The name was used, the groups that the server prefers, one ALPN.
+                (0x0000, b"") | (0x000a, _) | (0x0010, b"\x00\x03\x02h2" | b"\x00\x09\x08http/1.1") => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    };
+    harmless().ok_or_else(unauthenticated)
 }
 
 fn verify_certificate(body: &[u8], auth_key: &[u8; 32]) -> io::Result<[u8; 32]> {
-    let error = || invalid("REALITY certificate did not authenticate (check the public key, short ID and clock)");
-    let (key, binding) = certificate_fields(body).ok_or_else(error)?;
-    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA512, auth_key), &key, binding).map_err(|_| error())?;
+    let (key, binding) = certificate_fields(body).ok_or_else(unauthenticated)?;
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA512, auth_key), &key, binding).map_err(|_| unauthenticated())?;
     Ok(key)
 }
 
@@ -437,6 +451,11 @@ fn der<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
     Some(body)
 }
 
+/// The server did not know us, and let its website answer.
+fn unauthenticated() -> io::Error {
+    invalid("REALITY server did not authenticate (check the public key, short ID and clock)")
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -465,6 +484,34 @@ mod tests {
                 shared_secret(&client, &mlkem, parsed_group, parsed_share).unwrap(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn only_extensions_that_ask_nothing_of_us_are_accepted() {
+        for good in [
+            &b"\x00\x00"[..],
+            b"\x00\x09\x00\x10\x00\x05\x00\x03\x02h2",
+            b"\x00\x0f\x00\x10\x00\x0b\x00\x09\x08http/1.1",
+            // Xray says that it used the name.
+            b"\x00\x04\x00\x00\x00\x00",
+            b"\x00\x0d\x00\x00\x00\x00\x00\x10\x00\x05\x00\x03\x02h2",
+            // The groups that the server would rather have.
+            b"\x00\x08\x00\x0a\x00\x04\x00\x02\x00\x1d",
+        ] {
+            assert!(check_extensions(good).is_ok(), "{good:02x?}");
+        }
+        for bad in [
+            &b""[..],
+            b"\x00\x01\x00",
+            b"\x00\x04\x00\x00\x00\x01",
+            b"\x00\x09\x00\x10\x00\x05\x00\x03\x02h3",
+            // A limit on the size of our records, and settings that we would have to answer.
+            b"\x00\x06\x00\x1c\x00\x02\x40\x01",
+            b"\x00\x04\x44\xcd\x00\x00",
+        ] {
+            let error = check_extensions(bad).unwrap_err().to_string();
+            assert!(error.contains("check the public key"), "{bad:02x?}: {error}");
         }
     }
 }
