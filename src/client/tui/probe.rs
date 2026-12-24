@@ -55,6 +55,13 @@ pub fn run(socks: SocketAddr, host: &str, port: u16) -> Result<Report, String> {
     Ok(Report { first, rtt })
 }
 
+/// Connects to `host` through the SOCKS5 proxy at `socks`.
+pub fn dial(socks: SocketAddr, host: &str, port: u16, deadline: Instant) -> io::Result<TcpStream> {
+    let mut sock = TcpStream::connect_timeout(&socks, LIMIT)?;
+    connect(&mut sock, host, port, deadline)?;
+    Ok(sock)
+}
+
 fn connect(sock: &mut TcpStream, host: &str, port: u16, deadline: Instant) -> io::Result<()> {
     let refused = || io::Error::from(io::ErrorKind::ConnectionReset);
     sock.write_all(&[5, 1, 0])?;

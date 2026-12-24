@@ -82,12 +82,21 @@ fn key_line<'a>(keys: &[(&'a str, &'a str)]) -> Line<'a> {
 }
 
 fn draw_title(frame: &mut Frame, app: &App, area: Rect) {
-    let name = concat!(" reality-ktls ", env!("CARGO_PKG_VERSION"));
-    frame.render_widget(Line::raw(name).bold(), area);
     let status = match &app.running {
         Some(running) => Span::styled(format!("● Running {} ", duration(running.since.elapsed())), GOOD),
         None => Span::styled("○ Not connected ", DIM),
     };
+    let mut title = Line::from(concat!(" reality-ktls ", env!("CARGO_PKG_VERSION")).bold());
+    if let Some(release) = &app.updater.newer {
+        let out = Span::raw(format!("  {} is out", release.version));
+        let key = [Span::raw("  "), Span::styled("u", KEY), Span::raw(" update")];
+        let rest = Line::from(key.to_vec()).width() + 1 + status.width();
+        if title.width() + out.width() + rest <= usize::from(area.width) {
+            title.push_span(out);
+        }
+        title.extend(key);
+    }
+    frame.render_widget(title, area);
     frame.render_widget(Line::from(status).right_aligned(), area);
 }
 
@@ -281,6 +290,18 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             ];
             frame.render_widget(Paragraph::new(lines), inner);
         }
+        Modal::Update => {
+            let Some(release) = &app.updater.newer else { return };
+            let inner = popup(frame, "Update", 58, 7);
+            let lines = vec![
+                Line::raw(concat!(" This is version ", env!("CARGO_PKG_VERSION"), ".")),
+                Line::raw(format!(" Install version {}?", release.version)),
+                Line::raw(" It disconnects and closes the client."),
+                Line::default(),
+                key_line(&[("Enter", "update"), ("Esc", "cancel")]),
+            ];
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
     }
 }
 
@@ -358,6 +379,7 @@ mod tests {
     use super::super::app::tests::{Fixture, REALITY, TLS, fixture};
     use super::super::probe::Report;
     use super::*;
+    use crate::update::Version;
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -508,6 +530,7 @@ mod tests {
                 "Spare tunnels",
                 "Connections",
                 "1024",
+                "Look for updates",
                 "System proxy on connect",
                 "[ ]",
             ],
@@ -518,6 +541,40 @@ mod tests {
         f.press(KeyCode::Esc);
         f.press(KeyCode::Char('d'));
         shows(&f, &["Delete Home?", "Enter delete", "Esc cancel"]);
+    }
+
+    #[test]
+    fn a_newer_version_is_in_the_title() {
+        let mut f = fixture(&[REALITY]);
+        assert!(!screen(&f.app, 80, 24).contains("update"));
+        f.app.updater.newer = Some(crate::update::tests::newer().newest().unwrap().unwrap());
+        shows(&f, &["999.0.0 is out", "u update", "Not connected"]);
+        // Prereleases have longer names, which fit a window of the usual size.
+        f.app.updater.newer.as_mut().unwrap().version = Version::parse("2.0.0-alpha.17").unwrap();
+        shows(&f, &["2.0.0-alpha.17 is out", "u update", "Not connected"]);
+        f.app.updater.newer = Some(crate::update::tests::newer().newest().unwrap().unwrap());
+        f.press(KeyCode::Enter);
+        let running = f.app.running.as_mut().unwrap();
+        running.since -= Duration::from_secs(360_000);
+        for width in [60, 70, 80, 130] {
+            let text = screen(&f.app, width, 24);
+            let title = text.lines().next().unwrap();
+            for part in [env!("CARGO_PKG_VERSION"), "u update", "Running 100:00:0"] {
+                assert!(title.contains(part), "{title}");
+            }
+        }
+        f.press(KeyCode::Char('u'));
+        shows(
+            &f,
+            &[
+                "Update",
+                env!("CARGO_PKG_VERSION"),
+                "999.0.0",
+                "closes",
+                "Enter update",
+                "Esc cancel",
+            ],
+        );
     }
 
     #[test]
@@ -534,7 +591,8 @@ mod tests {
         f.press(KeyCode::Enter);
         f.app.running.as_mut().unwrap().traffic.rates.extend([[u64::MAX; 2]; 3]);
         assert!(screen(&f.app, 59, 24).contains("60 x 16"));
-        for key in ['l', 'a', 's', 'd', '/'] {
+        f.app.updater.newer = Some(crate::update::tests::newer().newest().unwrap().unwrap());
+        for key in ['l', 'a', 's', 'd', 'u', '/'] {
             if key != 'l' {
                 f.press(KeyCode::Esc);
             }

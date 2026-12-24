@@ -1,6 +1,7 @@
 //! What the screen shows and what the keys do. Drawing is up to `ui`.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -14,10 +15,12 @@ use super::input::Input;
 use super::probe::{self, Report};
 use super::store::{Book, SavedProfile, Settings, Store, find_links, import};
 use super::sysproxy::SystemProxy;
+use super::updater::{Answer, Updater};
+use crate::update::Staged;
 
 /// How long the numbers on the screen may be old.
 const TICK: Duration = Duration::from_secs(1);
-/// How long the answer of the self-test may lie there.
+/// How long the answer to something that was asked may lie there.
 const ANSWER: Duration = Duration::from_millis(100);
 const MAX_LOG: usize = 500;
 /// More seconds than the widest screen has columns.
@@ -42,12 +45,15 @@ pub struct App {
     pub test: Test,
     /// Who answers the self-test.
     target: (String, u16),
+    pub updater: Updater,
+    /// Ready to take the place of this program.
+    staged: Option<Staged>,
     work: Option<Work>,
     /// Quitting failed once. The next time nothing holds it back.
     insist: bool,
     pub quit: bool,
     /// To be said when the screen is gone.
-    pub farewell: Option<String>,
+    pub farewell: Option<Notice>,
 }
 
 pub type Clipboard = Box<dyn Fn() -> Result<String, String>>;
@@ -71,6 +77,7 @@ enum Work {
     Disconnect,
     Delete(usize),
     Proxy(bool),
+    Update,
     Quit,
 }
 
@@ -97,6 +104,7 @@ pub enum Modal {
     Edit(Form, usize),
     Settings(Form),
     Delete(usize),
+    Update,
 }
 
 pub struct Form {
@@ -204,7 +212,13 @@ fn switch(label: &'static str, on: bool, help: &'static str) -> Field {
 const PIN_HELP: &str = "Optional, for TLS links: the SHA-256 of the server's certificate.";
 
 impl App {
-    pub fn new(store: Store, book: Book, proxy: Option<Arc<SystemProxy>>, clipboard: Option<Clipboard>) -> Self {
+    pub fn new(
+        store: Store,
+        book: Book,
+        proxy: Option<Arc<SystemProxy>>,
+        clipboard: Option<Clipboard>,
+        updater: Updater,
+    ) -> Self {
         let mut app = App {
             store,
             book,
@@ -220,6 +234,8 @@ impl App {
             running: None,
             test: Test::None,
             target: (probe::HOST.into(), probe::PORT),
+            updater,
+            staged: None,
             work: None,
             insist: false,
             quit: false,
@@ -318,6 +334,7 @@ impl App {
                 let on = self.proxy.as_ref().is_some_and(|proxy| proxy.is_on());
                 self.later(Work::Proxy(!on), "Changing the system proxy.");
             }
+            KeyCode::Char('u') => self.update_key(),
             KeyCode::Char('t' | 'p') => self.complain("Connect first: select a profile and press Enter."),
             KeyCode::Char('q') => self.later(Work::Quit, "Closing."),
             _ => {}
@@ -327,7 +344,7 @@ impl App {
     pub fn paste(&mut self, text: &str) {
         match &mut self.modal {
             Some(Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form)) => form.insert(text),
-            Some(Modal::Delete(_)) => {}
+            Some(Modal::Delete(_) | Modal::Update) => {}
             None if self.filtering => {
                 self.filter.insert(text);
                 self.select(0);
@@ -340,10 +357,13 @@ impl App {
     fn modal_key(&mut self, key: KeyEvent) {
         let Some(mut modal) = self.modal.take() else { return };
         let form = match &mut modal {
-            Modal::Delete(i) => {
-                return match key.code {
-                    KeyCode::Enter | KeyCode::Char('y' | 'Y') => self.later(Work::Delete(*i), "Deleting."),
-                    KeyCode::Esc | KeyCode::Char('n' | 'N') => {}
+            Modal::Delete(_) | Modal::Update => {
+                return match (key.code, &modal) {
+                    (KeyCode::Enter | KeyCode::Char('y' | 'Y'), Modal::Delete(i)) => {
+                        self.later(Work::Delete(*i), "Deleting.");
+                    }
+                    (KeyCode::Enter | KeyCode::Char('y' | 'Y'), _) => self.fetch_update(),
+                    (KeyCode::Esc | KeyCode::Char('n' | 'N'), _) => {}
                     _ => self.modal = Some(modal),
                 };
             }
@@ -368,7 +388,7 @@ impl App {
             Modal::Import(form) => self.import(form),
             Modal::Edit(form, i) => self.edit(form, *i),
             Modal::Settings(form) => self.change_settings(form),
-            Modal::Delete(_) => Ok(()),
+            Modal::Delete(_) | Modal::Update => Ok(()),
         };
         if let (Err(error), Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form)) = (result, &mut modal) {
             form.error = Some(error);
@@ -474,6 +494,7 @@ impl App {
             xudp,
             spare_tunnels,
             max_connections,
+            check_updates,
             system_proxy,
         } = self.book.settings;
         let shown = |value: &dyn ToString| Input::new(&value.to_string());
@@ -500,6 +521,11 @@ impl App {
                 shown(&max_connections),
                 "Most connections from apps at a time, 1 to 65536.",
             ),
+            switch(
+                "Look for updates",
+                check_updates,
+                "Asks GitHub for a newer version at each start. Pressing u does it at any time.",
+            ),
         ];
         if self.proxy.is_some() {
             fields.push(switch(
@@ -521,8 +547,9 @@ impl App {
             xudp: form.switch(3),
             spare_tunnels: number(4),
             max_connections: number(5),
+            check_updates: form.switch(6),
             system_proxy: match self.proxy {
-                Some(_) => form.switch(6),
+                Some(_) => form.switch(7),
                 None => self.book.settings.system_proxy,
             },
         };
@@ -558,12 +585,12 @@ impl App {
         });
     }
 
-    /// Whether a key asked for something that takes a moment.
+    /// Whether something that takes a moment is to be done.
     pub fn busy(&self) -> bool {
         self.work.is_some()
     }
 
-    /// Does what a key asked for. Returns whether there was anything.
+    /// Does what takes a moment. Returns whether there was anything.
     pub fn work(&mut self) -> bool {
         let Some(work) = self.work.take() else { return false };
         let result = match work {
@@ -571,6 +598,7 @@ impl App {
             Work::Disconnect => self.disconnect(),
             Work::Delete(i) => self.delete(i),
             Work::Proxy(on) => self.set_proxy(on),
+            Work::Update => self.update(),
             Work::Quit => self.close(),
         };
         if let Err(error) = result {
@@ -671,7 +699,10 @@ impl App {
                 self.insist = true;
                 return Err(format!("{error} Press q again to quit anyway."));
             }
-            self.farewell = Some(format!("{error}\nThe next start of the client tries again."));
+            self.farewell = Some(Notice {
+                text: format!("{error}\nThe next start of the client tries again."),
+                error: true,
+            });
         }
         self.quit = true;
         Ok(())
@@ -699,16 +730,87 @@ impl App {
         self.test = Test::Asking(answer);
     }
 
+    fn socks(&self) -> Option<SocketAddr> {
+        self.running.as_ref().map(|running| running.engine.socks)
+    }
+
+    /// Only a look that was asked for says when nothing came of it.
+    pub fn look_for_update(&mut self, asked: bool) {
+        self.updater.look(self.socks(), asked);
+    }
+
+    fn update_key(&mut self) {
+        if self.updater.fetching() {
+            self.say("The update is still being downloaded.");
+        } else if self.updater.newer.is_some() {
+            self.modal = Some(Modal::Update);
+        } else {
+            self.look_for_update(true);
+            self.say("Looking for a newer version.");
+        }
+    }
+
+    /// The connection stays while the new version is on its way.
+    fn fetch_update(&mut self) {
+        match self.updater.fetch(self.socks()) {
+            Ok(()) => self.say("Downloading the update. The client closes when it is there."),
+            Err(error) => self.complain(error),
+        }
+    }
+
+    /// Puts the new version in the place of this one and quits.
+    fn update(&mut self) -> Result<(), String> {
+        let Some(staged) = self.staged.take() else {
+            return Ok(());
+        };
+        self.disconnect()?;
+        let version = staged.version.clone();
+        let backup = staged.swap()?;
+        self.farewell = Some(Notice {
+            text: format!(
+                "The client is version {version} now. Start it again to use it.\nThe old one is {}.",
+                backup.display()
+            ),
+            error: false,
+        });
+        self.close()
+    }
+
+    fn follow_update(&mut self) -> bool {
+        let answer = self.updater.poll();
+        let news = answer.is_some();
+        let newer = self.updater.newer.as_ref().map(|release| release.version.to_string());
+        match (answer, newer) {
+            (Some(Answer::Looked(Ok(()), true)), Some(version)) => {
+                self.say(format!("Version {version} is out. Press u again to install it."));
+            }
+            (Some(Answer::Looked(Ok(()), false)), Some(version)) => self.record(&format!("Version {version} is out.")),
+            (Some(Answer::Looked(Ok(()), true)), None) => self.say("This is the newest version."),
+            (Some(Answer::Looked(Err(error), true)), _) => {
+                self.complain(format!("Could not look for updates: {error}"))
+            }
+            (Some(Answer::Fetched(Ok(staged))), _) => self.staged = Some(staged),
+            (Some(Answer::Fetched(Err(error))), _) => self.complain(format!("The update failed: {error}")),
+            _ => {}
+        }
+        // A form may hold something that is not saved yet.
+        if self.staged.is_some() && self.modal.is_none() && self.work.is_none() {
+            self.later(Work::Update, "Installing the update.");
+            return true;
+        }
+        news
+    }
+
     /// How long to wait for a key until the next `tick`.
     pub fn pause(&self, now: Instant) -> Duration {
         let pause = match &self.running {
             Some(running) => TICK.saturating_sub(now - running.traffic.sampled),
             None => TICK,
         };
-        match self.test {
-            Test::Asking(_) => pause.min(ANSWER),
-            _ => pause,
+        if matches!(self.test, Test::Asking(_)) || self.updater.busy() {
+            return pause.min(ANSWER);
         }
+        pause
     }
 
     /// Follows the client. Returns whether there is something new to show.
@@ -750,7 +852,7 @@ impl App {
                 Err(TryRecvError::Disconnected) => self.test = Test::None,
             }
         }
-        news
+        self.follow_update() || news
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -790,9 +892,12 @@ fn clock() -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use super::super::engine::tests::closed;
     use super::super::sysproxy::tests::{HTTP_KINDS, Mac, SOCKS_KIND};
     use super::*;
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use crate::update::Source;
+    use crate::update::tests as releases;
+    use std::net::{TcpListener, TcpStream};
 
     pub const REALITY: &str = "vless://bbbbbbbb-1111-4111-8111-111111111111@127.0.0.1:1?security=reality\
         &sni=www.example.com&pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&sid=0123&flow=xtls-rprx-vision#Home";
@@ -818,7 +923,8 @@ pub mod tests {
         let mac = Mac::new();
         let proxy = Arc::new(SystemProxy::new(mac.runner(), dir.path()));
         let clipboard: Clipboard = Box::new(|| Ok(format!("look:\n{TLS}\n")));
-        let app = App::new(store, book, Some(proxy), Some(clipboard));
+        let updater = Updater::new(Arc::new(|_| Err("no network".into())), Err("no program".into()));
+        let app = App::new(store, book, Some(proxy), Some(clipboard), updater);
         Fixture { app, mac, dir }
     }
 
@@ -1018,7 +1124,7 @@ pub mod tests {
         f.press(KeyCode::Down);
         f.press(KeyCode::Char(' '));
         assert_eq!(f.app.running.as_ref().unwrap().profile.label, "The office");
-        assert!(TcpStream::connect(first).is_err());
+        assert!(closed(first));
 
         // The one that runs keeps its place when another one goes.
         f.press(KeyCode::Up);
@@ -1120,9 +1226,10 @@ pub mod tests {
         let mut f = fixture(&[REALITY]);
         f.press(KeyCode::Char('s'));
         let field = |f: &Fixture, label: &str| f.form().fields.iter().position(|field| field.label == label).unwrap();
-        let (http, spares, auto) = (
+        let (http, spares, updates, auto) = (
             field(&f, "HTTP proxy"),
             field(&f, "Spare tunnels"),
+            field(&f, "Look for updates"),
             field(&f, "System proxy on connect"),
         );
         f.write("x");
@@ -1142,7 +1249,11 @@ pub mod tests {
         assert!(f.error().contains("256"), "{}", f.error());
         f.app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         f.write("3");
-        for _ in spares..auto {
+        for _ in spares..updates {
+            f.press(KeyCode::Tab);
+        }
+        f.press(KeyCode::Char(' '));
+        for _ in updates..auto {
             f.press(KeyCode::Tab);
         }
         f.press(KeyCode::Char(' '));
@@ -1153,6 +1264,7 @@ pub mod tests {
         let saved = Store::open_at(book).unwrap().1;
         assert_eq!(saved.listen.port(), 1081);
         assert!(!saved.settings.http && saved.settings.system_proxy && saved.settings.xudp);
+        assert!(!saved.settings.check_updates && Settings::default().check_updates);
         assert_eq!(saved.settings.spare_tunnels, 3);
 
         let mut f = fixture(&[REALITY]);
@@ -1221,6 +1333,148 @@ pub mod tests {
             std::thread::sleep(ms(5));
         }
         assert!(f.app.running.as_ref().unwrap().last_error.is_some());
+    }
+
+    /// Ticks the way the screen does, until something is so.
+    #[track_caller]
+    fn until(f: &mut Fixture, so: impl Fn(&App) -> bool) {
+        let started = Instant::now();
+        while !so(&f.app) {
+            assert!(started.elapsed() < Duration::from_secs(20), "{}", f.notice());
+            f.app.tick(Instant::now());
+            f.app.work();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn updates_from(f: &mut Fixture, source: fn() -> Source) -> std::path::PathBuf {
+        let exe = releases::installed(f.dir.path());
+        f.app.updater = Updater::new(Arc::new(move |_| Ok(source())), Ok(exe.clone()));
+        exe
+    }
+
+    #[test]
+    fn an_update_asks_first_and_leaves_nothing_connected() {
+        let mut f = fixture(&[REALITY]);
+        let exe = updates_from(&mut f, releases::newer);
+        let program = || std::fs::read_to_string(&exe).unwrap();
+        f.press(KeyCode::Enter);
+        f.press(KeyCode::Char('p'));
+        f.app.notice = None;
+        f.app.look_for_update(false);
+        assert!(f.app.pause(Instant::now()) <= Duration::from_millis(100));
+        until(&mut f, |app| app.updater.newer.is_some());
+        assert!(f.app.notice.is_none(), "it is in the title");
+        assert!(f.app.log.back().unwrap().contains(releases::NEW));
+
+        f.press(KeyCode::Char('u'));
+        assert!(matches!(f.app.modal, Some(Modal::Update)));
+        f.press(KeyCode::Esc);
+        assert!(f.app.modal.is_none() && !f.app.updater.busy());
+        f.press(KeyCode::Char('u'));
+        f.press(KeyCode::Enter);
+        assert!(f.app.running.is_some() && f.proxy_on(), "not before it is needed");
+        assert_eq!(program(), "old");
+        until(&mut f, |app| app.quit);
+        assert!(f.app.running.is_none() && !f.proxy_on());
+        assert!(program().contains(releases::NEW));
+        let farewell = f.app.farewell.as_ref().unwrap();
+        assert!(
+            !farewell.error && farewell.text.contains(releases::NEW),
+            "{}",
+            farewell.text
+        );
+    }
+
+    #[test]
+    fn an_update_waits_for_an_open_form() {
+        let mut f = fixture(&[REALITY]);
+        let exe = updates_from(&mut f, releases::newer);
+        f.press(KeyCode::Char('u'));
+        until(&mut f, |app| app.updater.newer.is_some());
+        assert!(f.notice().contains(releases::NEW), "{}", f.notice());
+        f.press(KeyCode::Char('u'));
+        f.press(KeyCode::Char('y'));
+        f.press(KeyCode::Char('e'));
+        until(&mut f, |app| !app.updater.busy());
+        for _ in 0..3 {
+            f.app.tick(Instant::now());
+            assert!(!f.app.work());
+        }
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        f.press(KeyCode::Esc);
+        until(&mut f, |app| app.quit);
+        assert!(exe.with_extension("bak").exists());
+    }
+
+    #[test]
+    fn an_update_that_fails_changes_nothing() {
+        let mut f = fixture(&[REALITY]);
+        updates_from(&mut f, releases::newer);
+        f.app.updater.exe = Ok("/no/such/place/client".into());
+        f.press(KeyCode::Enter);
+        f.press(KeyCode::Char('u'));
+        until(&mut f, |app| app.updater.newer.is_some());
+        f.press(KeyCode::Char('u'));
+        f.press(KeyCode::Enter);
+        until(&mut f, |app| !app.updater.busy());
+        assert!(f.app.notice.as_ref().unwrap().error);
+        assert!(f.notice().contains("/no/such/place"), "{}", f.notice());
+        assert!(f.app.running.is_some() && !f.app.quit);
+
+        // Apps would lose their way out, so the old version stays.
+        let exe = updates_from(&mut f, releases::newer);
+        f.press(KeyCode::Char('p'));
+        f.press(KeyCode::Char('u'));
+        until(&mut f, |app| app.updater.newer.is_some());
+        f.mac.broken.lock().unwrap().push("-setsocksfirewallproxystate");
+        f.press(KeyCode::Char('u'));
+        f.press(KeyCode::Enter);
+        until(&mut f, |app| app.notice.as_ref().is_some_and(|notice| notice.error));
+        assert!(f.notice().contains("Still connected"), "{}", f.notice());
+        assert!(f.app.running.is_some() && !f.app.quit);
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
+
+    #[test]
+    fn only_a_look_that_was_asked_for_tells_that_nothing_came_of_it() {
+        let mut f = fixture(&[REALITY]);
+        for (source, told) in [
+            (Err("no way out"), "no way out"),
+            (Ok(releases::up_to_date as fn() -> Source), "newest"),
+        ] {
+            f.app.updater = Updater::new(
+                Arc::new(move |_| source.map(|source| source()).map_err(String::from)),
+                Err("unused".into()),
+            );
+            f.app.notice = None;
+            f.app.look_for_update(false);
+            until(&mut f, |app| !app.updater.busy());
+            assert!(f.app.notice.is_none() && f.app.updater.newer.is_none());
+            // Asking while it looks is enough.
+            f.app.look_for_update(false);
+            f.press(KeyCode::Char('u'));
+            until(&mut f, |app| !app.updater.busy());
+            assert!(f.notice().contains(told), "{}", f.notice());
+            assert_eq!(f.app.notice.as_ref().unwrap().error, source.is_err());
+        }
+    }
+
+    #[test]
+    fn a_look_takes_the_way_that_is_open() {
+        let mut f = fixture(&[REALITY]);
+        let (send, ways) = channel();
+        let find = move |way| {
+            send.send(way).unwrap();
+            Err(String::new())
+        };
+        f.app.updater = Updater::new(Arc::new(find), Err(String::new()));
+        f.app.look_for_update(false);
+        until(&mut f, |app| !app.updater.busy());
+        f.press(KeyCode::Enter);
+        f.app.look_for_update(false);
+        until(&mut f, |app| !app.updater.busy());
+        assert_eq!(ways.try_iter().collect::<Vec<_>>(), [None, Some(f.socks())]);
     }
 
     #[test]

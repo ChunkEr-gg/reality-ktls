@@ -264,6 +264,10 @@ class Screen:
 def check_screen(work, binary, pin, ports, tcp_port, udp_port):
     socks_port, http_port = ports
     links = [(work / f"{path}.link").read_text().strip() for path in ("tls", "reality")]
+    # A test does not ask GitHub for updates.
+    folder = work / ("Library/Application Support" if sys.platform == "darwin" else ".config") / "reality-ktls"
+    folder.mkdir(parents=True)
+    (folder / "client.toml").write_text("[settings]\ncheck_updates = false\n")
     with contextlib.ExitStack() as stack:
         screen = Screen(stack, binary, "client", cwd=work)
         screen.expect("Add profiles")
@@ -304,10 +308,10 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
         screen.process.send_signal(signal.SIGTERM)
         screen.end()
         print("PASS the terminal is restored", flush=True)
+    assert "check_updates = false" in (folder / "client.toml").read_text()
     for mode in (0o700, 0o600):
         name = {0o700: "", 0o600: "client.toml"}[mode]
-        root = "Library/Application Support" if sys.platform == "darwin" else ".config"
-        assert (work / root / "reality-ktls" / name).stat().st_mode & 0o777 == mode
+        assert (folder / name).stat().st_mode & 0o777 == mode
 
 
 def check_system_proxy(screen, socks_port, http_port):

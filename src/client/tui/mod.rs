@@ -8,6 +8,7 @@ mod probe;
 mod store;
 mod sysproxy;
 mod ui;
+mod updater;
 
 use std::io::{self, IsTerminal};
 use std::panic;
@@ -24,9 +25,11 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
 
-use app::{App, Clipboard};
+use crate::update;
+use app::{App, Clipboard, Notice};
 use store::Store;
 use sysproxy::SystemProxy;
+use updater::Updater;
 
 /// So many characters at once were not typed.
 const PASTE: usize = 8;
@@ -51,11 +54,22 @@ pub fn run() -> Result<(), String> {
         let run = sysproxy::system();
         Box::new(move || run("/usr/bin/env", &["LC_CTYPE=UTF-8", "/usr/bin/pbpaste"])) as Clipboard
     });
-    let mut app = App::new(store, book, proxy.clone(), clipboard);
+    let find: updater::Find = Arc::new(|socks| {
+        update::Source::new(match socks {
+            Some(socks) => Box::new(move |host, port, deadline| probe::dial(socks, host, port, deadline)),
+            None => Box::new(update::direct),
+        })
+    });
+    let updater = Updater::new(find, update::running_program());
+    let mut app = App::new(store, book, proxy.clone(), clipboard, updater);
     match proxy.as_ref().map(|proxy| proxy.recover()) {
         Some(Ok(true)) => app.say("The last client was killed. The system proxy is as it was before."),
         Some(Err(error)) => app.complain(format!("The system proxy could not be restored: {error}")),
         _ => {}
+    }
+
+    if app.book.settings.check_updates {
+        app.look_for_update(false);
     }
 
     let failed = |e: io::Error| format!("the terminal failed: {e}");
@@ -68,7 +82,8 @@ pub fn run() -> Result<(), String> {
     }
     drop(screen);
     match app.farewell.take() {
-        Some(farewell) => Err(farewell),
+        Some(Notice { text, error: true }) => Err(text),
+        Some(Notice { text, .. }) => crate::cli::print_line(text),
         None => shown.map_err(failed),
     }
 }
@@ -88,6 +103,10 @@ fn show(app: &mut App, stop: &AtomicBool) -> io::Result<()> {
         }
         if app.tick(Instant::now()) || news {
             draw(app)?;
+        }
+        if app.work() {
+            news = true;
+            continue;
         }
         news = event::poll(app.pause(Instant::now()))?;
         if !news {
