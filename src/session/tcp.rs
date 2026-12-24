@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use super::ctx::Activity;
 use super::io::PlainWrite;
 use super::stream::{Rx, Tx, shutdown_write};
+use crate::arrivals::Arrivals;
 use crate::ktls::sol;
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -52,13 +53,13 @@ pub async fn relay(
                 // splice that hits EOF immediately proves nothing, and the
                 // e2e suite asserts on this flag. Counted as they move, so a
                 // splice cut short still reports what it carried.
-                sol::splice_counted(client, dest, activity, &|n| {
+                let count = |n| {
                     add(&|t| {
                         t.up += n as u64;
                         t.up_spliced = true;
                     })
-                })
-                .await?;
+                };
+                sol::splice_counted(client, dest, activity, &count, &mut Arrivals::prompt()).await?;
                 break;
             }
             match rx.read_batch().await? {
@@ -93,13 +94,13 @@ pub async fn relay(
         // like a userspace writer (measured 16,203 vs 4,502 splice calls per
         // GiB with the override left on the kTLS path).
         crate::net::restore_default_notsent_lowat(client);
-        sol::splice_counted(dest, client, activity, &|n| {
+        let count = |n| {
             add(&|t| {
                 t.down += n as u64;
                 t.down_spliced = true;
             })
-        })
-        .await?;
+        };
+        sol::splice_counted(dest, client, activity, &count, &mut Arrivals::prompt()).await?;
         tx.close().await?;
         Ok::<_, io::Error>(())
     };

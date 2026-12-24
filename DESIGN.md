@@ -37,6 +37,16 @@ the transfer ends. They charge what they moved to that budget and wait for the
 next turn before a read, never after one, so a dropped future loses no data.
 New loops around `try_read` or `try_io` need the same.
 
+A download that keeps coming over a network slower than the machine would wake
+the client for every few packets, at ten times the CPU per byte of a download
+at full speed. After 32 waits in 32 ms with nothing sent the other way the
+client's receive side therefore rests (`arrivals.rs`): `SO_RCVLOWAT` keeps the
+kernel quiet until 64 KiB are there, and after 1 ms the relay looks for itself,
+past tokio's readiness, which has not heard of what is there. Any byte sent the
+other way ends the rest, as do 32 rests that brought less than 64 KiB in all.
+It covers userspace TLS, Vision's raw stage and the splice; the server's relays
+and kernel TLS receive handle every arrival at once.
+
 Logs use `crate::log!(level, "event", key = value, ...)`. Levels 0 through 3
 are error, warning, info, and debug. Session logs omit client IP addresses.
 
@@ -61,6 +71,7 @@ pool can outlive the cancelled lookup and must not hold up process exit.
   `max_chunk` is the largest chunk one `write_chunk` call accepts (Vision is the
   binding constraint: a chunk is reshaped into frames and any piece over the
   frame limit aborts the session). Batchers must split at that boundary.
+- `arrivals.rs`: `Arrivals::{prompt, steady, read, next}`, `Wait::on`, `try_read`: when a steady download rests before a read.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, touch_at, idle_expired}`.
 - `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (cached fixed responses and single-sample queue/admission scrapes).
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.

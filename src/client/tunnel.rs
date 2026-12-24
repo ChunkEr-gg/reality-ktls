@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
@@ -17,6 +17,7 @@ use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
 use super::socks::{self, AnswerBatch, Answers, Datagrams, Destination};
 use super::stats::ClientStats;
+use crate::arrivals::Arrivals;
 use crate::ktls::sol;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
@@ -491,6 +492,7 @@ impl Opened {
         let request = request(uuid, dest, is_udp, vision);
         let activity = Activity::new();
         let traffic = RefCell::new(TrafficState::new());
+        let sent = Cell::new(0);
         let rx_ktls = opts.kernel_tls.supports(self.keys.rx.aead);
         let tx_ktls = opts.kernel_tls.supports(self.keys.tx.aead);
         let mut rx = Rx::new(&sock, self.keys.rx, self.keys.buffered, rx_ktls, &traffic, &activity)?;
@@ -533,7 +535,7 @@ impl Opened {
         match job {
             Job::Tcp { local, initial, .. } => {
                 let r = tokio::select! {
-                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &activity, dialer, vision, std::mem::take(initial), sent_initial) => r,
+                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, &activity, dialer, vision, std::mem::take(initial), sent_initial) => r,
                     _ = activity.idle_expired(opts.idle_timeout) => {
                         Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
                     }
@@ -556,11 +558,12 @@ impl Opened {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn relay_tcp(
+async fn relay_tcp<'a>(
     sock: &TcpStream,
     local: &TcpStream,
-    rx: &mut Rx<'_>,
+    rx: &mut Rx<'a>,
     tx: &mut Tx<'_>,
+    sent: &'a Cell<u64>,
     activity: &Activity,
     dialer: &Dialer,
     vision: bool,
@@ -568,6 +571,11 @@ async fn relay_tcp(
     sent_initial: usize,
 ) -> io::Result<()> {
     let stats = &*dialer.stats;
+    rx.arrivals = Arrivals::steady(sent);
+    let count = |n| {
+        stats.sent(n);
+        sent.set(sent.get() + n as u64);
+    };
     let upload = async {
         if sent_initial < initial.len() {
             // Respect Vision's chunk limit if initial payload came from HTTP forward.
@@ -575,17 +583,17 @@ async fn relay_tcp(
             while !rest.is_empty() {
                 let n = rest.len().min(tx.max_chunk());
                 tx.write_chunk(&rest[..n]).await?;
-                stats.sent(n);
+                count(n);
                 rest = &rest[n..];
             }
         }
         drop(initial);
-        if tx.send_from(local, |n| stats.sent(n)).await? {
+        if tx.send_from(local, count).await? {
             return Ok(());
         }
         tx.release_splice_buffers();
         crate::net::restore_default_notsent_lowat(sock);
-        sol::splice_counted(local, sock, activity, &|n| stats.sent(n)).await?;
+        sol::splice_counted(local, sock, activity, &count, &mut Arrivals::prompt()).await?;
         tx.close().await
     };
 
@@ -604,7 +612,8 @@ async fn relay_tcp(
             if rx.raw_drained() {
                 rx.release_splice_buffers();
                 crate::net::restore_default_notsent_lowat(local);
-                sol::splice_counted(sock, local, activity, &|n| stats.received(n)).await?;
+                let count = |n| stats.received(n);
+                sol::splice_counted(sock, local, activity, &count, &mut rx.arrivals).await?;
                 break;
             }
             match rx.read_batch().await? {
