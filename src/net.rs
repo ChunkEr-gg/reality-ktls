@@ -355,6 +355,11 @@ pub fn restore_default_notsent_lowat(s: &TcpStream) {
     let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, TCP_NOTSENT_LOWAT, 0);
 }
 
+/// The kernel reports `s` as readable once it holds so many bytes, or ended.
+pub fn set_receive_lowat(s: &TcpStream, bytes: i32) -> io::Result<()> {
+    setsockopt_int(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, bytes)
+}
+
 /// Bytes that wait in `s` to be read, without the end of the stream.
 pub fn queued(s: &TcpStream) -> usize {
     let mut n = 0_i32;

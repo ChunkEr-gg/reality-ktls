@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 use super::ctx::Activity;
 use super::io::{PlainRead, PlainWrite};
 use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncoder};
+use crate::arrivals::{self, Arrivals, Wait};
 use crate::ktls::sol::{self, Direction};
 use crate::tls::record::{self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, Sealer, Version};
 use crate::util::{spare, turn};
@@ -245,6 +246,8 @@ pub struct Rx<'a> {
     kernel_hold: bool,
     allow_server_tickets: bool,
     eof: bool,
+    /// Not used while the kernel may still take over.
+    pub arrivals: Arrivals<'a>,
 }
 
 impl<'a> Rx<'a> {
@@ -275,6 +278,7 @@ impl<'a> Rx<'a> {
             kernel_hold: false,
             allow_server_tickets: false,
             eof: false,
+            arrivals: Arrivals::prompt(),
         })
     }
 
@@ -412,11 +416,17 @@ impl<'a> Rx<'a> {
 
     /// Waits until there may be something to read. Lend drained userspace
     /// batches immediately. Other grown buffers shrink after an idle period.
-    async fn wait(&mut self, keep: usize) -> io::Result<()> {
-        let mut waiting = pin!(turn::readable(self.sock));
-        if let Some(ready) = turn::at_once(&mut waiting).await {
-            return ready;
+    /// Whether to `look`, as in [`arrivals::try_read`].
+    async fn wait(&mut self, keep: usize) -> io::Result<bool> {
+        if let Some(ready) = turn::at_once(&mut pin!(turn::readable(self.sock))).await {
+            return ready.map(|()| false);
         }
+        let wait = if self.kernel_ok {
+            Wait::Report
+        } else {
+            self.arrivals.next(self.sock)
+        };
+        let mut waiting = pin!(wait.on(self.sock));
         if self.start == self.end && self.buf.len() == SOFT_BUF && matches!(self.mode, RxMode::Soft(_)) {
             // A read batch can borrow the buffer across a write. Only here,
             // between records, can another stream use it. Cancellation must
@@ -425,14 +435,14 @@ impl<'a> Rx<'a> {
             self.end = 0;
             self.bulk = None;
             FREE_BULK.with_borrow_mut(|pool| pool.give(std::mem::take(&mut self.buf)));
-            waiting.await?;
+            let look = waiting.await?;
             self.bulk = BulkRead::acquire();
             if self.bulk.is_some() {
                 self.buf = FREE_BULK
                     .with_borrow_mut(BulkPool::take)
                     .unwrap_or_else(|| vec![0; SOFT_BUF]);
             }
-            return Ok(());
+            return Ok(look);
         }
         if self.buf.capacity() > keep {
             if let Ok(ready) = tokio::time::timeout(IDLE, &mut waiting).await {
@@ -455,7 +465,7 @@ impl<'a> Rx<'a> {
         let have = self.end - self.start;
         debug_assert!(needed > have);
         loop {
-            self.wait(RX_BUF_INIT.max(needed)).await?;
+            let look = self.wait(RX_BUF_INIT.max(needed)).await?;
             if have == 0 {
                 self.start = 0;
                 self.end = 0;
@@ -480,7 +490,7 @@ impl<'a> Rx<'a> {
             } else {
                 self.buf.len() - self.end
             };
-            match self.sock.try_read(&mut self.buf[self.end..][..limit]) {
+            match arrivals::try_read(self.sock, &mut self.buf[self.end..][..limit], look) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 read => {
                     let n = read?;
@@ -509,6 +519,7 @@ impl<'a> Rx<'a> {
 
     /// Accounts for `n` bytes just read behind `end`.
     fn filled(&mut self, n: usize) -> usize {
+        self.arrivals.read(n);
         self.end += n;
         if n > 0 {
             self.touch();
@@ -550,12 +561,12 @@ impl<'a> Rx<'a> {
                     return Ok(true);
                 }
                 RxMode::Raw | RxMode::Kernel => {
-                    self.wait(RX_BUF_INIT).await?;
+                    let look = self.wait(RX_BUF_INIT).await?;
                     if self.buf.is_empty() {
                         self.buf = spare::take_small();
                     }
                     let read = if matches!(self.mode, RxMode::Raw) {
-                        self.sock.try_read(&mut self.buf)
+                        arrivals::try_read(self.sock, &mut self.buf, look)
                     } else {
                         sol::try_read_kernel(self.sock, &mut self.buf, self.allow_server_tickets).await
                     };
@@ -569,6 +580,7 @@ impl<'a> Rx<'a> {
                         return Ok(false);
                     }
                     self.touch();
+                    self.arrivals.read(n);
                     self.start = 0;
                     self.end = 0;
                     if n == self.buf.len() && self.buf.len() < RX_BUF {
@@ -1533,6 +1545,32 @@ mod tests {
         tick().await;
         tick().await;
         FREE_BULK.with_borrow(|pool| assert!(pool.free.is_empty() && pool.cold.is_none()));
+    }
+
+    #[tokio::test]
+    async fn records_of_a_stream_that_rests_all_arrive() {
+        use crate::arrivals::tests::{rests, trickle};
+
+        for kernel_ok in [false, true] {
+            let wire = records(64, MAX_PLAINTEXT);
+            let (sock, mut peer) = socket_pair().await;
+            let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), kernel_ok, &traffic, &activity).unwrap();
+            rx.hold_kernel();
+            let sent = Cell::new(0);
+            rx.arrivals = Arrivals::steady(&sent);
+            let mut rested = false;
+            tokio::join!(trickle(&mut peer, &wire), async {
+                for i in 0..64 {
+                    assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![i; MAX_PLAINTEXT]);
+                    rested |= rests(&sock);
+                }
+            });
+            // A read for the kernel ends where the record does.
+            assert_eq!(rested, !kernel_ok);
+            drop(peer);
+            assert!(rx.read_chunk().await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

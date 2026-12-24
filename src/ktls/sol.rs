@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 
+use crate::arrivals::Arrivals;
 use crate::session::ctx::Activity;
 #[cfg(target_os = "linux")]
 use crate::tls::record::MAX_PLAINTEXT;
@@ -581,18 +582,19 @@ mod linux_impl {
         to: &TcpStream,
         activity: &Activity,
         moved: &dyn Fn(usize),
+        arrivals: &mut Arrivals<'_>,
     ) -> io::Result<u64> {
         let mut held = None;
         let (from_fd, to_fd) = (from.as_raw_fd(), to.as_raw_fd());
         let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
         let mut total = 0_u64;
         loop {
-            let mut waiting = pin!(turn::readable(from));
-            match turn::at_once(&mut waiting).await {
+            let mut look = false;
+            match turn::at_once(&mut pin!(turn::readable(from))).await {
                 Some(ready) => ready?,
                 None => {
                     held = None;
-                    waiting.await?;
+                    look = arrivals.next(from).on(from).await?;
                 }
             }
             let lease = match &mut held {
@@ -600,12 +602,18 @@ mod linux_impl {
                 None => held.insert(Lease::get()?),
             };
             let Pipe { r: pr, w: pw, cap } = *lease.pipe();
-            let n = match from.try_io(Interest::READABLE, || splice_raw(from_fd, pw, cap, flags)) {
+            let read = || splice_raw(from_fd, pw, cap, flags);
+            let n = match if look {
+                read()
+            } else {
+                from.try_io(Interest::READABLE, read)
+            } {
                 Ok(0) => return Ok(total),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Err(e),
             };
+            arrivals.read(n);
             lease.dirty = true;
             let mut left = n;
             while left > 0 {
@@ -635,6 +643,7 @@ mod fallback_impl {
     use std::pin::pin;
 
     use super::*;
+    use crate::arrivals;
     use crate::util::turn;
 
     const COPY_BUF: usize = 64 * 1024;
@@ -689,16 +698,17 @@ mod fallback_impl {
         to: &TcpStream,
         activity: &Activity,
         moved: &dyn Fn(usize),
+        arrivals: &mut Arrivals<'_>,
     ) -> io::Result<u64> {
         let mut held = None;
         let mut total = 0_u64;
         loop {
-            let mut waiting = pin!(turn::readable(from));
-            match turn::at_once(&mut waiting).await {
+            let mut look = false;
+            match turn::at_once(&mut pin!(turn::readable(from))).await {
                 Some(ready) => ready?,
                 None => {
                     held = None;
-                    waiting.await?;
+                    look = arrivals.next(from).on(from).await?;
                 }
             }
             let lease = match &mut held {
@@ -706,12 +716,13 @@ mod fallback_impl {
                 None => held.insert(BufLease::get()),
             };
             let buf = lease.as_mut_slice();
-            let n = match from.try_read(buf) {
+            let n = match arrivals::try_read(from, buf, look) {
                 Ok(0) => return Ok(total),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Err(e),
             };
+            arrivals.read(n);
             let mut off = 0;
             while off < n {
                 to.writable().await?;
@@ -741,7 +752,7 @@ pub use linux_impl::{install, probe, send_close_notify, splice_counted, try_read
 /// userspace copy loop elsewhere) until EOF on `from`, touching `activity` on
 /// progress. Returns bytes moved. Does not shut down `to`.
 pub async fn splice(from: &TcpStream, to: &TcpStream, activity: &Activity) -> io::Result<u64> {
-    splice_counted(from, to, activity, &|_| {}).await
+    splice_counted(from, to, activity, &|_| {}, &mut Arrivals::prompt()).await
 }
 
 #[cfg(test)]
@@ -914,11 +925,52 @@ mod tests {
         let activity = Activity::new();
         let work = async {
             let add = |n| count.set(count.get() + n);
-            splice_counted(&from, &to, &activity, &add).await.unwrap()
+            splice_counted(&from, &to, &activity, &add, &mut Arrivals::prompt())
+                .await
+                .unwrap()
         };
         let longest = fairness::longest(Rc::clone(&moved), work).await;
         assert_eq!(moved.get(), TOTAL);
         assert!(longest <= 4 * 1024 * 1024, "{longest} bytes in one turn");
+    }
+
+    #[tokio::test]
+    async fn a_splice_that_rests_passes_on_everything() {
+        use crate::arrivals::tests::{rests, trickle};
+
+        let ((mut source, from), (to, mut sink)) = (pair().await, pair().await);
+        let data: Vec<u8> = (0..1_000_000_usize).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        let (sent, activity) = (Cell::new(0), Activity::new());
+        let (moves, rested) = (Cell::new(0), Cell::new(false));
+        let count = |_| {
+            moves.set(moves.get() + 1);
+            rested.set(rested.get() || rests(&from));
+        };
+        let mut arrivals = Arrivals::steady(&sent);
+        let relay = splice_counted(&from, &to, &activity, &count, &mut arrivals);
+        let feed = async {
+            let mut got = vec![0; data.len()];
+            tokio::join!(trickle(&mut source, &data), async {
+                sink.read_exact(&mut got).await.unwrap();
+            });
+            assert!(got == data);
+            // A stream that goes quiet is back to being handled at once.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while rests(&from) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            source.write_all(b"end").await.unwrap();
+            sink.read_exact(&mut got[..3]).await.unwrap();
+            assert_eq!(&got[..3], b"end");
+            drop(source);
+        };
+        let (moved, ()) = tokio::join!(relay, feed);
+        assert_eq!(moved.unwrap(), data.len() as u64 + 3);
+        assert!(rested.get());
+        assert!(moves.get() < data.len() / 1448 / 2, "{} moves", moves.get());
     }
 
     #[cfg(target_os = "linux")]
