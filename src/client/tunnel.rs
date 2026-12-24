@@ -16,6 +16,7 @@ use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
 use super::socks::{self, AnswerBatch, Answers, Datagrams, Destination};
+use super::stats::ClientStats;
 use crate::ktls::sol;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
@@ -51,7 +52,7 @@ pub async fn run(dialer: &Arc<Dialer>, opts: ClientOptions, mut job: Job, dest: 
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
     match dialer.open(allow_vision, deadline).await {
-        Ok(opened) => opened.run(dialer.uuid(), &opts, &mut job, dest, deadline).await,
+        Ok(opened) => opened.run(dialer, &opts, &mut job, dest, deadline).await,
         Err(e) => job.started(Err(e)).await,
     }
 }
@@ -111,6 +112,7 @@ pub async fn run_xudp(
         .await
         .map_err(timed_out)
         .and_then(|r| r)?;
+    dialer.stats.sent(first_frame.len());
     drop(first_frame);
 
     let idle = Activity::new();
@@ -155,11 +157,12 @@ pub async fn run_xudp(
                 }
             }
             tx.write_chunk(&frame).await?;
+            dialer.stats.sent(frame.len());
             idle.touch();
         }
     };
 
-    let download = forward_answers(&mut rx, &answers, &idle, |frames, answers| {
+    let download = forward_answers(&mut rx, &answers, &idle, &dialer.stats, |frames, answers| {
         take_answers(frames, &last_dest.borrow(), answers)
     });
 
@@ -181,6 +184,7 @@ async fn forward_answers(
     rx: &mut impl PlainRead,
     answers: &Answers,
     idle: &Activity,
+    stats: &ClientStats,
     mut decode: impl FnMut(&[u8], &mut AnswerBatch) -> (usize, Option<io::Result<()>>),
 ) -> io::Result<()> {
     let mut pending = crate::session::mux::Fragments::from_first_read(read_response(rx).await?);
@@ -190,6 +194,7 @@ async fn forward_answers(
         let (read, end) = decode(pending.join(chunk), &mut batch);
         pending.consumed(chunk, read);
         if read != 0 {
+            stats.received(read);
             idle.touch();
             answers.send(&batch).await;
         }
@@ -473,12 +478,13 @@ impl Opened {
 
     pub async fn run(
         self,
-        uuid: &[u8; 16],
+        dialer: &Dialer,
         opts: &ClientOptions,
         job: &mut Job,
         dest: &(Address, u16),
         deadline: Instant,
     ) -> io::Result<()> {
+        let uuid = dialer.uuid();
         let vision = self.vision;
         let sock = self.sock;
         let is_udp = matches!(job, Job::Udp { .. });
@@ -519,6 +525,7 @@ impl Opened {
             .and_then(|r| r);
         drop(request);
         job.started(write_res).await?;
+        dialer.stats.sent(sent_initial);
         if vision {
             tx.set_vision(*uuid);
             tx.release_kernel();
@@ -526,7 +533,7 @@ impl Opened {
         match job {
             Job::Tcp { local, initial, .. } => {
                 let r = tokio::select! {
-                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &activity, *uuid, vision, std::mem::take(initial), sent_initial) => r,
+                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &activity, dialer, vision, std::mem::take(initial), sent_initial) => r,
                     _ = activity.idle_expired(opts.idle_timeout) => {
                         Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
                     }
@@ -538,7 +545,7 @@ impl Opened {
                 r
             }
             Job::Udp { send, answers } => {
-                let r = relay_udp(&mut rx, &mut tx, send, dest, answers).await;
+                let r = relay_udp(&mut rx, &mut tx, send, dest, answers, &dialer.stats).await;
                 if r.is_err() {
                     crate::net::set_linger_zero(&sock);
                 }
@@ -555,11 +562,12 @@ async fn relay_tcp(
     rx: &mut Rx<'_>,
     tx: &mut Tx<'_>,
     activity: &Activity,
-    uuid: [u8; 16],
+    dialer: &Dialer,
     vision: bool,
     initial: Vec<u8>,
     sent_initial: usize,
 ) -> io::Result<()> {
+    let stats = &*dialer.stats;
     let upload = async {
         if sent_initial < initial.len() {
             // Respect Vision's chunk limit if initial payload came from HTTP forward.
@@ -567,40 +575,41 @@ async fn relay_tcp(
             while !rest.is_empty() {
                 let n = rest.len().min(tx.max_chunk());
                 tx.write_chunk(&rest[..n]).await?;
+                stats.sent(n);
                 rest = &rest[n..];
             }
         }
         drop(initial);
-        if tx.send_from(local, |_| {}).await? {
+        if tx.send_from(local, |n| stats.sent(n)).await? {
             return Ok(());
         }
         tx.release_splice_buffers();
         crate::net::restore_default_notsent_lowat(sock);
-        sol::splice(local, sock, activity).await?;
+        sol::splice_counted(local, sock, activity, &|n| stats.sent(n)).await?;
         tx.close().await
     };
 
     let download = async {
         if vision {
             let first = read_response(rx).await?;
-            rx.set_vision(uuid);
+            rx.set_vision(*dialer.uuid());
             rx.unread(&first)?;
             rx.release_kernel();
             drop(first);
         } else {
             // Avoid copying the first payload chunk when not wrapping in Vision.
-            read_response_and_forward(rx, local).await?;
+            read_response_and_forward(rx, local, stats).await?;
         }
         loop {
             if rx.raw_drained() {
                 rx.release_splice_buffers();
                 crate::net::restore_default_notsent_lowat(local);
-                sol::splice(sock, local, activity).await?;
+                sol::splice_counted(sock, local, activity, &|n| stats.received(n)).await?;
                 break;
             }
             match rx.read_batch().await? {
                 Some(batch) => {
-                    batch.write_to(local, |_| {}).await?;
+                    batch.write_to(local, |n| stats.received(n as usize)).await?;
                 }
                 None => break,
             }
@@ -619,6 +628,7 @@ async fn relay_udp(
     send: &mut mpsc::Receiver<Datagrams>,
     dest: &Destination,
     answers: &Answers,
+    stats: &ClientStats,
 ) -> io::Result<()> {
     let idle = Activity::new();
     let upload = async {
@@ -642,10 +652,11 @@ async fn relay_udp(
                 frame.extend_from_slice(&next.wire);
             }
             tx.write_chunk(&frame).await?;
+            stats.sent(frame.len());
             idle.touch();
         }
     };
-    let download = forward_answers(rx, answers, &idle, |bytes, answers| {
+    let download = forward_answers(rx, answers, &idle, stats, |bytes, answers| {
         let mut start = 0;
         while let Some(size) = bytes[start..].first_chunk() {
             let size = usize::from(u16::from_be_bytes(*size));
@@ -707,7 +718,7 @@ fn mux_request(uuid: &[u8; 16]) -> [u8; 19] {
     header
 }
 
-async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream) -> io::Result<()> {
+async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream, stats: &ClientStats) -> io::Result<()> {
     let mut at = 0;
     while let Some(chunk) = rx.read_chunk().await? {
         let n = (RESPONSE_HEADER.len() - at).min(chunk.len());
@@ -721,6 +732,7 @@ async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream) -
         if at == RESPONSE_HEADER.len() {
             if n < chunk.len() {
                 write_all(local, &chunk[n..]).await?;
+                stats.received(chunk.len() - n);
             }
             return Ok(());
         }
@@ -904,13 +916,19 @@ mod tests {
                 let mut rx = Reads(input.chunks(size).collect::<Vec<_>>().into_iter());
                 let answers = Answers::for_test();
                 let mut got = Vec::new();
-                let result = forward_answers(&mut rx, &answers, &Activity::new(), |frames, out| {
-                    let status = take_answers(frames, &last, out);
-                    for packet in out.list() {
-                        got.extend_from_slice(&packet[10..]);
-                    }
-                    status
-                })
+                let result = forward_answers(
+                    &mut rx,
+                    &answers,
+                    &Activity::new(),
+                    &ClientStats::default(),
+                    |frames, out| {
+                        let status = take_answers(frames, &last, out);
+                        for packet in out.list() {
+                            got.extend_from_slice(&packet[10..]);
+                        }
+                        status
+                    },
+                )
                 .await;
                 if truncated {
                     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
