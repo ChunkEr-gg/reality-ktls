@@ -42,7 +42,7 @@ const RETRY: Duration = Duration::from_secs(5);
 
 /// How much longer than its tunnel a connection waits, to be told where the
 /// tunnel got stuck rather than only that time ran out.
-const GRACE: Duration = Duration::from_millis(20);
+const GRACE: Duration = Duration::from_millis(100);
 
 /// Both clocks: the monotonic one stops while the machine is suspended, and
 /// the server does not wait for that.
