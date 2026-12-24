@@ -224,6 +224,16 @@ fn range_blocked_v6(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xffc0) == 0xfec0 // site-local
 }
 
+/// Whether an address is no destination on the internet. A server that keeps
+/// its users out of private networks refuses all of these.
+#[cfg(feature = "client")]
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => range_blocked_v4(ip),
+        IpAddr::V6(ip) => range_blocked_v6(ip),
+    }
+}
+
 /// Linux also routes unspecified addresses to loopback on connect. Check
 /// transition addresses against the same IPv4 destination policy.
 pub fn targets_monitor(target: SocketAddr, monitor: SocketAddr) -> bool {

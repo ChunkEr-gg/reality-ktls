@@ -1,10 +1,12 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
+mod direct;
 mod hello;
 mod http;
 mod pool;
 mod profile;
 mod reality;
+mod route;
 mod socks;
 mod stats;
 #[cfg(feature = "tui")]
@@ -21,10 +23,13 @@ use std::time::Duration;
 
 use pool::Dialer;
 use profile::{ClientOptions, Profile};
+use route::{Route, Routes};
+use socks::Destination;
 use stats::ClientStats;
 use tokio::io::Interest;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tunnel::{Job, Status, TcpReply};
 
 use crate::ktls::sol::KernelCaps;
 use crate::server::{accept_raw, register_listener};
@@ -48,6 +53,7 @@ OPTIONS:\n\
   --listen LOOPBACK:PORT       local SOCKS5 listener (default 127.0.0.1:1080)\n\
   --http-listen LOOPBACK:PORT  optional local HTTP/CONNECT proxy listener\n\
   --tls-pin SHA256             64-hex leaf certificate pin for TLS links\n\
+  --routes FILE                rules for what to block or connect to directly\n\
   --no-kernel-tls              keep TLS in userspace even when SOL_TLS is available\n\
   --xudp                       multiplex SOCKS5 UDP over full-cone XUDP (<= 8192 B/pkt)\n\
   --spare-tunnels N            most tunnels to open ahead of use, 0 = none (default 16)\n\
@@ -78,6 +84,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         socks: DEFAULT_LISTEN,
         http: None,
     };
+    let mut routes = Routes::default();
     let mut no_kernel = false;
     let mut opts = ClientOptions::default();
     let mut args = crate::cli::Arguments::new(args);
@@ -88,6 +95,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--tls-pin" => pin = Some(value()?),
             "--listen" => listen.socks = parse_listen("--listen", value()?)?,
             "--http-listen" => listen.http = Some(parse_listen("--http-listen", value()?)?),
+            "--routes" => routes = Routes::read(value()?.as_ref())?,
             "--no-kernel-tls" if inline.is_none() => no_kernel = true,
             "--xudp" if inline.is_none() => opts.xudp = true,
             "--max-connections" => {
@@ -146,6 +154,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     run_proxy(
         profile,
         opts,
+        routes,
         listen,
         Arc::default(),
         |event| match event {
@@ -218,6 +227,7 @@ struct Listen {
 struct LocalProxy {
     dialer: Arc<Dialer>,
     opts: ClientOptions,
+    routes: Arc<Routes>,
     limit: Arc<Semaphore>,
     report: Reporter,
 }
@@ -257,6 +267,30 @@ impl LocalProxy {
         match protocol {
             Protocol::Socks => socks::session(sock, peer, self).await,
             Protocol::Http => http::session(sock, self).await,
+        }
+    }
+
+    /// Takes an app's connection where the rules say, with the bytes that came
+    /// with the request.
+    async fn connect(
+        &self,
+        mut local: TcpStream,
+        initial: Vec<u8>,
+        reply: TcpReply,
+        dest: &Destination,
+    ) -> io::Result<()> {
+        let stats = &self.dialer.stats;
+        match self.routes.of(dest) {
+            Route::Proxy => tunnel::run(&self.dialer, self.opts, Job::Tcp { local, initial, reply }, dest).await,
+            Route::Direct => {
+                stats.direct.fetch_add(1, Ordering::Relaxed);
+                direct::run(local, initial, reply, dest, &self.opts).await
+            }
+            Route::Block => {
+                stats.blocked.fetch_add(1, Ordering::Relaxed);
+                reply.refuse(&mut local, Status::NotAllowed).await;
+                Ok(())
+            }
         }
     }
 
@@ -398,6 +432,7 @@ async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 fn run_proxy(
     profile: Profile,
     opts: ClientOptions,
+    routes: Routes,
     listen: Listen,
     stats: Arc<ClientStats>,
     report: impl Fn(Event) + Send + Sync + 'static,
@@ -421,6 +456,7 @@ fn run_proxy(
         let proxy = LocalProxy {
             dialer: Dialer::new(profile, &opts, stats),
             opts,
+            routes: Arc::new(routes),
             report: Arc::new(report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
         };
@@ -467,6 +503,35 @@ mod tests {
 
     const ANY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
 
+    impl LocalProxy {
+        pub(super) fn for_test(profile: Profile, opts: ClientOptions) -> Self {
+            LocalProxy {
+                dialer: Dialer::new(profile, &opts, Arc::default()),
+                opts,
+                routes: Arc::default(),
+                limit: Arc::new(Semaphore::new(opts.max_connections)),
+                report: Arc::new(|_| {}),
+            }
+        }
+
+        /// Serves on this thread while `test` runs. It gets the addresses for
+        /// SOCKS5 and HTTP.
+        pub(super) async fn during(&self, test: impl AsyncFnOnce(SocketAddr, SocketAddr)) {
+            let socks = TcpListener::bind(ANY).await.unwrap();
+            let http = TcpListener::bind(ANY).await.unwrap();
+            let test = test(socks.local_addr().unwrap(), http.local_addr().unwrap());
+            let threads = Threads::default();
+            let serve = async {
+                tokio::select! {
+                    r = self.serve(socks, Protocol::Socks, &threads) => r.unwrap(),
+                    r = self.serve(http, Protocol::Http, &threads) => r.unwrap(),
+                    r = tokio::time::timeout(Duration::from_secs(20), test) => r.unwrap(),
+                }
+            };
+            tokio::task::LocalSet::new().run_until(serve).await;
+        }
+    }
+
     #[test]
     fn cli_rejects_ambiguous_values_without_opening_a_link_or_echoing_it() {
         for (argv, hint) in [
@@ -478,6 +543,7 @@ mod tests {
             (&["--idle-timeout", "-1"], "1..=86400"),
             (&["vless://private-value@localhost:1234"], "--link-file"),
             (&["--link=private-value"], "unknown option"),
+            (&["--routes", "/nowhere/routes.toml"], "/nowhere/routes.toml"),
             (&["tui", "vless://private-value@localhost:1234"], "no options"),
         ] {
             let args = argv.iter().copied().map(String::from).collect::<Vec<_>>();
@@ -557,6 +623,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             let result = run_proxy(
                 loopback_profile(),
                 ClientOptions::default(),
+                Routes::default(),
                 Listen {
                     socks: ANY,
                     http: Some(ANY),
@@ -575,6 +642,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let error = run_proxy(
             loopback_profile(),
             ClientOptions::default(),
+            Routes::default(),
             Listen {
                 socks: ANY,
                 http: Some(reserved.local_addr().unwrap()),
@@ -598,6 +666,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                     max_connections: 1,
                     ..ClientOptions::default()
                 },
+                Routes::default(),
                 Listen {
                     socks: ANY,
                     http: Some(ANY),
@@ -652,6 +721,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             run_proxy(
                 loopback_profile(),
                 ClientOptions::default(),
+                Routes::default(),
                 Listen { socks: ANY, http: None },
                 Arc::default(),
                 move |event| match event {
@@ -724,15 +794,8 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             ..ClientOptions::default()
         };
         let profile = Profile::parse(&link, Some(&"ab".repeat(32))).unwrap();
-        let proxy = LocalProxy {
-            dialer: Dialer::new(profile, &opts, Arc::default()),
-            opts,
-            limit: Arc::new(Semaphore::new(opts.max_connections)),
-            report: Arc::new(|_| {}),
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let socks = listener.local_addr().unwrap();
-        let test = async {
+        let proxy = LocalProxy::for_test(profile, opts);
+        let test = async |socks, _| {
             let mut control = TcpStream::connect(socks).await.unwrap();
             control
                 .write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -766,15 +829,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             drop((control, second));
             let _all = proxy.limit.acquire_many(2).await.unwrap();
         };
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let threads = Threads::default();
-                tokio::select! {
-                    r = proxy.serve(listener, Protocol::Socks, &threads) => r.unwrap(),
-                    r = tokio::time::timeout(Duration::from_secs(6), test) => r.unwrap(),
-                }
-            })
-            .await;
+        proxy.during(test).await;
     }
 
     /// Poll the bound server before the client, and drop both on any failure.
@@ -889,15 +944,8 @@ uuid = "{uuid}"
                     xudp,
                     ..ClientOptions::default()
                 };
-                let proxy = LocalProxy {
-                    dialer: Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts, Arc::default()),
-                    opts,
-                    limit: Arc::new(Semaphore::new(8)),
-                    report: Arc::new(|_| {}),
-                };
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let socks = listener.local_addr().unwrap();
-                let test = async {
+                let proxy = LocalProxy::for_test(Profile::parse(&link, Some(&pin)).unwrap(), opts);
+                let test = async |socks, _| {
                     let (_control, relay) = udp_associate(socks).await;
                     let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                     let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -923,15 +971,7 @@ uuid = "{uuid}"
                     let want = (0..BURST).map(answer).collect::<Vec<_>>();
                     assert_eq!(burst(&app).await, want, "answers, xudp {xudp}");
                 };
-                tokio::task::LocalSet::new()
-                    .run_until(async {
-                        let threads = Threads::default();
-                        tokio::select! {
-                            r = proxy.serve(listener, Protocol::Socks, &threads) => r.unwrap(),
-                            () = test => {}
-                        }
-                    })
-                    .await;
+                proxy.during(test).await;
             }
         })
         .await;
@@ -967,6 +1007,7 @@ uuid = "{uuid}"
                 run_proxy(
                     Profile::parse(&link, Some(&pin)).unwrap(),
                     ClientOptions::default(),
+                    Routes::default(),
                     Listen {
                         socks: ANY,
                         http: Some(ANY),
@@ -1062,6 +1103,7 @@ uuid = "{uuid}"
                         idle_timeout: Duration::from_secs(1),
                         ..ClientOptions::default()
                     },
+                    Routes::default(),
                     Listen {
                         socks: ANY,
                         http: Some(ANY),
@@ -1209,6 +1251,7 @@ uuid = "{uuid}"
             run_proxy(
                 profile,
                 opts,
+                Routes::default(),
                 Listen {
                     socks: ANY,
                     http: Some(ANY),

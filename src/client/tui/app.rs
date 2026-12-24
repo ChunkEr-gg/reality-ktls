@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::super::{ClientOptions, ClientStats, Listen, Profile, parse_listen};
+use super::super::{ClientOptions, ClientStats, Listen, Profile, Routes, parse_listen};
 use super::engine::Engine;
 use super::input::Input;
 use super::probe::{self, Report};
@@ -625,7 +625,7 @@ impl App {
         // The old one has to give up its ports first.
         let old = self.running.take().map(|old| (old.engine.socks, old.engine.http));
         self.test = Test::None;
-        let engine = match Engine::start(profile, opts, listen) {
+        let engine = match Engine::start(profile, opts, Routes::default(), listen) {
             Ok(engine) => engine,
             Err(error) => {
                 // Nothing answers there any more.

@@ -15,6 +15,11 @@ pub struct ClientStats {
     pub active_connections: AtomicUsize,
     /// Tunnels that wait to be used.
     pub spare_tunnels: AtomicUsize,
+    /// Connections so far that went straight to their destination. Their
+    /// bytes do not count above.
+    pub direct: AtomicUsize,
+    /// Connections so far that the rules did not allow.
+    pub blocked: AtomicUsize,
 }
 
 impl ClientStats {
