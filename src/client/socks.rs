@@ -12,7 +12,9 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use super::flows::Association;
 use super::route::{Route, Routes};
+use super::stats::ClientStats;
 use super::tunnel::{self, Job, TcpReply};
 use super::{Event, LocalProxy, direct};
 use crate::net::DualUdp;
@@ -34,7 +36,7 @@ pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &Loca
         return Ok(());
     }
     match request? {
-        Some((1, dest)) => proxy.connect(local, Vec::new(), TcpReply::Socks5, &dest).await,
+        Some((1, dest)) => proxy.connect(local, peer, Vec::new(), TcpReply::Socks5, dest).await,
         Some((3, (_, port))) => associate(local, peer, port, proxy).await,
         _ => Ok(()),
     }
@@ -192,17 +194,24 @@ fn encode_destination(bytes: &mut Vec<u8>, address: &Address, port: u16) {
 pub struct Answers {
     socket: Rc<DualUdp>,
     app: SocketAddr,
+    flows: Rc<Association>,
 }
 
 impl Answers {
-    fn new(socket: &Rc<DualUdp>, app: SocketAddr) -> Self {
+    fn new(socket: &Rc<DualUdp>, app: SocketAddr, flows: &Rc<Association>) -> Self {
         Self {
             socket: Rc::clone(socket),
             app,
+            flows: Rc::clone(flows),
         }
     }
 
     pub(super) async fn send(&self, batch: &AnswerBatch) {
+        if self.flows.listed() {
+            for (from, data) in batch.answers() {
+                self.flows.received(&from, data.len());
+            }
+        }
         self.socket.send_packed(&batch.datagrams, &batch.ends, self.app).await;
     }
 }
@@ -246,11 +255,24 @@ impl AnswerBatch {
         self.ends.push(self.datagrams.len());
     }
 
+    fn each(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends
+            .iter()
+            .map(move |&end| &self.datagrams[std::mem::replace(&mut start, end)..end])
+    }
+
     #[cfg(test)]
     pub(super) fn list(&self) -> Vec<&[u8]> {
-        let mut start = 0;
-        let one = |&end| &self.datagrams[std::mem::replace(&mut start, end)..end];
-        self.ends.iter().map(one).collect()
+        self.each().collect()
+    }
+
+    /// Where each came from, and its data.
+    pub(super) fn answers(&self) -> impl Iterator<Item = (Destination, &[u8])> {
+        self.each().filter_map(|datagram| {
+            let (from, header) = parse_destination(&datagram[3..])?;
+            Some((from, &datagram[3 + header..]))
+        })
     }
 }
 
@@ -265,6 +287,7 @@ struct App {
     routes: Arc<Routes>,
     /// Whether the rules did not allow one of its datagrams.
     blocked: bool,
+    flows: Rc<Association>,
 }
 
 /// What an app sent, by the way it goes.
@@ -342,7 +365,7 @@ impl Datagrams {
 type UdpRequest = (Destination, Datagrams);
 
 impl App {
-    fn new(ip: IpAddr, port: u16, xudp: bool, routes: &Arc<Routes>) -> Self {
+    fn new(ip: IpAddr, port: u16, xudp: bool, routes: &Arc<Routes>, stats: &Arc<ClientStats>) -> Self {
         App {
             ip,
             port,
@@ -350,6 +373,7 @@ impl App {
             xudp,
             routes: Arc::clone(routes),
             blocked: false,
+            flows: Rc::new(Association::new(stats)),
         }
     }
 
@@ -383,19 +407,23 @@ impl App {
             if dest.1 == 0 {
                 continue;
             }
-            let (queue, xudp) = match self.routes.of(&dest) {
+            let route = self.routes.of(&dest);
+            let (queue, xudp) = match route {
                 Route::Proxy if self.xudp && data.len() > tunnel::MAX_XUDP_PAYLOAD => continue,
                 Route::Proxy => (&mut pending.tunnel, self.xudp),
                 Route::Direct => (&mut pending.direct, false),
                 Route::Block => {
                     self.source.get_or_insert(source);
                     self.blocked = true;
+                    self.flows.sent(source, "UDP", &dest, route, data.len());
                     continue;
                 }
             };
             self.source.get_or_insert(source);
             let (packets, count) = Datagrams::take(&batch[i - 1..], 3 + consumed, xudp.then_some(&dest));
             i += count - 1;
+            let protocol = if xudp { "XUDP" } else { "UDP" };
+            self.flows.sent(source, protocol, &dest, route, count * data.len());
             queue.push((dest, packets));
         }
         let pending = &mut pending.tunnel;
@@ -474,7 +502,7 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
     };
     socket.expect_bursts();
     reply(&mut control, 0, Some(socket.sock.local_addr()?)).await?;
-    let mut app = App::new(peer.ip(), port, opts.xudp, &proxy.routes);
+    let mut app = App::new(peer.ip(), port, opts.xudp, &proxy.routes, &proxy.dialer.stats);
     let mut control_byte = [0];
     let mut tasks = JoinSet::new();
     let mut targets = UdpTargets::default();
@@ -499,7 +527,7 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
             answers = direct_answers(direct.as_ref()) => {
                 let answers = answers?;
                 if let Some(source) = app.source {
-                    Answers::new(&socket, source).send(&answers).await;
+                    Answers::new(&socket, source, &app.flows).send(&answers).await;
                 }
                 answers.give();
                 continue;
@@ -535,7 +563,7 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
                 let (tx, rx) = mpsc::channel(XUDP_QUEUE);
                 let _ = tx.try_send(request);
                 xudp_tx = Some(tx);
-                let answers = Answers::new(&socket, source);
+                let answers = Answers::new(&socket, source, &app.flows);
                 let dialer = Arc::clone(&proxy.dialer);
                 let report = Arc::clone(&proxy.report);
                 tasks.spawn_local(async move {
@@ -556,7 +584,7 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
             let Some(send) = targets.open(&dest, data, &proxy.limit) else {
                 continue;
             };
-            let answers = Answers::new(&socket, source);
+            let answers = Answers::new(&socket, source, &app.flows);
             let dialer = Arc::clone(&proxy.dialer);
             let report = Arc::clone(&proxy.report);
             tasks.spawn_local(async move {
@@ -579,7 +607,8 @@ async fn direct_answers(direct: Option<&direct::Datagrams>) -> io::Result<Answer
 impl Answers {
     pub(super) fn for_test() -> Self {
         let socket = DualUdp::on(Ipv4Addr::LOCALHOST.into()).unwrap();
-        Self::new(&Rc::new(socket), (Ipv4Addr::LOCALHOST, 9).into())
+        let flows = Rc::new(Association::new(&Arc::default()));
+        Self::new(&Rc::new(socket), (Ipv4Addr::LOCALHOST, 9).into(), &flows)
     }
 }
 
@@ -689,7 +718,7 @@ mod tests {
             (&request(54, &[0; tunnel::MAX_XUDP_PAYLOAD + 1]), source(1, 5000)),
             (&request(55, b""), source(1, 5000)),
         ];
-        let app = |port| App::new(Ipv4Addr::LOCALHOST.into(), port, true, &Arc::default());
+        let app = |port| App::new(Ipv4Addr::LOCALHOST.into(), port, true, &Arc::default(), &Arc::default());
         let to = |port| (Address::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
 
         let mut any = app(0);
@@ -715,7 +744,7 @@ mod tests {
         let sender = DualUdp::on(ip).unwrap();
         let other = DualUdp::on(ip).unwrap();
         let target = relay.sock.local_addr().unwrap();
-        let mut app = App::new(ip, 0, false, &Arc::default());
+        let mut app = App::new(ip, 0, false, &Arc::default(), &Arc::default());
         let mut sent: Vec<_> = (1..=64_u8).map(|i| vec![0, 0, 0, 1, 192, 0, 2, 1, 0, i, i]).collect();
         sent[2][2] = 1; // A fragmented request in an otherwise good batch.
         sent[63].pop(); // A shorter final segment with an empty payload.
@@ -767,7 +796,7 @@ mod tests {
             (&a[..10], peer),
             (&b, peer),
         ];
-        let mut app = App::new(peer.ip(), 0, false, &Arc::default());
+        let mut app = App::new(peer.ip(), 0, false, &Arc::default(), &Arc::default());
         let mut pending = Pending::default();
         app.receive(input, None, &mut pending);
         assert_eq!(pending.tunnel.len(), 4);
@@ -816,7 +845,7 @@ mod tests {
     #[test]
     fn xudp_reserves_whole_bursts_and_returns_unused_slots() {
         let source = SocketAddr::from(([127, 0, 0, 1], 5000));
-        let mut app = App::new(source.ip(), 0, true, &Arc::default());
+        let mut app = App::new(source.ip(), 0, true, &Arc::default(), &Arc::default());
         let packet = |n| [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, n];
         let batch = [(&packet(1)[..], source), (&[][..], source), (&packet(2)[..], source)];
         let (tx, mut rx) = mpsc::channel(3);

@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
+use super::flows::Open;
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
@@ -53,6 +54,13 @@ pub(super) enum Status {
 }
 
 impl TcpReply {
+    pub(super) fn protocol(self) -> &'static str {
+        match self {
+            TcpReply::Socks5 => "SOCKS5",
+            TcpReply::HttpConnect | TcpReply::HttpForward => "HTTP",
+        }
+    }
+
     pub(super) async fn grant(self, local: &mut TcpStream) -> io::Result<()> {
         match self {
             TcpReply::Socks5 => socks::reply(local, 0, None).await,
@@ -74,11 +82,12 @@ impl TcpReply {
     }
 }
 
-pub enum Job {
+pub(super) enum Job<'a> {
     Tcp {
         local: TcpStream,
         initial: Vec<u8>,
         reply: TcpReply,
+        flow: &'a Open,
     },
     Udp {
         send: mpsc::Receiver<Datagrams>,
@@ -86,7 +95,12 @@ pub enum Job {
     },
 }
 
-pub async fn run(dialer: &Arc<Dialer>, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
+pub(super) async fn run(
+    dialer: &Arc<Dialer>,
+    opts: ClientOptions,
+    mut job: Job<'_>,
+    dest: &Destination,
+) -> io::Result<()> {
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
     let opened = match dialer.open(allow_vision, deadline).await {
@@ -543,11 +557,11 @@ impl Opened {
         let _ = tokio::time::timeout(WAIT, end).await;
     }
 
-    pub async fn run(
+    pub(super) async fn run(
         self,
         dialer: &Dialer,
         opts: &ClientOptions,
-        job: &mut Job,
+        job: &mut Job<'_>,
         dest: &(Address, u16),
         deadline: Instant,
         answered: &Cell<bool>,
@@ -595,14 +609,19 @@ impl Opened {
         drop(request);
         job.started(write_res).await?;
         dialer.stats.sent(sent_initial);
+        if let Job::Tcp { flow, .. } = job {
+            flow.sent(sent_initial);
+        }
         if vision {
             tx.set_vision(*uuid);
             tx.release_kernel();
         }
         match job {
-            Job::Tcp { local, initial, .. } => {
+            Job::Tcp {
+                local, initial, flow, ..
+            } => {
                 let r = tokio::select! {
-                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, vision, std::mem::take(initial), sent_initial) => r,
+                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, flow, vision, std::mem::take(initial), sent_initial) => r,
                     _ = activity.idle_expired(opts.idle_timeout) => Err(if answered.get() {
                         io::ErrorKind::ConnectionAborted.into()
                     } else {
@@ -636,6 +655,7 @@ async fn relay_tcp<'a>(
     answered: &Cell<bool>,
     activity: &Activity,
     dialer: &Dialer,
+    flow: &Open,
     vision: bool,
     initial: Vec<u8>,
     sent_initial: usize,
@@ -644,7 +664,12 @@ async fn relay_tcp<'a>(
     rx.arrivals = Arrivals::steady(sent);
     let count = |n| {
         stats.sent(n);
+        flow.sent(n);
         sent.set(sent.get() + n as u64);
+    };
+    let received = |n| {
+        stats.received(n);
+        flow.received(n);
     };
     let upload = async {
         if sent_initial < initial.len() {
@@ -676,20 +701,19 @@ async fn relay_tcp<'a>(
             drop(first);
         } else {
             // Avoid copying the first payload chunk when not wrapping in Vision.
-            read_response_and_forward(rx, local, stats).await?;
+            read_response_and_forward(rx, local, received).await?;
         }
         answered.set(true);
         loop {
             if rx.raw_drained() {
                 rx.release_splice_buffers();
                 crate::net::restore_default_notsent_lowat(local);
-                let count = |n| stats.received(n);
-                sol::splice_counted(sock, local, activity, &count, &mut rx.arrivals).await?;
+                sol::splice_counted(sock, local, activity, &received, &mut rx.arrivals).await?;
                 break;
             }
             match rx.read_batch().await? {
                 Some(batch) => {
-                    batch.write_to(local, |n| stats.received(n as usize)).await?;
+                    batch.write_to(local, |n| received(n as usize)).await?;
                 }
                 None => break,
             }
@@ -757,7 +781,7 @@ async fn relay_udp(
     }
 }
 
-impl Job {
+impl Job<'_> {
     async fn started(&mut self, result: io::Result<()>) -> io::Result<()> {
         if let Self::Tcp { local, reply, .. } = self {
             match result {
@@ -788,7 +812,11 @@ fn mux_request(uuid: &[u8; 16]) -> [u8; 19] {
     header
 }
 
-async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream, stats: &ClientStats) -> io::Result<()> {
+async fn read_response_and_forward(
+    rx: &mut impl PlainRead,
+    local: &TcpStream,
+    received: impl Fn(usize),
+) -> io::Result<()> {
     let mut at = 0;
     while let Some(chunk) = rx.read_chunk().await? {
         let n = (RESPONSE_HEADER.len() - at).min(chunk.len());
@@ -802,7 +830,7 @@ async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream, s
         if at == RESPONSE_HEADER.len() {
             if n < chunk.len() {
                 write_all(local, &chunk[n..]).await?;
-                stats.received(chunk.len() - n);
+                received(chunk.len() - n);
             }
             return Ok(());
         }

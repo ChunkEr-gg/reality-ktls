@@ -330,6 +330,8 @@ impl Dialer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::flows::Open;
+    use crate::client::route::Route;
     use crate::client::tests::with_test_server;
     use std::cell::{Cell, RefCell};
     use std::net::SocketAddr;
@@ -669,13 +671,15 @@ mod tests {
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut app = TcpStream::connect(local.local_addr().unwrap()).await.unwrap();
         let (accepted, _) = local.accept().await.unwrap();
+        let SocketAddr::V4(dest) = dest else { unreachable!() };
+        let dest = (crate::session::vless::Address::V4(*dest.ip()), dest.port());
+        let from = app.local_addr().unwrap();
         let mut job = tunnel::Job::Tcp {
             local: accepted,
             initial: b"ping".to_vec(),
             reply: tunnel::TcpReply::HttpForward,
+            flow: &Open::new(&dialer.stats, from, "HTTP", dest.clone(), Route::Proxy),
         };
-        let SocketAddr::V4(dest) = dest else { unreachable!() };
-        let dest = (crate::session::vless::Address::V4(*dest.ip()), dest.port());
         let mut got = [0; 4];
         let (opts, answered) = (ClientOptions::default(), Cell::new(false));
         let run = tunnel.run(dialer, &opts, &mut job, &dest, soon(), &answered);

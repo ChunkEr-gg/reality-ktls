@@ -2,7 +2,7 @@
 //! sharing the same VLESS tunnel fast path as SOCKS5.
 
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,7 +21,7 @@ enum ParsedRequest {
     Forward { dest: (Address, u16), rewritten: Vec<u8> },
 }
 
-pub(super) async fn session(mut local: TcpStream, proxy: &LocalProxy) -> io::Result<()> {
+pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> io::Result<()> {
     let parsed = match tokio::time::timeout(NEGOTIATION_TIMEOUT, read_http_request(&mut local)).await {
         Ok(Ok(Some(req))) => req,
         Ok(Ok(None)) => return Ok(()),
@@ -39,7 +39,7 @@ pub(super) async fn session(mut local: TcpStream, proxy: &LocalProxy) -> io::Res
         ParsedRequest::Connect { dest, initial } => (dest, initial, TcpReply::HttpConnect),
         ParsedRequest::Forward { dest, rewritten } => (dest, rewritten, TcpReply::HttpForward),
     };
-    proxy.connect(local, initial, reply, &dest).await
+    proxy.connect(local, peer, initial, reply, dest).await
 }
 
 /// Most requests have at most a couple of Connection tokens. With many

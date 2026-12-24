@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use super::flows::Flows;
+
 /// Counters all threads add to. Each read or write on a socket adds to them
 /// once, however much it moved. Nothing else depends on them, so every access
 /// is relaxed.
@@ -20,6 +22,7 @@ pub struct ClientStats {
     pub direct: AtomicUsize,
     /// Connections so far that the rules did not allow.
     pub blocked: AtomicUsize,
+    pub flows: Flows,
 }
 
 impl ClientStats {
