@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::super::profile::{Security, ShareLink};
+use super::super::route::Routing;
 use super::super::{DEFAULT_LISTEN, MAX_CONNECTIONS_CAP, MAX_LINK_SIZE, MAX_SPARE_TUNNELS};
 
 const MAX_PROFILES: usize = 128;
@@ -50,6 +51,9 @@ pub struct Settings {
     pub check_updates: bool,
     /// Points the system at the proxy with each connection (macOS).
     pub system_proxy: bool,
+    /// Checked when it is saved here and with each connection, so a mistake
+    /// in the file can still be corrected on the screen.
+    pub routing: Routing,
 }
 
 impl Default for Settings {
@@ -62,6 +66,7 @@ impl Default for Settings {
             max_connections: 1024,
             check_updates: true,
             system_proxy: false,
+            routing: Routing::default(),
         }
     }
 }
@@ -504,6 +509,8 @@ mod tests {
                 ..Settings::default()
             }
         );
+        let book = Store::decode("[settings.routing]\nprivate_direct = false\nblock = ['no rule']").unwrap();
+        assert!(!book.settings.routing.private_direct && book.settings.routing.proxy_by_default);
         // Without the HTTP proxy its address is free for SOCKS5.
         Store::decode("listen = '127.0.0.1:8080'\n[settings]\nhttp = false").unwrap();
     }
