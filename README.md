@@ -52,7 +52,8 @@ the same platform and variant over HTTPS, compares its SHA-256 with the digest
 GitHub gives for it, starts the new program once to see that it runs here, and
 swaps the files in one step. The old program stays next to it as `….bak`:
 rename it back to undo an update. Nothing updates on its own, and nothing that
-is running is restarted. `--version TAG` installs a given release, also an
+is running is restarted. The [terminal UI](#terminal-ui) says when there is a newer
+release and installs it with `u`. `--version TAG` installs a given release, also an
 older one. Prereleases are only offered to those who run one. Unlike the
 installer with `gh`, `update` does not verify the Sigstore provenance, and it
 only reaches public releases.
@@ -340,6 +341,13 @@ terminal opens the client directly; on any platform, `./reality-ktls client`
   current macOS network service proxy settings via `networksetup` before
   enabling SOCKS5/HTTP/HTTPS proxies and restores them on disconnect, quit,
   signal, panic, or the next launch after a crash.
+- **Updates:** when it opens, the client asks GitHub once, in the background,
+  whether there is a newer release, and says so in the title. Being offline is not
+  reported. `u` asks you to confirm, downloads the release, disconnects, restores the
+  system proxy, replaces the program and closes; start it again to run the new
+  version. When no newer release is known yet, `u` looks for one. While connected,
+  `u` goes through the tunnel. Turn off *Look for updates* in `s` Settings to have
+  the client ask GitHub only when you press `u`.
 - **Saved state:** profiles and settings are stored atomically with `0600`
   permissions in `~/Library/Application Support/reality-ktls/client.toml` on
   macOS and `${XDG_CONFIG_HOME:-~/.config}/reality-ktls/client.toml` on Linux.

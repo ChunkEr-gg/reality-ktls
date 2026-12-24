@@ -266,11 +266,12 @@ impl Source {
         let staged = Staged {
             dir: room()?,
             exe: exe.to_owned(),
+            version: release.version.clone(),
         };
         staged
             .unpack(&archive)
             .map_err(|e| format!("the archive cannot be unpacked: {e}"))?;
-        staged.check(&release.version)?;
+        staged.check()?;
         Ok(staged)
     }
 }
@@ -279,6 +280,7 @@ impl Source {
 pub struct Staged {
     dir: tempfile::TempDir,
     exe: PathBuf,
+    pub version: Version,
 }
 
 impl Staged {
@@ -320,7 +322,8 @@ impl Staged {
     }
 
     /// Whether it runs here and is what it should be.
-    fn check(&self, version: &Version) -> Result<(), String> {
+    fn check(&self) -> Result<(), String> {
+        let version = &self.version;
         let failed = |e: io::Error| format!("the new program does not start: {e}");
         let said = first_line(&self.new_exe()).map_err(failed)?;
         if said.trim_end() != format!("{PROGRAM} {version}") {
@@ -451,6 +454,7 @@ pub mod tests {
     use std::fmt::Write as _;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
+    use std::sync::OnceLock;
 
     const ARCHIVE: &str = "test-program.tar.gz";
     pub const NEW: &str = "999.0.0";
@@ -542,7 +546,16 @@ pub mod tests {
 
     /// A GitHub with one release, newer than any other.
     pub fn newer() -> Source {
-        github(vec![asset(NEW, pack(&[("reality-ktls", &program(NEW))]))])
+        // Packing again gives another digest once a second has passed.
+        static PACKED: OnceLock<Vec<u8>> = OnceLock::new();
+        let packed = PACKED.get_or_init(|| pack(&[("reality-ktls", &program(NEW))]));
+        github(vec![asset(NEW, packed.clone())])
+    }
+
+    /// A GitHub that has nothing newer.
+    #[cfg(feature = "tui")]
+    pub fn up_to_date() -> Source {
+        github(vec![asset(RUNNING, Vec::new())])
     }
 
     /// An installed program.

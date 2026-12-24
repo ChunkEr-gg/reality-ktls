@@ -46,6 +46,8 @@ pub struct Settings {
     pub xudp: bool,
     pub spare_tunnels: usize,
     pub max_connections: usize,
+    /// Whether to ask GitHub for a newer version at each start.
+    pub check_updates: bool,
     /// Points the system at the proxy with each connection (macOS).
     pub system_proxy: bool,
 }
@@ -58,6 +60,7 @@ impl Default for Settings {
             xudp: true,
             spare_tunnels: 16,
             max_connections: 1024,
+            check_updates: true,
             system_proxy: false,
         }
     }
