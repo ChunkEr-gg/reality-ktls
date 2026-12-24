@@ -15,6 +15,10 @@ use super::probe::{self, Report};
 use super::store::{Book, SavedProfile, Settings, Store, find_links, import};
 use super::sysproxy::SystemProxy;
 
+/// How long the numbers on the screen may be old.
+const TICK: Duration = Duration::from_secs(1);
+/// How long the answer of the self-test may lie there.
+const ANSWER: Duration = Duration::from_millis(100);
 const MAX_LOG: usize = 500;
 /// More seconds than the widest screen has columns.
 const MAX_RATES: usize = 512;
@@ -121,10 +125,11 @@ impl Traffic {
         }
     }
 
-    pub fn sample(&mut self, now: Instant, stats: &ClientStats) {
+    /// Returns whether a second has passed since the last time.
+    fn sample(&mut self, now: Instant, stats: &ClientStats) -> bool {
         let passed = now - self.sampled;
-        if passed < Duration::from_secs(1) {
-            return;
+        if passed < TICK {
+            return false;
         }
         let totals = [&stats.tx_bytes, &stats.rx_bytes].map(|bytes| bytes.load(Ordering::Relaxed));
         let rate = |i: usize| ((totals[i] - self.totals[i]) as f64 / passed.as_secs_f64()) as u64;
@@ -132,6 +137,7 @@ impl Traffic {
         self.rates.truncate(MAX_RATES);
         self.totals = totals;
         self.sampled = now;
+        true
     }
 }
 
@@ -552,6 +558,11 @@ impl App {
         });
     }
 
+    /// Whether a key asked for something that takes a moment.
+    pub fn busy(&self) -> bool {
+        self.work.is_some()
+    }
+
     /// Does what a key asked for. Returns whether there was anything.
     pub fn work(&mut self) -> bool {
         let Some(work) = self.work.take() else { return false };
@@ -595,13 +606,14 @@ impl App {
         };
         let now = (engine.socks, engine.http);
         self.say(format!("{} is ready on {}.", saved.label, engine.socks));
+        let since = Instant::now();
         self.running = Some(Running {
             engine,
             profile: saved,
             index,
-            since: Instant::now(),
+            since,
             last_error: None,
-            traffic: Traffic::new(Instant::now()),
+            traffic: Traffic::new(since),
         });
         let on = self.proxy.as_ref().is_some_and(|proxy| proxy.is_on());
         if on && old != Some(now) || !on && self.proxy.is_some() && self.book.settings.system_proxy {
@@ -687,22 +699,36 @@ impl App {
         self.test = Test::Asking(answer);
     }
 
-    /// Follows the client. Call it a few times per second.
-    pub fn tick(&mut self, now: Instant) {
+    /// How long to wait for a key until the next `tick`.
+    pub fn pause(&self, now: Instant) -> Duration {
+        let pause = match &self.running {
+            Some(running) => TICK.saturating_sub(now - running.traffic.sampled),
+            None => TICK,
+        };
+        match self.test {
+            Test::Asking(_) => pause.min(ANSWER),
+            _ => pause,
+        }
+    }
+
+    /// Follows the client. Returns whether there is something new to show.
+    pub fn tick(&mut self, now: Instant) -> bool {
         let mut errors = Vec::new();
         let mut finished = false;
+        let mut news = false;
         if let Some(running) = &mut self.running {
             errors.extend(running.engine.errors());
             if let Some(last) = errors.last() {
                 running.last_error = Some(last.clone());
             }
-            running.traffic.sample(now, &running.engine.stats);
+            news = running.traffic.sample(now, &running.engine.stats) || !errors.is_empty();
             finished = running.engine.finished();
         }
         for error in errors {
             self.record(&error);
         }
         if finished && let Some(running) = self.running.take() {
+            news = true;
             self.test = Test::None;
             if let Err(error) = self.set_proxy(false) {
                 self.complain(error);
@@ -711,7 +737,9 @@ impl App {
             self.complain(format!("The client stopped. {reason}"));
         }
         if let Test::Asking(answer) = &self.test {
-            match answer.try_recv() {
+            let answer = answer.try_recv();
+            news |= !matches!(answer, Err(TryRecvError::Empty));
+            match answer {
                 Ok(result) => {
                     if let Err(error) = &result {
                         self.complain(format!("Self-test: {error}"));
@@ -722,6 +750,7 @@ impl App {
                 Err(TryRecvError::Disconnected) => self.test = Test::None,
             }
         }
+        news
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -1161,6 +1190,38 @@ pub mod tests {
         assert!(f.app.log.iter().any(|line| line.contains("SOCKS5 session")));
         f.press(KeyCode::Enter);
         assert!(matches!(f.app.test, Test::None), "it was about that connection");
+    }
+
+    #[test]
+    fn the_screen_changes_once_a_second_or_with_news() {
+        let mut f = fixture(&[REALITY]);
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(!f.app.tick(start + ms(5000)), "nothing goes on");
+        assert_eq!(f.app.pause(start), TICK);
+        f.press(KeyCode::Enter);
+        let start = f.app.running.as_ref().unwrap().since;
+        assert!(!f.app.tick(start + ms(400)));
+        assert!(f.app.tick(start + ms(1100)));
+        assert!(!f.app.tick(start + ms(1700)));
+        // A key in between does not put off the next number.
+        let pause = f.app.pause(start + ms(1700));
+        assert!(pause <= ms(400) && pause >= ms(300), "{pause:?}");
+        assert_eq!(f.app.pause(start + ms(9000)), Duration::ZERO);
+
+        let (send, answer) = channel();
+        f.app.test = Test::Asking(answer);
+        assert!(!f.app.tick(start + ms(1800)));
+        assert!(f.app.pause(start + ms(1200)) <= ms(100));
+        send.send(Err("no".into())).unwrap();
+        assert!(f.app.tick(start + ms(1800)));
+        // Gone in the middle of its request.
+        std::io::Write::write_all(&mut TcpStream::connect(f.socks()).unwrap(), &[5, 1, 0, 5]).unwrap();
+        while !f.app.tick(start + ms(1800)) {
+            assert!(start.elapsed() < Duration::from_secs(12));
+            std::thread::sleep(ms(5));
+        }
+        assert!(f.app.running.as_ref().unwrap().last_error.is_some());
     }
 
     #[test]

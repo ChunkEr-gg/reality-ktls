@@ -28,8 +28,6 @@ use app::{App, Clipboard};
 use store::Store;
 use sysproxy::SystemProxy;
 
-/// How long the numbers on the screen may be old.
-const TICK: Duration = Duration::from_millis(250);
 /// So many characters at once were not typed.
 const PASTE: usize = 8;
 
@@ -81,14 +79,18 @@ fn show(app: &mut App, stop: &AtomicBool) -> io::Result<()> {
         let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
         terminal.draw(|frame| ui::draw(frame, app)).map(drop)
     };
+    // Drawing costs more than everything else an idle client does.
+    let mut news = true;
     while !app.quit {
         if stop.load(Ordering::Relaxed) {
             app.leave();
             break;
         }
-        app.tick(Instant::now());
-        draw(app)?;
-        if !event::poll(TICK)? {
+        if app.tick(Instant::now()) || news {
+            draw(app)?;
+        }
+        news = event::poll(app.pause(Instant::now()))?;
+        if !news {
             continue;
         }
         for event in read_events()? {
@@ -97,9 +99,11 @@ fn show(app: &mut App, stop: &AtomicBool) -> io::Result<()> {
                 Event::Paste(text) => app.paste(&text),
                 _ => continue,
             }
-            // Say what is going on, then do it.
-            draw(app)?;
-            app.work();
+            if app.busy() {
+                // Say what is going on, then do it.
+                draw(app)?;
+                app.work();
+            }
             if app.quit {
                 break;
             }
