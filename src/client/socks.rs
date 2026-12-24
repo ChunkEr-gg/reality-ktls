@@ -32,19 +32,7 @@ pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &Loca
         return Ok(());
     }
     match request? {
-        Some((1, dest)) => {
-            tunnel::run(
-                &proxy.dialer,
-                proxy.opts,
-                Job::Tcp {
-                    local,
-                    initial: Vec::new(),
-                    reply: TcpReply::Socks5,
-                },
-                &dest,
-            )
-            .await
-        }
+        Some((1, dest)) => proxy.connect(local, Vec::new(), TcpReply::Socks5, &dest).await,
         Some((3, (_, port))) => associate(local, peer, port, proxy).await,
         _ => Ok(()),
     }

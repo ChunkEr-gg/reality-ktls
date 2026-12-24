@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::LocalProxy;
-use super::tunnel::{self, Job, TcpReply};
+use super::tunnel::{self, TcpReply};
 use crate::config::split_host_port;
 use crate::session::vless::Address;
 
@@ -39,8 +39,7 @@ pub(super) async fn session(mut local: TcpStream, proxy: &LocalProxy) -> io::Res
         ParsedRequest::Connect { dest, initial } => (dest, initial, TcpReply::HttpConnect),
         ParsedRequest::Forward { dest, rewritten } => (dest, rewritten, TcpReply::HttpForward),
     };
-    let job = Job::Tcp { local, initial, reply };
-    tunnel::run(&proxy.dialer, proxy.opts, job, &dest).await
+    proxy.connect(local, initial, reply, &dest).await
 }
 
 /// Most requests have at most a couple of Connection tokens. With many

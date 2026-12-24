@@ -28,14 +28,50 @@ use crate::session::vision::TrafficState;
 use crate::session::vless::{Address, RESPONSE_HEADER, write_port_addr};
 use crate::tls::record::{DirectionKeys, Version};
 
-const HE_DELAY: Duration = Duration::from_millis(250);
+/// How long one address may take until the next one is tried too.
+pub(super) const HE_DELAY: Duration = Duration::from_millis(250);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
 const NO_RESPONSE: &str = "server closed before the VLESS response";
+
+/// How to tell an app what became of its request.
+#[derive(Clone, Copy)]
 pub enum TcpReply {
     Socks5,
     HttpConnect,
     HttpForward,
+}
+
+/// Why an app gets no connection, by the numbers of SOCKS5.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Status {
+    Failed = 1,
+    NotAllowed = 2,
+    NoNetwork = 3,
+    Unreachable = 4,
+    Refused = 5,
+}
+
+impl TcpReply {
+    pub(super) async fn grant(self, local: &mut TcpStream) -> io::Result<()> {
+        match self {
+            TcpReply::Socks5 => socks::reply(local, 0, None).await,
+            TcpReply::HttpConnect => local.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await,
+            TcpReply::HttpForward => Ok(()),
+        }
+    }
+
+    pub(super) async fn refuse(self, local: &mut TcpStream, status: Status) {
+        let answer: &[u8] = match (self, status) {
+            (TcpReply::Socks5, _) => {
+                let _ = socks::reply(local, status as u8, None).await;
+                return;
+            }
+            (_, Status::NotAllowed) => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            _ => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        };
+        let _ = local.write_all(answer).await;
+    }
 }
 
 pub enum Job {
@@ -724,20 +760,9 @@ async fn relay_udp(
 impl Job {
     async fn started(&mut self, result: io::Result<()>) -> io::Result<()> {
         if let Self::Tcp { local, reply, .. } = self {
-            match (reply, &result) {
-                (TcpReply::Socks5, Ok(())) => socks::reply(local, 0, None).await?,
-                (TcpReply::Socks5, Err(_)) => {
-                    let _ = socks::reply(local, 1, None).await;
-                }
-                (TcpReply::HttpConnect, Ok(())) => {
-                    local.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-                }
-                (TcpReply::HttpConnect | TcpReply::HttpForward, Err(_)) => {
-                    let _ = local
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                }
-                (TcpReply::HttpForward, Ok(())) => {}
+            match result {
+                Ok(()) => reply.grant(local).await?,
+                Err(_) => reply.refuse(local, Status::Failed).await,
             }
         }
         result

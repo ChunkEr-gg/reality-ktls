@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
 
-use super::super::{ClientOptions, ClientStats, Event, Listen, Profile, run_proxy};
+use super::super::{ClientOptions, ClientStats, Event, Listen, Profile, Routes, run_proxy};
 
 pub struct Engine {
     pub socks: SocketAddr,
@@ -21,7 +21,7 @@ pub struct Engine {
 
 impl Engine {
     /// Returns as soon as apps can connect.
-    pub fn start(profile: Profile, opts: ClientOptions, listen: Listen) -> Result<Self, String> {
+    pub fn start(profile: Profile, opts: ClientOptions, routes: Routes, listen: Listen) -> Result<Self, String> {
         let stats = Arc::<ClientStats>::default();
         let (stop, stopped) = oneshot::channel();
         let (send, events) = sync_channel(1024);
@@ -30,7 +30,7 @@ impl Engine {
             move || {
                 // A flood of errors may lose some: sessions must not wait.
                 let report = move |event| drop(send.try_send(event));
-                run_proxy(profile, opts, listen, stats, report, async {
+                run_proxy(profile, opts, routes, listen, stats, report, async {
                     let _ = stopped.await;
                     Ok(())
                 })
@@ -125,7 +125,12 @@ pub mod tests {
     const ANY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
 
     fn start(socks: SocketAddr, http: Option<SocketAddr>) -> Result<Engine, String> {
-        Engine::start(loopback_profile(), ClientOptions::default(), Listen { socks, http })
+        Engine::start(
+            loopback_profile(),
+            ClientOptions::default(),
+            Routes::default(),
+            Listen { socks, http },
+        )
     }
 
     /// Whether nothing listens there anymore. A program that another test is
@@ -218,7 +223,8 @@ pub mod tests {
                     ..ClientOptions::default()
                 };
                 let profile = Profile::parse(&link, Some(&pin)).unwrap();
-                let engine = Engine::start(profile, opts, Listen { socks: ANY, http: None }).unwrap();
+                let engine =
+                    Engine::start(profile, opts, Routes::default(), Listen { socks: ANY, http: None }).unwrap();
                 let report = super::super::probe::run(engine.socks, "127.0.0.1", addr.port()).unwrap();
                 assert!(report.rtt.unwrap() <= report.first);
                 // Counted after the app got it.
