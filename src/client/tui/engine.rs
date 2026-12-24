@@ -133,6 +133,19 @@ pub mod tests {
         Engine::start(loopback_profile(), ClientOptions::default(), listen, http)
     }
 
+    /// Whether nothing listens there anymore. A program that another test is
+    /// starting holds copies of all sockets for some milliseconds.
+    pub fn closed(addr: SocketAddr) -> bool {
+        let started = Instant::now();
+        while TcpStream::connect(addr).is_ok() {
+            if started.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     #[test]
     fn it_listens_until_it_is_stopped() {
         let engine = start(ANY, Some(ANY)).unwrap();
@@ -142,11 +155,25 @@ pub mod tests {
         }
         assert!(!engine.finished());
         engine.stop().unwrap();
+        assert!(ports.into_iter().all(closed));
         // The next connection takes the same ports.
         let again = start(ports[0], Some(ports[1])).unwrap();
         assert_eq!([again.socks, again.http.unwrap()], ports);
         drop(again);
-        assert!(TcpStream::connect(ports[0]).is_err(), "dropping it stops it too");
+        assert!(closed(ports[0]), "dropping it stops it too");
+    }
+
+    #[test]
+    fn a_port_that_gets_free_at_once_is_waited_for() {
+        let taken = [(); 2].map(|()| TcpListener::bind(ANY).unwrap());
+        let [socks, http] = [0, 1].map(|i| taken[i].local_addr().unwrap());
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(taken);
+        });
+        let engine = start(socks, Some(http)).unwrap();
+        assert_eq!((engine.socks, engine.http), (socks, Some(http)));
+        ends.join().unwrap();
     }
 
     #[test]
