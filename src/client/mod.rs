@@ -860,6 +860,18 @@ uuid = "{uuid}"
     #[tokio::test]
     async fn a_burst_from_the_app_and_its_answers_arrive_whole() {
         const BURST: u8 = 100;
+        /// By their last byte, which is their number: on a busy machine the
+        /// kernel swaps some even on loopback.
+        async fn burst(sock: &UdpSocket) -> Vec<(Vec<u8>, SocketAddr)> {
+            let mut got = Vec::new();
+            while got.len() < BURST.into()
+                && let Some(next) = next_datagram(sock).await
+            {
+                got.push(next);
+            }
+            got.sort_by_key(|(data, _)| data.last().copied());
+            got
+        }
         with_test_server(async |_, link, pin| {
             for xudp in [false, true] {
                 let opts = ClientOptions {
@@ -890,19 +902,15 @@ uuid = "{uuid}"
                         app.try_send_to(&socks_datagram(remote_addr, &numbered(i)), relay)
                             .unwrap();
                     }
-                    for i in 0..BURST {
-                        let got = next_datagram(&remote).await;
-                        assert_eq!(got, Some((numbered(i), server)), "xudp {xudp}, datagram {i}");
-                    }
+                    let want = (0..BURST).map(|i| (numbered(i), server)).collect::<Vec<_>>();
+                    assert_eq!(burst(&remote).await, want, "datagrams, xudp {xudp}");
 
                     for i in 0..BURST {
                         remote.try_send_to(&numbered(i), server).unwrap();
                     }
-                    for i in 0..BURST {
-                        let got = next_datagram(&app).await;
-                        let want = socks_datagram(remote_addr, &numbered(i));
-                        assert_eq!(got, Some((want, relay)), "xudp {xudp}, answer {i}");
-                    }
+                    let answer = |i| (socks_datagram(remote_addr, &numbered(i)), relay);
+                    let want = (0..BURST).map(answer).collect::<Vec<_>>();
+                    assert_eq!(burst(&app).await, want, "answers, xudp {xudp}");
                 };
                 tokio::task::LocalSet::new()
                     .run_until(async {
