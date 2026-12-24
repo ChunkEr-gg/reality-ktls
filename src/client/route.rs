@@ -1,7 +1,7 @@
 //! Which way a connection goes: through the server, straight to its
 //! destination, or nowhere.
 
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::socks::Destination;
-use crate::rules::Rules;
+use crate::rules::{Hit, Rules};
 use crate::session::vless::Address;
 
 /// Some public lists of domains have several megabytes.
@@ -105,8 +105,12 @@ impl Routes {
     }
 
     pub fn of(&self, destination: &Destination) -> Route {
+        self.why(destination).0
+    }
+
+    pub fn why(&self, destination: &Destination) -> (Route, Why<'_>) {
         if self.test.as_ref() == Some(destination) {
-            return Route::Proxy;
+            return (Route::Proxy, Why::Test);
         }
         let (address, port) = destination;
         let host = match address {
@@ -115,23 +119,41 @@ impl Routes {
             // Some apps send an address as if it were a name.
             Address::Domain(name) => name.parse().map_or(Host::Name(name), Host::Ip),
         };
-        let hit = |rules: &Rules| rules.port_hit(*port) || host.hit(rules);
         // Rules for what happens anyway are exceptions from the others.
         let (default, exceptions, others, other) = if self.proxy_by_default {
             (Route::Proxy, &self.proxy, &self.direct, Route::Direct)
         } else {
             (Route::Direct, &self.direct, &self.proxy, Route::Proxy)
         };
-        if hit(&self.block) {
-            Route::Block
-        } else if hit(exceptions) {
-            default
-        } else if hit(others) {
-            other
-        } else if self.private_direct && host.is_private() {
-            Route::Direct
+        for (rules, route) in [(&self.block, Route::Block), (exceptions, default), (others, other)] {
+            if let Some(rule) = rules.port(*port).or_else(|| host.find(rules)) {
+                return (route, Why::Rule(rule));
+            }
+        }
+        if self.private_direct && host.is_private() {
+            (Route::Direct, Why::LocalNetwork)
         } else {
-            default
+            (default, Why::Default)
+        }
+    }
+}
+
+/// What decided about a destination.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Why<'a> {
+    Rule(Hit<'a>),
+    LocalNetwork,
+    Default,
+    Test,
+}
+
+impl Display for Why<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Why::Rule(rule) => write!(f, "rule {rule}"),
+            Why::LocalNetwork => f.write_str("local network"),
+            Why::Default => f.write_str("by default"),
+            Why::Test => f.write_str("self-test"),
         }
     }
 }
@@ -142,10 +164,10 @@ enum Host<'a> {
 }
 
 impl Host<'_> {
-    fn hit(&self, rules: &Rules) -> bool {
+    fn find<'a>(&self, rules: &'a Rules) -> Option<Hit<'a>> {
         match self {
-            Host::Ip(ip) => rules.ip_hit(*ip),
-            Host::Name(name) => rules.domain_hit(name),
+            Host::Ip(ip) => rules.ip(*ip),
+            Host::Name(name) => rules.domain(name),
         }
     }
 
@@ -224,6 +246,26 @@ mod tests {
             Err(_) => Address::Domain(host.into()),
         };
         routes.of(&(address, port))
+    }
+
+    #[test]
+    fn the_reason_is_what_decided() {
+        let routes = routes(Routing {
+            block: list(&["port:25"]),
+            direct: list(&["example.com"]),
+            proxy: list(&["10.0.0.0/8"]),
+            ..Routing::default()
+        });
+        for (host, port, why) in [
+            ("a.example.com", 25, "rule port:25"),
+            ("a.example.com", 443, "rule example.com"),
+            ("10.1.1.1", 443, "rule 10.0.0.0/8"),
+            ("nas", 443, "local network"),
+            ("example.org", 443, "by default"),
+        ] {
+            let address = Address::Domain(host.into());
+            assert_eq!(routes.why(&(address, port)).1.to_string(), why);
+        }
     }
 
     /// A directory of its own for each test, gone when that ends.
