@@ -5,13 +5,20 @@
 The binary from the release archive runs as the client and as two servers on
 loopback: one with a TLS certificate, and one with REALITY that has the first
 as its cover. TCP goes through the SOCKS5 and the HTTP proxy, UDP through
-SOCKS5 with and without XUDP. Needs Python 3.9 or newer and openssl.
+SOCKS5 with and without XUDP, first with options and then with profiles added
+on the client's screen. On a Mac of GitHub Actions the screen also switches the
+system proxy. Needs Python 3.9 or newer and openssl.
 """
+import codecs
 import contextlib
+import fcntl
 import hashlib
 import os
 from pathlib import Path
+import pty
 import re
+import select
+import signal
 import socket
 import ssl
 import struct
@@ -19,7 +26,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 import threading
+import time
 
 from standalone import free_ports, start, wait_port
 
@@ -139,6 +148,148 @@ def check_udp(proxy, port):
             assert sock.recvfrom(65535)[0] == header + payload, f"UDP datagram of {size} bytes"
 
 
+class Screen:
+    """The client in a terminal of its own."""
+
+    def __init__(self, stack, binary, *args, cwd):
+        self.fd, terminal = pty.openpty()
+        stack.callback(os.close, self.fd)
+        stack.callback(os.close, terminal)
+        self.terminal = terminal
+        self.output = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.cells = {}
+        self.at = (1, 1)
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("4H", 24, 80, 0, 0))
+        self.before = termios.tcgetattr(terminal)
+        env = {"PATH": "", "HOME": str(cwd), "TERM": "xterm-256color"}
+        self.process = subprocess.Popen([binary, *args], cwd=cwd, env=env, stdin=terminal, stdout=terminal,
+                                        stderr=terminal, start_new_session=True)
+        stack.callback(self.kill)
+
+    def kill(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(5)
+
+    def read(self, seconds):
+        if not select.select([self.fd], [], [], seconds)[0]:
+            return False
+        text = self.decoder.decode(os.read(self.fd, 65536))
+        self.output += text
+        # Only what changes is drawn, so keep the rest. No escape sequence is
+        # split here: the client writes a whole screen at a time.
+        for row, column, clear, char in re.findall(r"\x1b\[(\d+);(\d+)H|(\x1b\[2J)|\x1b\[[?\d;]*[A-Za-z]|([^\x1b])", text):
+            if row:
+                self.at = (int(row), int(column))
+            elif clear:
+                self.cells.clear()
+            elif char:
+                self.cells[self.at] = char
+                self.at = (self.at[0], self.at[1] + 1)
+        return True
+
+    def text(self):
+        return "\n".join("".join(self.cells.get((row, column), " ") for column in range(1, 81))
+                         for row in range(1, 25))
+
+    def expect(self, *texts):
+        deadline = time.monotonic() + 20
+        while missing := [text for text in texts if text not in self.text()]:
+            if time.monotonic() > deadline or self.process.poll() is not None:
+                raise AssertionError(f"no {missing} on the screen:\n{self.text()}")
+            self.read(0.2)
+
+    def press(self, keys):
+        os.write(self.fd, keys.encode())
+
+    def paste(self, text):
+        self.press(f"\x1b[200~{text}\x1b[201~")
+
+    def end(self):
+        """The terminal has to be as it was."""
+        deadline = time.monotonic() + 10
+        while self.process.poll() is None and time.monotonic() < deadline:
+            self.read(0.05)
+        while self.read(0):
+            pass
+        assert self.process.poll() == 0, (self.process.poll(), self.output)
+        assert "\x1b[?1049l" in self.output and "\x1b[?2004l" in self.output, self.output
+        assert termios.tcgetattr(self.terminal) == self.before, "the terminal is still in raw mode"
+
+
+def check_screen(work, binary, pin, ports, tcp_port, udp_port):
+    socks_port, http_port = ports
+    links = [(work / f"{path}.link").read_text().strip() for path in ("tls", "reality")]
+    with contextlib.ExitStack() as stack:
+        screen = Screen(stack, binary, "client", cwd=work)
+        screen.expect("Add profiles")
+        screen.paste("\r".join(links) + "\r")
+        screen.press("\t")
+        screen.paste(pin)
+        screen.press("\r")
+        screen.expect("Added 2 profiles.")
+        screen.press("s\x15")
+        screen.paste(f"127.0.0.1:{socks_port}")
+        screen.press("\t\t\x15")
+        screen.paste(f"127.0.0.1:{http_port}")
+        screen.press("\r")
+        screen.expect("Saved.")
+        for name in ("tls", "reality"):
+            screen.press("\r")
+            wait_port(screen.process, socks_port)
+            screen.expect("Running")
+            check_tcp(socks(socks_port, 1, tcp_port)[0], 1 << 20)
+            check_tcp(http_connect(http_port, tcp_port), 1 << 20)
+            check_udp(socks_port, udp_port)
+            if name == "tls":
+                screen.press("\r")
+                screen.expect("Disconnected.")
+                screen.press("j")
+            print("PASS", name, "from the screen", flush=True)
+        if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS"):
+            check_system_proxy(screen, socks_port, http_port)
+        else:
+            screen.press("q")
+            screen.end()
+
+        # The profiles are still there. A signal ends it as well.
+        screen = Screen(stack, binary, "client", "tui", cwd=work)
+        screen.expect("Not connected", "Transport")
+        screen.press("\r")
+        wait_port(screen.process, socks_port)
+        screen.process.send_signal(signal.SIGTERM)
+        screen.end()
+        print("PASS the terminal is restored", flush=True)
+    for mode in (0o700, 0o600):
+        name = {0o700: "", 0o600: "client.toml"}[mode]
+        root = "Library/Application Support" if sys.platform == "darwin" else ".config"
+        assert (work / root / "reality-ktls" / name).stat().st_mode & 0o777 == mode
+
+
+def check_system_proxy(screen, socks_port, http_port):
+    def proxies():
+        text = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], text=True, timeout=10)
+        found = dict(re.findall(r"^  (\w+) : (.+)$", text, re.MULTILINE))
+        return [found.get(f"{kind}Port") if found.get(f"{kind}Enable") == "1" else None
+                for kind in ("SOCKS", "HTTP", "HTTPS")]
+
+    before = proxies()
+    screen.press("p")
+    screen.expect("The system uses the client now.")
+    assert proxies() == [str(socks_port), str(http_port), str(http_port)], proxies()
+    screen.press("p")
+    screen.expect("The system proxy is as it was before.")
+    assert proxies() == before, (before, proxies())
+    # Leaving it on is up to the end of the client.
+    screen.press("p")
+    screen.expect("The system uses the client now.")
+    screen.process.send_signal(signal.SIGTERM)
+    screen.end()
+    assert proxies() == before, (before, proxies())
+    print("PASS the system proxy is set and restored", flush=True)
+
+
 def smoke(work, archive):
     binary = unpack(archive, work)
 
@@ -190,6 +341,8 @@ def smoke(work, archive):
                     check_tcp(http_connect(http_port, tcp_port), 4 << 20)
                     check_udp(socks_port, udp_port)
                 print("PASS", path, *mode, "SOCKS5 TCP, HTTP CONNECT and UDP", flush=True)
+
+        check_screen(work, binary, pin, (socks_port, http_port), tcp_port, udp_port)
 
         # Nothing may reach the destination around the server or past its pin.
         with client("tls", "--tls-pin", "0" * 64):

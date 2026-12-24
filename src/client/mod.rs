@@ -6,6 +6,8 @@ mod profile;
 mod reality;
 mod socks;
 mod stats;
+#[cfg(feature = "tui")]
+mod tui;
 mod tunnel;
 
 use std::future::Future;
@@ -32,7 +34,10 @@ const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(st
 const MAX_CONNECTIONS_CAP: usize = 65_536;
 const MAX_SPARE_TUNNELS: usize = 256;
 
-const USAGE: &str = "reality-ktls client --link-file FILE [OPTIONS]\n\
+const USAGE: &str = "reality-ktls client [tui]\n\
+Opens the client in the terminal, with saved profiles and settings.\n\
+\n\
+reality-ktls client --link-file FILE [OPTIONS]\n\
 FILE contains one vless:// link from reality-ktls share. Use - to read from stdin.\n\
 \n\
 OPTIONS:\n\
@@ -47,6 +52,19 @@ OPTIONS:\n\
   --idle-timeout SECS          idle TCP tunnel timeout (default 300)";
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "tui")]
+    if args.is_empty() && tui::usable() {
+        return tui::run();
+    }
+    if args.first().is_some_and(|arg| arg == "tui") {
+        if args.len() > 1 {
+            return Err("client tui takes no options; it has its own settings".into());
+        }
+        #[cfg(feature = "tui")]
+        return tui::run();
+        #[cfg(not(feature = "tui"))]
+        return Err("the client screen was not built into this binary (enable the tui feature)".into());
+    }
     let mut link_file = None;
     let mut pin = None;
     let mut listen = DEFAULT_LISTEN;
@@ -433,6 +451,7 @@ mod tests {
             (&["--idle-timeout", "-1"], "1..=86400"),
             (&["vless://private-value@localhost:1234"], "--link-file"),
             (&["--link=private-value"], "unknown option"),
+            (&["tui", "vless://private-value@localhost:1234"], "no options"),
         ] {
             let args = argv.iter().copied().map(String::from).collect::<Vec<_>>();
             let error = run(&args).unwrap_err();
@@ -443,7 +462,7 @@ mod tests {
         }
     }
 
-    fn loopback_profile() -> Profile {
+    pub(super) fn loopback_profile() -> Profile {
         Profile::parse(
             "vless://11111111-1111-4111-8111-111111111111@127.0.0.1:1?security=tls&sni=server.test",
             Some(&"ab".repeat(32)),

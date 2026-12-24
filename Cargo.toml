@@ -8,13 +8,16 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
-default = ["client"]
+default = ["client", "tui"]
 client = ["dep:form_urlencoded"]
+tui = ["client", "dep:crossterm", "dep:ratatui", "toml/display"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+crossterm = { version = "0.29", optional = true, default-features = false, features = ["bracketed-paste", "events"] }
 form_urlencoded = { version = "1.2", optional = true }
 libc = "0.2.186"
+ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 rustls-native-certs = "0.8"
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }

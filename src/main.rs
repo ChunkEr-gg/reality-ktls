@@ -37,13 +37,15 @@ USAGE:
   reality-ktls check [-c CONFIG] [--ignore-bind-overlap]
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
+  reality-ktls client [tui]                the client in the terminal, with saved profiles
   reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--spare-tunnels N] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
   reality-ktls generate x25519 | uuid | short-id
   reality-ktls version
 
 CONFIG defaults to /etc/reality-ktls/config.toml. check-cover without HOST:PORT
 probes every [reality] cover with every concrete server name. With no command
-in a terminal, the menu opens (or setup, when there is no config yet).
+in a terminal, the menu opens (or setup, when there is no config yet). On
+macOS the client opens instead.
 The client command requires the client feature, enabled by default.";
 
 fn main() -> ExitCode {
@@ -207,6 +209,12 @@ fn run_server(service: impl Future<Output = Result<(), String>>) -> Result<(), S
 
 fn real_main(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first() else {
+        // A Mac is where people use the client, not where the server runs.
+        #[cfg(all(target_os = "macos", feature = "tui"))]
+        if cli::stdin_is_tty() {
+            util::raise_open_file_limit();
+            return client::run(args);
+        }
         if cli::stdin_is_tty() {
             return cli::menu(&PathBuf::from("/etc/reality-ktls/config.toml"));
         }
