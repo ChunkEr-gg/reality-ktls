@@ -1,7 +1,5 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
-#[cfg(feature = "desktop")]
-mod desktop;
 mod http;
 mod pool;
 mod profile;
@@ -44,16 +42,9 @@ OPTIONS:\n\
   --spare-tunnels N            most tunnels to open ahead of use, 0 = none (default 16)\n\
   --max-connections N          concurrent local connections (default 1024)\n\
   --connect-timeout SECS       server connect + handshake timeout (default 15)\n\
-  --idle-timeout SECS          idle TCP tunnel timeout (default 300)\n\n\
-reality-ktls client gui opens the desktop app when built with --features desktop.";
+  --idle-timeout SECS          idle TCP tunnel timeout (default 300)";
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    if args == ["gui"] {
-        #[cfg(feature = "desktop")]
-        return desktop::run();
-        #[cfg(not(feature = "desktop"))]
-        return Err("the desktop app requires a build with --features desktop".into());
-    }
     let mut link_file = None;
     let mut pin = None;
     let mut listen = DEFAULT_LISTEN;

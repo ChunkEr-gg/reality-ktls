@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use crate::config::{Config, User};
 use crate::{crypto, util};
 
-/// Maximum input size for the native client's link file and desktop importer.
+/// Longest link the native client takes, from a file or its profile store.
 pub const MAX_LINK_SIZE: u64 = 16 * 1024;
 
 fn percent(s: &str) -> String {

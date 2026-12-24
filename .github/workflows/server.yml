@@ -35,7 +35,7 @@ jobs:
         run: tar -czf target/reality-ktls-client-linux-x86_64.tar.gz -C target/release reality-ktls
       - name: Smoke test the client from the release tarball
         run: python3 tests/client_smoke.py target/reality-ktls-client-linux-x86_64.tar.gz
-      - name: Package the server without client or desktop features
+      - name: Package the server without the client
         run: |
           cp target/release/reality-ktls target/native-test-client
           cargo build --locked --release --no-default-features
@@ -115,33 +115,6 @@ jobs:
           sudo apt-get install -y bison flex libelf-dev libssl-dev iproute2
           tests/uml/build.sh
           tests/uml/run.sh
-  desktop:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --all-features --locked
-      - run: python3 tests/test_desktop_build.py
-      - name: Build the desktop client and its pinned core
-        run: |
-          cargo build --locked --features desktop
-          cd "$RUNNER_TEMP"
-          archive=go1.27.5.linux-amd64.tar.gz
-          curl -fsSL --retry 3 "https://go.dev/dl/$archive" -o "$archive"
-          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $archive" | sha256sum -c -
-          tar -xzf "$archive"
-          cd "$GITHUB_WORKSPACE"
-          PATH="$RUNNER_TEMP/go/bin:$PATH" desktop-core/build.sh target/debug/reality-sing-box
-      - name: Test desktop traffic, pin verification and core shutdown on loopback
-        run: |
-          RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
-            desktop_core_pinned_tls_round_trip -- --ignored
-      - name: Verify desktop auto-start and listener cleanup on a private X11 display
-        timeout-minutes: 5
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib libxkbcommon-x11-0 libgl1-mesa-dri
-          xvfb-run -a -s "-screen 0 1280x900x24" /usr/bin/python3 tests/desktop_gui.py target/debug/reality-ktls
   provenance:
     needs: [server, client-macos]
     if: (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
