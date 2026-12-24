@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use crate::crypto;
 use crate::dns::DnsConfig;
-use crate::outbound::{IpPolicy, OutboundConfig, Proxy, Rules};
+use crate::outbound::{IpPolicy, OutboundConfig, Proxy};
+use crate::rules::Rules;
 use crate::util::{LogFile, base64_decode, decode_hex, parse_uuid};
 
 #[derive(Deserialize)]

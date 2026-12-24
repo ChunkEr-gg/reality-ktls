@@ -477,6 +477,7 @@ eviction of idle entries, and session id ≠ 0.
 
 ## Operations
 
+- `rules.rs`: `Rules`, a list of names, networks and ports, as `block` and `via_proxy` have it.
 - `outbound.rs`: `Outbound` owns every destination decision. `dial_tcp(host, port,
   local)` and `resolve_udp(..)` check, in order: `block` domain/port rules (before
   DNS), resolution via `dns::Resolver`, `block` IP rules and `net::is_blocked`, the
