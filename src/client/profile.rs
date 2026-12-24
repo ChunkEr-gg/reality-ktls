@@ -61,20 +61,12 @@ pub enum Transport {
 }
 
 /// A validated share link, independent of native TLS roots, DNS and sockets.
-/// The desktop core owns its own transport and certificate store.
 pub(super) struct ShareLink {
     pub host: String,
     pub port: u16,
     pub uuid: [u8; 16],
     pub name: ServerName<'static>,
     pub security: Security,
-    // Keep editor input (including extension fields) without parsing it again.
-    #[cfg(feature = "desktop")]
-    pub query: BTreeMap<String, String>,
-    #[cfg(feature = "desktop")]
-    pub fragment: String,
-    #[cfg(feature = "desktop")]
-    pub uuid_text: String,
 }
 
 pub(super) enum Security {
@@ -96,7 +88,7 @@ impl ShareLink {
             return Err("expected one VLESS share link".into());
         }
         let link = link.strip_prefix("vless://").ok_or("expected a vless:// share link")?;
-        let (link, _fragment) = link.split_once('#').unwrap_or((link, ""));
+        let link = link.split_once('#').map_or(link, |(link, _)| link);
         let (authority, query) = link
             .split_once('?')
             .ok_or("VLESS link is missing its transport parameters")?;
@@ -186,26 +178,12 @@ impl ShareLink {
             "tls" => return Err("the TLS server path requires an empty VLESS flow".into()),
             _ => return Err("VLESS link security must be reality or tls".into()),
         };
-        #[cfg(feature = "desktop")]
-        let query = {
-            let mut query = params;
-            // The editor has a separate field for the effective pin.
-            query.remove("pinnedPeerCertSha256");
-            query.insert("sni".into(), name.to_str().into_owned());
-            query
-        };
         Ok(Self {
             host: host.to_owned(),
             port,
             uuid,
             name,
             security,
-            #[cfg(feature = "desktop")]
-            query,
-            #[cfg(feature = "desktop")]
-            fragment: _fragment.to_owned(),
-            #[cfg(feature = "desktop")]
-            uuid_text: uuid_text.to_owned(),
         })
     }
 }

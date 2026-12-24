@@ -99,7 +99,6 @@ cargo build --locked --release --no-default-features  # target/release/reality-k
 
 Omit `--no-default-features` to include the command-line VLESS client. On macOS,
 build it with `cargo build --locked --release` and the Xcode command line tools.
-The `desktop` feature also enables the client.
 
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 
@@ -268,44 +267,6 @@ Supply each once. For a filename starting with a dash, use `--config=-name` or
   certificate.
 
 ## Built-in VLESS client
-
-### Linux desktop
-
-```sh
-./desktop-core/build.sh
-cargo build --release --features desktop --locked
-./target/release/reality-ktls client gui
-```
-
-The desktop build script requires Go 1.25.5 or newer, curl, tar and patch. It builds the pinned, patched sing-box core beside the Rust executable. A graphical session and an OpenGL driver are required. On minimal X11 systems,
-install the xkbcommon X11 runtime library (`libxkbcommon-x11-0` on Debian/Ubuntu).
-
-Choose **Import links**, paste one or more links from `share` on separate lines,
-and select a profile. **Start proxy** opens the loopback listener. Copy the
-SOCKS5 address to the application that should use it. The desktop app supports
-REALITY and TLS profiles, including an optional TLS certificate pin. **Activity**
-shows core logs and live upload/download rates. Use **Edit profile** in the profile menu to change connection fields. **Settings** controls startup, connection timeout, routing exceptions and DNS. Closing the window stops the proxy.
-
-At startup, the desktop app resolves the server name before it enables any
-TUN routes. If several addresses are available, the core can try another
-address when the first one fails. Restart the proxy to refresh this list.
-
-While the proxy is listening, open **Connection tests** to measure HTTPS latency,
-download a 5 MB speed sample, check an HTTP(S) URL’s status, or look up the exit
-country code. These checks use the system `curl` executable and send hostnames
-through SOCKS5. Ping, speed and country checks contact Cloudflare. The URL test
-sends a HEAD request to the address you enter. The app passes the URL to curl
-through standard input to keep it out of the process list. Closing the dialog
-cancels a running test.
-
-Profiles and the listener address are saved to
-`$XDG_CONFIG_HOME/reality-ktls/client.toml` (defaults to
-`~/.config/reality-ktls/client.toml`). The file is private to the current user.
-If you manage your profiles with symlinks, link the whole `reality-ktls` directory
-so all windows share its lock. The app can read a linked `client.toml` but
-declines edits that would break the link.
-
-The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers system-wide Linux TUN routing. TUN requires access to /dev/net/tun and network administration privileges for the core. TUN DNS uses the configured resolver through the proxy. Direct domain suffixes apply to both DNS and routing. They match the domain and its subdomains regardless of capitalization or a final dot. Test results appear beside the profile name and are saved locally.
 
 ### Command line
 
@@ -477,31 +438,6 @@ NATIVE_ONLY=1 tests/e2e/run.sh
 XRAY=/usr/local/bin/xray tests/e2e/run.sh
 ```
 
-The desktop unit tests run without a display. To exercise the actual patched
-core, run the following commands from the repository root. The integration
-test uses ephemeral loopback ports. It checks the SOCKS5 listener, traffic
-counters, direct domain exceptions, both a valid and an incorrect TLS pin,
-and shutdown.
-
-```sh
-cargo test --locked --all-features
-desktop-core/build.sh target/debug/reality-sing-box
-RK_DESKTOP_CORE="$PWD/target/debug/reality-sing-box" cargo test --locked --all-features \
-  desktop_core_pinned_tls_round_trip -- --ignored
-```
-
-The window test uses a private X11 display, a temporary home directory and
-the desktop core built above. It checks rendering and the profile lock, then
-loads a loopback profile with auto-start enabled. It exchanges a SOCKS5
-greeting, closes the window and checks that the next launch can reuse the
-same port. No traffic leaves the host. On Ubuntu it needs `xvfb`, `xauth`,
-`python3-xlib`, `libxkbcommon-x11-0` and Mesa.
-
-```sh
-cargo build --locked --features desktop
-xvfb-run -a -s "-screen 0 1280x900x24" /usr/bin/python3 tests/desktop_gui.py target/debug/reality-ktls
-```
-
 The native checks need nginx, curl, openssl, python3 and flock. The full Xray suite
 also needs faketime and bc. To test a server-only binary, set `BIN` to that
 binary and `CLIENT_BIN` to a client-capable build. Use a dedicated
@@ -518,7 +454,7 @@ activation, clean client shutdown, and an end-to-end round trip),
 `python3 tests/client_smoke.py` (which sends TCP and UDP through each client
 archive on its own platform, over TLS and REALITY) and Python
 self-tests for the harnesses (`tests/test_e2e_fixtures.py`,
-`tests/test_uml_runner.py`, `tests/test_desktop_build.py`).
+`tests/test_uml_runner.py`).
 
 The e2e suite drives the built-in client and Xray-core against one port, with
 nginx as the cover. It covers:

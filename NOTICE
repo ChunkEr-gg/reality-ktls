@@ -20,14 +20,4 @@ Xray-core
   https://github.com/XTLS/Xray-core
   MPL-2.0. Used as a protocol reference and for interoperability testing.
 
-Inter
-  Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
-  The desktop client's font is licensed under the SIL Open Font License 1.1.
-  The font and license are in src/client/desktop/fonts/.
-
-sing-box
-  https://github.com/SagerNet/sing-box
-  The optional desktop core builds a separate, patched sing-box executable.
-  See desktop-core/LICENSE for its license.
-
 Third-party dependencies retain their own licenses.
