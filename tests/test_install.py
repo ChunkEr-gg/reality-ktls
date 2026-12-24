@@ -107,7 +107,7 @@ esac
     uname.chmod(0o755)
 
     # Link only standard tools needed for curl-only mode (hide system gh unless with_gh=True).
-    for tool in ("curl", "tar", "gzip", "awk", "sed", "tr", "mktemp", "cp", "mv", "chmod", "mkdir", "rm", "sha256sum", "sh"):
+    for tool in ("curl", "tar", "gzip", "awk", "sed", "tr", "mktemp", "cp", "mv", "chmod", "mkdir", "rm", "dirname", "sha256sum", "sh"):
         found = subprocess.run(["which", tool], capture_output=True, text=True)
         if found.returncode == 0:
             link = bin_dir / tool
@@ -150,12 +150,12 @@ class InstallScriptTests(unittest.TestCase):
             env["PATH"] = f"{dest}:{env['PATH']}"
             res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
                                  env=env, capture_output=True, text=True, check=True)
-            installed = dest / "reality-ktls"
+            installed = dest / "northstar-client"
             self.assertTrue(installed.is_file())
             self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
             self.assertIn("Verified SHA-256 checksum.", res.stdout)
             self.assertIn("Installed reality-ktls 2.0.0-alpha.6", res.stdout)
-            self.assertIn("Run: reality-ktls", res.stdout)
+            self.assertIn("Run: northstar-client", res.stdout)
             # Idempotent upgrade in place.
             subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
                            env=env, capture_output=True, text=True, check=True)
@@ -168,8 +168,10 @@ class InstallScriptTests(unittest.TestCase):
             dest = work / "mac-bin"
             res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
                                  env=env, capture_output=True, text=True, check=True)
+            self.assertTrue((dest / "northstar-client").is_file())
             self.assertIn("Verified Sigstore provenance.", res.stdout)
             self.assertIn("~/.zshrc", res.stdout)
+            self.assertIn("northstar-client", res.stdout)
 
             intel_env = build_env(work / "x64", gh_api.base, fake_os="Darwin", fake_arch="x86_64")
             bad = subprocess.run(["sh", str(SCRIPT)], env=intel_env, capture_output=True, text=True)
