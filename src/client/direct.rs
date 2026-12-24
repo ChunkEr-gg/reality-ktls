@@ -12,9 +12,11 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::flows::Open;
 use super::profile::ClientOptions;
 use super::socks::{self, AnswerBatch, Destination};
 use super::tunnel::{self, HE_DELAY, Status, TcpReply};
+use crate::arrivals::Arrivals;
 use crate::ktls::sol;
 use crate::net::DualUdp;
 use crate::session::ctx::Activity;
@@ -25,12 +27,13 @@ pub(super) async fn run(
     mut local: TcpStream,
     initial: Vec<u8>,
     reply: TcpReply,
-    dest: &Destination,
+    flow: &Open,
     opts: &ClientOptions,
 ) -> io::Result<()> {
-    let remote = match connect(dest, opts.connect_timeout).await {
+    let remote = match connect(&flow.dest, opts.connect_timeout).await {
         Ok(remote) => remote,
         Err(e) => {
+            flow.fail(&e);
             let status = why(&e);
             reply.refuse(&mut local, status).await;
             return if status == Status::Failed { Err(e) } else { Ok(()) };
@@ -39,8 +42,9 @@ pub(super) async fn run(
     let carried = async {
         reply.grant(&mut local).await?;
         write_all(&remote, &initial).await?;
+        flow.sent(initial.len());
         drop(initial);
-        relay(&local, &remote, opts.idle_timeout).await
+        relay(&local, &remote, flow, opts.idle_timeout).await
     };
     let Err(e) = carried.await else {
         return Ok(());
@@ -48,11 +52,11 @@ pub(super) async fn run(
     // Each side sees what the other one did.
     crate::net::set_linger_zero(&local);
     crate::net::set_linger_zero(&remote);
-    if tunnel::hung_up(&e) || why(&e) != Status::Failed {
-        Ok(())
-    } else {
-        Err(e)
+    if tunnel::hung_up(&e) {
+        return Ok(());
     }
+    flow.fail(&e);
+    if why(&e) != Status::Failed { Ok(()) } else { Err(e) }
 }
 
 /// What an app gets to know. `Failed` is all that is not about the
@@ -100,23 +104,24 @@ async fn lookup(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 
 /// Lasts until both sides are done, or one of them is and nothing comes from
 /// the other one for `idle`.
-async fn relay(local: &TcpStream, remote: &TcpStream, idle: Duration) -> io::Result<()> {
+async fn relay(local: &TcpStream, remote: &TcpStream, flow: &Open, idle: Duration) -> io::Result<()> {
     let activity = Activity::new();
     let half_closed = Notify::new();
-    let one_way = async |from: &TcpStream, to: &TcpStream| {
+    let one_way = async |from: &TcpStream, to: &TcpStream, count: &dyn Fn(usize)| {
         crate::net::restore_default_notsent_lowat(to);
-        sol::splice(from, to, &activity).await?;
+        sol::splice_counted(from, to, &activity, count, &mut Arrivals::prompt()).await?;
         shutdown_write(to);
         half_closed.notify_one();
         io::Result::Ok(())
     };
+    let (sent, received) = (&|n| flow.sent(n), &|n| flow.received(n));
     let too_late = async {
         half_closed.notified().await;
         activity.touch();
         activity.idle_expired(idle).await;
     };
     tokio::select! {
-        r = async { tokio::try_join!(one_way(local, remote), one_way(remote, local)) } => r.map(drop),
+        r = async { tokio::try_join!(one_way(local, remote, sent), one_way(remote, local, received)) } => r.map(drop),
         () = too_late => Ok(()),
     }
 }
@@ -214,9 +219,10 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::mpsc;
 
+    use crate::client::flows::List;
     use crate::client::profile::ClientOptions;
-    use crate::client::route::{Routes, Routing};
-    use crate::client::tests::{loopback_profile, next_datagram, socks_datagram, udp_associate};
+    use crate::client::route::{Route, Routes, Routing};
+    use crate::client::tests::{bytes, loopback_profile, next_datagram, socks_datagram, udp_associate, until};
     use crate::client::{Event, LocalProxy};
 
     use super::{Status, why};
@@ -398,6 +404,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_shows_where_connections_go_and_why_they_fail() {
+        let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site_addr = web.local_addr().unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = closed.local_addr().unwrap().port();
+        drop(closed);
+        let routing = Routing {
+            block: vec!["full:ads.test".into()],
+            ..direct(&["127.0.0.1".into()])
+        };
+        let (proxy, _events) = proxy(routing, LONG);
+        let list = List::open(&proxy.dialer.stats);
+        let test = async |socks, http| {
+            let request = format!("GET / HTTP/1.1\r\nHost: {site_addr}\r\nConnection: close\r\n\r\n");
+            for (ask, asks) in [(Ask::Socks, "question"), (Ask::Forward, &request)] {
+                let (mut app, _) = ask.dial(socks, http, "127.0.0.1", site_addr.port()).await;
+                let (mut site, _) = web.accept().await.unwrap();
+                if let Ask::Socks = ask {
+                    app.write_all(asks.as_bytes()).await.unwrap();
+                }
+                site.read_exact(&mut vec![0; asks.len()]).await.unwrap();
+                site.write_all(b"answer").await.unwrap();
+                app.read_exact(&mut [0; 6]).await.unwrap();
+
+                let flow = &list.flows()[0];
+                assert_eq!(flow.app, app.local_addr().unwrap());
+                assert_eq!((flow.dest.1, flow.route), (site_addr.port(), Route::Direct));
+                assert_eq!(flow.protocol, if let Ask::Socks = ask { "SOCKS5" } else { "HTTP" });
+                until("all is counted", || bytes(flow) == [asks.len() as u64, 6]).await;
+                assert!(flow.ended.get().is_none());
+                drop((app, site));
+                until("it is over", || flow.ended.get().is_some()).await;
+                assert_eq!(flow.error.get(), None);
+            }
+            for (host, port, route, error) in [
+                ("127.0.0.1", nobody, Route::Direct, Some("refused")),
+                // There is no server.
+                ("elsewhere.test", 443, Route::Proxy, Some("refused")),
+                ("ads.test", 443, Route::Block, None),
+            ] {
+                Ask::Connect.dial(socks, http, host, port).await;
+                let flow = &list.flows()[0];
+                until("it is over", || flow.ended.get().is_some()).await;
+                assert!((flow.dest.1, flow.route) == (port, route), "{host}");
+                let said = flow.error.get().map(String::as_str);
+                assert!(said.unwrap_or_default().contains(error.unwrap_or_default()), "{said:?}");
+                assert_eq!(said.is_some(), error.is_some());
+            }
+            assert_eq!(list.flows().len(), 5);
+        };
+        proxy.during(test).await;
+    }
+
+    #[tokio::test]
     async fn a_reset_reaches_the_other_side() {
         let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = web.local_addr().unwrap().port();
@@ -474,10 +534,11 @@ mod tests {
         for xudp in [false, true] {
             let routing = Routing {
                 block: vec![format!("port:{}", at_ads.port())],
-                ..direct(&["127.0.0.0/8".into(), "localhost".into()])
+                ..direct(&["127.0.0.0/8".into(), "localhost".into(), "port:53".into()])
             };
             let (mut proxy, mut events) = proxy(routing, LONG);
             proxy.opts.xudp = xudp;
+            let list = List::open(&proxy.dialer.stats);
             let test = async |socks, _| {
                 let (control, relay) = udp_associate(socks).await;
                 let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -508,6 +569,7 @@ mod tests {
                 }
                 // Lost, like any datagram to a place that does not exist.
                 app.send_to(&to_name(&"a".repeat(64), 53, b"?"), relay).await.unwrap();
+                until("it was read", || list.flows().len() == 5).await;
                 drop(control);
                 while proxy.dialer.stats.active_connections.load(Ordering::Relaxed) > 0 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -519,6 +581,20 @@ mod tests {
             let stats = &proxy.dialer.stats;
             assert_eq!(stats.direct.load(Ordering::Relaxed), 1, "one association");
             assert_eq!(stats.blocked.load(Ordering::Relaxed), 1);
+            let flows = list.flows();
+            let listed: Vec<_> = flows
+                .iter()
+                .map(|flow| (flow.dest.1, flow.protocol, flow.route, bytes(flow)))
+                .collect();
+            let expected = [
+                (53, "UDP", Route::Direct, [1, 0]),
+                (name_port, "UDP", Route::Direct, [5, 0]),
+                (at_two.port(), "UDP", Route::Direct, [9008, 18]),
+                (at_one.port(), "UDP", Route::Direct, [9008, 18]),
+                (at_ads.port(), "UDP", Route::Block, [9008, 0]),
+            ];
+            assert_eq!(listed, expected);
+            assert!(flows.iter().all(|flow| flow.ended.get().is_some()));
         }
     }
 

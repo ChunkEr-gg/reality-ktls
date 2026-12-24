@@ -1,6 +1,8 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
 mod direct;
+#[allow(dead_code)] // Nothing shows them yet.
+mod flows;
 mod hello;
 mod http;
 mod pool;
@@ -266,7 +268,7 @@ impl LocalProxy {
         crate::net::tune_stream(&sock);
         match protocol {
             Protocol::Socks => socks::session(sock, peer, self).await,
-            Protocol::Http => http::session(sock, self).await,
+            Protocol::Http => http::session(sock, peer, self).await,
         }
     }
 
@@ -275,16 +277,28 @@ impl LocalProxy {
     async fn connect(
         &self,
         mut local: TcpStream,
+        app: SocketAddr,
         initial: Vec<u8>,
         reply: TcpReply,
-        dest: &Destination,
+        dest: Destination,
     ) -> io::Result<()> {
         let stats = &self.dialer.stats;
-        match self.routes.of(dest) {
-            Route::Proxy => tunnel::run(&self.dialer, self.opts, Job::Tcp { local, initial, reply }, dest).await,
+        let route = self.routes.of(&dest);
+        let flow = &flows::Open::new(stats, app, reply.protocol(), dest, route);
+        match route {
+            Route::Proxy => {
+                let job = Job::Tcp {
+                    local,
+                    initial,
+                    reply,
+                    flow,
+                };
+                let result = tunnel::run(&self.dialer, self.opts, job, &flow.dest).await;
+                result.inspect_err(|e| flow.fail(e))
+            }
             Route::Direct => {
                 stats.direct.fetch_add(1, Ordering::Relaxed);
-                direct::run(local, initial, reply, dest, &self.opts).await
+                direct::run(local, initial, reply, flow, &self.opts).await
             }
             Route::Block => {
                 stats.blocked.fetch_add(1, Ordering::Relaxed);
@@ -913,6 +927,11 @@ uuid = "{uuid}"
         out
     }
 
+    pub(super) fn destination(addr: SocketAddr) -> Destination {
+        let SocketAddr::V4(v4) = addr else { unreachable!() };
+        (crate::session::vless::Address::V4(*v4.ip()), v4.port())
+    }
+
     /// The next datagram, or `None` when it does not come.
     pub(super) async fn next_datagram(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
         let mut buf = [0; 2048];
@@ -945,6 +964,7 @@ uuid = "{uuid}"
                     ..ClientOptions::default()
                 };
                 let proxy = LocalProxy::for_test(Profile::parse(&link, Some(&pin)).unwrap(), opts);
+                let list = flows::List::open(&proxy.dialer.stats);
                 let test = async |socks, _| {
                     let (_control, relay) = udp_associate(socks).await;
                     let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -970,6 +990,15 @@ uuid = "{uuid}"
                     let answer = |i| (socks_datagram(remote_addr, &numbered(i)), relay);
                     let want = (0..BURST).map(answer).collect::<Vec<_>>();
                     assert_eq!(burst(&app).await, want, "answers, xudp {xudp}");
+
+                    let flows = list.flows();
+                    let [flow] = &flows[..] else { panic!("{}", flows.len()) };
+                    assert_eq!(flow.app, app.local_addr().unwrap());
+                    assert_eq!(flow.protocol, if xudp { "XUDP" } else { "UDP" });
+                    assert_eq!((&flow.dest, flow.route), (&destination(remote_addr), Route::Proxy));
+                    let sum = (0..BURST).map(|i| numbered(i).len() as u64).sum::<u64>();
+                    assert_eq!(bytes(flow), [4 + sum, sum]);
+                    assert!(flow.ended.get().is_none());
                 };
                 proxy.during(test).await;
             }
@@ -977,19 +1006,25 @@ uuid = "{uuid}"
         .await;
     }
 
+    pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    /// What was sent and received, without any framing.
+    pub(super) fn bytes(flow: &flows::Flow) -> [u64; 2] {
+        [&flow.up, &flow.down].map(|n| n.load(Ordering::Relaxed))
+    }
+
     /// Counts a TCP connection with bytes that ride along with the request,
     /// then a UDP exchange, and forgets sessions that ended.
     #[tokio::test]
     async fn stats_follow_the_traffic_the_sessions_and_the_spares() {
-        async fn until(what: &str, mut done: impl FnMut() -> bool) {
-            for _ in 0..500 {
-                if done() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            panic!("never happened: {what}");
-        }
         with_test_server(async |_, link, pin| {
             const SIZE: usize = 300 * 1024;
             let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1030,7 +1065,9 @@ uuid = "{uuid}"
             let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: x\r\n\r\n").into_bytes();
             let head = request.len();
             request.extend((0..SIZE).map(|i| (i.wrapping_mul(31) >> 3) as u8));
+            let list = flows::List::open(&stats);
             let mut app = TcpStream::connect(http).await.unwrap();
+            let app_addr = app.local_addr().unwrap();
             let (mut from, mut to) = app.split();
             let mut answer = vec![0; "HTTP/1.1 200 Connection Established\r\n\r\n".len() + SIZE];
             let (sent, _) = tokio::join!(to.write_all(&request), from.read_exact(&mut answer));
@@ -1043,12 +1080,19 @@ uuid = "{uuid}"
             })
             .await;
             assert_eq!(stats.active_connections.load(Ordering::Relaxed), 1);
+            let flows = list.flows();
+            let [flow] = &flows[..] else { panic!("{}", flows.len()) };
+            assert_eq!((flow.app, flow.protocol, flow.route), (app_addr, "HTTP", Route::Proxy));
+            assert_eq!(flow.dest, destination(target));
+            assert_eq!(bytes(flow), [SIZE as u64; 2]);
+            assert!(flow.ended.get().is_none());
             until("a spare is ready", || stats.spare_tunnels.load(Ordering::Relaxed) > 0).await;
             drop(app);
             until("the session is over", || {
                 stats.active_connections.load(Ordering::Relaxed) == 0
             })
             .await;
+            assert!(flow.ended.get().is_some() && flow.error.get().is_none());
 
             let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let remote_addr = remote.local_addr().unwrap();
