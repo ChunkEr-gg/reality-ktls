@@ -3,14 +3,12 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::pool::Dialer;
-use super::profile::ClientOptions;
+use super::LocalProxy;
 use super::tunnel::{self, Job, TcpReply};
 use crate::config::split_host_port;
 use crate::session::vless::Address;
@@ -23,7 +21,7 @@ enum ParsedRequest {
     Forward { dest: (Address, u16), rewritten: Vec<u8> },
 }
 
-pub(super) async fn session(mut local: TcpStream, dialer: Arc<Dialer>, opts: ClientOptions) -> io::Result<()> {
+pub(super) async fn session(mut local: TcpStream, proxy: &LocalProxy) -> io::Result<()> {
     let parsed = match tokio::time::timeout(NEGOTIATION_TIMEOUT, read_http_request(&mut local)).await {
         Ok(Ok(Some(req))) => req,
         Ok(Ok(None)) => return Ok(()),
@@ -37,34 +35,12 @@ pub(super) async fn session(mut local: TcpStream, dialer: Arc<Dialer>, opts: Cli
         Ok(Err(e)) => return Err(e),
         Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP proxy request timed out")),
     };
-    match parsed {
-        ParsedRequest::Connect { dest, initial } => {
-            tunnel::run(
-                &dialer,
-                opts,
-                Job::Tcp {
-                    local,
-                    initial,
-                    reply: TcpReply::HttpConnect,
-                },
-                &dest,
-            )
-            .await
-        }
-        ParsedRequest::Forward { dest, rewritten } => {
-            tunnel::run(
-                &dialer,
-                opts,
-                Job::Tcp {
-                    local,
-                    initial: rewritten,
-                    reply: TcpReply::HttpForward,
-                },
-                &dest,
-            )
-            .await
-        }
-    }
+    let (dest, initial, reply) = match parsed {
+        ParsedRequest::Connect { dest, initial } => (dest, initial, TcpReply::HttpConnect),
+        ParsedRequest::Forward { dest, rewritten } => (dest, rewritten, TcpReply::HttpForward),
+    };
+    let job = Job::Tcp { local, initial, reply };
+    tunnel::run(&proxy.dialer, proxy.opts, job, &dest).await
 }
 
 /// Most requests have at most a couple of Connection tokens. With many

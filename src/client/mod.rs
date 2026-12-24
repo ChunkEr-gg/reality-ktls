@@ -74,8 +74,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let mut link_file = None;
     let mut pin = None;
-    let mut listen = DEFAULT_LISTEN;
-    let mut http_listen = None;
+    let mut listen = Listen {
+        socks: DEFAULT_LISTEN,
+        http: None,
+    };
     let mut no_kernel = false;
     let mut opts = ClientOptions::default();
     let mut args = crate::cli::Arguments::new(args);
@@ -84,8 +86,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         match option {
             "--link-file" => link_file = Some(value()?),
             "--tls-pin" => pin = Some(value()?),
-            "--listen" => listen = parse_listen("--listen", value()?)?,
-            "--http-listen" => http_listen = Some(parse_listen("--http-listen", value()?)?),
+            "--listen" => listen.socks = parse_listen("--listen", value()?)?,
+            "--http-listen" => listen.http = Some(parse_listen("--http-listen", value()?)?),
             "--no-kernel-tls" if inline.is_none() => no_kernel = true,
             "--xudp" if inline.is_none() => opts.xudp = true,
             "--max-connections" => {
@@ -145,7 +147,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         profile,
         opts,
         listen,
-        http_listen,
         Arc::default(),
         |event| match event {
             Event::Listening(addr) => crate::util::diagnostic(format_args!("SOCKS5 listening on {addr}")),
@@ -205,6 +206,13 @@ impl Protocol {
     }
 }
 
+/// Where the apps connect to.
+#[derive(Clone, Copy)]
+struct Listen {
+    socks: SocketAddr,
+    http: Option<SocketAddr>,
+}
+
 /// What every session shares, whichever thread carries it.
 #[derive(Clone)]
 struct LocalProxy {
@@ -246,12 +254,9 @@ impl LocalProxy {
         } = accepted;
         let sock = TcpStream::from_std(sock)?;
         crate::net::tune_stream(&sock);
-        let dialer = Arc::clone(&self.dialer);
         match protocol {
-            Protocol::Socks => {
-                socks::session(sock, peer, dialer, self.opts, Arc::clone(&self.limit), &self.report).await
-            }
-            Protocol::Http => http::session(sock, dialer, self.opts).await,
+            Protocol::Socks => socks::session(sock, peer, self).await,
+            Protocol::Http => http::session(sock, self).await,
         }
     }
 
@@ -393,8 +398,7 @@ async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 fn run_proxy(
     profile: Profile,
     opts: ClientOptions,
-    listen: SocketAddr,
-    http_listen: Option<SocketAddr>,
+    listen: Listen,
     stats: Arc<ClientStats>,
     report: impl Fn(Event) + Send + Sync + 'static,
     shutdown: impl Future<Output = io::Result<()>>,
@@ -405,8 +409,8 @@ fn run_proxy(
     let serve = async |workers: &mut WorkerThreads| {
         // Bind all listeners up front so a port conflict on --http-listen fails
         // cleanly before announcing SOCKS5 as listening.
-        let socks_listener = bind(listen).await?;
-        let http_listener = match http_listen {
+        let socks_listener = bind(listen.socks).await?;
+        let http_listener = match listen.http {
             Some(addr) => Some(bind(addr).await?),
             None => None,
         };
@@ -460,6 +464,8 @@ mod tests {
     use rustls::pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    const ANY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
 
     #[test]
     fn cli_rejects_ambiguous_values_without_opening_a_link_or_echoing_it() {
@@ -551,8 +557,10 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             let result = run_proxy(
                 loopback_profile(),
                 ClientOptions::default(),
-                "127.0.0.1:0".parse().unwrap(),
-                Some("127.0.0.1:0".parse().unwrap()),
+                Listen {
+                    socks: ANY,
+                    http: Some(ANY),
+                },
                 Arc::default(),
                 |_| panic!("announced listeners after shutdown was already requested or failed"),
                 std::future::ready(outcome),
@@ -567,8 +575,10 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let error = run_proxy(
             loopback_profile(),
             ClientOptions::default(),
-            "127.0.0.1:0".parse().unwrap(),
-            Some(reserved.local_addr().unwrap()),
+            Listen {
+                socks: ANY,
+                http: Some(reserved.local_addr().unwrap()),
+            },
             Arc::default(),
             |_| panic!("announced a partially started proxy"),
             std::future::pending(),
@@ -588,8 +598,10 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                     max_connections: 1,
                     ..ClientOptions::default()
                 },
-                "127.0.0.1:0".parse().unwrap(),
-                Some("127.0.0.1:0".parse().unwrap()),
+                Listen {
+                    socks: ANY,
+                    http: Some(ANY),
+                },
                 Arc::default(),
                 move |event| {
                     let _ = tx.send(event);
@@ -640,8 +652,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             run_proxy(
                 loopback_profile(),
                 ClientOptions::default(),
-                "127.0.0.1:0".parse().unwrap(),
-                None,
+                Listen { socks: ANY, http: None },
                 Arc::default(),
                 move |event| match event {
                     Event::Listening(at) => listening.send(at).unwrap(),
@@ -956,8 +967,10 @@ uuid = "{uuid}"
                 run_proxy(
                     Profile::parse(&link, Some(&pin)).unwrap(),
                     ClientOptions::default(),
-                    "127.0.0.1:0".parse().unwrap(),
-                    Some("127.0.0.1:0".parse().unwrap()),
+                    Listen {
+                        socks: ANY,
+                        http: Some(ANY),
+                    },
                     shared,
                     move |event| drop(tx.send(event)),
                     async move {
@@ -1049,8 +1062,10 @@ uuid = "{uuid}"
                         idle_timeout: Duration::from_secs(1),
                         ..ClientOptions::default()
                     },
-                    "127.0.0.1:0".parse().unwrap(),
-                    Some("127.0.0.1:0".parse().unwrap()),
+                    Listen {
+                        socks: ANY,
+                        http: Some(ANY),
+                    },
                     shared,
                     move |event| drop(tx.send(event)),
                     async move {
@@ -1194,8 +1209,10 @@ uuid = "{uuid}"
             run_proxy(
                 profile,
                 opts,
-                "127.0.0.1:0".parse().unwrap(),
-                Some("127.0.0.1:0".parse().unwrap()),
+                Listen {
+                    socks: ANY,
+                    http: Some(ANY),
+                },
                 Arc::default(),
                 move |ev| match ev {
                     Event::Listening(a) => {

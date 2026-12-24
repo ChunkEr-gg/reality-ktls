@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::super::{ClientOptions, ClientStats, Profile, parse_listen};
+use super::super::{ClientOptions, ClientStats, Listen, Profile, parse_listen};
 use super::engine::Engine;
 use super::input::Input;
 use super::probe::{self, Report};
@@ -618,11 +618,14 @@ impl App {
             spare_tunnels: settings.spare_tunnels,
             ..ClientOptions::default()
         };
-        let http = settings.http.then_some(settings.http_listen);
+        let listen = Listen {
+            socks: self.book.listen,
+            http: settings.http.then_some(settings.http_listen),
+        };
         // The old one has to give up its ports first.
         let old = self.running.take().map(|old| (old.engine.socks, old.engine.http));
         self.test = Test::None;
-        let engine = match Engine::start(profile, opts, self.book.listen, http) {
+        let engine = match Engine::start(profile, opts, listen) {
             Ok(engine) => engine,
             Err(error) => {
                 // Nothing answers there any more.
