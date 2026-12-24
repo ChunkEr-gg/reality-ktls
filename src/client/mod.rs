@@ -5,6 +5,7 @@ mod pool;
 mod profile;
 mod reality;
 mod socks;
+mod stats;
 mod tunnel;
 
 use std::future::Future;
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use pool::Dialer;
 use profile::{ClientOptions, Profile};
+use stats::ClientStats;
 use tokio::io::Interest;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -119,6 +121,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         opts,
         listen,
         http_listen,
+        Arc::default(),
         |event| match event {
             Event::Listening(addr) => crate::util::diagnostic(format_args!("SOCKS5 listening on {addr}")),
             Event::HttpListening(addr) => crate::util::diagnostic(format_args!("HTTP proxy listening on {addr}")),
@@ -267,19 +270,27 @@ impl LocalProxy {
     }
 }
 
-/// Counts one session on a thread for as long as it exists.
-struct Load(Arc<AtomicUsize>);
+/// Counts one session, on its thread and in all, for as long as it exists.
+struct Load {
+    thread: Arc<AtomicUsize>,
+    stats: Arc<ClientStats>,
+}
 
 impl Load {
-    fn new(sessions: &Arc<AtomicUsize>) -> Self {
-        sessions.fetch_add(1, Ordering::Relaxed);
-        Load(Arc::clone(sessions))
+    fn new(thread: &Arc<AtomicUsize>, stats: &Arc<ClientStats>) -> Self {
+        thread.fetch_add(1, Ordering::Relaxed);
+        stats.active_connections.fetch_add(1, Ordering::Relaxed);
+        Load {
+            thread: Arc::clone(thread),
+            stats: Arc::clone(stats),
+        }
     }
 }
 
 impl Drop for Load {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.thread.fetch_sub(1, Ordering::Relaxed);
+        self.stats.active_connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -326,15 +337,16 @@ impl Threads {
     /// needs no other to wake up, so light use stays on one core.
     fn carry(&self, proxy: &LocalProxy, accepted: impl FnOnce(Load) -> Accepted) {
         let count = |sessions: &Arc<AtomicUsize>| sessions.load(Ordering::Relaxed);
+        let load = |sessions| Load::new(sessions, &proxy.dialer.stats);
         let least = self.others.iter().min_by_key(|(sessions, _)| count(sessions));
         match least {
             Some((sessions, send)) if count(sessions) < count(&self.here) => {
-                if let Err(lost) = send.send(accepted(Load::new(sessions))) {
+                if let Err(lost) = send.send(accepted(load(sessions))) {
                     // That thread is gone.
                     proxy.start(lost.0);
                 }
             }
-            _ => proxy.start(accepted(Load::new(&self.here))),
+            _ => proxy.start(accepted(load(&self.here))),
         }
     }
 }
@@ -344,6 +356,7 @@ fn run_proxy(
     opts: ClientOptions,
     listen: SocketAddr,
     http_listen: Option<SocketAddr>,
+    stats: Arc<ClientStats>,
     report: impl Fn(Event) + Send + Sync + 'static,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
@@ -363,7 +376,7 @@ fn run_proxy(
             report(Event::HttpListening(hl.local_addr()?));
         }
         let proxy = LocalProxy {
-            dialer: Dialer::new(profile, &opts),
+            dialer: Dialer::new(profile, &opts, stats),
             opts,
             report: Arc::new(report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
@@ -500,6 +513,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 ClientOptions::default(),
                 "127.0.0.1:0".parse().unwrap(),
                 Some("127.0.0.1:0".parse().unwrap()),
+                Arc::default(),
                 |_| panic!("announced listeners after shutdown was already requested or failed"),
                 std::future::ready(outcome),
             );
@@ -515,6 +529,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             ClientOptions::default(),
             "127.0.0.1:0".parse().unwrap(),
             Some(reserved.local_addr().unwrap()),
+            Arc::default(),
             |_| panic!("announced a partially started proxy"),
             std::future::pending(),
         )
@@ -535,6 +550,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 },
                 "127.0.0.1:0".parse().unwrap(),
                 Some("127.0.0.1:0".parse().unwrap()),
+                Arc::default(),
                 move |event| {
                     let _ = tx.send(event);
                 },
@@ -586,6 +602,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 ClientOptions::default(),
                 "127.0.0.1:0".parse().unwrap(),
                 None,
+                Arc::default(),
                 move |event| match event {
                     Event::Listening(at) => listening.send(at).unwrap(),
                     // Reported by the thread that carried the session.
@@ -657,7 +674,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         };
         let profile = Profile::parse(&link, Some(&"ab".repeat(32))).unwrap();
         let proxy = LocalProxy {
-            dialer: Dialer::new(profile, &opts),
+            dialer: Dialer::new(profile, &opts, Arc::default()),
             opts,
             limit: Arc::new(Semaphore::new(opts.max_connections)),
             report: Arc::new(|_| {}),
@@ -810,7 +827,7 @@ uuid = "{uuid}"
                     ..ClientOptions::default()
                 };
                 let proxy = LocalProxy {
-                    dialer: Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts),
+                    dialer: Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts, Arc::default()),
                     opts,
                     limit: Arc::new(Semaphore::new(8)),
                     report: Arc::new(|_| {}),
@@ -857,6 +874,97 @@ uuid = "{uuid}"
                     })
                     .await;
             }
+        })
+        .await;
+    }
+
+    /// Counts a TCP connection with bytes that ride along with the request,
+    /// then a UDP exchange, and forgets sessions that ended.
+    #[tokio::test]
+    async fn stats_follow_the_traffic_the_sessions_and_the_spares() {
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            for _ in 0..500 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never happened: {what}");
+        }
+        with_test_server(async |_, link, pin| {
+            const SIZE: usize = 300 * 1024;
+            let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = echo.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = echo.accept().await.unwrap();
+                let (mut from, mut to) = sock.split();
+                tokio::io::copy(&mut from, &mut to).await.unwrap();
+            });
+            let stats = Arc::new(ClientStats::default());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stop, cancel) = tokio::sync::oneshot::channel::<()>();
+            let shared = Arc::clone(&stats);
+            let client = std::thread::spawn(move || {
+                run_proxy(
+                    Profile::parse(&link, Some(&pin)).unwrap(),
+                    ClientOptions::default(),
+                    "127.0.0.1:0".parse().unwrap(),
+                    Some("127.0.0.1:0".parse().unwrap()),
+                    shared,
+                    move |event| drop(tx.send(event)),
+                    async move {
+                        let _ = cancel.await;
+                        Ok(())
+                    },
+                )
+            });
+            let Some(Event::Listening(socks)) = rx.recv().await else {
+                panic!()
+            };
+            let Some(Event::HttpListening(http)) = rx.recv().await else {
+                panic!()
+            };
+
+            let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: x\r\n\r\n").into_bytes();
+            let head = request.len();
+            request.extend((0..SIZE).map(|i| (i.wrapping_mul(31) >> 3) as u8));
+            let mut app = TcpStream::connect(http).await.unwrap();
+            let (mut from, mut to) = app.split();
+            let mut answer = vec![0; "HTTP/1.1 200 Connection Established\r\n\r\n".len() + SIZE];
+            let (sent, _) = tokio::join!(to.write_all(&request), from.read_exact(&mut answer));
+            sent.unwrap();
+            assert!(answer.ends_with(&request[head..]));
+            let count = |bytes: &std::sync::atomic::AtomicU64| bytes.load(Ordering::Relaxed);
+            assert_eq!(count(&stats.tx_bytes), SIZE as u64);
+            until("all of the download is counted", || {
+                count(&stats.rx_bytes) == SIZE as u64
+            })
+            .await;
+            assert_eq!(stats.active_connections.load(Ordering::Relaxed), 1);
+            until("a spare is ready", || stats.spare_tunnels.load(Ordering::Relaxed) > 0).await;
+            drop(app);
+            until("the session is over", || {
+                stats.active_connections.load(Ordering::Relaxed) == 0
+            })
+            .await;
+
+            let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let remote_addr = remote.local_addr().unwrap();
+            let (_control, relay) = udp_associate(socks).await;
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            udp.send_to(&socks_datagram(remote_addr, &[1; 1000]), relay)
+                .await
+                .unwrap();
+            let (_, server) = next_datagram(&remote).await.unwrap();
+            remote.send_to(&[2; 900], server).await.unwrap();
+            next_datagram(&udp).await.unwrap();
+            // Each datagram has two more bytes for its length.
+            assert_eq!(count(&stats.tx_bytes), SIZE as u64 + 1002);
+            assert_eq!(count(&stats.rx_bytes), SIZE as u64 + 902);
+            assert_eq!(stats.active_connections.load(Ordering::Relaxed), 1);
+
+            stop.send(()).unwrap();
+            client.join().unwrap().unwrap();
         })
         .await;
     }
@@ -937,6 +1045,7 @@ uuid = "{uuid}"
                 opts,
                 "127.0.0.1:0".parse().unwrap(),
                 Some("127.0.0.1:0".parse().unwrap()),
+                Arc::default(),
                 move |ev| match ev {
                     Event::Listening(a) => {
                         let _ = addr_tx.send(("socks", a));

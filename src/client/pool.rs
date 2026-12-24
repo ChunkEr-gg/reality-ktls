@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +22,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 use super::profile::{ClientOptions, Profile};
+use super::stats::ClientStats;
 use super::tunnel::{self, Opened};
 
 /// How long a spare may wait. Servers drop a client that stays silent after
@@ -207,15 +209,17 @@ pub struct Dialer {
     connect_timeout: Duration,
     max: usize,
     spares: Mutex<Spares<Opened>>,
+    pub stats: Arc<ClientStats>,
 }
 
 impl Dialer {
-    pub fn new(profile: Profile, opts: &ClientOptions) -> Arc<Self> {
+    pub fn new(profile: Profile, opts: &ClientOptions, stats: Arc<ClientStats>) -> Arc<Self> {
         Arc::new(Dialer {
             profile,
             connect_timeout: opts.connect_timeout,
             max: opts.spare_tunnels,
             spares: Mutex::new(Spares::new(opts.spare_tunnels)),
+            stats,
         })
     }
 
@@ -225,6 +229,11 @@ impl Dialer {
 
     fn spares(&self) -> MutexGuard<'_, Spares<Opened>> {
         self.spares.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call with every lock that adds or removes spares, before it is released.
+    fn count(&self, spares: &Spares<Opened>) {
+        self.stats.spare_tunnels.store(spares.ready.len(), Ordering::Relaxed);
     }
 
     /// A tunnel ready for its request, at the latest by `deadline`: a spare if
@@ -241,6 +250,7 @@ impl Dialer {
             let now = Now::get();
             spares.used(now);
             let spare = spares.take(now, Opened::is_live).ok_or_else(|| spares.wait());
+            self.count(&spares);
             (spare, spares.peak(now))
         };
         let opened = match spare {
@@ -278,7 +288,12 @@ impl Dialer {
         let this = Arc::clone(self);
         tokio::task::spawn_local(async move {
             let opened = tunnel::open_by(&this.profile, true, deadline).await;
-            let surplus = this.spares().settle(Now::get(), opened);
+            let surplus = {
+                let mut spares = this.spares();
+                let surplus = spares.settle(Now::get(), opened);
+                this.count(&spares);
+                surplus
+            };
             if let Some(tunnel) = surplus {
                 tunnel.discard().await;
             }
@@ -296,6 +311,7 @@ impl Dialer {
                 let mut spares = self.spares();
                 let now = Now::get();
                 let old = spares.expire(now);
+                self.count(&spares);
                 let warm = spares.peak(now).min(1);
                 // Decided under the lock: a dial on another thread starts a
                 // new task from here on.
@@ -624,7 +640,7 @@ mod tests {
                         spare_tunnels,
                         ..ClientOptions::default()
                     };
-                    let dialer = Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts);
+                    let dialer = Dialer::new(Profile::parse(&link, Some(&pin)).unwrap(), &opts, Arc::default());
                     test(dialer, relay).await;
                 })
                 .await;
@@ -662,7 +678,7 @@ mod tests {
         let dest = (crate::session::vless::Address::V4(*dest.ip()), dest.port());
         let mut got = [0; 4];
         let opts = ClientOptions::default();
-        let run = tunnel.run(dialer.uuid(), &opts, &mut job, &dest, soon());
+        let run = tunnel.run(dialer, &opts, &mut job, &dest, soon());
         tokio::select! {
             r = run => panic!("tunnel ended early: {r:?}"),
             r = tokio::time::timeout(Duration::from_secs(5), app.read_exact(&mut got)) => { r.unwrap().unwrap(); }
