@@ -1,0 +1,228 @@
+"""Tests for scripts/install.sh (both zero-dependency curl mode and gh provenance mode)."""
+import hashlib
+import http.server
+import io
+import json
+from pathlib import Path
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "install.sh"
+COMMIT = "a" * 40
+FAKE_BIN = b"#!/bin/sh\nif [ \"${1:-}\" = \"version\" ]; then echo 'reality-ktls 2.0.0-alpha.6'; fi\n"
+
+
+def make_archive(members: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as bundle:
+        for name, content in members.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mode = 0o755
+            bundle.addfile(info, fileobj=io.BytesIO(content))
+    return buf.getvalue()
+
+
+class MockGitHub:
+    def __init__(self, archive_name: str, archive_bytes: bytes, *,
+                 tag: str = "v2.0.0-alpha.6", tamper_sha: bool = False):
+        digest = hashlib.sha256(archive_bytes).hexdigest()
+        if tamper_sha:
+            digest = "0" * 64
+        release_obj = {
+            "tag_name": tag,
+            "draft": False,
+            "prerelease": True,
+            "assets": [
+                {
+                    "name": archive_name,
+                    "digest": f"sha256:{digest}",
+                    "browser_download_url": f"http://example/releases/download/{tag}/{archive_name}",
+                },
+                {
+                    "name": "provenance.sigstore.json",
+                    "digest": "sha256:" + "b" * 64,
+                    "browser_download_url": f"http://example/releases/download/{tag}/provenance.sigstore.json",
+                },
+            ],
+        }
+        releases_list = [
+            {"tag_name": "v9.9.9-draft", "draft": True, "assets": []},
+            release_obj,
+        ]
+        routes = {
+            "/repos/ChunkEr-gg/reality-ktls/releases?per_page=10": json.dumps(releases_list).encode(),
+            f"/repos/ChunkEr-gg/reality-ktls/releases/tags/{tag}": json.dumps(release_obj).encode(),
+            f"/repos/ChunkEr-gg/reality-ktls/commits/{tag}": json.dumps({"sha": COMMIT}).encode(),
+            f"/ChunkEr-gg/reality-ktls/releases/download/{tag}/{archive_name}": archive_bytes,
+            f"/ChunkEr-gg/reality-ktls/releases/download/{tag}/provenance.sigstore.json": b'{"stub":true}\n',
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = routes.get(self.path)
+                if body is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def build_env(work: Path, base_url: str, *, fake_os: str, fake_arch: str,
+              with_gh: bool = False, gh_verify_ok: bool = True):
+    bin_dir = work / "stub-bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    real_uname = subprocess.check_output(["which", "uname"], text=True).strip()
+    uname = bin_dir / "uname"
+    uname.write_text(f"""#!/bin/sh
+case "${{1:-}}" in
+  -s) printf '%s\\n' "{fake_os}" ;;
+  -m) printf '%s\\n' "{fake_arch}" ;;
+  *) exec "{real_uname}" "$@" ;;
+esac
+""")
+    uname.chmod(0o755)
+
+    # Link only standard tools needed for curl-only mode (hide system gh unless with_gh=True).
+    for tool in ("curl", "tar", "gzip", "awk", "sed", "tr", "mktemp", "cp", "mv", "chmod", "mkdir", "rm", "sha256sum", "sh"):
+        found = subprocess.run(["which", tool], capture_output=True, text=True)
+        if found.returncode == 0:
+            link = bin_dir / tool
+            if not link.exists():
+                link.symlink_to(found.stdout.strip())
+
+    if with_gh:
+        gh = bin_dir / "gh"
+        gh.write_text(f"""#!/bin/sh
+set -eu
+case "$1" in
+  auth) exit 0 ;;
+  attestation) exit {0 if gh_verify_ok else 1} ;;
+  *) exit 1 ;;
+esac
+""")
+        gh.chmod(0o755)
+
+    home = work / "home"
+    home.mkdir(exist_ok=True)
+    return {
+        "PATH": str(bin_dir),
+        "HOME": str(home),
+        "TMPDIR": str(work),
+        "REALITY_KTLS_API_BASE": base_url,
+        "REALITY_KTLS_DL_BASE": base_url,
+    }
+
+
+class InstallScriptTests(unittest.TestCase):
+    def test_posix_syntax(self):
+        subprocess.run(["sh", "-n", str(SCRIPT)], check=True)
+
+    def test_curl_only_install_and_upgrade_linux(self):
+        archive = make_archive({"reality-ktls": FAKE_BIN})
+        with tempfile.TemporaryDirectory() as tmp, MockGitHub("reality-ktls-client-linux-x86_64.tar.gz", archive) as gh_api:
+            work = Path(tmp)
+            env = build_env(work, gh_api.base, fake_os="Linux", fake_arch="x86_64", with_gh=False)
+            dest = work / "bin"
+            env["PATH"] = f"{dest}:{env['PATH']}"
+            res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
+                                 env=env, capture_output=True, text=True, check=True)
+            installed = dest / "reality-ktls"
+            self.assertTrue(installed.is_file())
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+            self.assertIn("Verified SHA-256 checksum.", res.stdout)
+            self.assertIn("Installed reality-ktls 2.0.0-alpha.6", res.stdout)
+            self.assertIn("Run: reality-ktls", res.stdout)
+            # Idempotent upgrade in place.
+            subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
+                           env=env, capture_output=True, text=True, check=True)
+
+    def test_macos_arm64_and_intel_rejection(self):
+        archive = make_archive({"reality-ktls": FAKE_BIN})
+        with tempfile.TemporaryDirectory() as tmp, MockGitHub("reality-ktls-client-macos-arm64.tar.gz", archive) as gh_api:
+            work = Path(tmp)
+            env = build_env(work / "arm", gh_api.base, fake_os="Darwin", fake_arch="arm64", with_gh=True)
+            dest = work / "mac-bin"
+            res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
+                                 env=env, capture_output=True, text=True, check=True)
+            self.assertIn("Verified Sigstore provenance.", res.stdout)
+            self.assertIn("~/.zshrc", res.stdout)
+
+            intel_env = build_env(work / "x64", gh_api.base, fake_os="Darwin", fake_arch="x86_64")
+            bad = subprocess.run(["sh", str(SCRIPT)], env=intel_env, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("Apple silicon", bad.stderr)
+
+    def test_server_flag_and_macos_refusal(self):
+        archive = make_archive({"reality-ktls": FAKE_BIN})
+        with tempfile.TemporaryDirectory() as tmp, MockGitHub("reality-ktls-linux-x86_64.tar.gz", archive) as gh_api:
+            work = Path(tmp)
+            env = build_env(work / "lin", gh_api.base, fake_os="Linux", fake_arch="x86_64")
+            dest = work / "srv"
+            subprocess.run(["sh", str(SCRIPT), "--server", "--dir", str(dest)],
+                           env=env, capture_output=True, text=True, check=True)
+            self.assertTrue((dest / "reality-ktls").is_file())
+
+            mac_env = build_env(work / "mac", gh_api.base, fake_os="Darwin", fake_arch="arm64")
+            bad = subprocess.run(["sh", str(SCRIPT), "--server"], env=mac_env, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("Linux-only", bad.stderr)
+
+    def test_rejects_bad_sha256_extra_entries_and_bad_provenance(self):
+        archive = make_archive({"reality-ktls": FAKE_BIN})
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with MockGitHub("reality-ktls-client-linux-x86_64.tar.gz", archive, tamper_sha=True) as bad_sha:
+                env = build_env(work / "t1", bad_sha.base, fake_os="Linux", fake_arch="x86_64")
+                dest = work / "d1"
+                res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
+                                     env=env, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("SHA-256 mismatch", res.stderr)
+                self.assertFalse((dest / "reality-ktls").exists())
+
+            bad_tar = make_archive({"reality-ktls": FAKE_BIN, "._reality-ktls": b"junk"})
+            with MockGitHub("reality-ktls-client-linux-x86_64.tar.gz", bad_tar) as extra:
+                env = build_env(work / "t2", extra.base, fake_os="Linux", fake_arch="x86_64")
+                dest = work / "d2"
+                res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
+                                     env=env, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("unexpected archive contents", res.stderr)
+                self.assertFalse((dest / "reality-ktls").exists())
+
+            with MockGitHub("reality-ktls-client-linux-x86_64.tar.gz", archive) as ok_api:
+                env = build_env(work / "t3", ok_api.base, fake_os="Linux", fake_arch="x86_64",
+                                with_gh=True, gh_verify_ok=False)
+                dest = work / "d3"
+                res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
+                                     env=env, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse((dest / "reality-ktls").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

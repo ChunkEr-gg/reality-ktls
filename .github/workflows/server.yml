@@ -9,6 +9,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo fmt --check
       - run: python3 tests/test_uml_runner.py
+      - run: python3 tests/test_install.py
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --no-default-features
