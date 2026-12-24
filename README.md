@@ -450,8 +450,8 @@ See [DESIGN.md](DESIGN.md) for the server architecture and protocol notes.
   and `*.localhost` always resolve to loopback; through the system resolver, other names
   are looked up as absolute (no search domains, so `/etc/hosts` is not consulted).
   `connect_timeout_ms` bounds each dial.
-- **Rules:** `[outbound] block` refuses domains (and their subdomains), IPs/CIDRs, ports,
-  and BitTorrent. An IPv4-mapped destination or rule counts as IPv4; other IPv6 rules,
+- **Rules:** `[outbound] block` refuses domains (and their subdomains; `full:NAME` is one
+  name alone, `keyword:PART` any name with that in it), IPs/CIDRs, ports, and BitTorrent. An IPv4-mapped destination or rule counts as IPv4; other IPv6 rules,
   `::/0` included, never match IPv4. One SOCKS5 upstream (`proxy`, optional username/password) can carry the
   TCP destinations listed in `via_proxy`. UDP to those destinations is refused rather than
   sent directly. The private-address and own-address blocks apply before either.
