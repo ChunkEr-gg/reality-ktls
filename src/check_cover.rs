@@ -773,6 +773,8 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
 
     /// An address that drops SYNs uses up the budget the server gives a
     /// cover, so a later address that would answer does not save the check.
+    /// Relies on Linux `listen(0)` dropping SYNs once the 1-slot queue fills.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_silent_first_address_uses_up_the_budget() {
         // A full accept queue drops further SYNs: the connect just hangs.

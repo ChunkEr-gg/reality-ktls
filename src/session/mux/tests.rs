@@ -576,7 +576,9 @@ async fn plain_udp_splits_large_replies_without_changing_datagram_boundaries() {
         up_tx.send(vec![0, 1, 1]).unwrap();
         let (_, peer) = server.recv_from(&mut [0; 8]).await.unwrap();
         let mut expected = Vec::new();
-        for len in [33_001u16, 0, 2] {
+        // macOS limits UDP datagrams to 9216 bytes (net.inet.udp.maxdgram), still > 8192.
+        const BIG: u16 = if cfg!(target_os = "linux") { 33_001 } else { 9_001 };
+        for len in [BIG, 0, 2] {
             let bytes = vec![len as u8; len as usize];
             server.send_to(&bytes, peer).await.unwrap();
             expected.extend_from_slice(&len.to_be_bytes());

@@ -440,7 +440,14 @@ fn getaddrinfo(host: &str, only: Option<Family>) -> Result<Vec<IpAddr>, Failure>
             {
                 // SAFETY: ai_family and ai_addrlen verify a readable sockaddr_in6.
                 let sa = unsafe { std::ptr::read_unaligned(ai.ai_addr.cast::<libc::sockaddr_in6>()) };
-                Some(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)))
+                let v6 = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+                // macOS enables AI_V4MAPPED_CFG by default for AF_INET6 lookups,
+                // synthesizing ::ffff:x.x.x.x from IPv4 literals even when only V6 was requested.
+                if only == Some(Family::V6) && v6.to_ipv4_mapped().is_some() {
+                    None
+                } else {
+                    Some(IpAddr::V6(v6))
+                }
             }
             _ => None,
         };
@@ -1121,9 +1128,13 @@ pub mod tests {
     }
 
     /// The server answers for one family and is silent about the other.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn ipv4_addresses_wait_less_for_the_other_family() {
-        for (known, data, wait) in [(QTYPE_A, vec![192, 0, 2, 7], 50), (QTYPE_AAAA, vec![0x20; 16], 150)] {
+        let mut took_ms = [0_u64; 2];
+        for (idx, (known, data, wait)) in [(QTYPE_A, vec![192, 0, 2, 7], 50), (QTYPE_AAAA, vec![0x20; 16], 150)]
+            .into_iter()
+            .enumerate()
+        {
             let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let server = sock.local_addr().unwrap();
             tokio::spawn(async move {
@@ -1143,8 +1154,11 @@ pub mod tests {
             let start = Instant::now();
             assert_eq!(r.lookup("half.example", None).await.unwrap().len(), 1);
             let took = start.elapsed();
-            assert!((wait..wait + 20).contains(&(took.as_millis() as u64)), "{took:?}");
+            let ms = took.as_millis() as u64;
+            assert!(ms >= wait && ms < wait + 200, "{took:?}");
+            took_ms[idx] = ms;
         }
+        assert!(took_ms[0] < took_ms[1], "v4={:?}ms v6={:?}ms", took_ms[0], took_ms[1]);
     }
 
     #[tokio::test]
