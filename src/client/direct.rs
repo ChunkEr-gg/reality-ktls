@@ -1,18 +1,22 @@
 //! Connections that go straight to their destination, as if there were no
 //! client. So they have none of its timeouts while both sides are there.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::profile::ClientOptions;
-use super::socks::Destination;
+use super::socks::{self, AnswerBatch, Destination};
 use super::tunnel::{self, HE_DELAY, Status, TcpReply};
 use crate::ktls::sol;
+use crate::net::DualUdp;
 use crate::session::ctx::Activity;
 use crate::session::stream::{shutdown_write, write_all};
 use crate::session::vless::Address;
@@ -106,15 +110,96 @@ async fn relay(local: &TcpStream, remote: &TcpStream, idle: Duration) -> io::Res
         half_closed.notify_one();
         io::Result::Ok(())
     };
-    let timeout = async {
+    let too_late = async {
         half_closed.notified().await;
         activity.touch();
         activity.idle_expired(idle).await;
     };
     tokio::select! {
         r = async { tokio::try_join!(one_way(local, remote), one_way(remote, local)) } => r.map(drop),
-        () = timeout => Ok(()),
+        () = too_late => Ok(()),
     }
+}
+
+/// How many names one association can send to at a time.
+const MAX_NAMES: usize = 64;
+const LOOKUP: Duration = Duration::from_secs(10);
+
+/// The datagrams of one association that the server does not get. They all
+/// have one socket, so every destination sees the app at the same port.
+pub(super) struct Datagrams {
+    socket: Rc<DualUdp>,
+    /// What goes to names, which have to be looked up first.
+    names: HashMap<Destination, mpsc::Sender<socks::Datagrams>>,
+}
+
+impl Datagrams {
+    pub(super) fn bind() -> io::Result<Self> {
+        let socket = DualUdp::bind()?;
+        socket.expect_bursts();
+        Ok(Datagrams {
+            socket: Rc::new(socket),
+            names: HashMap::new(),
+        })
+    }
+
+    /// `tasks` has to outlive this.
+    pub(super) async fn send(&mut self, dest: Destination, data: socks::Datagrams, tasks: &mut JoinSet<()>) {
+        let ip = match &dest.0 {
+            Address::V4(ip) => (*ip).into(),
+            Address::V6(ip) => (*ip).into(),
+            Address::Domain(_) => return self.send_to_name(dest, data, tasks).await,
+        };
+        send(&self.socket, &data, SocketAddr::new(ip, dest.1)).await;
+    }
+
+    async fn send_to_name(&mut self, dest: Destination, data: socks::Datagrams, tasks: &mut JoinSet<()>) {
+        let data = match self.names.get(&dest) {
+            Some(tx) => match socks::offer(tx, data).await {
+                Ok(()) => return,
+                Err(data) => data,
+            },
+            None => data,
+        };
+        self.names.retain(|_, tx| !tx.is_closed());
+        if self.names.len() >= MAX_NAMES {
+            return;
+        }
+        let (tx, mut rx) = mpsc::channel(socks::UDP_QUEUE);
+        let _ = tx.try_send(data);
+        self.names.insert(dest.clone(), tx);
+        let socket = Rc::clone(&self.socket);
+        tasks.spawn_local(async move {
+            let (Address::Domain(name), port) = &dest else { return };
+            let Ok(Ok(addrs)) = timeout(LOOKUP, lookup(name, *port)).await else {
+                return;
+            };
+            while let Ok(Some(data)) = timeout(tunnel::UDP_IDLE, rx.recv()).await {
+                send(&socket, &data, addrs[0]).await;
+            }
+        });
+    }
+
+    /// Waits for answers, whoever sends them.
+    pub(super) async fn receive(&self) -> io::Result<AnswerBatch> {
+        let pack = |batch: &[(&[u8], SocketAddr)]| {
+            let mut answers = AnswerBatch::take();
+            for &(data, from) in batch {
+                let address = match from.ip() {
+                    IpAddr::V4(ip) => Address::V4(ip),
+                    IpAddr::V6(ip) => Address::V6(ip),
+                };
+                answers.add(&(address, from.port()), data);
+            }
+            answers
+        };
+        self.socket.recv_batch(pack).await
+    }
+}
+
+async fn send(socket: &DualUdp, data: &socks::Datagrams, to: SocketAddr) {
+    let packets: Vec<_> = data.packets().collect();
+    socket.send_all(&packets, to).await;
 }
 
 #[cfg(test)]
@@ -126,12 +211,12 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::mpsc;
 
     use crate::client::profile::ClientOptions;
     use crate::client::route::{Routes, Routing};
-    use crate::client::tests::loopback_profile;
+    use crate::client::tests::{loopback_profile, next_datagram, socks_datagram, udp_associate};
     use crate::client::{Event, LocalProxy};
 
     use super::{Status, why};
@@ -361,6 +446,122 @@ mod tests {
             assert!(ended.elapsed() > 2 * IDLE);
             assert_eq!(app.read(&mut [0]).await.unwrap_or(0), 0);
             assert!(ended.elapsed() < Duration::from_secs(5));
+        };
+        proxy.during(test).await;
+    }
+
+    /// A request for a name, as SOCKS5 has it.
+    fn to_name(name: &str, port: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, 0, 3, name.len() as u8];
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&port.to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[tokio::test]
+    async fn datagrams_follow_the_rules_too() {
+        let [one, two, ads] = [
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        ];
+        // Like any program, it takes the first address of a name.
+        let first = tokio::net::lookup_host("localhost:0").await.unwrap().next().unwrap();
+        let named = UdpSocket::bind(first).await.unwrap();
+        let name_port = named.local_addr().unwrap().port();
+        let [at_one, at_two, at_ads] = [&one, &two, &ads].map(|sock| sock.local_addr().unwrap());
+        for xudp in [false, true] {
+            let routing = Routing {
+                block: vec![format!("port:{}", at_ads.port())],
+                ..direct(&["127.0.0.0/8".into(), "localhost".into()])
+            };
+            let (mut proxy, mut events) = proxy(routing, LONG);
+            proxy.opts.xudp = xudp;
+            let test = async |socks, _| {
+                let (control, relay) = udp_associate(socks).await;
+                let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let mut seen_as = None;
+                // More than the server would take in one datagram.
+                let long = vec![7; 9000];
+                for data in [&b"question"[..], &long, b""] {
+                    app.send_to(&socks_datagram(at_ads, data), relay).await.unwrap();
+                    for (site, at) in [(&one, at_one), (&two, at_two)] {
+                        app.send_to(&socks_datagram(at, data), relay).await.unwrap();
+                        let mut buf = vec![0; 10_000];
+                        let (n, from) = site.recv_from(&mut buf).await.unwrap();
+                        assert!(buf[..n] == *data);
+                        assert_eq!(*seen_as.get_or_insert(from), from, "every site sees the same port");
+                        site.send_to(b"answer", from).await.unwrap();
+                        assert_eq!(next_datagram(&app).await.unwrap().0, socks_datagram(at, b"answer"));
+                    }
+                }
+                // The first of these waits for the address, and the rest for it.
+                for i in 0..5 {
+                    app.send_to(&to_name("localhost", name_port, &[i]), relay)
+                        .await
+                        .unwrap();
+                }
+                for i in 0..5 {
+                    let (data, from) = next_datagram(&named).await.unwrap();
+                    assert_eq!((data, from.port()), (vec![i], seen_as.unwrap().port()));
+                }
+                // Lost, like any datagram to a place that does not exist.
+                app.send_to(&to_name(&"a".repeat(64), 53, b"?"), relay).await.unwrap();
+                drop(control);
+                while proxy.dialer.stats.active_connections.load(Ordering::Relaxed) > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            proxy.during(test).await;
+            assert!(ads.try_recv(&mut [0]).is_err(), "blocked");
+            assert!(events.try_recv().is_err(), "nothing went to the server");
+            let stats = &proxy.dialer.stats;
+            assert_eq!(stats.direct.load(Ordering::Relaxed), 1, "one association");
+            assert_eq!(stats.blocked.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_datagrams_come_in_bursts_and_by_ipv6() {
+        const BURST: u8 = 100;
+        let Ok(site) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let at = site.local_addr().unwrap();
+        let framed = |data: &[u8]| {
+            let mut out = vec![0, 0, 0, 4];
+            out.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+            out.extend_from_slice(&at.port().to_be_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+        let (proxy, _events) = proxy(direct(&["::1".into()]), LONG);
+        let test = async |socks, _| {
+            let (_control, relay) = udp_associate(socks).await;
+            let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for i in 0..BURST {
+                app.send_to(&framed(&[i; 50]), relay).await.unwrap();
+            }
+            // On a busy machine the kernel swaps some.
+            let mut got = Vec::new();
+            let mut client = None;
+            for _ in 0..BURST {
+                let (data, from) = next_datagram(&site).await.unwrap();
+                got.push(data);
+                client = Some(from);
+            }
+            got.sort();
+            assert_eq!(got, (0..BURST).map(|i| vec![i; 50]).collect::<Vec<_>>());
+            for i in 0..BURST {
+                site.send_to(&[i; 60], client.unwrap()).await.unwrap();
+            }
+            let mut got = Vec::new();
+            for _ in 0..BURST {
+                got.push(next_datagram(&app).await.unwrap().0);
+            }
+            got.sort();
+            assert_eq!(got, (0..BURST).map(|i| framed(&[i; 60])).collect::<Vec<_>>());
         };
         proxy.during(test).await;
     }

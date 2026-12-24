@@ -889,7 +889,7 @@ uuid = "{uuid}"
 
     /// Asks a SOCKS5 proxy for a UDP relay. The relay lives as long as the
     /// returned control connection.
-    async fn udp_associate(socks: SocketAddr) -> (TcpStream, SocketAddr) {
+    pub(super) async fn udp_associate(socks: SocketAddr) -> (TcpStream, SocketAddr) {
         let mut control = TcpStream::connect(socks).await.unwrap();
         control.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0; 2];
@@ -904,7 +904,7 @@ uuid = "{uuid}"
     }
 
     /// A datagram as a SOCKS5 relay takes and gives it.
-    fn socks_datagram(remote: SocketAddr, data: &[u8]) -> Vec<u8> {
+    pub(super) fn socks_datagram(remote: SocketAddr, data: &[u8]) -> Vec<u8> {
         let SocketAddr::V4(remote) = remote else { unreachable!() };
         let mut out = vec![0, 0, 0, 1];
         out.extend_from_slice(&remote.ip().octets());
@@ -914,7 +914,7 @@ uuid = "{uuid}"
     }
 
     /// The next datagram, or `None` when it does not come.
-    async fn next_datagram(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+    pub(super) async fn next_datagram(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
         let mut buf = [0; 2048];
         let recv = tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf));
         let (n, from) = recv.await.ok()?.unwrap();
