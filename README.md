@@ -1,6 +1,6 @@
 # reality-ktls v2
 
-A Linux VLESS server. One TCP port (normally :443) serves:
+A Linux VLESS server, with a native command-line client for Linux and macOS. One TCP port (normally :443) serves:
 
 | ClientHello SNI           | Path                                                                 |
 |---------------------------|----------------------------------------------------------------------|
@@ -12,22 +12,52 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 
 ## Download
 
-The [`v2.0.0-alpha.4` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.4)
-ships a Linux x86-64 server-only binary. Download both the tarball and its
-detached Sigstore bundle from the release while signed in with access to this
-repository. The release notes list the archive checksum. For an upgrade, see
-[Migrate from v1](#migrate-from-v1).
+The [`v2.0.0-alpha.5` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.5)
+has one archive for each platform. Each contains a single executable, `reality-ktls`:
+
+| Archive                                   | Contents                                        |
+|-------------------------------------------|-------------------------------------------------|
+| `reality-ktls-linux-x86_64.tar.gz`        | the server, for Linux x86-64                    |
+| `reality-ktls-client-linux-x86_64.tar.gz` | the command-line client, for Linux x86-64       |
+| `reality-ktls-client-macos-arm64.tar.gz`  | the command-line client, for Macs with Apple silicon |
+| `reality-ktls-client-macos-x86_64.tar.gz` | the command-line client, for Macs with Intel    |
+
+The Linux archives need glibc 2.39 or newer (Ubuntu 24.04, Debian 13). The macOS
+archives are built for macOS 11 and newer and tested on macOS 15. Kernel TLS exists
+only on Linux; on macOS the client encrypts in userspace.
+
+Download the archive and the detached Sigstore bundle `provenance.sigstore.json`
+from the release while signed in with access to this repository. One bundle
+covers all the archives. The release notes list their checksums. For a server
+upgrade, see [Migrate from v1](#migrate-from-v1).
 
 Verify the archive before extracting it. The bundle identifies the original
 build on `main` at the commit tagged by the prerelease:
 
 ```sh
-release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.4 --jq .sha) &&
-gh attestation verify reality-ktls-linux-x86_64.tar.gz --bundle provenance.sigstore.json \
+archive=reality-ktls-client-macos-arm64.tar.gz  # the one you downloaded
+release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.5 --jq .sha) &&
+gh attestation verify "$archive" --bundle provenance.sigstore.json \
   --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main \
   --source-digest "${release_commit:?}" \
   --signer-workflow ChunkEr-gg/reality-ktls/.github/workflows/server.yml --deny-self-hosted-runners &&
-  tar -xzf reality-ktls-linux-x86_64.tar.gz
+  tar -xzf "$archive"
+```
+
+On macOS, Gatekeeper blocks the executable if a browser downloaded the archive,
+because Apple has not notarized it. Remove the browser's mark after the check above:
+
+```sh
+xattr -d com.apple.quarantine ./reality-ktls
+```
+
+`No such xattr` means that there was no mark, as after `gh release download`.
+
+To connect, save one link from the server's `share` command to a file and start
+the client. [Command line](#command-line) describes its options.
+
+```sh
+./reality-ktls client --link-file alice.link   # SOCKS5 on 127.0.0.1:1080
 ```
 
 For a build from a different `main` CI run, use the tarball and bundle from
@@ -68,7 +98,8 @@ Run the build from the repository root with the pinned Rust toolchain
 cargo build --locked --release --no-default-features  # target/release/reality-ktls
 ```
 
-Omit `--no-default-features` to include the command-line VLESS client.
+Omit `--no-default-features` to include the command-line VLESS client. On macOS,
+build it with `cargo build --locked --release` and the Xcode command line tools.
 The `desktop` feature also enables the client.
 
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
@@ -279,7 +310,8 @@ The default mode uses a local SOCKS5 proxy. **Settings → Routing** also offers
 
 ### Command line
 
-Build the client with `cargo build --locked --release`. That binary accepts
+Take a client archive for Linux or macOS from [Download](#download), or build one
+with `cargo build --locked --release`. The client accepts
 the `vless://` links printed by `share`. Save **one** link
 to a file on the client machine. If the server offers both paths, select the link
 with `security=reality` or `security=tls`. The link contains the user's credentials.
@@ -483,7 +515,9 @@ cannot change those fixtures while the directory is in use.
 CI runs the userspace suite against a checksum-pinned Xray-core release, plus
 `python3 tests/standalone.py` (which unpacks the server-only release archive
 into an empty directory with `PATH=""` and verifies closed-pipe exits, socket
-activation, clean client shutdown, and an end-to-end round trip) and Python
+activation, clean client shutdown, and an end-to-end round trip),
+`python3 tests/client_smoke.py` (which sends TCP and UDP through each client
+archive on its own platform, over TLS and REALITY) and Python
 self-tests for the harnesses (`tests/test_e2e_fixtures.py`,
 `tests/test_uml_runner.py`, `tests/test_desktop_build.py`).
 
