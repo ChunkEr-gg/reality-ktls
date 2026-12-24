@@ -48,16 +48,46 @@ in a terminal, the menu opens (or setup, when there is no config yet). On
 macOS the client opens instead.
 The client command requires the client feature, enabled by default.";
 
+fn invoked_as_client(argv0: Option<&std::ffi::OsStr>) -> bool {
+    argv0
+        .and_then(|arg| std::path::Path::new(arg).file_stem())
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("northstar-client"))
+}
+
+fn dispatch(argv0: Option<&std::ffi::OsStr>, args: &[String]) -> Result<(), String> {
+    if invoked_as_client(argv0) {
+        #[cfg(target_os = "macos")]
+        util::raise_open_file_limit();
+        if matches!(args, [arg] if arg == "version" || arg == "--version") {
+            return real_main(&[String::from("version")]);
+        }
+        let client_args = match args.first().map(String::as_str) {
+            Some("client") => &args[1..],
+            _ => args,
+        };
+        #[cfg(feature = "client")]
+        return client::run(client_args);
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = client_args;
+            return Err("client support was not built into this binary (enable the client feature)".into());
+        }
+    }
+    real_main(args)
+}
+
 fn main() -> ExitCode {
-    let args = std::env::args_os()
+    let mut raw = std::env::args_os();
+    let argv0 = raw.next();
+    let args = raw
         .enumerate()
-        .skip(1)
         .map(|(index, arg)| {
             arg.into_string()
-                .map_err(|_| format!("argument {index} must be valid UTF-8"))
+                .map_err(|_| format!("argument {} must be valid UTF-8", index + 1))
         })
         .collect::<Result<Vec<_>, _>>();
-    match args.and_then(|args| real_main(&args)) {
+    match args.and_then(|args| dispatch(argv0.as_deref(), &args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             util::diagnostic(format_args!("error: {e}"));
@@ -442,6 +472,18 @@ fn test_dir() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn northstar_client_argv0_detection() {
+        use std::ffi::OsStr;
+        assert!(invoked_as_client(Some(OsStr::new("northstar-client"))));
+        assert!(invoked_as_client(Some(OsStr::new(
+            "/opt/homebrew/bin/northstar-client"
+        ))));
+        assert!(invoked_as_client(Some(OsStr::new("northstar-client.exe"))));
+        assert!(!invoked_as_client(Some(OsStr::new("/usr/local/bin/reality-ktls"))));
+        assert!(!invoked_as_client(None));
+    }
 
     #[test]
     fn shutdown_does_not_wait_for_an_uncancellable_lookup() {

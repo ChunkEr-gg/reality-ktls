@@ -309,28 +309,54 @@ tar -xzf "$TMP/$ARCHIVE" -C "$TMP/out"
 
 umask "$OLD_UMASK"
 mkdir -p "$DEST"
-STAGE="$DEST/.reality-ktls.tmp.$$"
+
+if [ "$SERVER" -eq 1 ]; then
+  BIN_NAME="reality-ktls"
+  CMD_NAME="reality-ktls"
+elif [ "$OS" = "Darwin" ]; then
+  BIN_NAME="northstar-client"
+  CMD_NAME="northstar-client"
+else
+  BIN_NAME="reality-ktls"
+  CMD_NAME="northstar-client"
+fi
+
+STAGE="$DEST/.$BIN_NAME.tmp.$$"
 cp "$TMP/out/reality-ktls" "$STAGE"
 chmod 0755 "$STAGE"
 if [ "$OS" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "$STAGE" 2>/dev/null || true
 fi
-mv -f "$STAGE" "$DEST/reality-ktls"
+mv -f "$STAGE" "$DEST/$BIN_NAME"
 
-INSTALLED_VERSION=$("$DEST/reality-ktls" version)
-printf 'Installed %s -> %s/reality-ktls\n' "$INSTALLED_VERSION" "$DEST"
+if [ "$SERVER" -eq 0 ] && [ "$OS" != "Darwin" ]; then
+  WRAP="$DEST/.northstar-client.tmp.$$"
+  printf '%s\n' \
+    '#!/bin/sh' \
+    'bin="$(dirname "$0")/reality-ktls"' \
+    'case "${1:-}" in' \
+    '  version|--version) exec "$bin" version ;;' \
+    '  client) shift; exec "$bin" client "$@" ;;' \
+    '  *) exec "$bin" client "$@" ;;' \
+    'esac' > "$WRAP"
+  chmod 0755 "$WRAP"
+  mv -f "$WRAP" "$DEST/northstar-client"
+fi
+
+INSTALLED_VERSION=$("$DEST/$CMD_NAME" version)
+printf 'Installed %s -> %s/%s\n' "$INSTALLED_VERSION" "$DEST" "$CMD_NAME"
 
 case ":${PATH:-}:" in
   *":$DEST:"*)
-    printf 'Run: reality-ktls\n'
+    printf 'Run: %s\n' "$CMD_NAME"
     ;;
   *)
-    printf '\nAdd %s to your PATH, then run reality-ktls:\n' "$DEST"
+    printf '\nAdd %s to your PATH, then run %s:\n' "$DEST" "$CMD_NAME"
     if [ "$OS" = "Darwin" ]; then
       printf '  echo '\''export PATH="%s:$PATH"'\'' >> ~/.zshrc && exec zsh\n' "$DEST"
     else
       printf '  export PATH="%s:$PATH"\n' "$DEST"
     fi
-    printf 'Or run directly now: %s/reality-ktls\n' "$DEST"
+    printf 'Or run directly now: %s/%s\n' "$DEST" "$CMD_NAME"
     ;;
 esac
