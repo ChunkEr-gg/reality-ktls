@@ -58,6 +58,7 @@ pub struct Routes {
     proxy: Rules,
     proxy_by_default: bool,
     private_direct: bool,
+    test: Option<Destination>,
 }
 
 /// Everything goes through the server.
@@ -69,6 +70,7 @@ impl Default for Routes {
             proxy: Rules::default(),
             proxy_by_default: true,
             private_direct: false,
+            test: None,
         }
     }
 }
@@ -82,6 +84,7 @@ impl Routes {
             proxy: compile(&routing.proxy, "proxy", dir)?,
             proxy_by_default: routing.proxy_by_default,
             private_direct: routing.private_direct,
+            test: None,
         })
     }
 
@@ -92,7 +95,20 @@ impl Routes {
         Self::new(&routing, path.parent().unwrap_or(Path::new(""))).map_err(|e| at(&e))
     }
 
-    pub fn of(&self, (address, port): &Destination) -> Route {
+    /// The self-test is about the server, whatever the rules say.
+    #[cfg(feature = "tui")]
+    pub fn with_test(self, test: Destination) -> Self {
+        Routes {
+            test: Some(test),
+            ..self
+        }
+    }
+
+    pub fn of(&self, destination: &Destination) -> Route {
+        if self.test.as_ref() == Some(destination) {
+            return Route::Proxy;
+        }
+        let (address, port) = destination;
         let host = match address {
             Address::V4(ip) => Host::Ip((*ip).into()),
             Address::V6(ip) => Host::Ip((*ip).into()),
@@ -265,6 +281,22 @@ mod tests {
                 };
                 assert_eq!(of(&routes, host, port), expected, "{host}:{port}, {by_default}");
             }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tui")]
+    fn no_rule_is_about_the_self_test() {
+        let test = (Address::Domain("test.example".into()), 80);
+        for proxy_by_default in [true, false] {
+            let routing = Routing {
+                proxy_by_default,
+                block: list(&["test.example"]),
+                ..Routing::default()
+            };
+            let routes = routes(routing).with_test(test.clone());
+            assert_eq!(routes.of(&test), Route::Proxy);
+            assert_eq!(of(&routes, "test.example", 443), Route::Block);
         }
     }
 

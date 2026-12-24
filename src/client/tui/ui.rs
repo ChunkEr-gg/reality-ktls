@@ -8,6 +8,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, RenderDirection, Sparkline, Wrap};
 
+use super::super::route::Routing;
 use super::app::{App, Form, Modal, Running, Test, Value};
 
 /// Below this the panels would hide more than they show.
@@ -58,13 +59,19 @@ pub fn draw(frame: &mut Frame, app: &App) {
     } else {
         "connect"
     };
-    let all = [
+    let mut all = vec![
         ("Enter", enter),
-        ("/", "filter"),
         ("s", "settings"),
+        ("r", "routing"),
         ("l", "log"),
         ("q", "quit"),
     ];
+    // Few need that one. It still works where it does not fit. The blank at
+    // the end of the line needs no room.
+    let filter = ("/", "filter");
+    if key_line(&all).width() + key_line(&[filter]).width() <= usize::from(area.width) + 1 {
+        all.insert(1, filter);
+    }
     frame.render_widget(key_line(&all), keys);
     if let Some(modal) = &app.modal {
         draw_modal(frame, app, modal);
@@ -170,6 +177,7 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
         row("HTTP", http.map_or("off".into(), |http| http.to_string())),
     ];
     let Some(running) = running else {
+        rows.push(row("Routing", routing(&settings.routing)));
         return frame.render_widget(Paragraph::new(rows), inner);
     };
     rows.push(row(
@@ -193,6 +201,9 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
             count(&stats.spare_tunnels, "spare tunnel")
         ),
     ));
+    let [direct, blocked] =
+        [&stats.direct, &stats.blocked].map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+    rows.push(row("Routing", format!("{direct} direct, {blocked} blocked")));
     rows.push(row(
         "Self-test",
         match &app.test {
@@ -215,6 +226,20 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
     let [info, traffic] = Layout::vertical([Constraint::Length(rows.len() as u16), Constraint::Fill(1)]).areas(inner);
     frame.render_widget(Paragraph::new(rows), info);
     draw_traffic(frame, running, traffic);
+}
+
+/// What becomes of connections, in a few words.
+fn routing(routing: &Routing) -> String {
+    let rest = match (routing.proxy_by_default, routing.private_direct) {
+        (true, true) => "local network direct",
+        (true, false) => "the rest through the server",
+        (false, _) => "the rest direct",
+    };
+    match routing.block.len() + routing.direct.len() + routing.proxy.len() {
+        0 => rest.replace("the rest", "all"),
+        1 => format!("1 rule, {rest}"),
+        rules => format!("{rules} rules, {rest}"),
+    }
 }
 
 fn draw_traffic(frame: &mut Frame, running: &Running, area: Rect) {
@@ -281,6 +306,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         }
         Modal::Edit(form, _) => draw_form(frame, "Edit profile", form, None),
         Modal::Settings(form) => draw_form(frame, "Settings", form, None),
+        Modal::Routing(form) => draw_form(frame, "Routing", form, None),
         Modal::Delete(i) => {
             let inner = popup(frame, "Delete", 56, 5);
             let lines = vec![
@@ -430,6 +456,7 @@ mod tests {
                 "Enter connect",
                 "/ filter",
                 "s settings",
+                "r routing",
                 "l log",
                 "q quit",
             ],
@@ -452,6 +479,8 @@ mod tests {
         running.engine.stats.rx_bytes.store(34_100_000, Ordering::Relaxed);
         running.engine.stats.active_connections.store(3, Ordering::Relaxed);
         running.engine.stats.spare_tunnels.store(4, Ordering::Relaxed);
+        running.engine.stats.direct.store(12, Ordering::Relaxed);
+        running.engine.stats.blocked.store(1, Ordering::Relaxed);
         running.traffic.rates.extend([[1_000, 2_000_000], [0, 1_000_000]]);
         running.last_error = Some("SOCKS5 session: early eof".into());
         running.since -= Duration::from_secs(3_725);
@@ -471,6 +500,7 @@ mod tests {
                 &format!("HTTP       {http}"),
                 "System     off",
                 "Active     3 connections, 4 spare tunnels",
+                "Routing    12 direct, 1 blocked",
                 "Self-test  38 ms (first answer 210 ms)",
                 "Last error SOCKS5 session: early eof",
                 "↑ 1.0 kB/s",
@@ -544,6 +574,68 @@ mod tests {
     }
 
     #[test]
+    fn the_routing_is_shown_in_short() {
+        let mut f = fixture(&[REALITY]);
+        let two = || vec!["ads.test".to_string(), "port:25".into()];
+        for (proxy_by_default, private_direct, block, text) in [
+            (true, true, vec![], "local network direct"),
+            (true, false, vec![], "all through the server"),
+            (true, true, two(), "2 rules, local network direct"),
+            (true, false, two()[1..].to_vec(), "1 rule, the rest through the server"),
+            (false, true, vec![], "all direct"),
+            (false, false, two(), "2 rules, the rest direct"),
+        ] {
+            f.app.book.settings.routing = Routing {
+                proxy_by_default,
+                private_direct,
+                block,
+                ..Routing::default()
+            };
+            shows(&f, &[&format!("Routing    {text}")]);
+        }
+        f.press(KeyCode::Char('r'));
+        shows(
+            &f,
+            &[
+                "Routing",
+                "Server by default",
+                "Local network direct",
+                "Block",
+                "ads.test, port:25",
+                "Direct",
+                "Proxy",
+            ],
+        );
+        // The help of no field is cut.
+        for _ in 0..5 {
+            f.press(KeyCode::Tab);
+            for width in [60, 80] {
+                let Some(Modal::Routing(form)) = &f.app.modal else {
+                    panic!()
+                };
+                let help = form.fields[form.focus].help;
+                let last = help.split(' ').next_back().unwrap();
+                let text = screen(&f.app, width, 16);
+                assert!(text.contains(last), "no {last:?} in:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_window_has_the_keys_that_matter() {
+        let mut f = fixture(&[REALITY]);
+        f.press(KeyCode::Enter);
+        for (width, filter) in [(60, false), (65, true), (80, true)] {
+            let text = screen(&f.app, width, 24);
+            let keys = text.lines().last().unwrap();
+            for key in ["Enter disconnect", "s settings", "r routing", "l log", "q quit"] {
+                assert!(keys.contains(key), "{keys}");
+            }
+            assert_eq!(keys.contains("/ filter"), filter, "{width}: {keys}");
+        }
+    }
+
+    #[test]
     fn a_newer_version_is_in_the_title() {
         let mut f = fixture(&[REALITY]);
         assert!(!screen(&f.app, 80, 24).contains("update"));
@@ -592,7 +684,7 @@ mod tests {
         f.app.running.as_mut().unwrap().traffic.rates.extend([[u64::MAX; 2]; 3]);
         assert!(screen(&f.app, 59, 24).contains("60 x 16"));
         f.app.updater.newer = Some(crate::update::tests::newer().newest().unwrap().unwrap());
-        for key in ['l', 'a', 's', 'd', 'u', '/'] {
+        for key in ['l', 'a', 's', 'r', 'd', 'u', '/'] {
             if key != 'l' {
                 f.press(KeyCode::Esc);
             }

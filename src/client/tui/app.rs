@@ -9,13 +9,15 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::super::{ClientOptions, ClientStats, Listen, Profile, Routes, parse_listen};
+use super::super::route::{Routes, Routing};
+use super::super::{ClientOptions, ClientStats, Listen, Profile, parse_listen};
 use super::engine::Engine;
 use super::input::Input;
 use super::probe::{self, Report};
 use super::store::{Book, SavedProfile, Settings, Store, find_links, import};
 use super::sysproxy::SystemProxy;
 use super::updater::{Answer, Updater};
+use crate::session::vless::Address;
 use crate::update::Staged;
 
 /// How long the numbers on the screen may be old.
@@ -103,6 +105,7 @@ pub enum Modal {
     Import(Form),
     Edit(Form, usize),
     Settings(Form),
+    Routing(Form),
     Delete(usize),
     Update,
 }
@@ -209,6 +212,18 @@ fn switch(label: &'static str, on: bool, help: &'static str) -> Field {
     }
 }
 
+/// Rules with commas or white space between them. Only a path may have spaces.
+fn rules(text: &str) -> Vec<String> {
+    let items = text.split([',', '\n']).map(str::trim);
+    let split = |item: &str| match item.starts_with("file:") {
+        true => vec![item.to_owned()],
+        false => item.split_whitespace().map(str::to_owned).collect(),
+    };
+    items.flat_map(split).collect()
+}
+
+const RULES_HELP: &str = "A name (with all below it), full:NAME, keyword:PART, 10.0.0.0/8, port:25, \
+                          or file:PATH for a list with one per line. Commas between them.";
 const PIN_HELP: &str = "Optional, for TLS links: the SHA-256 of the server's certificate.";
 
 impl App {
@@ -325,6 +340,7 @@ impl App {
             KeyCode::Char('e') => self.open_edit(),
             KeyCode::Char('d') | KeyCode::Delete => self.modal = self.selection().map(Modal::Delete),
             KeyCode::Char('s') => self.open_settings(),
+            KeyCode::Char('r') => self.open_routing(),
             KeyCode::Char('l') => self.show_log = !self.show_log,
             KeyCode::Char('t') if connected => self.self_test(),
             KeyCode::Char('p') if self.proxy.is_none() => {
@@ -343,7 +359,9 @@ impl App {
 
     pub fn paste(&mut self, text: &str) {
         match &mut self.modal {
-            Some(Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form)) => form.insert(text),
+            Some(Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form)) => {
+                form.insert(text);
+            }
             Some(Modal::Delete(_) | Modal::Update) => {}
             None if self.filtering => {
                 self.filter.insert(text);
@@ -374,7 +392,7 @@ impl App {
                 }
                 form
             }
-            Modal::Edit(form, _) | Modal::Settings(form) => form,
+            Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form) => form,
         };
         match key.code {
             KeyCode::Esc => return,
@@ -388,9 +406,12 @@ impl App {
             Modal::Import(form) => self.import(form),
             Modal::Edit(form, i) => self.edit(form, *i),
             Modal::Settings(form) => self.change_settings(form),
+            Modal::Routing(form) => self.change_routing(form),
             Modal::Delete(_) | Modal::Update => Ok(()),
         };
-        if let (Err(error), Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form)) = (result, &mut modal) {
+        if let (Err(error), Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form)) =
+            (result, &mut modal)
+        {
             form.error = Some(error);
             self.modal = Some(modal);
         }
@@ -496,6 +517,7 @@ impl App {
             max_connections,
             check_updates,
             system_proxy,
+            routing: _,
         } = self.book.settings;
         let shown = |value: &dyn ToString| Input::new(&value.to_string());
         let mut fields = vec![
@@ -552,6 +574,7 @@ impl App {
                 Some(_) => form.switch(7),
                 None => self.book.settings.system_proxy,
             },
+            routing: self.book.settings.routing.clone(),
         };
         Book::<()>::check_settings(listen, &settings)?;
         self.save(Book {
@@ -559,6 +582,52 @@ impl App {
             settings,
             profiles: self.book.profiles.clone(),
         })?;
+        self.saved(self.running.is_some());
+        Ok(())
+    }
+
+    fn open_routing(&mut self) {
+        let Routing {
+            proxy_by_default,
+            private_direct,
+            block,
+            direct,
+            proxy,
+        } = &self.book.settings.routing;
+        let list = |rules: &[String]| {
+            let mut input = Input::many_lines();
+            input.insert(&rules.join(", "));
+            input
+        };
+        self.modal = Some(Modal::Routing(Form::new(vec![
+            switch(
+                "Server by default",
+                *proxy_by_default,
+                "On: the server gets all but the exceptions. Off: only what Proxy names, and the rest goes direct.",
+            ),
+            switch(
+                "Local network direct",
+                *private_direct,
+                "Reaches this machine and its network without the server, unless a rule below says otherwise.",
+            ),
+            text("Block", list(block), RULES_HELP),
+            text("Direct", list(direct), RULES_HELP),
+            text("Proxy", list(proxy), RULES_HELP),
+        ])));
+    }
+
+    fn change_routing(&mut self, form: &Form) -> Result<(), String> {
+        let routing = Routing {
+            proxy_by_default: form.switch(0),
+            private_direct: form.switch(1),
+            block: rules(form.text(2)),
+            direct: rules(form.text(3)),
+            proxy: rules(form.text(4)),
+        };
+        Routes::new(&routing, self.store.dir())?;
+        let mut book = self.book.clone();
+        book.settings.routing = routing;
+        self.save(book)?;
         self.saved(self.running.is_some());
         Ok(())
     }
@@ -611,6 +680,10 @@ impl App {
         let saved = self.book.profiles[index].clone();
         let profile = Profile::parse(&saved.link, saved.pin.as_deref())?;
         let settings = &self.book.settings;
+        let routes =
+            Routes::new(&settings.routing, self.store.dir()).map_err(|e| format!("Correct the routing (r): {e}"))?;
+        let (host, port) = &self.target;
+        let routes = routes.with_test((Address::Domain(host.clone()), *port));
         let opts = ClientOptions {
             kernel_tls: crate::ktls::sol::probe(),
             max_connections: settings.max_connections,
@@ -625,7 +698,7 @@ impl App {
         // The old one has to give up its ports first.
         let old = self.running.take().map(|old| (old.engine.socks, old.engine.http));
         self.test = Test::None;
-        let engine = match Engine::start(profile, opts, Routes::default(), listen) {
+        let engine = match Engine::start(profile, opts, routes, listen) {
             Ok(engine) => engine,
             Err(error) => {
                 // Nothing answers there any more.
@@ -953,7 +1026,7 @@ pub mod tests {
 
         fn form(&self) -> &Form {
             match &self.app.modal {
-                Some(Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form)) => form,
+                Some(Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form)) => form,
                 _ => panic!("no form is open"),
             }
         }
@@ -1277,6 +1350,104 @@ pub mod tests {
         f.press(KeyCode::Esc);
         f.press(KeyCode::Char('p'));
         assert!(f.notice().contains("macOS"));
+    }
+
+    /// Goes to the field with this label and empties it.
+    fn go_to(f: &mut Fixture, label: &str) {
+        while f.form().fields[f.form().focus].label != label {
+            f.press(KeyCode::Tab);
+        }
+        f.app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn routing_is_checked_and_saved() {
+        let mut f = fixture(&[REALITY]);
+        f.press(KeyCode::Char('r'));
+        go_to(&mut f, "Block");
+        f.write("ads.test, port:x");
+        f.press(KeyCode::Enter);
+        assert!(f.error().contains("block: `port:x`"), "{}", f.error());
+        assert_eq!(f.app.book.settings.routing, Routing::default());
+        go_to(&mut f, "Block");
+        // As typed, and as a list with one rule per line is pasted.
+        f.write("ads.test,port:25  keyword:track,");
+        go_to(&mut f, "Direct");
+        f.app.paste("example.com\r\n10.0.0.0/8\n");
+        go_to(&mut f, "Proxy");
+        f.write("file:my list.txt");
+        f.press(KeyCode::Enter);
+        assert!(f.error().contains("my list.txt"), "{}", f.error());
+        std::fs::write(
+            f.dir.path().join("book/my list.txt"),
+            "full:www.example.com # but this\n",
+        )
+        .unwrap();
+        go_to(&mut f, "Local network direct");
+        f.press(KeyCode::Char(' '));
+        f.press(KeyCode::Enter);
+        assert!(f.app.modal.is_none(), "{}", f.error());
+        assert_eq!(f.notice(), "Saved.");
+
+        let list = |rules: &[&str]| rules.iter().map(|rule| rule.to_string()).collect::<Vec<_>>();
+        let routing = Routing {
+            proxy_by_default: true,
+            private_direct: false,
+            block: list(&["ads.test", "port:25", "keyword:track"]),
+            direct: list(&["example.com", "10.0.0.0/8"]),
+            proxy: list(&["file:my list.txt"]),
+        };
+        assert_eq!(f.app.book.settings.routing, routing);
+        // Saving a form without changes keeps them, and so do the other settings.
+        for key in ['r', 's'] {
+            f.press(KeyCode::Char(key));
+            f.press(KeyCode::Enter);
+            assert!(f.app.modal.is_none(), "{}", f.error());
+            assert_eq!(f.app.book.settings.routing, routing, "{key}");
+        }
+        let book = f.dir.path().join("book");
+        drop(f.app);
+        assert_eq!(Store::open_at(book).unwrap().1.settings.routing, routing);
+    }
+
+    #[test]
+    fn a_connection_follows_the_rules_it_started_with() {
+        let mut f = fixture(&[REALITY]);
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        // The server of the profile does not exist, so only direct ones get anywhere.
+        let dial = |f: &Fixture, host: &str| {
+            probe::dial(f.socks(), host, port, Instant::now() + Duration::from_secs(10)).is_ok()
+        };
+        let counted = |f: &Fixture| {
+            let stats = &f.app.running.as_ref().unwrap().engine.stats;
+            [&stats.direct, &stats.blocked].map(|count| count.load(Ordering::Relaxed))
+        };
+        f.press(KeyCode::Enter);
+        assert!(dial(&f, "127.0.0.1"));
+        assert_eq!(counted(&f), [1, 0]);
+        std::fs::write(f.dir.path().join("book/list"), "127.0.0.0/8\n").unwrap();
+        f.press(KeyCode::Char('r'));
+        go_to(&mut f, "Block");
+        f.write("file:list");
+        f.press(KeyCode::Enter);
+        assert_eq!(f.notice(), "Saved. The next connection uses the changes.");
+        assert!(dial(&f, "127.0.0.1"));
+        f.press(KeyCode::Enter);
+        f.press(KeyCode::Enter);
+        assert!(!dial(&f, "127.0.0.1"));
+        assert_eq!(counted(&f), [0, 1]);
+
+        // Rules that cannot be read must not leave apps without their connection.
+        std::fs::remove_file(f.dir.path().join("book/list")).unwrap();
+        f.app.paste(TLS);
+        f.press(KeyCode::Enter);
+        let socks = f.socks();
+        f.press(KeyCode::Enter);
+        assert!(f.app.notice.as_ref().unwrap().error);
+        assert!(f.notice().contains("list"), "{}", f.notice());
+        assert_eq!(f.socks(), socks);
+        assert!(!closed(socks));
     }
 
     #[test]
