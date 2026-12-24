@@ -1,6 +1,6 @@
 # reality-ktls v2
 
-A Linux VLESS server, with a native command-line client for Linux and macOS. One TCP port (normally :443) serves:
+A Linux VLESS server, with a native terminal client for macOS and Linux. One TCP port (normally :443) serves:
 
 | ClientHello SNI           | Path                                                                 |
 |---------------------------|----------------------------------------------------------------------|
@@ -12,14 +12,14 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 
 ## Download
 
-The [`v2.0.0-alpha.5` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.5)
+The [`v2.0.0-alpha.6` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.6)
 has one archive for each platform. Each contains a single executable, `reality-ktls`:
 
 | Archive                                   | Contents                                        |
 |-------------------------------------------|-------------------------------------------------|
 | `reality-ktls-linux-x86_64.tar.gz`        | the server, for Linux x86-64                    |
-| `reality-ktls-client-linux-x86_64.tar.gz` | the command-line client, for Linux x86-64       |
-| `reality-ktls-client-macos-arm64.tar.gz`  | the command-line client, for Macs with Apple silicon |
+| `reality-ktls-client-linux-x86_64.tar.gz` | the native client (TUI + CLI), for Linux x86-64 |
+| `reality-ktls-client-macos-arm64.tar.gz`  | the native client (TUI + CLI), for Macs with Apple silicon |
 
 The Linux archives need glibc 2.39 or newer (Ubuntu 24.04, Debian 13). The macOS
 archive is built for Apple silicon (macOS 11+) and tested on macOS 15. Kernel TLS exists
@@ -35,7 +35,7 @@ build on `main` at the commit tagged by the prerelease:
 
 ```sh
 archive=reality-ktls-client-macos-arm64.tar.gz  # the one you downloaded
-release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.5 --jq .sha) &&
+release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.6 --jq .sha) &&
 gh attestation verify "$archive" --bundle provenance.sigstore.json \
   --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main \
   --source-digest "${release_commit:?}" \
@@ -52,12 +52,12 @@ xattr -d com.apple.quarantine ./reality-ktls
 
 `No such xattr` means that there was no mark, as after `gh release download`.
 
-To connect, save one link from the server's `share` command to a file and start
-the client. [Command line](#command-line) describes its options.
-
-```sh
-./reality-ktls client --link-file alice.link   # SOCKS5 on 127.0.0.1:1080
-```
+To start the interactive terminal client, run `./reality-ktls` on macOS (or
+`./reality-ktls client` in any terminal), press `a` to paste one or more links
+from `reality-ktls share`, and press `Enter` to connect. On macOS, press `p` to
+point the system proxy at the client. For headless scripts, use
+`./reality-ktls client --link-file alice.link`. [Built-in VLESS client](#built-in-vless-client)
+covers both modes.
 
 For a build from a different `main` CI run, use the tarball and bundle from
 that run and its full commit SHA for `--source-digest`.
@@ -97,8 +97,10 @@ Run the build from the repository root with the pinned Rust toolchain
 cargo build --locked --release --no-default-features  # target/release/reality-ktls
 ```
 
-Omit `--no-default-features` to include the command-line VLESS client. On macOS,
-build it with `cargo build --locked --release` and the Xcode command line tools.
+Omit `--no-default-features` to include the native VLESS client and terminal UI
+(`client` and `tui` features; use `--no-default-features --features client` for
+a headless CLI-only client). On macOS, build it with `cargo build --locked --release`
+and the Xcode command line tools.
 
 Crypto is aws-lc-rs only. TLS key exchange offers X25519MLKEM768 first.
 
@@ -268,11 +270,37 @@ Supply each once. For a filename starting with a dash, use `--config=-name` or
 
 ## Built-in VLESS client
 
+### Terminal UI
+
+Take a client archive for macOS or Linux from [Download](#download), or build one
+with `cargo build --locked --release`. On macOS, running `./reality-ktls` in a
+terminal opens the client directly; on any platform, `./reality-ktls client`
+(or `./reality-ktls client tui`) opens it in an interactive terminal.
+
+- **Add profiles:** press `a` (or paste directly on the main screen) and paste
+  one or more `vless://` links from `reality-ktls share`. On macOS, pressing `v`
+  in an empty link field reads links straight from the clipboard (`pbpaste`).
+  For a self-signed TLS certificate, enter its 64-hex SHA-256 fingerprint in the
+  optional pin field (or include `pinnedPeerCertSha256` in the link).
+- **Connect and control:** use `↑`/`↓` (`j`/`k`) to select a profile, `/` to
+  filter, `Enter` or `Space` to connect/disconnect, `e` to edit, `d` to delete,
+  `t` to run a live SOCKS5 self-test, `s` to change listen ports and options
+  (SOCKS5 defaults to `127.0.0.1:1080`, HTTP proxy to `127.0.0.1:8080`, XUDP
+  on), `l` to toggle the log drawer, and `q` (or `Ctrl-C`) to disconnect and
+  exit cleanly.
+- **macOS system proxy:** press `p` while connected (or enable *System proxy* in
+  `s` Settings to switch automatically on connect). The client snapshots the
+  current macOS network service proxy settings via `networksetup` before
+  enabling SOCKS5/HTTP/HTTPS proxies and restores them on disconnect, quit,
+  signal, panic, or the next launch after a crash.
+- **Saved state:** profiles and settings are stored atomically with `0600`
+  permissions in `~/Library/Application Support/reality-ktls/client.toml` on
+  macOS and `${XDG_CONFIG_HOME:-~/.config}/reality-ktls/client.toml` on Linux.
+
 ### Command line
 
-Take a client archive for Linux or macOS from [Download](#download), or build one
-with `cargo build --locked --release`. The client accepts
-the `vless://` links printed by `share`. Save **one** link
+For scripts, services, or non-TTY shells, pass `--link-file`:
+the client accepts the `vless://` links printed by `share`. Save **one** link
 to a file on the client machine. If the server offers both paths, select the link
 with `security=reality` or `security=tls`. The link contains the user's credentials.
 The native client reads up to 16 KiB per file, including the final newline.
@@ -452,7 +480,8 @@ CI runs the userspace suite against a checksum-pinned Xray-core release, plus
 into an empty directory with `PATH=""` and verifies closed-pipe exits, socket
 activation, clean client shutdown, and an end-to-end round trip),
 `python3 tests/client_smoke.py` (which sends TCP and UDP through each client
-archive on its own platform, over TLS and REALITY) and Python
+archive on its own platform, over TLS and REALITY, both from the CLI and through
+the interactive terminal UI, including macOS system proxy restoration on CI) and Python
 self-tests for the harnesses (`tests/test_e2e_fixtures.py`,
 `tests/test_uml_runner.py`).
 
