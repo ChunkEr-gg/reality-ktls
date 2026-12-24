@@ -561,12 +561,12 @@ fn parse_time(tag: u8, s: &[u8]) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    const CERT: &str = "-----BEGIN CERTIFICATE-----
+    pub(crate) const CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIBlzCCAT2gAwIBAgIULcPH2X1ojVKMm9QY1NCKewitj6UwCgYIKoZIzj0EAwIw
 FTETMBEGA1UEAwwKY292ZXIudGVzdDAeFw0yNjExMjExNzMyNDFaFw0zNjExMTgx
 NzMyNDFaMBUxEzARBgNVBAMMCmNvdmVyLnRlc3QwWTATBgcqhkjOPQIBBggqhkjO
@@ -578,7 +578,7 @@ AgNIADBFAiB1nYc51PuLFKiPTjSz6tLhAJaQM/kCYkkjjFQG2ZPrCgIhAN3Yz6b9
 HsMBnRb9CrrzQRZ4Xy17XAbLHnNO8RNOEW3w
 -----END CERTIFICATE-----
 ";
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----
+    pub(crate) const KEY: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTFKwVGit+1I3LEa9
 SAB591yWrO3XWqiqa+JDSt17x9GhRANCAARsvn9JzS5Fz0UADuuO9Q1Ku8EvB++8
 sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe

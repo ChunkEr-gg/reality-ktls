@@ -20,6 +20,7 @@ mod server;
 mod session;
 mod share;
 mod tls;
+mod update;
 mod util;
 mod worker;
 
@@ -41,6 +42,7 @@ USAGE:
   reality-ktls client [tui]                the client in the terminal, with saved profiles
   reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--spare-tunnels N] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
   reality-ktls generate x25519 | uuid | short-id
+  reality-ktls update [--check] [--version TAG]   install the newest release from GitHub
   reality-ktls version
 
 CONFIG defaults to /etc/reality-ktls/config.toml. check-cover without HOST:PORT
@@ -258,6 +260,9 @@ fn real_main(args: &[String]) -> Result<(), String> {
         return client::run(&args[1..]);
         #[cfg(not(feature = "client"))]
         return Err("client support was not built into this binary (enable the client feature)".into());
+    }
+    if command == "update" {
+        return update::run(&args[1..]);
     }
     let opts = parse_opts(&args[1..])?;
     if opts.help {
@@ -484,6 +489,20 @@ mod tests {
         assert!(invoked_as_client(Some(OsStr::new("northstar-client.exe"))));
         assert!(!invoked_as_client(Some(OsStr::new("/usr/local/bin/reality-ktls"))));
         assert!(!invoked_as_client(None));
+    }
+
+    #[test]
+    fn both_names_of_the_program_can_update_it() {
+        let refused = |name: &str, args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+            let error = dispatch(Some(std::ffi::OsStr::new(name)), &args).unwrap_err();
+            assert!(error.contains("update does not take `--now`"), "{name}: {error}");
+        };
+        refused("reality-ktls", &["update", "--now"]);
+        #[cfg(feature = "client")]
+        refused("reality-ktls", &["client", "update", "--now"]);
+        #[cfg(feature = "client")]
+        refused("northstar-client", &["update", "--now"]);
     }
 
     #[test]

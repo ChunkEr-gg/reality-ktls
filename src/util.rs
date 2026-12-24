@@ -358,7 +358,6 @@ pub fn decode_hex(mut input: impl Iterator<Item = u8>, out: &mut [u8]) -> Option
     input.next().is_none().then_some(())
 }
 
-#[cfg(any(feature = "client", test))]
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
     let mut out = vec![0; s.len() / 2];
     decode_hex(s.bytes(), &mut out)?;

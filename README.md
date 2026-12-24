@@ -39,6 +39,24 @@ directory. If the repository is private, run with GitHub CLI signed in instead:
 gh api repos/ChunkEr-gg/reality-ktls/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
+### Update
+
+```sh
+northstar-client update --check   # only look
+northstar-client update           # install the newest release
+sudo reality-ktls update && sudo systemctl restart reality-ktls   # on a server
+```
+
+`update` replaces the program it is called with. It downloads the archive for
+the same platform and variant over HTTPS, compares its SHA-256 with the digest
+GitHub gives for it, starts the new program once to see that it runs here, and
+swaps the files in one step. The old program stays next to it as `….bak`:
+rename it back to undo an update. Nothing updates on its own, and nothing that
+is running is restarted. `--version TAG` installs a given release, also an
+older one. Prereleases are only offered to those who run one. Unlike the
+installer with `gh`, `update` does not verify the Sigstore provenance, and it
+only reaches public releases.
+
 ### Manual download
 
 The [`v2.0.0-alpha.6` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.6)
