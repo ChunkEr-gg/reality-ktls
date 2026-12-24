@@ -2,7 +2,8 @@
 //! proxies by them, the client also decides what to send around the server.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::net;
 
@@ -38,7 +39,37 @@ impl<T: Copy + Ord> Nets<T> {
     }
 
     fn contains(&self, ip: T) -> bool {
-        self.0.range(..=ip).next_back().is_some_and(|(_, last)| ip <= *last)
+        self.find(ip).is_some()
+    }
+
+    fn find(&self, ip: T) -> Option<(T, T)> {
+        let (&first, &last) = self.0.range(..=ip).next_back()?;
+        (ip <= last).then_some((first, last))
+    }
+}
+
+/// The rule that is about a destination. Shows as it could be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit<'a> {
+    Domain(&'a str),
+    Name(&'a str),
+    Keyword(&'a str),
+    Net(IpAddr, u32),
+    Ports(u16, u16),
+}
+
+impl fmt::Display for Hit<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Hit::Domain(name) => write!(f, "{name}"),
+            Hit::Name(name) => write!(f, "full:{name}"),
+            Hit::Keyword(word) => write!(f, "keyword:{word}"),
+            Hit::Net(ip, 32) if ip.is_ipv4() => write!(f, "{ip}"),
+            Hit::Net(ip, 128) => write!(f, "{ip}"),
+            Hit::Net(ip, len) => write!(f, "{ip}/{len}"),
+            Hit::Ports(a, b) if a == b => write!(f, "port:{a}"),
+            Hit::Ports(a, b) => write!(f, "port:{a}-{b}"),
+        }
     }
 }
 
@@ -131,8 +162,12 @@ impl Rules {
     }
 
     pub fn domain_hit(&self, host: &str) -> bool {
+        self.domain(host).is_some()
+    }
+
+    pub fn domain(&self, host: &str) -> Option<Hit<'_>> {
         if self.domains.is_empty() && self.names.is_empty() && self.keywords.is_empty() {
-            return false;
+            return None;
         }
         let host = host.trim_end_matches('.');
         let lower: std::borrow::Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -141,41 +176,56 @@ impl Rules {
             std::borrow::Cow::Borrowed(host)
         };
         let mut suffix = lower.as_ref();
-        if self.names.contains(suffix) || self.keywords.iter().any(|word| suffix.contains(word)) {
-            return true;
+        if let Some(name) = self.names.get(suffix) {
+            return Some(Hit::Name(name));
+        }
+        if let Some(word) = self.keywords.iter().find(|word| suffix.contains(*word)) {
+            return Some(Hit::Keyword(word));
         }
         loop {
-            if self.domains.contains(suffix) {
-                return true;
+            if let Some(name) = self.domains.get(suffix) {
+                return Some(Hit::Domain(name));
             }
             // '.' is ASCII 0x2e, so splitting at it is always on a UTF-8 char boundary.
-            match suffix.split_once('.') {
-                Some((_, rest)) => suffix = rest,
-                None => return false,
-            }
+            suffix = suffix.split_once('.')?.1;
         }
     }
 
-    fn ip_hit_v4(&self, a: std::net::Ipv4Addr) -> bool {
-        self.nets_v4.contains(u32::from(a))
+    fn ip_v4(&self, a: Ipv4Addr) -> Option<Hit<'_>> {
+        let (first, last) = self.nets_v4.find(a.into())?;
+        Some(Hit::Net(Ipv4Addr::from(first).into(), (first ^ last).leading_zeros()))
     }
 
     pub fn ip_hit(&self, ip: IpAddr) -> bool {
+        self.ip(ip).is_some()
+    }
+
+    pub fn ip(&self, ip: IpAddr) -> Option<Hit<'_>> {
         // An IPv4-mapped IPv6 address is the IPv4 address. Also check IPv4
         // addresses embedded in NAT64 / 6to4 / SIIT / ISATAP / IPv4-compatible
         // transition addresses so they cannot bypass IPv4 block/proxy rules.
         match ip.to_canonical() {
-            IpAddr::V4(a) => self.ip_hit_v4(a),
+            IpAddr::V4(a) => self.ip_v4(a),
             IpAddr::V6(a) => {
-                self.nets_v6.contains(u128::from(a))
-                    || (self.nets_v4 != Nets::default()
-                        && net::embedded_v4s(a).as_slice().iter().any(|&v4| self.ip_hit_v4(v4)))
+                if let Some((first, last)) = self.nets_v6.find(a.into()) {
+                    return Some(Hit::Net(Ipv6Addr::from(first).into(), (first ^ last).leading_zeros()));
+                }
+                if self.nets_v4 == Nets::default() {
+                    return None;
+                }
+                let embedded = net::embedded_v4s(a);
+                embedded.as_slice().iter().find_map(|&v4| self.ip_v4(v4))
             }
         }
     }
 
     pub fn port_hit(&self, port: u16) -> bool {
-        self.ports.iter().any(|(a, b)| (*a..=*b).contains(&port))
+        self.port(port).is_some()
+    }
+
+    pub fn port(&self, port: u16) -> Option<Hit<'_>> {
+        let hit = |&&(a, b): &&(u16, u16)| (a..=b).contains(&port);
+        self.ports.iter().find(hit).map(|&(a, b)| Hit::Ports(a, b))
     }
 }
 
@@ -197,6 +247,47 @@ mod tests {
 
     fn rules(list: &[&str]) -> Rules {
         Rules::parse(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "block", true).unwrap()
+    }
+
+    #[test]
+    fn a_hit_shows_the_rule() {
+        let r = rules(&[
+            "*.Example.com",
+            "full:www.test",
+            "keyword:track",
+            "10.1.2.3/8",
+            "192.0.2.7",
+            "2001:db8::/32",
+            "::1",
+            "0.0.0.0/0",
+            "port:25",
+            "port:6881-6889",
+        ]);
+        let shown = |hit: Option<Hit>| hit.map(|hit| hit.to_string()).unwrap_or_default();
+        for (host, rule) in [
+            ("a.b.example.com", "example.com"),
+            ("WWW.test.", "full:www.test"),
+            ("x.tracker.org", "keyword:track"),
+            ("example.org", ""),
+        ] {
+            assert_eq!(shown(r.domain(host)), rule);
+        }
+        for (port, rule) in [(25, "port:25"), (6885, "port:6881-6889"), (443, "")] {
+            assert_eq!(shown(r.port(port)), rule);
+        }
+        let ip = |r: &Rules, ip: &str| shown(r.ip(ip.parse().unwrap()));
+        // The wider one is all that is kept.
+        assert_eq!(ip(&r, "10.9.9.9"), "0.0.0.0/0");
+        assert_eq!(ip(&r, "2001:db8::5"), "2001:db8::/32");
+        assert_eq!(ip(&r, "::1"), "::1");
+        assert_eq!(ip(&r, "2001:db9::5"), "");
+        let r = rules(&["10.1.2.3/8", "192.0.2.7", "::/0"]);
+        assert_eq!(ip(&r, "10.9.9.9"), "10.0.0.0/8");
+        assert_eq!(ip(&r, "::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(ip(&r, "192.0.2.8"), "");
+        assert_eq!(ip(&r, "2001:db9::5"), "::/0");
+        let r = rules(&["192.0.2.7"]);
+        assert_eq!(ip(&r, "64:ff9b::192.0.2.7"), "192.0.2.7");
     }
 
     #[test]
