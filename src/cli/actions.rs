@@ -888,6 +888,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(target_os = "linux")] // the hook needs flock and GNU mv
     #[test]
     fn the_renewal_hook_asks_the_binary_to_reload_only_the_checked_config() {
         let dir = crate::test_dir();
@@ -912,6 +913,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")] // the hook needs flock and GNU mv
     #[test]
     fn the_hook_rolls_back_a_failed_second_rename_and_preserves_linked_originals() {
         let dir = crate::test_dir();
@@ -944,6 +946,7 @@ mv() {
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 3);
     }
 
+    #[cfg(target_os = "linux")] // the hook needs flock and GNU mv
     #[test]
     fn renewal_uses_private_staging_and_leaves_existing_scratch_names_alone() {
         let dir = crate::test_dir();
@@ -1011,6 +1014,7 @@ mv() {
 
     /// A pair that `check` rejects is never left in place: the previous pair
     /// comes back, and with none, nothing stays (so setup copies again later).
+    #[cfg(target_os = "linux")] // the hook needs flock and GNU mv
     #[test]
     fn a_rejected_certificate_is_rolled_back() {
         let temp = crate::test_dir();

@@ -914,10 +914,9 @@ echo '# another writer' >> "$1"
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(files::backup_path(&path), &standalone).unwrap();
-        let mut t = scripted("n\n");
-        edit_with(&mut t, &path, Command::new("sed").args(["-i", "s/debug/info/"])).unwrap();
-        assert!(output(&t).contains("Standalone startup would fail"));
-        assert!(!output(&t).contains("Keep the previous version"));
+        let out = replace_in_editor(&path, &previous.replace("debug", "info"), "n\n");
+        assert!(out.contains("Standalone startup would fail"));
+        assert!(!out.contains("Keep the previous version"));
         assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), standalone);
         assert_eq!(
             std::fs::read_to_string(path.with_extension("toml.previous")).unwrap(),
@@ -1084,12 +1083,9 @@ echo '# another writer' >> "$1"
         let before = std::fs::read_to_string(&path).unwrap();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = held.local_addr().unwrap();
-        let mut t = scripted("y\n");
-        let mut editor = Command::new("sed");
-        editor.arg("-i").arg(format!("1i metrics_listen = \"{addr}\""));
-        edit_with(&mut t, &path, &mut editor).unwrap();
-        assert!(output(&t).contains("cannot bind proposed metrics_listen"));
-        assert!(!output(&t).contains("Restart"));
+        let out = replace_in_editor(&path, &format!("metrics_listen = \"{addr}\"\n{before}"), "y\n");
+        assert!(out.contains("cannot bind proposed metrics_listen"));
+        assert!(!out.contains("Restart"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 

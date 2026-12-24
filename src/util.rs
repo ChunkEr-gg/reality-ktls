@@ -388,6 +388,28 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
+/// macOS starts programs with room for 256 open files, about 120 proxied
+/// connections. Raises that as far as macOS allows without privileges.
+#[cfg(target_os = "macos")]
+pub fn raise_open_file_limit() {
+    // The most setrlimit(2) accepts, whatever the hard limit (sys/syslimits.h).
+    const OPEN_MAX: libc::rlim_t = 10_240;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return;
+    }
+    let most = limit.rlim_max.min(OPEN_MAX);
+    if limit.rlim_cur < most {
+        limit.rlim_cur = most;
+        // SAFETY: setrlimit reads one rlimit. On failure the old limit stays.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+    }
+}
+
 /// A random (version 4) UUID.
 pub fn random_uuid() -> [u8; 16] {
     let mut u = random_bytes::<16>();
@@ -949,6 +971,20 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         drop(open_log(&sink.cfg).unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_open_file_limit_leaves_room_for_the_default_connections() {
+        raise_open_file_limit();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one rlimit.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0);
+        // Two descriptors for each of 1024 connections.
+        assert!(limit.rlim_cur >= limit.rlim_max.min(4096), "{}", limit.rlim_cur);
     }
 
     #[test]

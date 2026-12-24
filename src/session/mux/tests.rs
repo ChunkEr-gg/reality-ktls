@@ -1017,6 +1017,8 @@ async fn an_idle_session_with_nothing_queued_still_ends() {
     );
 }
 
+/// Only Linux answers on all of 127.0.0.0/8.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mux_udp_uses_the_replacement_address_after_dns_expiry() {
     let first = UdpSocket::bind("127.0.0.2:0").await.unwrap();

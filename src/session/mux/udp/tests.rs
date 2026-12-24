@@ -415,7 +415,9 @@ async fn shared_udp_socket_drops_oversized_datagrams_without_truncating_them() {
     let target = SocketAddr::from(([127, 0, 0, 1], port));
 
     peer.send_to(&vec![1; MAX_UDP_PAYLOAD + 1], target).await.unwrap();
-    peer.send_to(&vec![2; 32 * 1024], target).await.unwrap();
+    // macOS sends at most 9216 bytes (net.inet.udp.maxdgram).
+    const LARGE: usize = if cfg!(target_os = "linux") { 32 * 1024 } else { 9216 };
+    peer.send_to(&vec![2; LARGE], target).await.unwrap();
     let valid = vec![3; MAX_UDP_PAYLOAD];
     peer.send_to(&valid, target).await.unwrap();
 
