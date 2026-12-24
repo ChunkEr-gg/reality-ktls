@@ -1215,8 +1215,7 @@ pub mod tests {
         assert!(f.app.pause(start + ms(1200)) <= ms(100));
         send.send(Err("no".into())).unwrap();
         assert!(f.app.tick(start + ms(1800)));
-        // Gone in the middle of its request.
-        std::io::Write::write_all(&mut TcpStream::connect(f.socks()).unwrap(), &[5, 1, 0, 5]).unwrap();
+        super::super::engine::tests::fail_a_session(f.socks());
         while !f.app.tick(start + ms(1800)) {
             assert!(start.elapsed() < Duration::from_secs(12));
             std::thread::sleep(ms(5));

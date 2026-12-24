@@ -31,6 +31,7 @@ use crate::tls::record::{DirectionKeys, Version};
 const HE_DELAY: Duration = Duration::from_millis(250);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
+const NO_RESPONSE: &str = "server closed before the VLESS response";
 pub enum TcpReply {
     Socks5,
     HttpConnect,
@@ -52,9 +53,34 @@ pub enum Job {
 pub async fn run(dialer: &Arc<Dialer>, opts: ClientOptions, mut job: Job, dest: &(Address, u16)) -> io::Result<()> {
     let deadline = Instant::now() + opts.connect_timeout;
     let allow_vision = matches!(job, Job::Tcp { .. });
-    match dialer.open(allow_vision, deadline).await {
-        Ok(opened) => opened.run(dialer, &opts, &mut job, dest, deadline).await,
-        Err(e) => job.started(Err(e)).await,
+    let opened = match dialer.open(allow_vision, deadline).await {
+        Ok(opened) => opened,
+        Err(e) => return job.started(Err(e)).await,
+    };
+    let answered = Cell::new(false);
+    let result = opened.run(dialer, &opts, &mut job, dest, deadline, &answered).await;
+    // Whoever hung up may have been the app. Then its socket has no peer.
+    let app_left = matches!(&job, Job::Tcp { local, .. } if local.peer_addr().is_err());
+    ended(result, answered.get() || app_left)
+}
+
+/// Whether the other end is gone, as opposed to anything else that can happen
+/// to a connection.
+pub fn hung_up(e: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    matches!(
+        e.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected
+    )
+}
+
+/// Apps, destinations and the server end connections with a reset as often as
+/// not: that is a failure only if it is not `expected` yet.
+fn ended(result: io::Result<()>, expected: bool) -> io::Result<()> {
+    match result {
+        Err(e) if hung_up(&e) && expected => Ok(()),
+        Err(e) if hung_up(&e) => Err(io::Error::new(e.kind(), NO_RESPONSE)),
+        result => result,
     }
 }
 
@@ -163,7 +189,8 @@ pub async fn run_xudp(
         }
     };
 
-    let download = forward_answers(&mut rx, &answers, &idle, &dialer.stats, |frames, answers| {
+    let answered = Cell::new(false);
+    let download = forward_answers(&mut rx, &answers, &idle, &dialer.stats, &answered, |frames, answers| {
         take_answers(frames, &last_dest.borrow(), answers)
     });
 
@@ -175,7 +202,7 @@ pub async fn run_xudp(
     if res.is_err() {
         crate::net::set_linger_zero(&sock);
     }
-    res
+    ended(res, answered.get())
 }
 
 /// Process complete replies directly from the decrypted read. Copy only a
@@ -186,9 +213,11 @@ async fn forward_answers(
     answers: &Answers,
     idle: &Activity,
     stats: &ClientStats,
+    answered: &Cell<bool>,
     mut decode: impl FnMut(&[u8], &mut AnswerBatch) -> (usize, Option<io::Result<()>>),
 ) -> io::Result<()> {
     let mut pending = crate::session::mux::Fragments::from_first_read(read_response(rx).await?);
+    answered.set(true);
     let mut chunk = &[][..];
     loop {
         let mut batch = AnswerBatch::take();
@@ -484,6 +513,7 @@ impl Opened {
         job: &mut Job,
         dest: &(Address, u16),
         deadline: Instant,
+        answered: &Cell<bool>,
     ) -> io::Result<()> {
         let uuid = dialer.uuid();
         let vision = self.vision;
@@ -535,10 +565,12 @@ impl Opened {
         match job {
             Job::Tcp { local, initial, .. } => {
                 let r = tokio::select! {
-                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, &activity, dialer, vision, std::mem::take(initial), sent_initial) => r,
-                    _ = activity.idle_expired(opts.idle_timeout) => {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
-                    }
+                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, vision, std::mem::take(initial), sent_initial) => r,
+                    _ = activity.idle_expired(opts.idle_timeout) => Err(if answered.get() {
+                        io::ErrorKind::ConnectionAborted.into()
+                    } else {
+                        io::Error::new(io::ErrorKind::TimedOut, "no answer within the idle timeout")
+                    })
                 };
                 if r.is_err() {
                     crate::net::set_linger_zero(&sock);
@@ -547,7 +579,7 @@ impl Opened {
                 r
             }
             Job::Udp { send, answers } => {
-                let r = relay_udp(&mut rx, &mut tx, send, dest, answers, &dialer.stats).await;
+                let r = relay_udp(&mut rx, &mut tx, send, dest, answers, &dialer.stats, answered).await;
                 if r.is_err() {
                     crate::net::set_linger_zero(&sock);
                 }
@@ -564,6 +596,7 @@ async fn relay_tcp<'a>(
     rx: &mut Rx<'a>,
     tx: &mut Tx<'_>,
     sent: &'a Cell<u64>,
+    answered: &Cell<bool>,
     activity: &Activity,
     dialer: &Dialer,
     vision: bool,
@@ -608,6 +641,7 @@ async fn relay_tcp<'a>(
             // Avoid copying the first payload chunk when not wrapping in Vision.
             read_response_and_forward(rx, local, stats).await?;
         }
+        answered.set(true);
         loop {
             if rx.raw_drained() {
                 rx.release_splice_buffers();
@@ -638,6 +672,7 @@ async fn relay_udp(
     dest: &Destination,
     answers: &Answers,
     stats: &ClientStats,
+    answered: &Cell<bool>,
 ) -> io::Result<()> {
     let idle = Activity::new();
     let upload = async {
@@ -665,7 +700,7 @@ async fn relay_udp(
             idle.touch();
         }
     };
-    let download = forward_answers(rx, answers, &idle, stats, |bytes, answers| {
+    let download = forward_answers(rx, answers, &idle, stats, answered, |bytes, answers| {
         let mut start = 0;
         while let Some(size) = bytes[start..].first_chunk() {
             let size = usize::from(u16::from_be_bytes(*size));
@@ -746,10 +781,7 @@ async fn read_response_and_forward(rx: &mut impl PlainRead, local: &TcpStream, s
             return Ok(());
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        "server closed before the VLESS response",
-    ))
+    Err(io::Error::new(io::ErrorKind::UnexpectedEof, NO_RESPONSE))
 }
 
 async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
@@ -767,10 +799,7 @@ async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
             return Ok(chunk[n..].to_vec());
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        "server closed before the VLESS response",
-    ))
+    Err(io::Error::new(io::ErrorKind::UnexpectedEof, NO_RESPONSE))
 }
 
 pub fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
@@ -930,6 +959,7 @@ mod tests {
                     &answers,
                     &Activity::new(),
                     &ClientStats::default(),
+                    &Cell::new(false),
                     |frames, out| {
                         let status = take_answers(frames, &last, out);
                         for packet in out.list() {

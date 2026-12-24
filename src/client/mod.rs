@@ -988,6 +988,109 @@ uuid = "{uuid}"
         .await;
     }
 
+    /// Apps and web servers hang up all the time, often with a reset.
+    #[tokio::test]
+    async fn only_failures_are_reported_not_hang_ups() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            /// The app, before its request is complete.
+            AppAsking,
+            /// The app, before the destination said anything.
+            AppWaiting,
+            AppReading,
+            Destination,
+            /// Neither side does anything any more.
+            Nobody,
+            /// The destination, before it said anything.
+            Unanswered,
+        }
+        use End::{AppAsking, AppReading, AppWaiting, Destination, Nobody, Unanswered};
+
+        with_test_server(async |_, link, pin| {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = origin.local_addr().unwrap();
+            let stats = Arc::new(ClientStats::default());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stop, cancel) = tokio::sync::oneshot::channel::<()>();
+            let shared = Arc::clone(&stats);
+            let client = std::thread::spawn(move || {
+                run_proxy(
+                    Profile::parse(&link, Some(&pin)).unwrap(),
+                    ClientOptions {
+                        idle_timeout: Duration::from_secs(1),
+                        ..ClientOptions::default()
+                    },
+                    "127.0.0.1:0".parse().unwrap(),
+                    Some("127.0.0.1:0".parse().unwrap()),
+                    shared,
+                    move |event| drop(tx.send(event)),
+                    async move {
+                        let _ = cancel.await;
+                        Ok(())
+                    },
+                )
+            });
+            let Some(Event::Listening(socks)) = rx.recv().await else {
+                panic!()
+            };
+            let Some(Event::HttpListening(http)) = rx.recv().await else {
+                panic!()
+            };
+            let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: x\r\n\r\n").into_bytes();
+            let mut port = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
+            port.extend_from_slice(&target.port().to_be_bytes());
+            for (proxy, request, granted) in [(socks, port, 12), (http, connect, 39)] {
+                for end in [AppAsking, AppWaiting, AppReading, Destination, Nobody, Unanswered] {
+                    let mut app = TcpStream::connect(proxy).await.unwrap();
+                    if end == AppAsking {
+                        app.write_all(&request[..request.len() - 1]).await.unwrap();
+                        while stats.active_connections.load(Ordering::Relaxed) == 0 {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        crate::net::set_linger_zero(&app);
+                        drop(app);
+                    } else {
+                        app.write_all(&request).await.unwrap();
+                        app.read_exact(&mut vec![0; granted]).await.unwrap();
+                        app.write_all(b"question").await.unwrap();
+                        let (mut there, _) = origin.accept().await.unwrap();
+                        there.read_exact(&mut [0; 8]).await.unwrap();
+                        if !matches!(end, AppWaiting | Unanswered) {
+                            there.write_all(b"answer").await.unwrap();
+                            app.read_exact(&mut [0; 6]).await.unwrap();
+                        }
+                        match end {
+                            Destination | Unanswered => crate::net::set_linger_zero(&there),
+                            _ => crate::net::set_linger_zero(&app),
+                        }
+                        match end {
+                            Destination | Unanswered => drop(there),
+                            Nobody => assert!(matches!(app.read(&mut [0]).await, Ok(0) | Err(_))),
+                            _ => drop(app),
+                        }
+                    }
+                    while stats.active_connections.load(Ordering::Relaxed) > 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    match rx.try_recv() {
+                        Ok(Event::SessionError(error)) => {
+                            assert!(
+                                end == Unanswered
+                                    && error.ends_with("session: server closed before the VLESS response"),
+                                "{end:?}: {error}"
+                            );
+                        }
+                        _ => assert_ne!(end, Unanswered),
+                    }
+                }
+            }
+            stop.send(()).unwrap();
+            client.join().unwrap().unwrap();
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn client_http_proxy_connect_and_forward_and_xudp_full_cone() {
         with_test_server(exercise_proxies).await;
