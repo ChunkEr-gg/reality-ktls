@@ -31,6 +31,10 @@ jobs:
             sudo apt-get install -y nginx
           fi
           tests/e2e/run.sh
+      - name: Package the native client
+        run: tar -czf target/reality-ktls-client-linux-x86_64.tar.gz -C target/release reality-ktls
+      - name: Smoke test the client from the release tarball
+        run: python3 tests/client_smoke.py target/reality-ktls-client-linux-x86_64.tar.gz
       - name: Package the server without client or desktop features
         run: |
           cp target/release/reality-ktls target/native-test-client
@@ -50,6 +54,44 @@ jobs:
         with:
           name: reality-ktls-linux-x86_64
           path: target/reality-ktls-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reality-ktls-client-linux-x86_64
+          path: target/reality-ktls-client-linux-x86_64.tar.gz
+          if-no-files-found: error
+  client-macos:
+    # Each architecture on its own hardware, so that the tests run on both.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      ARCHIVE: target/reality-ktls-client-macos-${{ matrix.arch }}.tar.gz
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Package the native client
+        run: |
+          test "$(lipo -archs target/release/reality-ktls)" = "$ARCH"
+          # Leave out what macOS adds to files: "._" entries and attributes.
+          COPYFILE_DISABLE=1 tar --no-xattrs -czf "$ARCHIVE" -C target/release reality-ktls
+      - name: Smoke test the client from the release tarball
+        run: python3 tests/client_smoke.py "$ARCHIVE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reality-ktls-client-macos-${{ matrix.arch }}
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
   interoperability:
     runs-on: ubuntu-24.04
@@ -111,7 +153,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib libxkbcommon-x11-0 libgl1-mesa-dri
           xvfb-run -a -s "-screen 0 1280x900x24" /usr/bin/python3 tests/desktop_gui.py target/debug/reality-ktls
   provenance:
-    needs: server
+    needs: [server, client-macos]
     if: (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     permissions:
@@ -121,17 +163,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: reality-ktls-linux-x86_64
+          # Not the provenance artifact of an earlier attempt.
+          pattern: reality-ktls-{linux,client}-*
+          merge-multiple: true
       - run: npm ci --prefix .github/provenance --ignore-scripts
       - name: Sign and verify private provenance
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          archive=reality-ktls-linux-x86_64.tar.gz
-          node .github/provenance/sign.mjs provenance.sigstore.json "$archive"
-          gh attestation verify "$archive" --bundle provenance.sigstore.json --repo "$GITHUB_REPOSITORY" \
-            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/server.yml"
+          archives=(
+            reality-ktls-linux-x86_64.tar.gz
+            reality-ktls-client-linux-x86_64.tar.gz
+            reality-ktls-client-macos-arm64.tar.gz
+            reality-ktls-client-macos-x86_64.tar.gz
+          )
+          node .github/provenance/sign.mjs provenance.sigstore.json "${archives[@]}"
+          for archive in "${archives[@]}"; do
+            gh attestation verify "$archive" --bundle provenance.sigstore.json --repo "$GITHUB_REPOSITORY" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/server.yml"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: reality-ktls-provenance
