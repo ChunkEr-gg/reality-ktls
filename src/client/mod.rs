@@ -375,6 +375,20 @@ impl Threads {
     }
 }
 
+/// Waits a moment for an address in use: when a connection takes over from the
+/// last one, a program that is just being started may still hold a copy of the
+/// old listener.
+async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+    let mut left = 10;
+    loop {
+        match TcpListener::bind(addr).await {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && left > 0 => left -= 1,
+            bound => return bound,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn run_proxy(
     profile: Profile,
     opts: ClientOptions,
@@ -390,9 +404,9 @@ fn run_proxy(
     let serve = async |workers: &mut WorkerThreads| {
         // Bind all listeners up front so a port conflict on --http-listen fails
         // cleanly before announcing SOCKS5 as listening.
-        let socks_listener = TcpListener::bind(listen).await?;
+        let socks_listener = bind(listen).await?;
         let http_listener = match http_listen {
-            Some(addr) => Some(TcpListener::bind(addr).await?),
+            Some(addr) => Some(bind(addr).await?),
             None => None,
         };
         report(Event::Listening(socks_listener.local_addr()?));
