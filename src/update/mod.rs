@@ -4,7 +4,7 @@
 //! the SHA-256 of the archive comes from there too. `scripts/install.sh` also
 //! checks the provenance of a release, where `gh` is there to do it.
 
-mod https;
+pub mod https;
 mod json;
 
 use std::cmp::Ordering;

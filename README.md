@@ -394,8 +394,25 @@ The TLS path uses the system trust store and verifies the link's server name.
 For a self-signed certificate, supply the leaf certificate's SHA-256
 fingerprint as 64 hex digits with `--tls-pin` or `pinnedPeerCertSha256` in the link.
 The pin becomes the server's identity for that profile. REALITY uses the
-public key and short ID from the link. The built-in client uses its own TLS
-ClientHello. The `fp` field is for clients that emulate browser fingerprints.
+public key and short ID from the link.
+
+#### Looking like a browser
+
+A TLS ClientHello tells whoever watches the network which program is connecting.
+For REALITY links the built-in client sends the one of a browser, which the `fp`
+field of the link chooses:
+
+| `fp` | ClientHello |
+|---|---|
+| `chrome`, none, or anything not listed here | Chrome 160 |
+| `firefox` | Firefox 162 |
+| `safari`, `ios` | Safari 26.3 |
+| `random`, `randomized` | one of these, chosen anew each time a profile connects |
+
+A made-up mix would look like no browser at all, so `randomized` does not make one.
+The terminal UI shows the browser under *Transport*; to change it, edit `fp=` in the
+link. TLS links (`security=tls`) ignore `fp`: rustls writes that ClientHello, and it
+does not look like a browser's.
 
 ## Operations
 

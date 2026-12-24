@@ -11,6 +11,7 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_sig
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
+use super::hello::Browser;
 use crate::check_cover::not_after;
 use crate::config::split_host_port;
 use crate::host::HostAddrs;
@@ -49,6 +50,7 @@ pub struct Profile {
 
 pub enum Transport {
     Reality {
+        browser: Browser,
         sni: String,
         public_key: [u8; 32],
         short_id: [u8; 8],
@@ -77,6 +79,8 @@ pub(super) struct ShareLink {
 
 pub(super) enum Security {
     Reality {
+        /// None if the link leaves it open.
+        browser: Option<Browser>,
         public_key: [u8; 32],
         short_id: Vec<u8>,
         vision: bool,
@@ -156,6 +160,7 @@ impl ShareLink {
                     .filter(|id| id.len() <= 8)
                     .ok_or("invalid REALITY short ID")?;
                 Security::Reality {
+                    browser: Browser::named(param("fp", "")),
                     public_key,
                     short_id,
                     vision,
@@ -211,6 +216,7 @@ impl Profile {
         let parsed = ShareLink::parse(link, pin)?;
         let transport = match parsed.security {
             Security::Reality {
+                browser,
                 public_key,
                 short_id,
                 vision,
@@ -218,6 +224,7 @@ impl Profile {
                 let mut padded = [0; 8];
                 padded[..short_id.len()].copy_from_slice(&short_id);
                 Transport::Reality {
+                    browser: browser.unwrap_or_else(Browser::any),
                     sni: parsed.name.to_str().into_owned(),
                     public_key,
                     short_id: padded,
@@ -440,6 +447,7 @@ mod tests {
     use super::*;
     use rustls::CipherSuite;
     use rustls::pki_types::pem::PemObject;
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -548,6 +556,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 public_key,
                 short_id,
                 vision,
+                ..
             } = profile.transport
             else {
                 panic!()
@@ -558,6 +567,25 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             assert_eq!(vision, expected);
             assert!(Profile::parse(&link, Some(&"ab".repeat(32))).is_err());
         }
+    }
+
+    #[test]
+    fn the_link_chooses_the_browser_to_look_like() {
+        let key = util::base64url_encode(&[23; 32]);
+        let browser = |fp: &str| {
+            let link = format!("{AUTHORITY}?sni=server.test&security=reality&pbk={key}&sid=01{fp}");
+            match Profile::parse(&link, None).unwrap().transport {
+                Transport::Reality { browser, .. } => browser,
+                Transport::Tls { .. } => panic!(),
+            }
+        };
+        assert_eq!(browser(""), Browser::Chrome);
+        assert_eq!(browser("&fp=chrome"), Browser::Chrome);
+        assert_eq!(browser("&fp=firefox"), Browser::Firefox);
+        assert_eq!(browser("&fp=safari"), Browser::Safari);
+        // One of them for as long as the profile is in use.
+        let seen: HashSet<_> = (0..200).map(|_| browser("&fp=random")).collect();
+        assert_eq!(seen.len(), 3);
     }
 
     // CN=Root -> CN=Issuer -> server.test, and a second leaf that expires long
