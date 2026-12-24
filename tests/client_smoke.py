@@ -158,27 +158,38 @@ class Screen:
         self.terminal = terminal
         self.output = ""
         self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self._pending = ""
         self.cells = {}
         self.at = (1, 1)
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("4H", 24, 80, 0, 0))
         self.before = termios.tcgetattr(terminal)
         env = {"PATH": "", "HOME": str(cwd), "TERM": "xterm-256color"}
         self.process = subprocess.Popen([binary, *args], cwd=cwd, env=env, stdin=terminal, stdout=terminal,
                                         stderr=terminal, start_new_session=True)
+        # Drain the PTY continuously like a real terminal: macOS has a 1 KiB
+        # PTY output buffer, so an unread frame blocks the TUI before it polls keys.
+        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader.start()
         stack.callback(self.kill)
 
     def kill(self):
         if self.process.poll() is None:
             self.process.kill()
             self.process.wait(5)
+        self._stop.set()
+        self._reader.join(2)
 
-    def read(self, seconds):
-        if not select.select([self.fd], [], [], seconds)[0]:
-            return False
-        text = self.decoder.decode(os.read(self.fd, 65536))
-        self.output += text
-        # Only what changes is drawn, so keep the rest. No escape sequence is
-        # split here: the client writes a whole screen at a time.
+    def _feed(self, chunk):
+        raw = self.decoder.decode(chunk)
+        self.output += raw
+        text = self._pending + raw
+        self._pending = ""
+        if tail := re.search(r"\x1b(?:\[[?\d;]*)?$", text):
+            self._pending = tail.group(0)
+            text = text[:tail.start()]
+        # Only what changes is drawn, so keep the rest.
         for row, column, clear, char in re.findall(r"\x1b\[(\d+);(\d+)H|(\x1b\[2J)|\x1b\[[?\d;]*[A-Za-z]|([^\x1b])", text):
             if row:
                 self.at = (int(row), int(column))
@@ -187,18 +198,44 @@ class Screen:
             elif char:
                 self.cells[self.at] = char
                 self.at = (self.at[0], self.at[1] + 1)
-        return True
+
+    def _pump(self):
+        while True:
+            try:
+                ready = select.select([self.fd], [], [], 0.05)[0]
+            except (OSError, ValueError):
+                return
+            if ready:
+                try:
+                    chunk = os.read(self.fd, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                with self._cond:
+                    self._feed(chunk)
+                    self._cond.notify_all()
+            elif self._stop.is_set():
+                return
 
     def text(self):
-        return "\n".join("".join(self.cells.get((row, column), " ") for column in range(1, 81))
-                         for row in range(1, 25))
+        with self._cond:
+            return "\n".join("".join(self.cells.get((row, column), " ") for column in range(1, 81))
+                             for row in range(1, 25))
 
     def expect(self, *texts):
         deadline = time.monotonic() + 20
-        while missing := [text for text in texts if text not in self.text()]:
-            if time.monotonic() > deadline or self.process.poll() is not None:
-                raise AssertionError(f"no {missing} on the screen:\n{self.text()}")
-            self.read(0.2)
+        with self._cond:
+            while True:
+                screen = "\n".join("".join(self.cells.get((row, column), " ") for column in range(1, 81))
+                                   for row in range(1, 25))
+                missing = [text for text in texts if text not in screen]
+                if not missing:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self.process.poll() is not None:
+                    raise AssertionError(f"no {missing} on the screen:\n{screen}")
+                self._cond.wait(min(0.2, remaining))
 
     def press(self, keys):
         os.write(self.fd, keys.encode())
@@ -206,13 +243,19 @@ class Screen:
     def paste(self, text):
         self.press(f"\x1b[200~{text}\x1b[201~")
 
+    def wait_port(self, port):
+        try:
+            wait_port(self.process, port)
+        except TimeoutError as error:
+            raise AssertionError(f"port {port} did not open:\n{self.text()}") from error
+
     def end(self):
         """The terminal has to be as it was."""
         deadline = time.monotonic() + 10
         while self.process.poll() is None and time.monotonic() < deadline:
-            self.read(0.05)
-        while self.read(0):
-            pass
+            time.sleep(0.05)
+        self._stop.set()
+        self._reader.join(2)
         assert self.process.poll() == 0, (self.process.poll(), self.output)
         assert "\x1b[?1049l" in self.output and "\x1b[?2004l" in self.output, self.output
         assert termios.tcgetattr(self.terminal) == self.before, "the terminal is still in raw mode"
@@ -237,7 +280,7 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
         screen.expect("Saved.")
         for name in ("tls", "reality"):
             screen.press("\r")
-            wait_port(screen.process, socks_port)
+            screen.wait_port(socks_port)
             screen.expect("Running")
             check_tcp(socks(socks_port, 1, tcp_port)[0], 1 << 20)
             check_tcp(http_connect(http_port, tcp_port), 1 << 20)
@@ -255,9 +298,9 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
 
         # The profiles are still there. A signal ends it as well.
         screen = Screen(stack, binary, "client", "tui", cwd=work)
-        screen.expect("Not connected", "Transport")
+        screen.expect("Not connected", "Transport", "quit")
         screen.press("\r")
-        wait_port(screen.process, socks_port)
+        screen.wait_port(socks_port)
         screen.process.send_signal(signal.SIGTERM)
         screen.end()
         print("PASS the terminal is restored", flush=True)
