@@ -1,5 +1,6 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
+mod hello;
 mod http;
 mod pool;
 mod profile;

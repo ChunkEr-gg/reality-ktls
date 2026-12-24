@@ -193,7 +193,7 @@ pub struct SavedProfile<D = Arc<Details>> {
 pub struct Details {
     pub endpoint: String,
     pub parsed: ShareLink,
-    pub security: &'static str,
+    pub security: String,
 }
 
 impl SavedProfile {
@@ -234,9 +234,12 @@ impl SavedProfile {
             format!("{host}:{}", profile.port)
         };
         let security = match profile.security {
-            Security::Reality { vision: true, .. } => "REALITY + Vision",
-            Security::Reality { .. } => "REALITY",
-            Security::Tls { .. } => "TLS 1.3",
+            Security::Reality { browser, vision, .. } => format!(
+                "REALITY{}, as {}",
+                if vision { " + Vision" } else { "" },
+                browser.map_or("any browser".into(), |browser| format!("{browser:?}")),
+            ),
+            Security::Tls { .. } => "TLS 1.3".into(),
         };
         let label = match label.trim() {
             "" => percent_decode(&profile.fragment),
@@ -559,9 +562,15 @@ mod tests {
             panic!("{} links", read.len());
         };
         assert_eq!((reality.label.as_str(), &reality.pin), ("one", &None));
-        assert_eq!(reality.details.security, "REALITY + Vision");
+        assert_eq!(reality.details.security, "REALITY + Vision, as Chrome");
         assert_eq!((tls.label.as_str(), tls.effective_pin()), ("two", Some([0xab; 32])));
         assert_eq!(tls.details.security, "TLS 1.3");
+
+        for (fp, shown) in [("safari", "as Safari"), ("random", "as any browser")] {
+            let read = import(&format!("{REALITY}&fp={fp}"), "").unwrap();
+            let security = &read[0].as_ref().ok().unwrap().details.security;
+            assert!(security.ends_with(shown), "{security}");
+        }
 
         let error = |text, pin| import(text, pin).err().unwrap();
         assert!(error("nothing here", "").contains("vless://"));

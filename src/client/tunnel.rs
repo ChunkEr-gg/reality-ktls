@@ -319,11 +319,12 @@ async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::R
     let (mut sock, cached) = dial_server(profile, deadline).await?;
     let (keys, vision) = match &profile.transport {
         Transport::Reality {
+            browser,
             sni,
             public_key,
             short_id,
             vision,
-        } => reality::connect(&mut sock, sni, public_key, short_id, deadline)
+        } => reality::connect(&mut sock, *browser, sni, public_key, short_id, deadline)
             .await
             .map(|keys| (keys, *vision && allow_vision)),
         Transport::Tls { name, config } => tls_handshake(&mut sock, name.clone(), Arc::clone(config), deadline)

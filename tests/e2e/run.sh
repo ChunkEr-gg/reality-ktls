@@ -221,7 +221,12 @@ native_client no-vision 11102 native-no-vision.link || exit 2
 native_client wrong-id 11103 native-wrong-id.link || exit 2
 native_client wrong-pin 11104 native-tls.link --tls-pin "$(printf '%064d' 0)" || exit 2
 native_client xudp 11106 native-reality.link --xudp || exit 2
-for m in reality:11100 tls:11101 no-vision:11102; do n=${m%%:*} p=${m##*:}
+as_browser() { sed "s/fp=[a-z]*/fp=$1/" native-reality.link; }
+grep -q 'fp=chrome' native-reality.link || { echo "share does not name a browser" >&2; exit 2; }
+as_browser firefox > native-firefox.link && as_browser safari > native-safari.link || exit 2
+native_client firefox 11107 native-firefox.link || exit 2
+native_client safari 11108 native-safari.link || exit 2
+for m in reality:11100 tls:11101 no-vision:11102 firefox:11107 safari:11108; do n=${m%%:*} p=${m##*:}
   expect_small C "$p" http://localhost:18080/small.txt \
     && pass "native $n domain TCP" || fail "native $n domain TCP"
   python3 -I "$HERE/tcp_echo.py" check "$p" 18081 70000 \
@@ -294,15 +299,17 @@ cat > xray-server.json <<EOF || exit 2
 EOF
 "$XRAY" run -c xray-server.json > xray-server.log 2>&1 &
 wait_port 18454 "$!" || exit 2
-sed "s/:$PORT?/:18454?/" native-reality.link > native-xray.link || exit 2
-native_client xray 11109 native-xray.link || exit 2
-expect_small C 11109 http://127.0.0.1:18080/small.txt \
-  && pass "native client with an Xray server" || fail "native client with an Xray server"
-if got=$(C 11109 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1) && [ "$got" = "$want" ]; then
-  pass "native client with an Xray server, Vision download"
-else
-  fail "native client with an Xray server, Vision download"
-fi
+for m in chrome:11109 firefox:11110 safari:11112; do n=${m%%:*} p=${m##*:}
+  as_browser "$n" | sed "s/:$PORT?/:18454?/" > "native-xray-$n.link" || exit 2
+  native_client "xray-$n" "$p" "native-xray-$n.link" || exit 2
+  expect_small C "$p" http://127.0.0.1:18080/small.txt \
+    && pass "native client as $n with an Xray server" || fail "native client as $n with an Xray server"
+  if got=$(C "$p" -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1) && [ "$got" = "$want" ]; then
+    pass "native client as $n with an Xray server, Vision download"
+  else
+    fail "native client as $n with an Xray server, Vision download"
+  fi
+done
 
 # --- 1. small file over IP and domain destinations --------------------------------
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}

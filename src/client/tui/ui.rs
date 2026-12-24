@@ -165,7 +165,7 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut rows = vec![
         row("Server", profile.details.endpoint.as_str()),
-        row("Transport", profile.details.security),
+        row("Transport", profile.details.security.as_str()),
         row("SOCKS5", socks.to_string()),
         row("HTTP", http.map_or("off".into(), |http| http.to_string())),
     ];
@@ -423,7 +423,7 @@ mod tests {
                 "The office",
                 "127.0.0.1:2",
                 "Server     127.0.0.1:1",
-                "Transport  REALITY + Vision",
+                "Transport  REALITY + Vision, as Chrome",
                 "a add",
                 "e edit",
                 "d delete",
@@ -466,7 +466,7 @@ mod tests {
             &[
                 "Running 1:02:05",
                 "● Home",
-                "Transport  REALITY + Vision",
+                "Transport  REALITY + Vision, as Chrome",
                 &format!("SOCKS5     {socks}"),
                 &format!("HTTP       {http}"),
                 "System     off",
