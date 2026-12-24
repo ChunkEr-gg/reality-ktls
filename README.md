@@ -12,6 +12,33 @@ Both paths carry TCP, plain VLESS UDP and Mux.Cool/XUDP (full-cone, cached per u
 
 ## Download
 
+### Quick install (macOS Apple silicon & Linux x86-64)
+
+One command downloads the latest release, checks its SHA-256 digest (and
+verifies Sigstore provenance automatically if `gh` is signed in), and installs
+`reality-ktls` onto your `PATH`. Re-run the same command to update:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ChunkEr-gg/reality-ktls/main/scripts/install.sh | sh
+```
+
+Because `curl` downloads from the terminal rather than a browser, macOS does not
+quarantine the binary. After installing, launch the terminal UI with:
+
+```sh
+reality-ktls
+```
+
+Pass `| sh -s -- --server` on Linux for the server-only binary, `--version TAG`
+to pin a release, or `--dir PATH` to pick an install directory. If the
+repository is private, run with GitHub CLI signed in instead:
+
+```sh
+gh api repos/ChunkEr-gg/reality-ktls/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
+```
+
+### Manual download
+
 The [`v2.0.0-alpha.6` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.6)
 has one archive for each platform. Each contains a single executable, `reality-ktls`:
 
@@ -26,7 +53,7 @@ archive is built for Apple silicon (macOS 11+) and tested on macOS 15. Kernel TL
 only on Linux; on macOS the client encrypts in userspace.
 
 Download the archive and the detached Sigstore bundle `provenance.sigstore.json`
-from the release while signed in with access to this repository. One bundle
+from the release. One bundle
 covers all the archives. The release notes list their checksums. For a server
 upgrade, see [Migrate from v1](#migrate-from-v1).
 
