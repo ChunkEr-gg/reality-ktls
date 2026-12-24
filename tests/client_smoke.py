@@ -6,7 +6,7 @@ The binary from the release archive runs as the client and as two servers on
 loopback: one with a TLS certificate, and one with REALITY that has the first
 as its cover. TCP goes through the SOCKS5 and the HTTP proxy, UDP through
 SOCKS5 with and without XUDP, first with options and then with profiles added
-on the client's screen. On a Mac of GitHub Actions the screen also switches the
+on the client's screen. Rules send some of it around the server. On a Mac of GitHub Actions the screen also switches the
 system proxy. Needs Python 3.9 or newer and openssl.
 """
 import codecs
@@ -148,6 +148,15 @@ def check_udp(proxy, port):
             assert sock.recvfrom(65535)[0] == header + payload, f"UDP datagram of {size} bytes"
 
 
+def check_blocked(proxy):
+    try:
+        socks(proxy, 1, 9)[0].close()
+    except ConnectionError as error:
+        assert "\\x05\\x02" in str(error), error  # Not allowed by the rules.
+    else:
+        raise AssertionError("a blocked destination was reached")
+
+
 class Screen:
     """The client in a terminal of its own."""
 
@@ -267,7 +276,9 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
     # A test does not ask GitHub for updates.
     folder = work / ("Library/Application Support" if sys.platform == "darwin" else ".config") / "reality-ktls"
     folder.mkdir(parents=True)
-    (folder / "client.toml").write_text("[settings]\ncheck_updates = false\n")
+    # Loopback counts as the local network, which goes around the server.
+    (folder / "client.toml").write_text("[settings]\ncheck_updates = false\n"
+                                        "[settings.routing]\nprivate_direct = false\n")
     with contextlib.ExitStack() as stack:
         screen = Screen(stack, binary, "client", cwd=work)
         screen.expect("Add profiles")
@@ -289,11 +300,25 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
             check_tcp(socks(socks_port, 1, tcp_port)[0], 1 << 20)
             check_tcp(http_connect(http_port, tcp_port), 1 << 20)
             check_udp(socks_port, udp_port)
+            screen.expect("0 direct, 0 blocked")
             if name == "tls":
                 screen.press("\r")
                 screen.expect("Disconnected.")
                 screen.press("j")
             print("PASS", name, "from the screen", flush=True)
+        screen.press("r\t \t")
+        screen.paste("port:9")
+        screen.press("\r")
+        screen.expect("Saved. The next connection uses the changes.")
+        screen.press("\r")
+        screen.expect("Disconnected.", "1 rule, local network direct")
+        screen.press("\r")
+        screen.wait_port(socks_port)
+        check_tcp(socks(socks_port, 1, tcp_port)[0], 1 << 20)
+        check_udp(socks_port, udp_port)
+        check_blocked(socks_port)
+        screen.expect("2 direct, 1 blocked")
+        print("PASS rules from the screen", flush=True)
         if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS"):
             check_system_proxy(screen, socks_port, http_port)
         else:
@@ -391,7 +416,19 @@ def smoke(work, archive):
 
         check_screen(work, binary, pin, (socks_port, http_port), tcp_port, udp_port)
 
-        # Nothing may reach the destination around the server or past its pin.
+        # No tunnel opens with the wrong pin, so what gets through goes direct.
+        (work / "list.txt").write_text(f"# Echo\nport:{tcp_port}\n\nport:{udp_port} # UDP\n")
+        for name, rules in (("rules", 'private_direct = false\nblock = ["port:9"]\ndirect = ["file:list.txt"]\n'),
+                            ("the local network", 'block = ["port:9"]\n')):
+            (work / "routes.toml").write_text(rules)
+            with client("tls", "--tls-pin", "0" * 64, "--routes", work / "routes.toml"):
+                check_tcp(socks(socks_port, 1, tcp_port)[0], 1 << 20)
+                check_tcp(http_connect(http_port, tcp_port), 1 << 20)
+                check_udp(socks_port, udp_port)
+                check_blocked(socks_port)
+            print("PASS", name, "around the server", flush=True)
+
+        # Nothing else may reach the destination around the server or past its pin.
         with client("tls", "--tls-pin", "0" * 64):
             try:
                 check_tcp(socks(socks_port, 1, tcp_port)[0], 1)

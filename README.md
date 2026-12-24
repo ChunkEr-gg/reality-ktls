@@ -336,6 +336,9 @@ terminal opens the client directly; on any platform, `./reality-ktls client`
   (SOCKS5 defaults to `127.0.0.1:1080`, HTTP proxy to `127.0.0.1:8080`, XUDP
   on), `l` to toggle the log drawer, and `q` (or `Ctrl-C`) to disconnect and
   exit cleanly.
+- **Routing:** press `r` to choose what goes around the server or nowhere. The local
+  network is reached directly unless you switch that off. The panel counts what went
+  direct and what was blocked. [Routing rules](#routing-rules) has the details.
 - **macOS system proxy:** press `p` while connected (or enable *System proxy* in
   `s` Settings to switch automatically on connect). The client snapshots the
   current macOS network service proxy settings via `networksetup` before
@@ -378,6 +381,7 @@ The client listens on `127.0.0.1:1080` by default. Options:
 - `--http-listen LOOPBACK:PORT`: optional local HTTP/1.1 proxy supporting `CONNECT` and plain `http://` request forwarding.
 - `--link-file FILE`: read one `vless://` link from `FILE`, or `-` for stdin.
 - `--tls-pin SHA256`: 64-hex leaf certificate SHA-256 fingerprint for TLS links.
+- `--routes FILE`: rules for what to block or to connect to directly, see [Routing rules](#routing-rules). Without it everything goes through the server.
 - `--xudp` multiplexes SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram). Without it, each destination gets a separate plain VLESS UDP tunnel. One live tunnel shares the UDP association's connection slot. Each additional tunnel uses one slot from `--max-connections` until it closes.
 - `--no-kernel-tls`: keep TLS in userspace even when kernel `SOL_TLS` is available.
 - `--spare-tunnels N`: most tunnels to open ahead of use (0..=256, default 16). A new
@@ -395,6 +399,53 @@ For a self-signed certificate, supply the leaf certificate's SHA-256
 fingerprint as 64 hex digits with `--tls-pin` or `pinnedPeerCertSha256` in the link.
 The pin becomes the server's identity for that profile. REALITY uses the
 public key and short ID from the link.
+
+#### Routing rules
+
+Each TCP connection and each UDP datagram goes through the server, directly to its
+destination, or nowhere. The terminal UI keeps the rules in `client.toml` under
+`[settings.routing]`; `--routes FILE` reads the same keys from the top of a file:
+
+```toml
+proxy_by_default = true   # false: only what `proxy` names goes through the server
+private_direct = true     # this machine and its local network, without the server
+block = ["ads.example", "port:25", "file:blocklist.txt"]
+direct = ["example.org", "full:www.example.net", "keyword:intranet", "203.0.113.0/24"]
+proxy = ["vpn-only.example.org"]
+```
+
+A rule is a name together with all names below it, `full:NAME` for that name alone,
+`keyword:PART` for any name with that in it, an IP address or CIDR range, or
+`port:N` / `port:N-M`. `file:PATH` stands for a text file of up to 32 MiB with one
+rule per line and comments after `#`; a path that is not absolute starts at the
+directory of the file that names it. All of it is read when the client connects.
+
+The first of these that is about a destination decides:
+
+1. `block`.
+2. The list for what happens anyway, which makes exceptions from the next one:
+   `proxy` normally, `direct` with `proxy_by_default = false`.
+3. The other list.
+4. `private_direct`: addresses that are not global (private, link-local, multicast,
+   loopback and the like), names without a dot, and names under `.local`, `.lan`,
+   `.internal`, `.home.arpa` and `.localhost`.
+5. `proxy_by_default`.
+
+Things to know:
+
+- **Names are not looked up to choose the way**, because that would tell the local
+  network which sites you visit. An app that asks for a name is therefore judged by
+  that name alone, never by a rule for the address behind it. If a name of your own
+  leads to a private address (split DNS), add it to `direct`.
+- The names of direct destinations are looked up by this machine, and those sites see
+  its address.
+- Blocked connections fail at once: SOCKS5 answers "not allowed", HTTP answers 403.
+  Blocked datagrams disappear.
+- The self-test (`t`) always goes through the server. Looking for updates follows the
+  rules.
+- macOS 15 and later ask before a program reaches the local network. If you declined,
+  local addresses fail as unreachable; allow your terminal under *System Settings →
+  Privacy & Security → Local Network*.
 
 #### Looking like a browser
 
