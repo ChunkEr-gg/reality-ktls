@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
 
-use super::super::{ClientOptions, ClientStats, Event, Profile, run_proxy};
+use super::super::{ClientOptions, ClientStats, Event, Listen, Profile, run_proxy};
 
 pub struct Engine {
     pub socks: SocketAddr,
@@ -21,12 +21,7 @@ pub struct Engine {
 
 impl Engine {
     /// Returns as soon as apps can connect.
-    pub fn start(
-        profile: Profile,
-        opts: ClientOptions,
-        listen: SocketAddr,
-        http_listen: Option<SocketAddr>,
-    ) -> Result<Self, String> {
+    pub fn start(profile: Profile, opts: ClientOptions, listen: Listen) -> Result<Self, String> {
         let stats = Arc::<ClientStats>::default();
         let (stop, stopped) = oneshot::channel();
         let (send, events) = sync_channel(1024);
@@ -35,7 +30,7 @@ impl Engine {
             move || {
                 // A flood of errors may lose some: sessions must not wait.
                 let report = move |event| drop(send.try_send(event));
-                run_proxy(profile, opts, listen, http_listen, stats, report, async {
+                run_proxy(profile, opts, listen, stats, report, async {
                     let _ = stopped.await;
                     Ok(())
                 })
@@ -46,7 +41,7 @@ impl Engine {
             .spawn(serve)
             .map_err(|e| format!("Could not start the client: {e}"))?;
         let mut engine = Engine {
-            socks: listen,
+            socks: listen.socks,
             http: None,
             stats,
             events,
@@ -54,7 +49,7 @@ impl Engine {
             thread: Some(thread),
         };
         // Both come at once, or the thread ends.
-        for _ in 0..1 + usize::from(http_listen.is_some()) {
+        for _ in 0..1 + usize::from(listen.http.is_some()) {
             match engine.events.recv() {
                 Ok(Event::Listening(addr)) => engine.socks = addr,
                 Ok(Event::HttpListening(addr)) => engine.http = Some(addr),
@@ -64,7 +59,7 @@ impl Engine {
                         .err()
                         .unwrap_or_else(|| io::Error::other("it ended at once"));
                     return Err(match error.kind() {
-                        io::ErrorKind::AddrInUse => in_use([Some(listen), http_listen]),
+                        io::ErrorKind::AddrInUse => in_use([Some(listen.socks), listen.http]),
                         _ => format!("Could not start the client: {error}"),
                     });
                 }
@@ -129,8 +124,8 @@ pub mod tests {
 
     const ANY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
 
-    fn start(listen: SocketAddr, http: Option<SocketAddr>) -> Result<Engine, String> {
-        Engine::start(loopback_profile(), ClientOptions::default(), listen, http)
+    fn start(socks: SocketAddr, http: Option<SocketAddr>) -> Result<Engine, String> {
+        Engine::start(loopback_profile(), ClientOptions::default(), Listen { socks, http })
     }
 
     /// Whether nothing listens there anymore. A program that another test is
@@ -222,7 +217,8 @@ pub mod tests {
                     xudp: true,
                     ..ClientOptions::default()
                 };
-                let engine = Engine::start(Profile::parse(&link, Some(&pin)).unwrap(), opts, ANY, None).unwrap();
+                let profile = Profile::parse(&link, Some(&pin)).unwrap();
+                let engine = Engine::start(profile, opts, Listen { socks: ANY, http: None }).unwrap();
                 let report = super::super::probe::run(engine.socks, "127.0.0.1", addr.port()).unwrap();
                 assert!(report.rtt.unwrap() <= report.first);
                 // Counted after the app got it.

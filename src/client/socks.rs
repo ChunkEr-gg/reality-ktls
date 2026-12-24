@@ -11,10 +11,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
-use super::pool::Dialer;
-use super::profile::ClientOptions;
 use super::tunnel::{self, Job, TcpReply};
-use super::{Event, Reporter};
+use super::{Event, LocalProxy};
 use crate::net::DualUdp;
 use crate::session::mux::codec;
 use crate::session::vless::Address;
@@ -26,14 +24,7 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) type Destination = (Address, u16);
 
-pub(super) async fn session(
-    mut local: TcpStream,
-    peer: SocketAddr,
-    dialer: Arc<Dialer>,
-    opts: ClientOptions,
-    limit: Arc<Semaphore>,
-    report: &Reporter,
-) -> io::Result<()> {
+pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> io::Result<()> {
     let request = tokio::time::timeout(NEGOTIATION_TIMEOUT, negotiate(&mut local))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 negotiation timed out"))?;
@@ -43,8 +34,8 @@ pub(super) async fn session(
     match request? {
         Some((1, dest)) => {
             tunnel::run(
-                &dialer,
-                opts,
+                &proxy.dialer,
+                proxy.opts,
                 Job::Tcp {
                     local,
                     initial: Vec::new(),
@@ -54,7 +45,7 @@ pub(super) async fn session(
             )
             .await
         }
-        Some((3, (_, port))) => associate(local, peer, port, dialer, opts, limit, report).await,
+        Some((3, (_, port))) => associate(local, peer, port, proxy).await,
         _ => Ok(()),
     }
 }
@@ -450,15 +441,8 @@ impl UdpTargets {
     }
 }
 
-async fn associate(
-    mut control: TcpStream,
-    peer: SocketAddr,
-    port: u16,
-    dialer: Arc<Dialer>,
-    opts: ClientOptions,
-    limit: Arc<Semaphore>,
-    report: &Reporter,
-) -> io::Result<()> {
+async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &LocalProxy) -> io::Result<()> {
+    let opts = proxy.opts;
     let socket = match DualUdp::on(control.local_addr()?.ip()) {
         Ok(sock) => Rc::new(sock),
         Err(e) => {
@@ -511,8 +495,8 @@ async fn associate(
                 let _ = tx.try_send(request);
                 xudp_tx = Some(tx);
                 let answers = Answers::new(&socket, source);
-                let dialer = Arc::clone(&dialer);
-                let report = Arc::clone(report);
+                let dialer = Arc::clone(&proxy.dialer);
+                let report = Arc::clone(&proxy.report);
                 tasks.spawn_local(async move {
                     if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
                         report(Event::SessionError(format!("SOCKS5 XUDP tunnel: {e}")));
@@ -528,12 +512,12 @@ async fn associate(
                 },
                 None => data,
             };
-            let Some(send) = targets.open(&dest, data, &limit) else {
+            let Some(send) = targets.open(&dest, data, &proxy.limit) else {
                 continue;
             };
             let answers = Answers::new(&socket, source);
-            let dialer = Arc::clone(&dialer);
-            let report = Arc::clone(report);
+            let dialer = Arc::clone(&proxy.dialer);
+            let report = Arc::clone(&proxy.report);
             tasks.spawn_local(async move {
                 if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, answers }, &dest).await {
                     report(Event::SessionError(format!("SOCKS5 UDP tunnel: {e}")));
