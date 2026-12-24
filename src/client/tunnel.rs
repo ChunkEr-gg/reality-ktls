@@ -30,7 +30,7 @@ use crate::tls::record::{DirectionKeys, Version};
 
 /// How long one address may take until the next one is tried too.
 pub(super) const HE_DELAY: Duration = Duration::from_millis(250);
-const UDP_IDLE: Duration = Duration::from_secs(60);
+pub(super) const UDP_IDLE: Duration = Duration::from_secs(60);
 const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
 const NO_RESPONSE: &str = "server closed before the VLESS response";
 
