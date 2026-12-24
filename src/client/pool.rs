@@ -677,8 +677,8 @@ mod tests {
         let SocketAddr::V4(dest) = dest else { unreachable!() };
         let dest = (crate::session::vless::Address::V4(*dest.ip()), dest.port());
         let mut got = [0; 4];
-        let opts = ClientOptions::default();
-        let run = tunnel.run(dialer, &opts, &mut job, &dest, soon());
+        let (opts, answered) = (ClientOptions::default(), Cell::new(false));
+        let run = tunnel.run(dialer, &opts, &mut job, &dest, soon(), &answered);
         tokio::select! {
             r = run => panic!("tunnel ended early: {r:?}"),
             r = tokio::time::timeout(Duration::from_secs(5), app.read_exact(&mut got)) => { r.unwrap().unwrap(); }

@@ -33,6 +33,7 @@ pub(super) async fn session(mut local: TcpStream, dialer: Arc<Dialer>, opts: Cli
                 .await;
             return Ok(());
         }
+        Ok(Err(e)) if tunnel::hung_up(&e) => return Ok(()),
         Ok(Err(e)) => return Err(e),
         Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP proxy request timed out")),
     };

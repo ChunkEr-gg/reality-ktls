@@ -47,6 +47,12 @@ other way ends the rest, as do 32 rests that brought less than 64 KiB in all.
 It covers userspace TLS, Vision's raw stage and the splice; the server's relays
 and kernel TLS receive handle every arrival at once.
 
+Apps, destinations and idle timers end connections with a reset as often as
+not, so the client reports a hang-up only as "server closed before the VLESS
+response": when the server has not answered and the app is still there
+(`tunnel::ended`). Failures to open a tunnel, timeouts and bad data are always
+reported.
+
 Logs use `crate::log!(level, "event", key = value, ...)`. Levels 0 through 3
 are error, warning, info, and debug. Session logs omit client IP addresses.
 

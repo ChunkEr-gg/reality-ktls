@@ -36,8 +36,11 @@ pub(super) async fn session(
 ) -> io::Result<()> {
     let request = tokio::time::timeout(NEGOTIATION_TIMEOUT, negotiate(&mut local))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 negotiation timed out"))??;
-    match request {
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 negotiation timed out"))?;
+    if request.as_ref().is_err_and(tunnel::hung_up) {
+        return Ok(());
+    }
+    match request? {
         Some((1, dest)) => {
             tunnel::run(
                 &dialer,
