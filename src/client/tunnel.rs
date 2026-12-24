@@ -396,13 +396,55 @@ impl Opened {
     /// Whether the server still holds its side open. Session tickets may be
     /// waiting to be read, so this asks for the socket's state, not its data.
     pub fn is_live(&self) -> bool {
-        let mut fd = libc::pollfd {
-            fd: self.sock.as_raw_fd(),
-            events: libc::POLLRDHUP,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for the duration of a call that does not block.
-        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+        #[cfg(target_os = "linux")]
+        {
+            let mut fd = libc::pollfd {
+                fd: self.sock.as_raw_fd(),
+                events: libc::POLLRDHUP,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the duration of a call that does not block.
+            unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut fd = libc::pollfd {
+                fd: self.sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the duration of a nonblocking call.
+            let rc = unsafe { libc::poll(&mut fd, 1, 0) };
+            if rc < 0 {
+                return false;
+            }
+            if rc == 0 {
+                return true;
+            }
+            if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return false;
+            }
+            let mut byte = 0_u8;
+            // SAFETY: 1-byte nonblocking peek does not consume unread session tickets.
+            let n = unsafe {
+                libc::recv(
+                    self.sock.as_raw_fd(),
+                    (&raw mut byte).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                return true;
+            }
+            if n == 0 {
+                return false;
+            }
+            matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        }
     }
 
     /// Ends a tunnel that was never used: close_notify, then a FIN. Session
@@ -769,6 +811,7 @@ mod tests {
         drop(silent);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_tls_handshake_answers_the_server_in_one_packet() {
         crate::client::tests::with_test_server(async |_, link, pin| {

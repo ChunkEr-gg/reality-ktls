@@ -400,7 +400,10 @@ fn system_lookups() -> &'static Arc<tokio::sync::Semaphore> {
 /// remembered only briefly.
 fn getaddrinfo(host: &str, only: Option<Family>) -> Result<Vec<IpAddr>, Failure> {
     /// The name has addresses, but none of the family asked for. Missing in `libc`.
+    #[cfg(target_os = "linux")]
     const EAI_ADDRFAMILY: libc::c_int = -9;
+    #[cfg(not(target_os = "linux"))]
+    const EAI_ADDRFAMILY: libc::c_int = 1;
     let name = std::ffi::CString::new(host).map_err(|_| Failure::NotFound)?;
     // SAFETY: an all-zero addrinfo is the documented "no hints" value.
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };

@@ -708,6 +708,7 @@ pub fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net:
     // SAFETY: sockaddr_storage is plain data; accept4 fills it and updates `len`.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    #[cfg(target_os = "linux")]
     // SAFETY: `listener_fd` is a valid open listening socket, and `storage`/`len`
     // are valid out-parameters for `accept4`.
     let fd = unsafe {
@@ -718,11 +719,37 @@ pub fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net:
             libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
         )
     };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: `listener_fd` is a valid open listening socket, and `storage`/`len`
+    // are valid out-parameters for `accept`.
+    let fd = unsafe { libc::accept(listener_fd, (&raw mut storage).cast::<libc::sockaddr>(), &raw mut len) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` is a fresh open socket descriptor owned exclusively by us.
     let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: fcntl on a descriptor we own via `stream`.
+        if unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        stream.set_nonblocking(true)?;
+        #[cfg(target_os = "macos")]
+        {
+            let one: libc::c_int = 1;
+            // SAFETY: `one` is a valid c_int and `stream` owns the descriptor.
+            unsafe {
+                let _ = libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&raw const one).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
     let peer = match i32::from(storage.ss_family) {
         libc::AF_INET if (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() => {
             // SAFETY: family checked and length verified.
@@ -740,7 +767,11 @@ pub fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net:
                 u16::from_be(sa.sin6_port),
             ))
         }
-        _ => stream.peer_addr()?,
+        // macOS accepts a connection its peer has already reset, without an
+        // address. The accept loops skip this kind and pause for others.
+        _ => stream
+            .peer_addr()
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::ConnectionAborted))?,
     };
     Ok((stream, peer))
 }
@@ -972,7 +1003,9 @@ mod tests {
         let relay = splice_cover(&shared, client, cover, slot);
         let _ = tokio::time::timeout(Duration::from_millis(50), relay).await;
         let option = |level, name| getsockopt_int(seen.as_raw_fd(), level, name);
-        assert_eq!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        // BSD systems return the option's flag, not 1.
+        assert_ne!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        #[cfg(target_os = "linux")]
         assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT), 30_000);
     }
 

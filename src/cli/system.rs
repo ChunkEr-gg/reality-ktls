@@ -383,7 +383,7 @@ pub fn readable_by(name: &str, files: &[&Path]) -> bool {
             // group list was built before the fork.
             unsafe {
                 c.pre_exec(move || {
-                    if libc::setgroups(groups.len(), groups.as_ptr()) != 0
+                    if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
                         || libc::setgid(gid) != 0
                         || libc::setuid(uid) != 0
                     {
@@ -411,12 +411,24 @@ pub fn readable_by(name: &str, files: &[&Path]) -> bool {
 fn group_list(name: &CString, gid: libc::gid_t) -> Option<Vec<libc::gid_t>> {
     let mut n: libc::c_int = 32;
     for _ in 0..8 {
+        #[cfg(target_os = "macos")]
+        let mut v: Vec<libc::c_int> = vec![0; n as usize];
+        #[cfg(not(target_os = "macos"))]
         let mut v: Vec<libc::gid_t> = vec![0; n as usize];
         let mut m = n;
+        #[cfg(target_os = "macos")]
         // SAFETY: `v` has room for `m` entries; getgrouplist writes at most
         // that many and sets `m` to the count (or the size it needs).
-        if unsafe { libc::getgrouplist(name.as_ptr(), gid, v.as_mut_ptr(), &mut m) } >= 0 {
+        let rc = unsafe { libc::getgrouplist(name.as_ptr(), gid as libc::c_int, v.as_mut_ptr(), &mut m) };
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: `v` has room for `m` entries; getgrouplist writes at most
+        // that many and sets `m` to the count (or the size it needs).
+        let rc = unsafe { libc::getgrouplist(name.as_ptr(), gid, v.as_mut_ptr(), &mut m) };
+        if rc >= 0 {
             v.truncate(m as usize);
+            #[cfg(target_os = "macos")]
+            return Some(v.into_iter().map(|g| g as libc::gid_t).collect());
+            #[cfg(not(target_os = "macos"))]
             return Some(v);
         }
         n = m.max(n * 2);
@@ -737,6 +749,7 @@ mod tests {
         assert!(!same_config(&proc, &host, &host));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_config_uses_the_services_working_directory_and_resolves_links() {
         use std::io::Read;
@@ -821,8 +834,8 @@ mod tests {
 
     #[test]
     fn checked_foreground_command_reports_failed_exit() {
-        assert!(run_foreground_checked(&mut Command::new("/bin/true")).is_ok());
-        assert!(run_foreground_checked(&mut Command::new("/bin/false")).is_err());
+        assert!(run_foreground_checked(&mut Command::new("true")).is_ok());
+        assert!(run_foreground_checked(&mut Command::new("false")).is_err());
     }
 
     /// A user with a supplementary group that is not its primary one, from
@@ -952,6 +965,7 @@ mod tests {
         assert!(!files::same_copy(&me, &target).unwrap());
         std::fs::write(&target, &image[..32_768]).unwrap();
         assert!(!files::same_copy(&me, &target).unwrap());
+        #[cfg(target_os = "linux")]
         assert!(files::same_copy(Path::new(RUNNING_IMAGE), &std::env::current_exe().unwrap()).unwrap());
     }
 

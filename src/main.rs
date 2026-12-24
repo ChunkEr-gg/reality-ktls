@@ -213,6 +213,8 @@ fn real_main(args: &[String]) -> Result<(), String> {
         }
         return cli::print_line(USAGE);
     };
+    #[cfg(target_os = "macos")]
+    util::raise_open_file_limit();
     if command == "client" {
         #[cfg(feature = "client")]
         return client::run(&args[1..]);
@@ -425,7 +427,8 @@ fn test_dir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
+        // macOS has its temporary directory behind a link (/var).
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap()
 }
 

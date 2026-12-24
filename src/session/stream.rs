@@ -1336,6 +1336,7 @@ mod tests {
         assert_eq!(seen, (0..40).collect::<Vec<u8>>());
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_closing_alert_and_the_fin_share_a_packet() {
         let sent = |sock: &TcpStream| crate::net::tests::tcp_info(sock, 136);
@@ -1895,6 +1896,7 @@ mod tests {
     }
 
     /// What `sock` still keeps back of what was written to it.
+    #[cfg(target_os = "linux")]
     fn unsent(sock: &TcpStream) -> usize {
         let mut n = 0_i32;
         // SAFETY: `SIOCOUTQNSD` writes one int.
@@ -1902,6 +1904,7 @@ mod tests {
         n as usize
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_full_read_waits_for_what_is_queued_behind_it() {
         for (queued, kept) in [(0, &[false][..]), (10, &[true, false])] {
