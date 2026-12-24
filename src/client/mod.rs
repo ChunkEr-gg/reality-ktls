@@ -40,6 +40,9 @@ Opens the client in the terminal, with saved profiles and settings.\n\
 reality-ktls client --link-file FILE [OPTIONS]\n\
 FILE contains one vless:// link from reality-ktls share. Use - to read from stdin.\n\
 \n\
+reality-ktls client update [--check] [--version TAG]\n\
+Installs the newest release from GitHub.\n\
+\n\
 OPTIONS:\n\
   --listen LOOPBACK:PORT       local SOCKS5 listener (default 127.0.0.1:1080)\n\
   --http-listen LOOPBACK:PORT  optional local HTTP/CONNECT proxy listener\n\
@@ -55,6 +58,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "tui")]
     if args.is_empty() && tui::usable() {
         return tui::run();
+    }
+    if args.first().is_some_and(|arg| arg == "update") {
+        return crate::update::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "tui") {
         if args.len() > 1 {
