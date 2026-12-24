@@ -275,6 +275,8 @@ mod tests {
 
     /// A cover that never answers the connect (its accept queue is full, so
     /// the SYN is dropped) costs no more than the handshake timeout.
+    /// Relies on Linux `listen(0)` dropping SYNs once the 1-slot queue fills.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_unanswering_cover_ends_at_the_deadline() {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();

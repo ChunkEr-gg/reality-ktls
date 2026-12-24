@@ -695,7 +695,7 @@ mod tests {
         let path = temp_config("external-conflict");
         let script = r#"set -eu
 test "$1" != "$2"
-test "$(stat -c %a "$2")" = 600
+test "$(stat -c %a "$2" 2>/dev/null || stat -f %Lp "$2")" = 600
 echo '# editor' >> "$2"
 echo '# another writer' >> "$1"
 "#;

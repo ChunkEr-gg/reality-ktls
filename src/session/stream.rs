@@ -2025,8 +2025,10 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_batch_counts_what_arrived() {
         // Too much for the buffers in between: the sender is still busy with a
-        // batch when the peer has read some of its records.
-        let data = vec![7; 6 * MAX_PLAINTEXT - 2];
+        // batch when the peer has read some of its records. macOS loopback keeps
+        // a larger minimum socket buffer than SO_SNDBUF=4096 requests.
+        const RECORDS: usize = if cfg!(target_os = "linux") { 6 } else { 16 };
+        let data = vec![7; RECORDS * MAX_PLAINTEXT - 2];
         let (from, _origin) = holding(&data).await;
         let small = 4096;
         let (sock, mut peer) = tuned_pair(
