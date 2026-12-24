@@ -61,20 +61,10 @@ jobs:
           path: target/reality-ktls-client-linux-x86_64.tar.gz
           if-no-files-found: error
   client-macos:
-    # Each architecture on its own hardware, so that the tests run on both.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 45
     env:
-      ARCH: ${{ matrix.arch }}
-      ARCHIVE: target/reality-ktls-client-macos-${{ matrix.arch }}.tar.gz
+      ARCHIVE: target/reality-ktls-client-macos-arm64.tar.gz
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -83,14 +73,14 @@ jobs:
       - run: cargo build --locked --release
       - name: Package the native client
         run: |
-          test "$(lipo -archs target/release/reality-ktls)" = "$ARCH"
+          test "$(lipo -archs target/release/reality-ktls)" = "arm64"
           # Leave out what macOS adds to files: "._" entries and attributes.
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "$ARCHIVE" -C target/release reality-ktls
       - name: Smoke test the client from the release tarball
         run: python3 tests/client_smoke.py "$ARCHIVE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: reality-ktls-client-macos-${{ matrix.arch }}
+          name: reality-ktls-client-macos-arm64
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
   interoperability:
@@ -175,7 +165,6 @@ jobs:
             reality-ktls-linux-x86_64.tar.gz
             reality-ktls-client-linux-x86_64.tar.gz
             reality-ktls-client-macos-arm64.tar.gz
-            reality-ktls-client-macos-x86_64.tar.gz
           )
           node .github/provenance/sign.mjs provenance.sigstore.json "${archives[@]}"
           for archive in "${archives[@]}"; do

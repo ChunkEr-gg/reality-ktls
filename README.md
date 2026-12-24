@@ -20,10 +20,9 @@ has one archive for each platform. Each contains a single executable, `reality-k
 | `reality-ktls-linux-x86_64.tar.gz`        | the server, for Linux x86-64                    |
 | `reality-ktls-client-linux-x86_64.tar.gz` | the command-line client, for Linux x86-64       |
 | `reality-ktls-client-macos-arm64.tar.gz`  | the command-line client, for Macs with Apple silicon |
-| `reality-ktls-client-macos-x86_64.tar.gz` | the command-line client, for Macs with Intel    |
 
 The Linux archives need glibc 2.39 or newer (Ubuntu 24.04, Debian 13). The macOS
-archives are built for macOS 11 and newer and tested on macOS 15. Kernel TLS exists
+archive is built for Apple silicon (macOS 11+) and tested on macOS 15. Kernel TLS exists
 only on Linux; on macOS the client encrypts in userspace.
 
 Download the archive and the detached Sigstore bundle `provenance.sigstore.json`
