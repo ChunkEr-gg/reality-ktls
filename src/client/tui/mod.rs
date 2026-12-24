@@ -1,0 +1,262 @@
+//! The client on a terminal screen: saved profiles, one connection at a time
+//! and what goes through it.
+
+mod app;
+mod engine;
+mod input;
+mod probe;
+mod store;
+mod sysproxy;
+mod ui;
+
+use std::io::{self, IsTerminal};
+use std::panic;
+use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crossterm::cursor::Show;
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::signal::unix::{SignalKind, signal};
+
+use app::{App, Clipboard};
+use store::Store;
+use sysproxy::SystemProxy;
+
+/// How long the numbers on the screen may be old.
+const TICK: Duration = Duration::from_millis(250);
+/// So many characters at once were not typed.
+const PASTE: usize = 8;
+
+/// Held while drawing. A panic takes it for good.
+static SCREEN: Mutex<()> = Mutex::new(());
+
+pub fn usable() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+pub fn run() -> Result<(), String> {
+    if !usable() {
+        return Err("client tui needs a terminal. In scripts, use client --link-file FILE".into());
+    }
+    // The screen is no place for log lines.
+    crate::util::set_log_level(0);
+    let (store, book) = Store::open()?;
+    let mac = cfg!(target_os = "macos");
+    let proxy = mac.then(|| Arc::new(SystemProxy::new(sysproxy::system(), store.dir())));
+    let clipboard = mac.then(|| {
+        let run = sysproxy::system();
+        Box::new(move || run("/usr/bin/env", &["LC_CTYPE=UTF-8", "/usr/bin/pbpaste"])) as Clipboard
+    });
+    let mut app = App::new(store, book, proxy.clone(), clipboard);
+    match proxy.as_ref().map(|proxy| proxy.recover()) {
+        Some(Ok(true)) => app.say("The last client was killed. The system proxy is as it was before."),
+        Some(Err(error)) => app.complain(format!("The system proxy could not be restored: {error}")),
+        _ => {}
+    }
+
+    let failed = |e: io::Error| format!("the terminal failed: {e}");
+    let stop = watch_signals(proxy.clone()).map_err(|e| format!("could not wait for signals: {e}"))?;
+    restore_after_panic(proxy);
+    let screen = Screen::open().map_err(failed)?;
+    let shown = show(&mut app, &stop);
+    if shown.is_err() {
+        app.leave();
+    }
+    drop(screen);
+    match app.farewell.take() {
+        Some(farewell) => Err(farewell),
+        None => shown.map_err(failed),
+    }
+}
+
+fn show(app: &mut App, stop: &AtomicBool) -> io::Result<()> {
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut draw = |app: &App| {
+        let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        terminal.draw(|frame| ui::draw(frame, app)).map(drop)
+    };
+    while !app.quit {
+        if stop.load(Ordering::Relaxed) {
+            app.leave();
+            break;
+        }
+        app.tick(Instant::now());
+        draw(app)?;
+        if !event::poll(TICK)? {
+            continue;
+        }
+        for event in read_events()? {
+            match event {
+                Event::Key(key) if !key.is_release() => app.key(key),
+                Event::Paste(text) => app.paste(&text),
+                _ => continue,
+            }
+            // Say what is going on, then do it.
+            draw(app)?;
+            app.work();
+            if app.quit {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Takes all there is, at least one.
+fn read_events() -> io::Result<Vec<Event>> {
+    let mut events = vec![event::read()?];
+    loop {
+        // The rest of a long paste may still be on its way.
+        let pasting = events.len() >= PASTE && events.last().and_then(typed).is_some();
+        let wait = Duration::from_millis(if pasting { 30 } else { 0 });
+        if !event::poll(wait)? {
+            return Ok(merge(&events));
+        }
+        events.push(event::read()?);
+    }
+}
+
+/// The character a key stands for within a pasted text.
+fn typed(event: &Event) -> Option<char> {
+    let key = event.as_key_press_event()?;
+    match (key.modifiers - KeyModifiers::SHIFT, key.code) {
+        (KeyModifiers::NONE, KeyCode::Char(c)) => Some(c),
+        (KeyModifiers::NONE, KeyCode::Enter) | (KeyModifiers::CONTROL, KeyCode::Char('j')) => Some('\n'),
+        (KeyModifiers::NONE, KeyCode::Tab) => Some('\t'),
+        _ => None,
+    }
+}
+
+/// Some terminals send a paste as if it was typed. Its letters must not act
+/// as commands, nor its line ends as Enter.
+fn merge(events: &[Event]) -> Vec<Event> {
+    let mut merged = Vec::new();
+    for run in events.chunk_by(|a, b| typed(a).is_some() == typed(b).is_some()) {
+        let text: String = run.iter().filter_map(typed).collect();
+        if run.len() >= PASTE && !text.is_empty() {
+            merged.push(Event::Paste(text));
+        } else {
+            merged.extend_from_slice(run);
+        }
+    }
+    merged
+}
+
+struct Screen;
+
+impl Screen {
+    fn open() -> io::Result<Self> {
+        enable_raw_mode()?;
+        // From here on dropping it undoes whatever part succeeded.
+        let screen = Screen;
+        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        Ok(screen)
+    }
+
+    fn close() {
+        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show);
+        let _ = disable_raw_mode();
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        Self::close();
+    }
+}
+
+/// Released builds abort after a panic, without dropping anything.
+fn restore_after_panic(proxy: Option<Arc<SystemProxy>>) {
+    let report = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        // Keeps the other threads from drawing. This one may have been at it.
+        let mut screen = SCREEN.try_lock();
+        for _ in 0..20 {
+            if screen.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            screen = SCREEN.try_lock();
+        }
+        Screen::close();
+        report(info);
+        if let Some(Err(error)) = proxy.as_ref().map(|proxy| proxy.close()) {
+            crate::util::diagnostic(format_args!("The system proxy could not be restored: {error}"));
+        }
+        exit(101);
+    }));
+}
+
+/// The returned flag asks the screen to end. The system proxy does not wait
+/// for that.
+fn watch_signals(proxy: Option<Arc<SystemProxy>>) -> io::Result<Arc<AtomicBool>> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let (mut terminate, mut hangup, mut interrupt) = {
+        let _runtime = runtime.enter();
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    std::thread::Builder::new().name("signals".into()).spawn(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        });
+        flag.store(true, Ordering::Relaxed);
+        if let Some(proxy) = proxy {
+            // The screen tries again and reports it.
+            let _ = proxy.close();
+        }
+        // A terminal that is gone may keep the screen from ending.
+        std::thread::sleep(Duration::from_secs(5));
+        Screen::close();
+        exit(1);
+    })?;
+    Ok(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    fn keys(text: &str) -> Vec<Event> {
+        let code = |c| match c {
+            '\n' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            c => KeyCode::Char(c),
+        };
+        text.chars().map(|c| Event::Key(KeyEvent::from(code(c)))).collect()
+    }
+
+    #[test]
+    fn a_paste_that_arrives_as_keys_becomes_one() {
+        let text = "vless://A\nvless://b\n";
+        assert_eq!(merge(&keys(text)), [Event::Paste(text.into())]);
+        let mut around = vec![Event::Key(KeyEvent::from(KeyCode::Down))];
+        around.extend(keys(text));
+        around.push(Event::Resize(80, 24));
+        around.extend(keys("jj"));
+        let mut merged = vec![around[0].clone(), Event::Paste(text.into()), Event::Resize(80, 24)];
+        merged.extend(keys("jj"));
+        assert_eq!(merge(&around), merged);
+        assert_eq!(merge(&keys("a\tq\n")), keys("a\tq\n"), "typed ahead");
+        // A line feed is Ctrl+J to a terminal in raw mode.
+        let mut feed = keys("vless://");
+        feed.push(Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)));
+        assert_eq!(merge(&feed), [Event::Paste("vless://\n".into())]);
+    }
+}

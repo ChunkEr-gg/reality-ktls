@@ -67,6 +67,12 @@ pub(super) struct ShareLink {
     pub uuid: [u8; 16],
     pub name: ServerName<'static>,
     pub security: Security,
+    /// Every parameter as decoded, also those this client has no use for.
+    #[cfg(feature = "tui")]
+    pub query: BTreeMap<String, String>,
+    /// The name of the link, still encoded.
+    #[cfg(feature = "tui")]
+    pub fragment: String,
 }
 
 pub(super) enum Security {
@@ -88,7 +94,7 @@ impl ShareLink {
             return Err("expected one VLESS share link".into());
         }
         let link = link.strip_prefix("vless://").ok_or("expected a vless:// share link")?;
-        let link = link.split_once('#').map_or(link, |(link, _)| link);
+        let (link, _fragment) = link.split_once('#').unwrap_or((link, ""));
         let (authority, query) = link
             .split_once('?')
             .ok_or("VLESS link is missing its transport parameters")?;
@@ -178,12 +184,24 @@ impl ShareLink {
             "tls" => return Err("the TLS server path requires an empty VLESS flow".into()),
             _ => return Err("VLESS link security must be reality or tls".into()),
         };
+        #[cfg(feature = "tui")]
+        let query = {
+            // The pin in force and the server name, however they were given.
+            let mut query = params;
+            query.remove("pinnedPeerCertSha256");
+            query.insert("sni".into(), name.to_str().into_owned());
+            query
+        };
         Ok(Self {
             host: host.to_owned(),
             port,
             uuid,
             name,
             security,
+            #[cfg(feature = "tui")]
+            query,
+            #[cfg(feature = "tui")]
+            fragment: _fragment.to_owned(),
         })
     }
 }
