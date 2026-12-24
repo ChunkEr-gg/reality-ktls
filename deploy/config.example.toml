@@ -36,7 +36,8 @@ log_level = "info"            # error | warn | info | debug; client IPs are neve
 # system_ttl_secs = 60
 
 # Where client traffic may go, and how. Rule entries: a domain (also matches
-# its subdomains), an IP or CIDR (IPv6 ones do not match IPv4 destinations;
+# its subdomains), "full:NAME" (that name alone), "keyword:PART" (any name with
+# that in it), an IP or CIDR (IPv6 ones do not match IPv4 destinations;
 # write ::ffff:a.b.c.d/N or plain IPv4), "port:N" or "port:N-M", and in block only,
 # "bittorrent" (BitTorrent handshakes over TCP, DHT/tracker/uTP over UDP).
 # [outbound]
