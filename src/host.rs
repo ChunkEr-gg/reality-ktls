@@ -181,7 +181,10 @@ impl Inner {
 
     async fn look_up(self: Arc<Self>) -> io::Result<Addrs> {
         let ask = || lookup_host((self.host.as_str(), self.port));
-        let addrs: Addrs = crate::dns::or_again(ask(), || Some(ask())).await?.collect();
+        let found = crate::dns::or_again(ask(), || Some(ask())).await?;
+        #[cfg(feature = "client")]
+        let found = crate::client::around::real(&self.host, self.port, found.collect()).await?;
+        let addrs: Addrs = found.into_iter().collect();
         if addrs.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "DNS returned no addresses"));
         }

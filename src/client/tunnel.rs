@@ -329,7 +329,7 @@ async fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<Tc
         ));
     }
     if addrs.len() == 1 {
-        let s = timeout_at(deadline, TcpStream::connect(addrs[0]))
+        let s = timeout_at(deadline, crate::net::connect(addrs[0]))
             .await
             .map_err(timed_out)??;
         crate::net::tune_stream(&s);

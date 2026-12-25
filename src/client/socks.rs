@@ -604,6 +604,19 @@ async fn direct_answers(direct: Option<&direct::Datagrams>) -> io::Result<Answer
 }
 
 #[cfg(test)]
+impl Datagrams {
+    /// One plain VLESS datagram.
+    pub(super) fn for_test(wire: Vec<u8>) -> Self {
+        let stride = wire.len();
+        Self {
+            wire,
+            stride,
+            prefix: 2,
+        }
+    }
+}
+
+#[cfg(test)]
 impl Answers {
     pub(super) fn for_test() -> Self {
         let socket = DualUdp::on(Ipv4Addr::LOCALHOST.into()).unwrap();

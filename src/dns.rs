@@ -29,7 +29,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -832,6 +832,10 @@ async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAn
         (Ipv4Addr::UNSPECIFIED, 0).into()
     };
     let sock = UdpSocket::bind(bind).await.map_err(|_| Failure::Failed)?;
+    #[cfg(feature = "client")]
+    if let Some(around) = crate::client::around::current() {
+        around.tie(&sock, server).map_err(|_| Failure::Failed)?;
+    }
     sock.connect(server).await.map_err(|_| Failure::Failed)?;
     sock.send(&q).await.map_err(|_| Failure::Failed)?;
     let mut buf = [0u8; 4096];
@@ -864,7 +868,7 @@ async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAn
 async fn query_tcp(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAnswer, Failure> {
     let id = u16::from_le_bytes(crate::util::random_bytes::<2>());
     let q = build_query(id, name, qtype);
-    let mut s = TcpStream::connect(server).await.map_err(|_| Failure::Failed)?;
+    let mut s = crate::net::connect(server).await.map_err(|_| Failure::Failed)?;
     let mut framed = (q.len() as u16).to_be_bytes().to_vec();
     framed.extend_from_slice(&q);
     s.write_all(&framed).await.map_err(|_| Failure::Failed)?;

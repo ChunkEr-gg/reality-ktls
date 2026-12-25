@@ -418,13 +418,16 @@ pub async fn race_connect(addrs: Vec<SocketAddr>, he_delay: Duration, overall: D
 
 /// `race_connect` without the options of a relayed stream.
 pub async fn race_dial(addrs: Vec<SocketAddr>, he_delay: Duration, overall: Duration) -> io::Result<TcpStream> {
-    race_addresses(
-        &interleave(addrs),
-        Instant::now() + overall,
-        he_delay,
-        TcpStream::connect,
-    )
-    .await
+    race_addresses(&interleave(addrs), Instant::now() + overall, he_delay, connect).await
+}
+
+/// `TcpStream::connect`, but around the client's own TUN device.
+pub async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    #[cfg(feature = "client")]
+    if let Some(around) = crate::client::around::current() {
+        return around.connect(addr).await;
+    }
+    TcpStream::connect(addr).await
 }
 
 /// Stagger launches under one deadline. Only retire an attempt when all slots
