@@ -68,6 +68,15 @@ fn default_mac(routes: &str) -> Option<CString> {
     })
 }
 
+/// Whether a VPN takes all traffic of a Mac by halves of the address space, as
+/// OpenVPN and `wg-quick` do. Then our own connections find no default route.
+pub fn mac_has_halves(run: &Runner) -> bool {
+    [("inet", "0/1"), ("inet6", "::/1")].into_iter().any(|(family, half)| {
+        let routes = run(NETSTAT, &["-rn", "-f", family]).unwrap_or_default();
+        routes.lines().any(|line| line.split_whitespace().next() == Some(half))
+    })
+}
+
 /// The resolvers and domains in the output of `ipconfig getpacket`: what the
 /// network offered when the Mac joined it.
 fn read_offer(offer: &str) -> (Vec<IpAddr>, Vec<String>) {
@@ -133,7 +142,7 @@ mod tests {
 
     const ROUTES: &str = "Routing tables\n\nInternet:\n\
         Destination        Gateway            Flags               Netif Expire\n\
-        0/1                utun5              USc                 utun5       \n\
+        2/7                utun5              USc                 utun5       \n\
         default            link#20            UCSIg           bridge100      !\n\
         default            192.168.1.1        UGScg                 en0       \n\
         127                127.0.0.1          UCS                   lo0       \n";

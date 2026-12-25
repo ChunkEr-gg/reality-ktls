@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::services::Servers;
-use super::{PEER_V4, V4, V6};
+use super::{PEER_V4, V4, V6, network};
 use crate::client::around::{default_v6, read_resolv_conf};
 use crate::client::programs::{ROUTE, Runner};
 
@@ -16,6 +16,32 @@ use crate::client::programs::{ROUTE, Runner};
 /// next to the default route, which stays as it is.
 const EVERYTHING: [&str; 3] = ["0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/3"];
 const EVERYTHING_V6: &str = "::/1";
+/// The same for a Mac, but without 0.0.0.0 and `::`. A Mac asks for these two
+/// when it looks for its default route, and takes the most specific one that
+/// has them. If that is one to the device, a socket that is tied to another
+/// interface, like all of ours, has no route at all.
+const EVERYTHING_MAC: [&str; 9] = [
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/2",
+    "192.0.0.0/3",
+];
+/// Of all that begins with a zero byte, only NAT64 goes anywhere.
+const EVERYTHING_MAC_V6: [&str; 8] = [
+    "64:ff9b::/32",
+    "100::/8",
+    "200::/7",
+    "400::/6",
+    "800::/5",
+    "1000::/4",
+    "2000::/3",
+    "4000::/2",
+];
 const PLACEHOLDERS: &str = "198.18.0.0/15";
 
 const IFCONFIG: &str = "/sbin/ifconfig";
@@ -85,7 +111,7 @@ impl Takeover {
         let done = if self.mac { self.up_mac() } else { self.up_linux() };
         done.map_err(|error| {
             let error = match error.contains("File exists") {
-                true => "Another VPN already takes all traffic. Switch it off first.".into(),
+                true => ANOTHER_VPN.into(),
                 false => error,
             };
             match self.down() {
@@ -179,12 +205,18 @@ impl Takeover {
     }
 
     fn up_mac(&mut self) -> Result<(), String> {
+        // Ours would not collide with those.
+        if network::mac_has_halves(&self.run) {
+            return Err(ANOTHER_VPN.into());
+        }
         self.add_route(["-inet", PLACEHOLDERS])?;
-        for net in EVERYTHING {
+        for net in EVERYTHING_MAC {
             self.add_route(["-inet", net])?;
         }
         if self.has_v6 {
-            self.add_route(["-inet6", EVERYTHING_V6])?;
+            for net in EVERYTHING_MAC_V6 {
+                self.add_route(["-inet6", net])?;
+            }
         } else if (self.run)(ROUTE, &["-n", "get", "-inet6", "default"]).is_ok_and(|text| text.contains("interface:")) {
             return Err(NO_V6.into());
         }
@@ -267,6 +299,7 @@ impl Takeover {
     }
 }
 
+const ANOTHER_VPN: &str = "Another VPN already takes all traffic. Switch it off first.";
 const NO_V6: &str = "The TUN device got no IPv6 address, so that traffic would go past the client.";
 
 #[cfg(test)]
@@ -274,6 +307,7 @@ mod tests {
     use super::super::services::tests::{LAN, Mac, WIFI};
     use super::*;
     use crate::client::programs::NETWORKSETUP;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex};
 
     /// A system that writes down what it is told.
@@ -447,10 +481,9 @@ mod tests {
         let commands = system.take();
         for net in [
             "-inet 198.18.0.0/15",
-            "-inet 0.0.0.0/1",
-            "-inet 128.0.0.0/2",
+            "-inet 1.0.0.0/8",
             "-inet 192.0.0.0/3",
-            "-inet6 ::/1",
+            "-inet6 2000::/3",
         ] {
             let command = format!("/sbin/route -n add {net} -interface utun7");
             assert!(commands.contains(&command), "{commands:?}");
@@ -461,8 +494,64 @@ mod tests {
         assert_eq!(system.mac.get(WIFI), ["9.9.9.9"]);
         assert!(system.mac.get(LAN).is_empty());
         let commands = system.take();
-        assert!(commands.contains(&"/sbin/route -n delete -inet 0.0.0.0/1 -interface utun7".into()));
+        assert!(commands.contains(&"/sbin/route -n delete -inet 1.0.0.0/8 -interface utun7".into()));
         assert!(commands.contains(&"/usr/bin/killall -HUP mDNSResponder".into()));
+    }
+
+    /// Whether `net` has the address.
+    fn has(net: &str, ip: IpAddr) -> bool {
+        let number = |ip| match ip {
+            IpAddr::V4(ip) => u128::from(u32::from(ip)) << 96,
+            IpAddr::V6(ip) => ip.into(),
+        };
+        let (start, bits) = net.split_once('/').unwrap();
+        let (start, bits): (IpAddr, u32) = (start.parse().unwrap(), bits.parse().unwrap());
+        start.is_ipv4() == ip.is_ipv4() && (number(start) ^ number(ip)) >> (128 - bits) == 0
+    }
+
+    #[test]
+    fn a_mac_still_finds_its_default_route() {
+        let (system, root) = (System::default(), crate::test_dir());
+        let mut takeover = Takeover::new(system.runner(), "utun7".into(), true, root.path()).unwrap();
+        takeover.up().unwrap();
+        let commands = system.take();
+        let nets: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| command.strip_prefix("/sbin/route -n add ")?.split(' ').nth(1))
+            .collect();
+        let is_ours = |ip: IpAddr| nets.iter().any(|net| has(net, ip));
+        // It asks for these two when it looks for that route.
+        for ip in ["0.0.0.0", "::", "::1", "224.0.0.251", "fe80::1", "ff02::fb"] {
+            assert!(!is_ours(ip.parse().unwrap()), "{ip} of {nets:?}");
+        }
+        for first in 1..224 {
+            let ip = Ipv4Addr::new(first, 2, 3, 4);
+            assert!(is_ours(ip.into()), "{ip} of {nets:?}");
+        }
+        for first in (0x100..0x8000).chain([0x64]) {
+            let ip = Ipv6Addr::new(first, 0xff9b, 0, 0, 0, 0, 0, 1);
+            assert!(is_ours(ip.into()), "{ip} of {nets:?}");
+        }
+    }
+
+    #[test]
+    fn a_mac_with_another_vpn_is_left_alone() {
+        for (family, route) in [
+            ("inet", "0/1    10.8.0.1    UGSc    utun3"),
+            ("inet6", "::/1    utun3    USc    utun3"),
+        ] {
+            let (system, root) = (System::default(), crate::test_dir());
+            let inner = system.runner();
+            let run: Runner = Box::new(move |program, args| match args {
+                ["-rn", "-f", its] if *its == family => Ok(format!("Routing tables\n\n{route}\n")),
+                _ => inner(program, args),
+            });
+            let mut takeover = Takeover::new(run, "utun7".into(), true, root.path()).unwrap();
+            assert!(takeover.up().unwrap_err().contains("Another VPN"));
+            assert!(system.mac.get(WIFI).is_empty(), "nothing was changed");
+            let commands = system.take();
+            assert!(!commands.iter().any(|command| command.contains("add")), "{commands:?}");
+        }
     }
 
     #[test]
@@ -472,7 +561,7 @@ mod tests {
         let run: Runner = Box::new(move |program, args| {
             let answer = inner(program, args)?;
             Ok(match args.contains(&"add") {
-                true => "add net 0.0.0.0/1: gateway utun7: File exists\n".into(),
+                true => "add net 1.0.0.0/8: gateway utun7: File exists\n".into(),
                 false => answer,
             })
         });
