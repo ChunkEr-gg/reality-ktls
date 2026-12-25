@@ -1,6 +1,5 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
-#[allow(dead_code)] // Nobody opens a device yet.
 pub mod around;
 mod direct;
 #[cfg_attr(not(feature = "tui"), allow(dead_code))] // Only the TUI shows them.
@@ -16,7 +15,6 @@ mod socks;
 mod stats;
 #[cfg(feature = "tui")]
 mod tui;
-#[allow(dead_code)] // Nobody opens a device yet.
 mod tun;
 mod tunnel;
 
@@ -24,14 +22,14 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pool::Dialer;
 use profile::{ClientOptions, Profile};
-use route::{Route, Routes};
+use route::{Route, Routes, Routing};
 use socks::Destination;
 use stats::ClientStats;
 use tokio::io::Interest;
@@ -62,6 +60,8 @@ OPTIONS:\n\
   --http-listen LOOPBACK:PORT  optional local HTTP/CONNECT proxy listener\n\
   --tls-pin SHA256             64-hex leaf certificate pin for TLS links\n\
   --routes FILE                rules for what to block or connect to directly\n\
+  --tun                        take the traffic of the whole system, not only of\n\
+                               apps that use the proxy (needs sudo)\n\
   --no-kernel-tls              keep TLS in userspace even when SOL_TLS is available\n\
   --xudp                       multiplex SOCKS5 UDP over full-cone XUDP (<= 8192 B/pkt)\n\
   --spare-tunnels N            most tunnels to open ahead of use, 0 = none (default 16)\n\
@@ -94,8 +94,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut listen = Listen {
         socks: DEFAULT_LISTEN,
         http: None,
+        tun: None,
     };
-    let mut routes = Routes::default();
+    let mut routes = None;
+    let mut tun = false;
     let mut no_kernel = false;
     let mut opts = ClientOptions::default();
     let mut args = crate::cli::Arguments::new(args);
@@ -106,7 +108,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--tls-pin" => pin = Some(value()?),
             "--listen" => listen.socks = parse_listen("--listen", value()?)?,
             "--http-listen" => listen.http = Some(parse_listen("--http-listen", value()?)?),
-            "--routes" => routes = Routes::read(value()?.as_ref())?,
+            "--routes" => routes = Some(Routes::read(value()?.as_ref())?),
+            "--tun" if inline.is_none() => tun = true,
             "--no-kernel-tls" if inline.is_none() => no_kernel = true,
             "--xudp" if inline.is_none() => opts.xudp = true,
             "--max-connections" => {
@@ -162,7 +165,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         crate::ktls::sol::probe()
     };
-    run_proxy(
+    match tun::helper::recover() {
+        Ok(true) => crate::util::diagnostic(RECOVERED),
+        Ok(false) => {}
+        Err(error) => crate::util::diagnostic(format_args!("The DNS servers could not be restored: {error}")),
+    }
+    let link = tun.then(|| tun::helper::Link::open(true)).transpose()?;
+    listen.tun = link.as_ref().map(tun::helper::Link::setup).transpose()?;
+    // The server cannot reach what is nearby. Apps that use the proxy can
+    // avoid it for that, but nobody asks those of a whole system.
+    let routes = match (routes, &link) {
+        (Some(routes), _) => routes,
+        (None, Some(_)) => Routes::new(&Routing::default(), Path::new("/"))?,
+        (None, None) => Routes::default(),
+    };
+    let result = run_proxy(
         profile,
         opts,
         Arc::new(routes),
@@ -174,8 +191,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Event::SessionError(error) => crate::util::diagnostic(error),
         },
         shutdown_signal(),
-    )
-    .map_err(|e| e.to_string())
+    );
+    let undone = link.map_or(Ok(()), |link| link.down());
+    result.map_err(|e| e.to_string()).and(undone)
 }
 
 async fn shutdown_signal() -> io::Result<()> {
@@ -202,6 +220,8 @@ fn parse_listen(flag: &str, listen: &str) -> Result<SocketAddr, String> {
     }
     Ok(addr)
 }
+
+const RECOVERED: &str = "The last client was killed. The DNS servers of macOS are as they were before.";
 
 /// Where the client keeps what it has to remember.
 fn config_dir() -> Result<PathBuf, String> {
@@ -234,6 +254,7 @@ enum Event {
 enum Protocol {
     Socks,
     Http,
+    Tun,
 }
 
 impl Protocol {
@@ -241,15 +262,16 @@ impl Protocol {
         match self {
             Protocol::Socks => "SOCKS5",
             Protocol::Http => "HTTP proxy",
+            Protocol::Tun => "TUN",
         }
     }
 }
 
-/// Where the apps connect to.
-#[derive(Clone, Copy)]
+/// Where the traffic of apps comes in.
 struct Listen {
     socks: SocketAddr,
     http: Option<SocketAddr>,
+    tun: Option<tun::Setup>,
 }
 
 /// What every session shares, whichever thread carries it.
@@ -260,15 +282,33 @@ struct LocalProxy {
     routes: Arc<Routes>,
     limit: Arc<Semaphore>,
     report: Reporter,
+    /// For the sessions that come from a TUN device.
+    tun: Option<Arc<tun::Shared>>,
 }
 
-/// An app's connection on its way to the thread that will carry it.
+/// What an app wants, on its way to the thread that will carry it.
 struct Accepted {
-    sock: std::net::TcpStream,
-    peer: SocketAddr,
-    protocol: Protocol,
+    work: Work,
     _permit: OwnedSemaphorePermit,
     _load: Load,
+}
+
+enum Work {
+    Connection {
+        sock: std::net::TcpStream,
+        peer: SocketAddr,
+        protocol: Protocol,
+    },
+    Datagrams(tun::Datagrams),
+}
+
+impl Work {
+    fn label(&self) -> &'static str {
+        match self {
+            Work::Connection { protocol, .. } => protocol.label(),
+            Work::Datagrams(_) => Protocol::Tun.label(),
+        }
+    }
 }
 
 impl LocalProxy {
@@ -276,7 +316,7 @@ impl LocalProxy {
     fn start(&self, accepted: Accepted) {
         let proxy = self.clone();
         tokio::task::spawn_local(async move {
-            let label = accepted.protocol.label();
+            let label = accepted.work.label();
             if let Err(e) = proxy.session(accepted).await {
                 (proxy.report)(Event::SessionError(format!("{label} session: {e}")));
             }
@@ -285,18 +325,17 @@ impl LocalProxy {
 
     async fn session(&self, accepted: Accepted) -> io::Result<()> {
         // The permit and the load count last as long as the session.
-        let Accepted {
-            sock,
-            peer,
-            protocol,
-            _permit,
-            _load,
-        } = accepted;
+        let Accepted { work, _permit, _load } = accepted;
+        let (sock, peer, protocol) = match work {
+            Work::Connection { sock, peer, protocol } => (sock, peer, protocol),
+            Work::Datagrams(new) => return tun::associate(new, self).await,
+        };
         let sock = TcpStream::from_std(sock)?;
         crate::net::tune_stream(&sock);
         match protocol {
             Protocol::Socks => socks::session(sock, peer, self).await,
             Protocol::Http => http::session(sock, peer, self).await,
+            Protocol::Tun => tun::session(sock, peer, self).await,
         }
     }
 
@@ -365,10 +404,9 @@ impl LocalProxy {
                 .acquire_owned()
                 .await
                 .map_err(io::Error::other)?;
+            let work = Work::Connection { sock, peer, protocol };
             threads.carry(self, |load| Accepted {
-                sock,
-                peer,
-                protocol,
+                work,
                 _permit: permit,
                 _load: load,
             });
@@ -483,6 +521,7 @@ fn run_proxy(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build_local(Default::default())?;
+    let report: Reporter = Arc::new(report);
     let serve = async |workers: &mut WorkerThreads| {
         // Bind all listeners up front so a port conflict on --http-listen fails
         // cleanly before announcing SOCKS5 as listening.
@@ -491,16 +530,26 @@ fn run_proxy(
             Some(addr) => Some(bind(addr).await?),
             None => None,
         };
-        report(Event::Listening(socks_listener.local_addr()?));
-        if let Some(ref hl) = http_listener {
-            report(Event::HttpListening(hl.local_addr()?));
+        let mut events = vec![Event::Listening(socks_listener.local_addr()?)];
+        if let Some(listener) = &http_listener {
+            events.push(Event::HttpListening(listener.local_addr()?));
         }
+        let tell = || events.into_iter().for_each(&*report);
+        let (tun, tell) = match listen.tun {
+            // Not before all apps can connect.
+            Some(setup) => (Some(tun::Tun::open(setup).await?), Some(tell)),
+            None => {
+                tell();
+                (None, None)
+            }
+        };
         let proxy = LocalProxy {
             dialer: Dialer::new(profile, &opts, stats),
             opts,
             routes,
-            report: Arc::new(report),
+            report: Arc::clone(&report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
+            tun: tun.as_ref().map(|tun| Arc::clone(&tun.shared)),
         };
         // This runtime lives exactly as long as the proxy. Both listeners and
         // all UDP associations share the same budget, including idle tunnels.
@@ -512,12 +561,20 @@ fn run_proxy(
             }));
         }
         let threads = Threads::start(thread_count() - 1, &proxy, workers).await;
+        let http = async {
+            match http_listener {
+                Some(listener) => proxy.serve(listener, Protocol::Http, &threads).await,
+                None => Ok(()),
+            }
+        };
+        let tun = async {
+            match (tun, tell) {
+                (Some(tun), Some(tell)) => tun.serve(&proxy, &threads, tell).await,
+                _ => Ok(()),
+            }
+        };
         let socks = proxy.serve(socks_listener, Protocol::Socks, &threads);
-        if let Some(listener) = http_listener {
-            tokio::try_join!(socks, proxy.serve(listener, Protocol::Http, &threads)).map(|((), ())| ())
-        } else {
-            socks.await
-        }
+        tokio::try_join!(socks, http, tun).map(drop)
     };
     let result = runtime.block_on(async {
         let mut workers = WorkerThreads::new();
@@ -553,6 +610,7 @@ mod tests {
                 routes: Arc::default(),
                 limit: Arc::new(Semaphore::new(opts.max_connections)),
                 report: Arc::new(|_| {}),
+                tun: None,
             }
         }
 
@@ -669,6 +727,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 Listen {
                     socks: ANY,
                     http: Some(ANY),
+                    tun: None,
                 },
                 Arc::default(),
                 |_| panic!("announced listeners after shutdown was already requested or failed"),
@@ -688,6 +747,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             Listen {
                 socks: ANY,
                 http: Some(reserved.local_addr().unwrap()),
+                tun: None,
             },
             Arc::default(),
             |_| panic!("announced a partially started proxy"),
@@ -712,6 +772,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 Listen {
                     socks: ANY,
                     http: Some(ANY),
+                    tun: None,
                 },
                 Arc::default(),
                 move |event| {
@@ -764,7 +825,11 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 loopback_profile(),
                 ClientOptions::default(),
                 Arc::default(),
-                Listen { socks: ANY, http: None },
+                Listen {
+                    socks: ANY,
+                    http: None,
+                    tun: None,
+                },
                 Arc::default(),
                 move |event| match event {
                     Event::Listening(at) => listening.send(at).unwrap(),
@@ -1074,6 +1139,7 @@ uuid = "{uuid}"
                     Listen {
                         socks: ANY,
                         http: Some(ANY),
+                        tun: None,
                     },
                     shared,
                     move |event| drop(tx.send(event)),
@@ -1179,6 +1245,7 @@ uuid = "{uuid}"
                     Listen {
                         socks: ANY,
                         http: Some(ANY),
+                        tun: None,
                     },
                     shared,
                     move |event| drop(tx.send(event)),
@@ -1327,6 +1394,7 @@ uuid = "{uuid}"
                 Listen {
                     socks: ANY,
                     http: Some(ANY),
+                    tun: None,
                 },
                 Arc::default(),
                 move |ev| match ev {

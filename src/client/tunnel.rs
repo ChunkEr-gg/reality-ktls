@@ -41,6 +41,8 @@ pub enum TcpReply {
     Socks5,
     HttpConnect,
     HttpForward,
+    /// The app is connected already, as far as it knows.
+    Tun,
 }
 
 /// Why an app gets no connection, by the numbers of SOCKS5.
@@ -58,6 +60,7 @@ impl TcpReply {
         match self {
             TcpReply::Socks5 => "SOCKS5",
             TcpReply::HttpConnect | TcpReply::HttpForward => "HTTP",
+            TcpReply::Tun => "TUN",
         }
     }
 
@@ -65,7 +68,7 @@ impl TcpReply {
         match self {
             TcpReply::Socks5 => socks::reply(local, 0, None).await,
             TcpReply::HttpConnect => local.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await,
-            TcpReply::HttpForward => Ok(()),
+            TcpReply::HttpForward | TcpReply::Tun => Ok(()),
         }
     }
 
@@ -75,6 +78,7 @@ impl TcpReply {
                 let _ = socks::reply(local, status as u8, None).await;
                 return;
             }
+            (TcpReply::Tun, _) => return crate::net::set_linger_zero(local),
             (_, Status::NotAllowed) => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             _ => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         };

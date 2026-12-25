@@ -704,6 +704,7 @@ impl App {
         let listen = Listen {
             socks: self.book.listen,
             http: settings.http.then_some(settings.http_listen),
+            tun: None,
         };
         // The old one has to give up its ports first.
         let old = self.running.take().map(|old| (old.engine.socks, old.engine.http));
