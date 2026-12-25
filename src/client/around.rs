@@ -17,8 +17,10 @@ use tokio::net::{TcpSocket, TcpStream};
 use super::tun::{self, is_placeholder};
 use crate::dns::{DnsConfig, Resolver};
 
-/// For a network whose own resolver cannot be asked, because it is on this
-/// machine and asks through the device itself.
+/// For a network whose own resolver cannot be asked: it is on this machine and
+/// asks through the device itself, or the system does not allow it. A Mac lets
+/// only some programs use the local network, and the others may ask a resolver
+/// there only as long as it is the one of the system.
 pub const PUBLIC: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
 /// The network as it is without the device.
@@ -48,6 +50,8 @@ pub struct Around {
     latest: Mutex<Latest>,
     /// Held by whoever has the network looked at because of a failure.
     looking: tokio::sync::Mutex<()>,
+    /// Asks [`PUBLIC`].
+    public: Arc<Resolver>,
 }
 
 /// What the network was when it was last looked at.
@@ -109,6 +113,7 @@ impl Around {
                 outside,
             }),
             looking: tokio::sync::Mutex::default(),
+            public: resolver(vec![PUBLIC]),
         }
     }
 
@@ -236,12 +241,13 @@ impl Around {
         if found.iter().all(is_real) {
             return Ok(found);
         }
-        let ips = self
-            .outside()
-            .resolver
-            .lookup(host, None)
-            .await
-            .inspect_err(|_| self.forget())?;
+        let ips = match self.outside().resolver.lookup(host, None).await {
+            // The question could not be sent. Names that only the network
+            // knows have no placeholders, so this is not one of them.
+            Err(e) if e.kind() == io::ErrorKind::HostUnreachable => self.public.lookup(host, None).await,
+            answer => answer,
+        }
+        .inspect_err(|_| self.forget())?;
         Ok(ips.iter().map(|&ip| (ip, port).into()).collect())
     }
 }
@@ -251,15 +257,18 @@ impl Outside {
         if network.servers.is_empty() {
             network.servers.push(PUBLIC);
         }
-        let resolver = Resolver::new(DnsConfig {
-            servers: network.servers.clone(),
-            ..DnsConfig::default()
-        });
         Outside {
+            resolver: resolver(network.servers.clone()),
             network,
-            resolver: Arc::new(resolver),
         }
     }
+}
+
+fn resolver(servers: Vec<SocketAddr>) -> Arc<Resolver> {
+    Arc::new(Resolver::new(DnsConfig {
+        servers,
+        ..DnsConfig::default()
+    }))
 }
 
 /// Has a socket use this interface, whatever the routes say.
@@ -598,6 +607,41 @@ mod tests {
         assert_eq!(
             around.resolve("example.com", 443, found).await.unwrap(),
             [at("9.9.9.9:443")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_public_resolver_is_asked_only_if_the_one_nearby_cannot_be() {
+        let public = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let broken = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let [public_at, broken_at] = [&public, &broken].map(|server| server.local_addr().unwrap());
+        for (server, code) in [(public, 0), (broken, 2)] {
+            tokio::spawn(async move {
+                let mut buf = [0; 512];
+                loop {
+                    let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                    let reply = crate::dns::tests::reply(&buf[..n], code, false, &[(1, 60, vec![9, 9, 9, 9])]);
+                    server.send_to(&reply, from).await.unwrap();
+                }
+            });
+        }
+        let resolve = async |server| {
+            let network = move || Network {
+                servers: vec![server],
+                ..Network::default()
+            };
+            let around = Around {
+                public: resolver(vec![public_at]),
+                ..Around::new(own("198.18.0.1"), Box::new(network))
+            };
+            around.resolve("example.com", 443, vec![at("198.18.7.7:443")]).await
+        };
+        // No socket may send there unless it says so before.
+        let forbidden = at("255.255.255.255:53");
+        assert_eq!(resolve(forbidden).await.unwrap(), [at("9.9.9.9:443")]);
+        assert!(
+            resolve(broken_at).await.is_err(),
+            "it was asked, and that is its answer"
         );
     }
 

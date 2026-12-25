@@ -507,6 +507,11 @@ Things to know:
 - **A caching resolver on your own machine** (Linux, other than systemd-resolved): names
   that go around the server are asked at 1.1.1.1, because that resolver would ask through
   the device.
+- **macOS and the local network:** macOS 15 and later ask whether an app may use the local
+  network, except for what runs in Terminal, over SSH or as root. In another terminal
+  that may not, the client cannot ask a resolver on your network. Names that go around
+  the server are asked at 1.1.1.1 then, and your network's own names are not found. You
+  can allow it under System Settings > Privacy & Security > Local Network.
 - **Linux** needs `/dev/net/tun`, `ip` and `sudo`. If reverse path filtering is strict
   (`rp_filter = 1`), the helper makes it loose meanwhile. Only that setting stays if
   somebody kills the helper itself with `SIGKILL`; a restart brings it back.

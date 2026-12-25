@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -362,14 +362,14 @@ impl<'a> Stack<'a> {
         let reply = names::reply(question, &mut self.shared.names(), &self.proxy.routes, domains);
         match reply {
             Some(Reply::Message(answer)) => answer_app(&self.shared.device, app, site, &answer),
-            Some(Reply::Network) => {
+            Some(reply @ (Reply::Network | Reply::Direct)) => {
                 let Ok(permit) = Arc::clone(&self.questions).try_acquire_owned() else {
                     return;
                 };
                 let (shared, question) = (Arc::clone(&self.shared), question.to_vec());
                 tokio::task::spawn_local(async move {
                     let _permit: OwnedSemaphorePermit = permit;
-                    if let Ok(answer) = ask_network(question).await {
+                    if let Ok(answer) = ask_network(question, reply == Reply::Direct).await {
                         answer_app(&shared.device, app, site, &answer);
                     }
                 });
@@ -433,22 +433,16 @@ fn answer_app(device: &Device, app: SocketAddr, from: SocketAddr, data: &[u8]) {
     }
 }
 
-/// Asks the resolvers of the network what an app wants to know.
-async fn ask_network(question: Vec<u8>) -> io::Result<Vec<u8>> {
+/// Asks the resolvers of the network what an app wants to know. If they cannot
+/// be asked and a public one knows as well, that one is.
+async fn ask_network(question: Vec<u8>, is_public: bool) -> io::Result<Vec<u8>> {
     let around = around::current().ok_or(io::ErrorKind::NetworkDown)?;
     let servers = around.outside().network.servers.clone();
     let question: Arc<[u8]> = question.into();
     let ask = |server: SocketAddr| {
-        let (around, question) = (Arc::clone(&around), Arc::clone(&question));
+        let question = Arc::clone(&question);
         async move {
-            let socket = UdpSocket::bind(match server {
-                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-            })
-            .await?;
-            around.tie(&socket, server).await?;
-            socket.connect(server).await?;
-            socket.send(&question).await?;
+            let socket = crate::dns::send(server, &question).await?;
             let mut answer = vec![0; 1 << 16];
             loop {
                 let n = socket.recv(&mut answer).await?;
@@ -461,7 +455,12 @@ async fn ask_network(question: Vec<u8>) -> io::Result<Vec<u8>> {
         }
     };
     let deadline = tokio::time::Instant::now() + PATIENCE;
-    crate::net::race_addresses(&servers, deadline, NEXT_RESOLVER, ask).await
+    match crate::net::race_addresses(&servers, deadline, NEXT_RESOLVER, ask).await {
+        Err(e) if is_public && e.kind() == io::ErrorKind::HostUnreachable => {
+            crate::net::race_addresses(&[PUBLIC], deadline, NEXT_RESOLVER, ask).await
+        }
+        answer => answer,
+    }
 }
 
 /// The port of a connection, for as long as it has a session.

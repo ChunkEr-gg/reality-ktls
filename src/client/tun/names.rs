@@ -85,6 +85,8 @@ pub enum Reply {
     Message(Vec<u8>),
     /// Only the resolvers of the network know.
     Network,
+    /// They are asked first, but a public one would know as well.
+    Direct,
     /// A public resolver can tell, asked through the server.
     Public,
 }
@@ -111,7 +113,7 @@ pub fn reply(message: &[u8], names: &mut Names, routes: &Routes, local: &[String
         AAAA | SVCB | HTTPS => answer(NO_ERROR, None),
         _ => match route {
             Route::Proxy => Some(Reply::Public),
-            Route::Direct => Some(Reply::Network),
+            Route::Direct => Some(Reply::Direct),
             Route::Block => answer(NO_SUCH_NAME, None),
         },
     }
@@ -330,7 +332,7 @@ pub mod tests {
         const MX: u16 = 15;
         let mut names = Names::new(0);
         assert_eq!(ask(&mut names, "example.com", MX), Reply::Public);
-        assert_eq!(ask(&mut names, "corp.example", MX), Reply::Network);
+        assert_eq!(ask(&mut names, "corp.example", MX), Reply::Direct);
         assert_eq!(message(ask(&mut names, "ads.example", MX))[3], 0x83);
         assert_eq!(ask(&mut names, "4.4.8.8.in-addr.arpa", 12), Reply::Public);
     }

@@ -99,6 +99,8 @@ enum Failure {
     NotFound,
     Timeout,
     Failed,
+    /// The question did not even leave this machine.
+    Unsent,
 }
 
 impl From<Failure> for io::Error {
@@ -107,6 +109,7 @@ impl From<Failure> for io::Error {
             Failure::NotFound => io::Error::new(io::ErrorKind::NotFound, "no addresses"),
             Failure::Timeout => io::Error::new(io::ErrorKind::TimedOut, "dns timeout"),
             Failure::Failed => io::Error::other("dns failure"),
+            Failure::Unsent => io::Error::new(io::ErrorKind::HostUnreachable, "no way to the dns server"),
         }
     }
 }
@@ -817,8 +820,30 @@ async fn query(
             answer
         }
         Err(e) if e.kind() == io::ErrorKind::TimedOut => TypeAnswer::Failed(Failure::Timeout),
+        Err(e) if e.kind() == io::ErrorKind::HostUnreachable => TypeAnswer::Failed(Failure::Unsent),
         Err(_) => TypeAnswer::Failed(Failure::Failed),
     }
+}
+
+/// Sends a question from a socket of its own, which gets the answer. If that
+/// fails, the error is always `HostUnreachable`.
+pub async fn send(server: SocketAddr, question: &[u8]) -> io::Result<UdpSocket> {
+    let bind: SocketAddr = if server.is_ipv6() {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let sent = async {
+        let sock = UdpSocket::bind(bind).await?;
+        #[cfg(feature = "client")]
+        if let Some(around) = crate::client::around::current() {
+            around.tie(&sock, server).await?;
+        }
+        sock.connect(server).await?;
+        sock.send(question).await?;
+        Ok(sock)
+    };
+    sent.await.map_err(|_: io::Error| Failure::Unsent.into())
 }
 
 async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAnswer, Failure> {
@@ -826,18 +851,7 @@ async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAn
     // top: the usual stub-resolver defence against off-path spoofing.
     let id = u16::from_le_bytes(crate::util::random_bytes::<2>());
     let q = build_query(id, name, qtype);
-    let bind: SocketAddr = if server.is_ipv6() {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    };
-    let sock = UdpSocket::bind(bind).await.map_err(|_| Failure::Failed)?;
-    #[cfg(feature = "client")]
-    if let Some(around) = crate::client::around::current() {
-        around.tie(&sock, server).await.map_err(|_| Failure::Failed)?;
-    }
-    sock.connect(server).await.map_err(|_| Failure::Failed)?;
-    sock.send(&q).await.map_err(|_| Failure::Failed)?;
+    let sock = send(server, &q).await.map_err(|_| Failure::Unsent)?;
     let mut buf = [0u8; 4096];
     let mut wait = RESEND;
     let mut resend_at = Instant::now() + wait;
@@ -1370,6 +1384,26 @@ pub mod tests {
         let before = Instant::now();
         assert!(r.lookup("gone.example", None).await.is_err());
         assert!(Instant::now() > before, "expired: asked again");
+    }
+
+    #[tokio::test]
+    async fn a_question_that_cannot_be_sent_is_not_one_without_an_answer() {
+        // No socket may send there unless it says so before.
+        let nowhere: SocketAddr = "255.255.255.255:53".parse().unwrap();
+        let (other, _) = fake_server(vec![]).await;
+        for (servers, kind) in [
+            (vec![nowhere], io::ErrorKind::HostUnreachable),
+            (vec![nowhere, nowhere], io::ErrorKind::HostUnreachable),
+            (vec![nowhere, other], io::ErrorKind::NotFound),
+        ] {
+            let r = Arc::new(Resolver::new(DnsConfig {
+                servers,
+                ..DnsConfig::default()
+            }));
+            for only in [None, Some(Family::V4)] {
+                assert_eq!(r.lookup("some.example", only).await.unwrap_err().kind(), kind);
+            }
+        }
     }
 
     /// A failure that took the whole (default, five-second) timeout is still
