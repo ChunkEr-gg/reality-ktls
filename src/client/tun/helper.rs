@@ -22,6 +22,7 @@ use super::takeover::Takeover;
 use super::{Setup, device, network};
 use crate::client::config_dir;
 use crate::client::programs::{self, Runner};
+use crate::util::SYSTEM_PATH;
 
 /// After `client` on the command line. The path of a socket follows.
 pub const COMMAND: &str = "tun-helper";
@@ -29,8 +30,6 @@ pub const COMMAND: &str = "tun-helper";
 const STAY: &str = "stay";
 
 const MAC: bool = cfg!(target_os = "macos");
-/// Nothing that a user could have put in the way of the system's programs.
-const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
 const PROMPT: &str = "The TUN device needs the rights of an administrator.\nPassword of %p: ";
 /// How long the helper may take to come, and then for each request. A Mac
 /// runs a program or two for each of its network services.
@@ -70,7 +69,7 @@ fn detach(socket: &str) -> Result<(), String> {
         .args(["client", COMMAND, socket, STAY])
         .current_dir("/")
         .env_clear()
-        .env("PATH", PATH)
+        .env("PATH", SYSTEM_PATH)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
