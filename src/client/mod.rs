@@ -1,7 +1,7 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
 mod direct;
-#[allow(dead_code)] // Nothing shows them yet.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // Only the TUI shows them.
 mod flows;
 mod hello;
 mod http;
@@ -156,7 +156,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     run_proxy(
         profile,
         opts,
-        routes,
+        Arc::new(routes),
         listen,
         Arc::default(),
         |event| match event {
@@ -446,7 +446,7 @@ async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 fn run_proxy(
     profile: Profile,
     opts: ClientOptions,
-    routes: Routes,
+    routes: Arc<Routes>,
     listen: Listen,
     stats: Arc<ClientStats>,
     report: impl Fn(Event) + Send + Sync + 'static,
@@ -470,7 +470,7 @@ fn run_proxy(
         let proxy = LocalProxy {
             dialer: Dialer::new(profile, &opts, stats),
             opts,
-            routes: Arc::new(routes),
+            routes,
             report: Arc::new(report),
             limit: Arc::new(Semaphore::new(opts.max_connections)),
         };
@@ -637,7 +637,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             let result = run_proxy(
                 loopback_profile(),
                 ClientOptions::default(),
-                Routes::default(),
+                Arc::default(),
                 Listen {
                     socks: ANY,
                     http: Some(ANY),
@@ -656,7 +656,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         let error = run_proxy(
             loopback_profile(),
             ClientOptions::default(),
-            Routes::default(),
+            Arc::default(),
             Listen {
                 socks: ANY,
                 http: Some(reserved.local_addr().unwrap()),
@@ -680,7 +680,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                     max_connections: 1,
                     ..ClientOptions::default()
                 },
-                Routes::default(),
+                Arc::default(),
                 Listen {
                     socks: ANY,
                     http: Some(ANY),
@@ -735,7 +735,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
             run_proxy(
                 loopback_profile(),
                 ClientOptions::default(),
-                Routes::default(),
+                Arc::default(),
                 Listen { socks: ANY, http: None },
                 Arc::default(),
                 move |event| match event {
@@ -1042,7 +1042,7 @@ uuid = "{uuid}"
                 run_proxy(
                     Profile::parse(&link, Some(&pin)).unwrap(),
                     ClientOptions::default(),
-                    Routes::default(),
+                    Arc::default(),
                     Listen {
                         socks: ANY,
                         http: Some(ANY),
@@ -1147,7 +1147,7 @@ uuid = "{uuid}"
                         idle_timeout: Duration::from_secs(1),
                         ..ClientOptions::default()
                     },
-                    Routes::default(),
+                    Arc::default(),
                     Listen {
                         socks: ANY,
                         http: Some(ANY),
@@ -1295,7 +1295,7 @@ uuid = "{uuid}"
             run_proxy(
                 profile,
                 opts,
-                Routes::default(),
+                Arc::default(),
                 Listen {
                     socks: ANY,
                     http: Some(ANY),

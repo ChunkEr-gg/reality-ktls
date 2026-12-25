@@ -11,6 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::super::route::{Routes, Routing};
 use super::super::{ClientOptions, ClientStats, Listen, Profile, parse_listen};
+use super::connections::Connections;
 use super::engine::Engine;
 use super::input::Input;
 use super::probe::{self, Report};
@@ -108,6 +109,7 @@ pub enum Modal {
     Routing(Form),
     Delete(usize),
     Update,
+    Connections(Connections),
 }
 
 pub struct Form {
@@ -351,7 +353,8 @@ impl App {
                 self.later(Work::Proxy(!on), "Changing the system proxy.");
             }
             KeyCode::Char('u') => self.update_key(),
-            KeyCode::Char('t' | 'p') => self.complain("Connect first: select a profile and press Enter."),
+            KeyCode::Char('c') if connected => self.open_connections(),
+            KeyCode::Char('t' | 'p' | 'c') => self.complain("Connect first: select a profile and press Enter."),
             KeyCode::Char('q') => self.later(Work::Quit, "Closing."),
             _ => {}
         }
@@ -362,6 +365,7 @@ impl App {
             Some(Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form)) => {
                 form.insert(text);
             }
+            Some(Modal::Connections(connections)) => connections.paste(text),
             Some(Modal::Delete(_) | Modal::Update) => {}
             None if self.filtering => {
                 self.filter.insert(text);
@@ -385,6 +389,12 @@ impl App {
                     _ => self.modal = Some(modal),
                 };
             }
+            Modal::Connections(connections) => {
+                if connections.key(key) {
+                    self.modal = Some(modal);
+                }
+                return;
+            }
             Modal::Import(form) => {
                 if key.code == KeyCode::Char('v') && form.focus == 0 && form.text(0).is_empty() {
                     self.clipboard_key(form);
@@ -407,7 +417,7 @@ impl App {
             Modal::Edit(form, i) => self.edit(form, *i),
             Modal::Settings(form) => self.change_settings(form),
             Modal::Routing(form) => self.change_routing(form),
-            Modal::Delete(_) | Modal::Update => Ok(()),
+            Modal::Delete(_) | Modal::Update | Modal::Connections(_) => Ok(()),
         };
         if let (Err(error), Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form)) =
             (result, &mut modal)
@@ -806,6 +816,15 @@ impl App {
         self.test = Test::Asking(answer);
     }
 
+    fn open_connections(&mut self) {
+        let Some(Running { engine, .. }) = &self.running else {
+            return;
+        };
+        let mut connections = Connections::open(&engine.stats, &engine.routes);
+        connections.refresh(Instant::now());
+        self.modal = Some(Modal::Connections(connections));
+    }
+
     fn socks(&self) -> Option<SocketAddr> {
         self.running.as_ref().map(|running| running.engine.socks)
     }
@@ -899,7 +918,11 @@ impl App {
             if let Some(last) = errors.last() {
                 running.last_error = Some(last.clone());
             }
-            news = running.traffic.sample(now, &running.engine.stats) || !errors.is_empty();
+            let sampled = running.traffic.sample(now, &running.engine.stats);
+            if sampled && let Some(Modal::Connections(connections)) = &mut self.modal {
+                connections.refresh(now);
+            }
+            news = sampled || !errors.is_empty();
             finished = running.engine.finished();
         }
         for error in errors {
@@ -908,6 +931,9 @@ impl App {
         if finished && let Some(running) = self.running.take() {
             news = true;
             self.test = Test::None;
+            if let Some(Modal::Connections(_)) = self.modal {
+                self.modal = None;
+            }
             if let Err(error) = self.set_proxy(false) {
                 self.complain(error);
             }
@@ -946,21 +972,21 @@ impl App {
 
     fn record(&mut self, text: &str) {
         let text = text.replace(char::is_control, " ");
-        self.log.push_back(format!("{} {text}", clock()));
+        self.log.push_back(format!("{} {text}", clock(Duration::ZERO)));
         if self.log.len() > MAX_LOG {
             self.log.pop_front();
         }
     }
 }
 
-/// The local time of day.
-fn clock() -> String {
+/// The local time of day so long ago.
+pub fn clock(ago: Duration) -> String {
     let mut local = std::mem::MaybeUninit::<libc::tm>::zeroed();
     // SAFETY: `time` takes a null pointer. `localtime_r` writes only to the
     // value it gets, for which all zeros are valid too, should it fail.
     let local = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        libc::localtime_r(&now, local.as_mut_ptr());
+        let time = libc::time(std::ptr::null_mut()) - ago.as_secs() as libc::time_t;
+        libc::localtime_r(&time, local.as_mut_ptr());
         local.assume_init()
     };
     format!("{:02}:{:02}:{:02}", local.tm_hour, local.tm_min, local.tm_sec)
@@ -968,6 +994,8 @@ fn clock() -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use super::super::super::route::Route;
+    use super::super::connections::tests as connections;
     use super::super::engine::tests::closed;
     use super::super::sysproxy::tests::{HTTP_KINDS, Mac, SOCKS_KIND};
     use super::*;
@@ -1079,6 +1107,42 @@ pub mod tests {
         let book = f.dir.path().join("book");
         drop(f.app);
         assert_eq!(Store::open_at(book).unwrap().1.profiles.len(), 3);
+    }
+
+    #[test]
+    fn connections_are_noted_only_while_the_list_is_open() {
+        let mut f = fixture(&[REALITY]);
+        f.press(KeyCode::Char('c'));
+        assert!(f.app.modal.is_none() && f.notice().starts_with("Connect first"));
+        f.press(KeyCode::Enter);
+        let stats = Arc::clone(&f.app.running.as_ref().unwrap().engine.stats);
+        let tcp = |name: &str| connections::open(&stats, 1, "HTTP", connections::to(name), Route::Proxy);
+        let names = |f: &Fixture| match &f.app.modal {
+            Some(Modal::Connections(list)) => list.rows.iter().map(|row| row.destination()).collect(),
+            _ => vec!["it is closed".into()],
+        };
+        drop(tcp("before"));
+        let _open = tcp("open");
+        f.press(KeyCode::Char('C'));
+        assert_eq!(names(&f), ["open:443"]);
+        drop(tcp("later"));
+        // It looks again as often as the other numbers change.
+        assert!(!f.app.tick(Instant::now()));
+        assert_eq!(names(&f), ["open:443"]);
+        assert!(f.app.tick(Instant::now() + TICK));
+        assert_eq!(names(&f), ["later:443", "open:443"]);
+        f.press(KeyCode::Char('c'));
+        assert!(f.app.modal.is_none());
+        drop(tcp("closed"));
+        f.press(KeyCode::Char('c'));
+        assert_eq!(names(&f), ["open:443"]);
+        f.press(KeyCode::Char('/'));
+        f.app.paste("ope");
+        f.press(KeyCode::Char('n'));
+        f.press(KeyCode::Esc);
+        assert_eq!(names(&f), ["open:443"]);
+        f.press(KeyCode::Esc);
+        assert!(f.app.modal.is_none());
     }
 
     #[test]
