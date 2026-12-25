@@ -504,7 +504,19 @@ where
     }
 }
 
-/// An unconnected dual-stack UDP socket bound to [::]:0 (falls back to
+/// A port for a socket of both families, or 0 if the system finds a good one
+/// itself. A Mac looks only whether IPv6 has it (`in6_pcblookup_local`). If
+/// an IPv4 socket has it too, that one gets what comes by IPv4. For IPv4, it
+/// looks at the sockets of both families.
+fn free_udp_port() -> io::Result<u16> {
+    if cfg!(target_os = "linux") {
+        return Ok(0);
+    }
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    Ok(sock.local_addr()?.port())
+}
+
+/// An unconnected dual-stack UDP socket on a free port of [::] (falls back to
 /// 0.0.0.0:0 when IPv6 is unavailable). Sends to IPv4 destinations use
 /// v4-mapped addresses transparently; `recv_batch` gives sources un-mapped.
 pub struct DualUdp {
@@ -605,7 +617,14 @@ impl DualUdp {
         let dual = || -> io::Result<std::net::UdpSocket> {
             let fd = new_socket(libc::AF_INET6, libc::SOCK_DGRAM)?;
             setsockopt_int(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)?;
-            bind_fd(&fd, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
+            // Somebody else can be faster.
+            let mut tries = 5;
+            while let Err(e) = bind_fd(&fd, SocketAddr::from((Ipv6Addr::UNSPECIFIED, free_udp_port()?))) {
+                tries -= 1;
+                if tries == 0 || e.kind() != io::ErrorKind::AddrInUse {
+                    return Err(e);
+                }
+            }
             Ok(std::net::UdpSocket::from(fd))
         };
         let (std_sock, v6) = match dual() {
@@ -1681,6 +1700,21 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// On a Mac that takes more than asking for any port.
+    #[tokio::test]
+    async fn a_dual_stack_socket_shares_its_port_with_nobody() {
+        let port = |sock: &std::net::UdpSocket| sock.local_addr().unwrap().port();
+        let others: Vec<_> = (0..50)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let taken: Vec<_> = others.iter().map(port).collect();
+        // There are 16,000 ports to choose from, so chance would hit about 6.
+        for _ in 0..2000 {
+            let own = DualUdp::bind().unwrap().sock.local_addr().unwrap().port();
+            assert!(!taken.contains(&own));
+        }
     }
 
     #[tokio::test]
