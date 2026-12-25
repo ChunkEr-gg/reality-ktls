@@ -481,6 +481,32 @@ def settings_of_mac():
     return routes, {service: run("networksetup", "-getdnsservers", service) for service in services}
 
 
+@contextlib.contextmanager
+def explained():
+    """Shows how things are when something fails: nobody can look at a Mac of
+    GitHub later."""
+    try:
+        yield
+    except BaseException:
+        if sys.platform == "darwin":
+            routes = ""
+            for command in ("ifconfig", "scutil --dns", "netstat -rn"):
+                routes = subprocess.run(command.split(), stdout=subprocess.PIPE, text=True).stdout
+                print(f"$ {command}\n{routes}", file=sys.stderr)
+            for name in sorted({line.split()[3] for line in routes.splitlines() if line.startswith("default")}):
+                result = "connected"
+                try:
+                    with socket.socket() as sock:
+                        sock.settimeout(5)
+                        # IP_BOUND_IF, as the client does it.
+                        sock.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(name))
+                        sock.connect(("1.1.1.1", 443))
+                except OSError as error:
+                    result = error
+                print(f"1.1.1.1 through {name}: {result}", file=sys.stderr, flush=True)
+        raise
+
+
 def here(work, binary, pin, borrowed):
     """Without namespaces: the server is on this computer as well, and only
     knows where the site is."""
@@ -512,7 +538,7 @@ def here(work, binary, pin, borrowed):
             sock.sendall(b"HEAD / HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
             assert sock.recv(5) == b"HTTP/"
 
-    with contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as stack, explained():
         def start(*args, **options):
             process = subprocess.Popen([binary, *args], cwd=work, stderr=subprocess.PIPE, text=True, **options)
             stack.callback(end, process)
