@@ -93,7 +93,9 @@ pub struct Setup {
 /// What the threads of the client share about the device.
 pub struct Shared {
     device: Device,
-    nat: Mutex<Nat>,
+    /// For IPv4 and IPv6. The port of a connection says nothing about its
+    /// family, and a late packet may come for one that is long over.
+    nats: [Mutex<Nat>; 2],
     names: Mutex<Names>,
 }
 
@@ -101,13 +103,15 @@ impl Shared {
     fn new(device: OwnedFd) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Shared {
             device: Device::new(device)?,
-            nat: Mutex::default(),
+            nats: Default::default(),
             names: Mutex::new(Names::new(u32::from_le_bytes(crate::util::random_bytes()))),
         }))
     }
 
-    fn nat(&self) -> MutexGuard<'_, Nat> {
-        self.nat.lock().expect("a panic ends the whole program")
+    /// The one for the family of `peer`, with which connections come back.
+    fn nat(&self, peer: SocketAddr) -> MutexGuard<'_, Nat> {
+        let nat = &self.nats[usize::from(peer.is_ipv6())];
+        nat.lock().expect("a panic ends the whole program")
     }
 
     fn names(&self) -> MutexGuard<'_, Names> {
@@ -294,7 +298,7 @@ impl<'a> Stack<'a> {
             return refuse(packet);
         };
         if head.from == listener && head.to.ip() == PEERS[family] {
-            let ends = self.shared.nat().ends(head.to.port());
+            let ends = self.shared.nat(head.to).ends(head.to.port());
             if let Some(ends) = ends {
                 head.readdress(packet, ends.site, ends.app);
                 device.write(packet);
@@ -308,7 +312,7 @@ impl<'a> Stack<'a> {
             app: head.from,
             site: head.to,
         };
-        let port = self.shared.nat().port(ends, head.opens(), Instant::now());
+        let port = self.shared.nat(head.to).port(ends, head.opens(), Instant::now());
         let Some(port) = port else {
             return refuse(packet);
         };
@@ -462,11 +466,11 @@ async fn ask_network(question: Vec<u8>) -> io::Result<Vec<u8>> {
 }
 
 /// The port of a connection, for as long as it has a session.
-struct Port<'a>(&'a Shared, u16);
+struct Port<'a>(&'a Shared, SocketAddr);
 
 impl Drop for Port<'_> {
     fn drop(&mut self) {
-        self.0.nat().close(self.1, Instant::now());
+        self.0.nat(self.1).close(self.1.port(), Instant::now());
     }
 }
 
@@ -475,13 +479,13 @@ pub async fn session(sock: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> i
     let ends = |shared: &Shared| {
         // Others nearby may find the listener as well.
         let known = PEERS.contains(&peer.ip());
-        known.then(|| shared.nat().accept(peer.port())).flatten()
+        known.then(|| shared.nat(peer).accept(peer.port())).flatten()
     };
     let Some((shared, ends)) = proxy.tun.as_ref().and_then(|shared| Some((shared, ends(shared)?))) else {
         crate::net::set_linger_zero(&sock);
         return Ok(());
     };
-    let _port = Port(shared, peer.port());
+    let _port = Port(shared, peer);
     if is_resolver(ends.site) {
         let proxy = LocalProxy {
             routes: Arc::default(),
@@ -677,7 +681,7 @@ mod tests {
                 let (more, packet) = system.receive().await;
                 assert_eq!((more.from, more.to), (head.from, listener));
                 assert_eq!(more.data(&packet), b"data");
-                let ends = shared.nat().accept(head.from.port()).unwrap();
+                let ends = shared.nat(head.from).accept(head.from.port()).unwrap();
                 assert_eq!((ends.app, ends.site), (app, site));
             }
         })
@@ -729,6 +733,36 @@ mod tests {
             let error = tokio::io::AsyncReadExt::read_u8(&mut app.unwrap()).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         }
+    }
+
+    #[tokio::test]
+    async fn connections_of_the_two_families_do_not_mix() {
+        let (system, shared) = device();
+        let proxy = proxy(loopback_profile(), ClientOptions::default(), Arc::default(), &shared);
+        let v6 = ["[fd6e:6f72:7468::1]:50000", "[2001:4860::8]:443"].map(at);
+        let mut last = 0;
+        during(&proxy, system, async |system| {
+            system.send(&tcp(v6[0], v6[1], SYNCHRONIZE, b""));
+            system.receive().await;
+            for site in ["8.8.8.8:443", "8.8.4.4:443"] {
+                system.send(&tcp(at(APP), at(site), SYNCHRONIZE, b""));
+                last = system.receive().await.0.from.port();
+            }
+            // Something late about a connection that is long over, whose port
+            // is one of the other family now.
+            let late = SocketAddr::new(PEERS[1], last);
+            system.send(&tcp(at(LISTENER[1]), late, ACKNOWLEDGE, b""));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(system.next().is_none());
+        })
+        .await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = TcpStream::connect(listener.local_addr().unwrap());
+        let (_app, accepted) = tokio::join!(connect, listener.accept());
+        let stranger = SocketAddr::new(PEERS[1], last);
+        session(accepted.unwrap().0, stranger, &proxy).await.unwrap();
+        let own = SocketAddr::new(PEERS[0], last);
+        assert!(shared.nat(own).accept(last).is_some(), "nobody else took it");
     }
 
     #[tokio::test]
