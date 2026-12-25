@@ -149,6 +149,17 @@ def check_udp(proxy, port):
             assert sock.recvfrom(65535)[0] == header + payload, f"UDP datagram of {size} bytes"
 
 
+def check_udp_at(address):
+    """Without any proxy that the app knows of."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(5)
+        for size in (1, 1200, 8000):
+            data = os.urandom(size)
+            sock.sendto(data, address)
+            answer, peer = sock.recvfrom(65535)
+            assert (answer, peer) == (data, address), (len(answer), peer)
+
+
 def check_blocked(proxy):
     try:
         socks(proxy, 1, 9)[0].close()
@@ -161,7 +172,7 @@ def check_blocked(proxy):
 class Screen:
     """The client in a terminal of its own."""
 
-    def __init__(self, stack, binary, *args, cwd):
+    def __init__(self, stack, binary, *args, cwd, path="", **options):
         self.fd, terminal = pty.openpty()
         stack.callback(os.close, self.fd)
         stack.callback(os.close, terminal)
@@ -175,9 +186,9 @@ class Screen:
         self._stop = threading.Event()
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("4H", 24, 80, 0, 0))
         self.before = termios.tcgetattr(terminal)
-        env = {"PATH": "", "HOME": str(cwd), "TERM": "xterm-256color"}
+        env = {"PATH": path, "HOME": str(cwd), "TERM": "xterm-256color"}
         self.process = subprocess.Popen([binary, *args], cwd=cwd, env=env, stdin=terminal, stdout=terminal,
-                                        stderr=terminal, start_new_session=True)
+                                        stderr=terminal, start_new_session=True, **options)
         # Drain the PTY continuously like a real terminal: macOS has a 1 KiB
         # PTY output buffer, so an unread frame blocks the TUI before it polls keys.
         self._reader = threading.Thread(target=self._pump, daemon=True)
