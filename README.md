@@ -60,7 +60,7 @@ only reaches public releases.
 
 ### Manual download
 
-The [`v2.0.0-alpha.6` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.6)
+The [`v2.0.0-alpha.7` prerelease](https://github.com/ChunkEr-gg/reality-ktls/releases/tag/v2.0.0-alpha.7)
 has one archive for each platform. Each contains a single executable, `reality-ktls`:
 
 | Archive                                   | Contents                                        |
@@ -83,7 +83,7 @@ build on `main` at the commit tagged by the prerelease:
 
 ```sh
 archive=reality-ktls-client-macos-arm64.tar.gz  # the one you downloaded
-release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.6 --jq .sha) &&
+release_commit=$(gh api repos/ChunkEr-gg/reality-ktls/commits/v2.0.0-alpha.7 --jq .sha) &&
 gh attestation verify "$archive" --bundle provenance.sigstore.json \
   --repo ChunkEr-gg/reality-ktls --source-ref refs/heads/main \
   --source-digest "${release_commit:?}" \
