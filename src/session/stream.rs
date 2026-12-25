@@ -2066,9 +2066,10 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_batch_counts_what_arrived() {
         // Too much for the buffers in between: the sender is still busy with a
-        // batch when the peer has read some of its records. macOS loopback keeps
-        // a larger minimum socket buffer than SO_SNDBUF=4096 requests.
-        const RECORDS: usize = if cfg!(target_os = "linux") { 6 } else { 16 };
+        // batch when the peer has read some of its records. A Mac takes far more
+        // at times than it was told to, so only Linux is sure to be busy then.
+        const LINUX: bool = cfg!(target_os = "linux");
+        const RECORDS: usize = if LINUX { 6 } else { 64 };
         let data = vec![7; RECORDS * MAX_PLAINTEXT - 2];
         let (from, _origin) = holding(&data).await;
         let small = 4096;
@@ -2090,10 +2091,8 @@ mod tests {
         let arrived = opened(wire).0.len() - 2;
         assert_eq!(arrived, 3 * MAX_PLAINTEXT - 2);
         let sent = sent.get();
-        assert!(
-            (arrived..data.len()).contains(&sent),
-            "{arrived} bytes arrived, {sent} counted"
-        );
+        assert!(arrived <= sent, "{arrived} bytes arrived, {sent} counted");
+        assert!(sent < data.len() || !LINUX, "nothing was left to cancel");
     }
 
     #[tokio::test]
