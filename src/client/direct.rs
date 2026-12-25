@@ -1,10 +1,13 @@
 //! Connections that go straight to their destination, as if there were no
 //! client. So they have none of its timeouts while both sides are there.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -12,6 +15,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::around::{self, Around};
 use super::flows::Open;
 use super::profile::ClientOptions;
 use super::socks::{self, AnswerBatch, Destination};
@@ -93,9 +97,9 @@ async fn connect((address, port): &Destination, limit: Duration) -> io::Result<T
 /// local network and the search domains count too.
 async fn lookup(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let found = tokio::net::lookup_host((name, port)).await;
-    let addrs: Vec<_> = found
-        .map_err(|e| io::Error::new(io::ErrorKind::HostUnreachable, e))?
-        .collect();
+    let unknown = |e| io::Error::new(io::ErrorKind::HostUnreachable, e);
+    let found = found.map_err(unknown)?.collect();
+    let addrs = around::real(name, port, found).await.map_err(unknown)?;
     if addrs.is_empty() {
         return Err(io::ErrorKind::HostUnreachable.into());
     }
@@ -130,20 +134,17 @@ async fn relay(local: &TcpStream, remote: &TcpStream, flow: &Open, idle: Duratio
 const MAX_NAMES: usize = 64;
 const LOOKUP: Duration = Duration::from_secs(10);
 
-/// The datagrams of one association that the server does not get. They all
-/// have one socket, so every destination sees the app at the same port.
+/// The datagrams of one association that the server does not get.
 pub(super) struct Datagrams {
-    socket: Rc<DualUdp>,
+    sockets: Rc<Sockets>,
     /// What goes to names, which have to be looked up first.
     names: HashMap<Destination, mpsc::Sender<socks::Datagrams>>,
 }
 
 impl Datagrams {
     pub(super) fn bind() -> io::Result<Self> {
-        let socket = DualUdp::bind()?;
-        socket.expect_bursts();
         Ok(Datagrams {
-            socket: Rc::new(socket),
+            sockets: Rc::new(Sockets::new(around::current())?),
             names: HashMap::new(),
         })
     }
@@ -155,7 +156,7 @@ impl Datagrams {
             Address::V6(ip) => (*ip).into(),
             Address::Domain(_) => return self.send_to_name(dest, data, tasks).await,
         };
-        send(&self.socket, &data, SocketAddr::new(ip, dest.1)).await;
+        self.sockets.send(&data, SocketAddr::new(ip, dest.1)).await;
     }
 
     async fn send_to_name(&mut self, dest: Destination, data: socks::Datagrams, tasks: &mut JoinSet<()>) {
@@ -173,14 +174,14 @@ impl Datagrams {
         let (tx, mut rx) = mpsc::channel(socks::UDP_QUEUE);
         let _ = tx.try_send(data);
         self.names.insert(dest.clone(), tx);
-        let socket = Rc::clone(&self.socket);
+        let sockets = Rc::clone(&self.sockets);
         tasks.spawn_local(async move {
             let (Address::Domain(name), port) = &dest else { return };
             let Ok(Ok(addrs)) = timeout(LOOKUP, lookup(name, *port)).await else {
                 return;
             };
             while let Ok(Some(data)) = timeout(tunnel::UDP_IDLE, rx.recv()).await {
-                send(&socket, &data, addrs[0]).await;
+                sockets.send(&data, addrs[0]).await;
             }
         });
     }
@@ -198,13 +199,104 @@ impl Datagrams {
             }
             answers
         };
-        self.socket.recv_batch(pack).await
+        self.sockets.receive(pack).await
     }
 }
 
-async fn send(socket: &DualUdp, data: &socks::Datagrams, to: SocketAddr) {
-    let packets: Vec<_> = data.packets().collect();
-    socket.send_all(&packets, to).await;
+/// A socket with the interface it is tied to.
+type Tied = (CString, Rc<DualUdp>);
+
+/// One socket for all destinations, so that each sees the app at the same
+/// port. Those that the TUN device would get have another one around it.
+struct Sockets {
+    socket: DualUdp,
+    around: Option<Arc<Around>>,
+    /// For IPv4 and IPv6.
+    tied: RefCell<[Option<Tied>; 2]>,
+    /// Another one is there to wait for.
+    changed: Notify,
+    /// Which addresses the device would get.
+    taken: RefCell<HashMap<IpAddr, bool>>,
+}
+
+impl Sockets {
+    fn new(around: Option<Arc<Around>>) -> io::Result<Self> {
+        let socket = DualUdp::bind()?;
+        socket.expect_bursts();
+        Ok(Sockets {
+            socket,
+            around,
+            tied: RefCell::default(),
+            changed: Notify::new(),
+            taken: RefCell::default(),
+        })
+    }
+
+    async fn send(&self, data: &socks::Datagrams, to: SocketAddr) {
+        let tied = match &self.around {
+            Some(around) if self.is_taken(around, to) => match self.tied(around, to) {
+                Ok(socket) => Some(socket),
+                // Lost, as anywhere else without a network.
+                Err(_) => return around.forget(),
+            },
+            _ => None,
+        };
+        let packets: Vec<_> = data.packets().collect();
+        let socket = tied.as_deref().unwrap_or(&self.socket);
+        socket.send_all(&packets, to).await;
+    }
+
+    fn is_taken(&self, around: &Around, to: SocketAddr) -> bool {
+        const MOST: usize = 1024;
+        let mut taken = self.taken.borrow_mut();
+        if taken.len() >= MOST {
+            taken.clear();
+        }
+        *taken.entry(to.ip()).or_insert_with(|| around.is_taken(to))
+    }
+
+    fn tied(&self, around: &Around, to: SocketAddr) -> io::Result<Rc<DualUdp>> {
+        let device = around.device(to).ok_or(io::ErrorKind::NetworkUnreachable)?;
+        let tied = &mut self.tied.borrow_mut()[usize::from(to.is_ipv6())];
+        if let Some((now, socket)) = tied
+            && *now == device
+        {
+            return Ok(Rc::clone(socket));
+        }
+        let socket = DualUdp::bind()?;
+        socket.expect_bursts();
+        around::bind_to_device(&socket.sock, &device, socket.v6)?;
+        let socket = Rc::new(socket);
+        *tied = Some((device, Rc::clone(&socket)));
+        self.changed.notify_one();
+        Ok(socket)
+    }
+
+    async fn receive<T>(&self, take: impl Fn(&[(&[u8], SocketAddr)]) -> T) -> io::Result<T> {
+        if self.around.is_none() {
+            return self.socket.recv_batch(take).await;
+        }
+        let of = async |i: usize| {
+            let socket = self.tied.borrow()[i].as_ref().map(|(_, socket)| Rc::clone(socket));
+            match socket {
+                Some(socket) => socket.recv_batch(&take).await,
+                None => std::future::pending().await,
+            }
+        };
+        loop {
+            let (i, answers) = tokio::select! {
+                answers = self.socket.recv_batch(&take) => return answers,
+                () = self.changed.notified() => continue,
+                answers = of(0) => (0, answers),
+                answers = of(1) => (1, answers),
+            };
+            if answers.is_ok() {
+                return answers;
+            }
+            // Its interface is gone, perhaps. The next datagram gets another.
+            self.tied.borrow_mut()[i] = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,6 +311,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::mpsc;
 
+    use crate::client::around::{Around, Network};
     use crate::client::flows::List;
     use crate::client::profile::ClientOptions;
     use crate::client::route::{Route, Routes, Routing};
@@ -596,6 +689,58 @@ mod tests {
             assert_eq!(listed, expected);
             assert!(flows.iter().all(|flow| flow.ended.get().is_some()));
         }
+    }
+
+    #[tokio::test]
+    async fn datagrams_go_around_the_device() {
+        const LOOPBACK: &std::ffi::CStr = if cfg!(target_os = "macos") { c"lo0" } else { c"lo" };
+        // Loopback plays the device, and then its own way around.
+        let device = Arc::new(std::sync::Mutex::new(Some(LOOPBACK.to_owned())));
+        let now = Arc::clone(&device);
+        let network = move || Network {
+            devices: [now.lock().unwrap().clone(), None],
+            ..Network::default()
+        };
+        let own = |ip: &str| [ip.parse().unwrap(), "fd00::1".parse().unwrap()];
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = echo.local_addr().unwrap();
+        let data = |text: &[u8]| {
+            let wire = [&(text.len() as u16).to_be_bytes()[..], text].concat();
+            super::socks::Datagrams::for_test(wire)
+        };
+        let mut buf = [0; 9];
+
+        let around = Arc::new(Around::new(own("127.0.0.1"), Box::new(network)));
+        let sockets = super::Sockets::new(Some(Arc::clone(&around))).unwrap();
+        let plain = sockets.socket.sock.local_addr().unwrap().port();
+        sockets.send(&data(b"one"), to).await;
+        let (_, first) = echo.recv_from(&mut buf).await.unwrap();
+        assert_ne!(first.port(), plain);
+        sockets.send(&data(b"two"), to).await;
+        let (_, second) = echo.recv_from(&mut buf).await.unwrap();
+        assert_eq!(first, second, "it has one port");
+
+        // An answer, while nothing else happens, to a socket that is new.
+        *device.lock().unwrap() = None;
+        around.forget();
+        sockets.send(&data(b"lost"), to).await;
+        *device.lock().unwrap() = Some(LOOPBACK.to_owned());
+        around.forget();
+        let answered = async {
+            sockets.send(&data(b"three"), to).await;
+            let (n, from) = echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"three");
+            echo.send_to(b"answer", from).await.unwrap();
+        };
+        let count = |batch: &[(&[u8], SocketAddr)]| batch.iter().map(|(data, from)| (data.to_vec(), *from)).collect();
+        let (answers, ()): (std::io::Result<Vec<_>>, _) = tokio::join!(sockets.receive(count), answered);
+        assert_eq!(answers.unwrap(), [(b"answer".to_vec(), to)]);
+
+        let other = Around::new(own("198.18.0.1"), Box::new(Network::default));
+        let sockets = super::Sockets::new(Some(Arc::new(other))).unwrap();
+        sockets.send(&data(b"near"), to).await;
+        let (_, from) = echo.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from.port(), sockets.socket.sock.local_addr().unwrap().port());
     }
 
     #[tokio::test]

@@ -1,5 +1,7 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
+#[allow(dead_code)] // Nobody opens a device yet.
+pub mod around;
 mod direct;
 #[cfg_attr(not(feature = "tui"), allow(dead_code))] // Only the TUI shows them.
 mod flows;
