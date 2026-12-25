@@ -9,7 +9,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpSocket, TcpStream};
@@ -17,9 +17,6 @@ use tokio::net::{TcpSocket, TcpStream};
 use super::tun::{self, is_placeholder};
 use crate::dns::{DnsConfig, Resolver};
 
-/// How long the client takes the network for what it was. Failures end that
-/// at once. A Mac has to run some programs to look at it.
-const LATEST: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 30 } else { 2 });
 /// For a network whose own resolver cannot be asked, because it is on this
 /// machine and asks through the device itself.
 pub const PUBLIC: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
@@ -46,12 +43,21 @@ pub struct Outside {
 pub struct Around {
     /// The addresses of the TUN device.
     own: [IpAddr; 2],
+    /// A Mac has to run some programs for that, so no task may wait for it.
     look: Look,
-    latest: Mutex<Option<Latest>>,
+    latest: Mutex<Latest>,
+    /// Held by whoever has the network looked at because of a failure.
+    looking: tokio::sync::Mutex<()>,
 }
 
-/// Without a time, it has to be looked at again.
-type Latest = (Option<Instant>, Arc<Outside>);
+/// What the network was when it was last looked at.
+struct Latest {
+    /// When that look began.
+    at: Instant,
+    /// When something failed last, maybe because it is another one by now.
+    doubted: Option<Instant>,
+    outside: Arc<Outside>,
+}
 
 static ON: AtomicBool = AtomicBool::new(false);
 static AROUND: RwLock<Option<Arc<Around>>> = RwLock::new(None);
@@ -90,54 +96,65 @@ pub async fn real(host: &str, port: u16, found: Vec<SocketAddr>) -> io::Result<V
 }
 
 impl Around {
+    /// Looks at the network, as [`Self::refresh`] does.
     pub fn new(own: [IpAddr; 2], look: Look) -> Self {
+        let at = Instant::now();
+        let outside = Arc::new(Outside::new(look()));
         Around {
             own,
             look,
-            latest: Mutex::new(None),
+            latest: Mutex::new(Latest {
+                at,
+                doubted: None,
+                outside,
+            }),
+            looking: tokio::sync::Mutex::default(),
         }
     }
 
+    fn latest(&self) -> MutexGuard<'_, Latest> {
+        self.latest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The network as it was when it was last looked at.
     pub fn outside(&self) -> Arc<Outside> {
-        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, outside)) = &*latest
-            && at.is_some_and(|at| at.elapsed() < LATEST)
-        {
-            return Arc::clone(outside);
+        Arc::clone(&self.latest().outside)
+    }
+
+    /// Looks at the network. That can take a moment, so it is not for tasks.
+    pub fn refresh(&self) {
+        let at = Instant::now();
+        let outside = Outside::new((self.look)());
+        let mut latest = self.latest();
+        // Another look can have begun later and still be done already.
+        if latest.at <= at {
+            latest.at = at;
+            // The same one stays, with what its resolvers have said so far.
+            if latest.outside.network != outside.network {
+                latest.outside = Arc::new(outside);
+            }
         }
-        let network = self.look();
-        Self::remember(&mut latest, network)
     }
 
-    /// Looks at the network ahead of whoever needs it next. That can take a
-    /// moment, which nobody else has to wait for.
-    pub fn refresh(&self) -> Arc<Outside> {
-        let network = self.look();
-        Self::remember(&mut self.latest.lock().unwrap_or_else(PoisonError::into_inner), network)
-    }
-
-    fn look(&self) -> Network {
-        let mut network = (self.look)();
-        if network.servers.is_empty() {
-            network.servers.push(PUBLIC);
-        }
-        network
-    }
-
-    fn remember(latest: &mut Option<Latest>, network: Network) -> Arc<Outside> {
-        let outside = match latest.take() {
-            // With what its resolvers have said so far.
-            Some((_, same)) if same.network == network => same,
-            _ => Arc::new(Outside::new(network)),
-        };
-        *latest = Some((Some(Instant::now()), Arc::clone(&outside)));
-        outside
+    /// Whether to look at the network again, if that is done `every` so often.
+    pub fn is_due(&self, every: Duration) -> bool {
+        let latest = self.latest();
+        latest.doubted.is_some_and(|doubted| latest.at <= doubted) || latest.at.elapsed() >= every
     }
 
     /// Something failed, maybe because the network is another one by now.
+    /// Whoever keeps an eye on it will look.
     pub fn forget(&self) {
-        if let Some((at, _)) = &mut *self.latest.lock().unwrap_or_else(PoisonError::into_inner) {
-            *at = None;
+        self.latest().doubted = Some(Instant::now());
+    }
+
+    /// Waits for a look at the network that begins after this was called.
+    async fn look_again(self: &Arc<Self>) {
+        let failed = Instant::now();
+        let _turn = self.looking.lock().await;
+        if self.latest().at <= failed {
+            let around = Arc::clone(self);
+            let _ = tokio::task::spawn_blocking(move || around.refresh()).await;
         }
     }
 
@@ -159,7 +176,7 @@ impl Around {
 
     /// Ties a new socket to the network outside if the device would get what
     /// it sends.
-    pub fn tie(&self, socket: impl AsFd, to: SocketAddr) -> io::Result<()> {
+    pub async fn tie(self: &Arc<Self>, socket: impl AsFd, to: SocketAddr) -> io::Result<()> {
         if !self.is_taken(to) {
             return Ok(());
         }
@@ -167,18 +184,19 @@ impl Around {
             Some(device) => bind_to_device(&socket, &device, to.is_ipv6()),
             None => Err(io::ErrorKind::NetworkUnreachable.into()),
         };
-        bind().or_else(|_| {
-            self.forget();
-            bind()
-        })
+        if bind().is_ok() {
+            return Ok(());
+        }
+        self.look_again().await;
+        bind()
     }
 
-    pub async fn connect(&self, to: SocketAddr) -> io::Result<TcpStream> {
+    pub async fn connect(self: &Arc<Self>, to: SocketAddr) -> io::Result<TcpStream> {
         let socket = match to {
             SocketAddr::V4(_) => TcpSocket::new_v4(),
             SocketAddr::V6(_) => TcpSocket::new_v6(),
         }?;
-        self.tie(&socket, to)?;
+        self.tie(&socket, to).await?;
         socket.connect(to).await.inspect_err(|e| {
             // Otherwise it was the other side that said no.
             if !matches!(
@@ -229,7 +247,10 @@ impl Around {
 }
 
 impl Outside {
-    fn new(network: Network) -> Self {
+    fn new(mut network: Network) -> Self {
+        if network.servers.is_empty() {
+            network.servers.push(PUBLIC);
+        }
         let resolver = Resolver::new(DnsConfig {
             servers: network.servers.clone(),
             ..DnsConfig::default()
@@ -360,6 +381,7 @@ pub fn default_v6(routes: &str) -> Option<CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
 
     const LOOPBACK: &CStr = if cfg!(target_os = "macos") { c"lo0" } else { c"lo" };
@@ -372,32 +394,32 @@ mod tests {
         [ip.parse().unwrap(), "fd00::1".parse().unwrap()]
     }
 
-    #[test]
-    fn only_what_the_device_would_get_goes_around_it() {
+    #[tokio::test]
+    async fn only_what_the_device_would_get_goes_around_it() {
         // Loopback plays the device: its address is what the system would use.
-        let around = Around::new(own("127.0.0.1"), Box::new(Network::default));
+        let around = Arc::new(Around::new(own("127.0.0.1"), Box::new(Network::default)));
         assert!(around.is_taken(at("127.0.0.1:9")));
         let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-        let error = around.tie(&socket, at("127.0.0.1:9")).unwrap_err();
+        let error = around.tie(&socket, at("127.0.0.1:9")).await.unwrap_err();
         assert_eq!(
             error.kind(),
             io::ErrorKind::NetworkUnreachable,
             "there is no other network"
         );
-        let around = Around::new(own("198.18.0.1"), Box::new(Network::default));
+        let around = Arc::new(Around::new(own("198.18.0.1"), Box::new(Network::default)));
         assert!(!around.is_taken(at("127.0.0.1:9")));
-        around.tie(&socket, at("127.0.0.1:9")).unwrap();
+        around.tie(&socket, at("127.0.0.1:9")).await.unwrap();
     }
 
-    #[test]
-    fn a_tied_socket_uses_the_other_network() {
+    #[tokio::test]
+    async fn a_tied_socket_uses_the_other_network() {
         let network = || Network {
             devices: [Some(LOOPBACK.into()), None],
             ..Network::default()
         };
-        let around = Around::new(own("127.0.0.1"), Box::new(network));
+        let around = Arc::new(Around::new(own("127.0.0.1"), Box::new(network)));
         let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-        around.tie(&socket, at("127.0.0.1:9")).unwrap();
+        around.tie(&socket, at("127.0.0.1:9")).await.unwrap();
         let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.send_to(b"hello", echo.local_addr().unwrap()).unwrap();
         let mut buf = [0; 9];
@@ -428,34 +450,50 @@ mod tests {
         };
         let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = site.local_addr().unwrap();
-        let around = Around::new(own("127.0.0.1"), Box::new(network));
+        let around = Arc::new(Around::new(own("127.0.0.1"), Box::new(network)));
         let (stream, accepted) = tokio::join!(around.connect(to), site.accept());
         assert_eq!(stream.unwrap().local_addr().unwrap(), accepted.unwrap().1);
-        let nowhere = Around::new(own("127.0.0.1"), Box::new(Network::default));
+        let nowhere = Arc::new(Around::new(own("127.0.0.1"), Box::new(Network::default)));
         let error = nowhere.connect(to).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NetworkUnreachable);
-        let other = Around::new(own("198.18.0.1"), Box::new(Network::default));
+        let other = Arc::new(Around::new(own("198.18.0.1"), Box::new(Network::default)));
         other.connect(to).await.unwrap();
     }
 
-    #[test]
-    fn a_look_ahead_spares_others_the_wait() {
-        let looks = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&looks);
-        let look = move || {
-            count.fetch_add(1, Ordering::Relaxed);
-            Network::default()
+    #[tokio::test]
+    async fn nobody_waits_for_a_look_at_the_network() {
+        const SLOW: Duration = Duration::from_millis(300);
+        let looks = AtomicUsize::new(0);
+        let network = move || {
+            let first = looks.fetch_add(1, Ordering::Relaxed) == 0;
+            if !first {
+                std::thread::sleep(SLOW);
+            }
+            Network {
+                devices: [Some(if first { c"gone0" } else { LOOPBACK }.into()), None],
+                ..Network::default()
+            }
         };
-        let around = Around::new(own("198.18.0.1"), Box::new(look));
-        let first = around.refresh();
-        assert!(Arc::ptr_eq(&first, &around.outside()));
-        assert_eq!(looks.load(Ordering::Relaxed), 1);
-        assert!(Arc::ptr_eq(&first, &around.refresh()));
-        assert_eq!(looks.load(Ordering::Relaxed), 2);
+        let around = Arc::new(Around::new(own("127.0.0.1"), Box::new(network)));
+        around.forget();
+        let started = Instant::now();
+        around.outside();
+        assert!(started.elapsed() < SLOW, "it has an answer already");
+        // Who needs a new one does not keep the others on its thread.
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let started = Instant::now();
+        let others = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            started.elapsed()
+        };
+        let (tied, others) = tokio::join!(around.tie(&socket, at("127.0.0.1:9")), others);
+        tied.unwrap();
+        assert!(others < SLOW);
+        assert!(started.elapsed() >= SLOW);
     }
 
-    #[test]
-    fn an_interface_that_is_gone_has_the_network_looked_at_again() {
+    #[tokio::test]
+    async fn an_interface_that_is_gone_has_the_network_looked_at_again() {
         let looks = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&looks);
         let network = move || Network {
@@ -468,22 +506,68 @@ mod tests {
             ],
             ..Network::default()
         };
-        let around = Around::new(own("127.0.0.1"), Box::new(network));
-        for _ in 0..3 {
+        let around = Arc::new(Around::new(own("127.0.0.1"), Box::new(network)));
+        let tie = async || {
             let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-            around.tie(&socket, at("127.0.0.1:9")).unwrap();
-        }
-        assert_eq!(looks.load(Ordering::Relaxed), 2);
+            around.tie(&socket, at("127.0.0.1:9")).await.unwrap();
+        };
+        // They all fail before anybody looks.
+        let turn = around.looking.lock().await;
+        tokio::join!(tie(), tie(), tie(), async { drop(turn) });
+        tie().await;
+        assert_eq!(looks.load(Ordering::Relaxed), 2, "one look is enough for all");
+    }
+
+    #[test]
+    fn a_look_is_due_after_a_while_or_a_failure() {
+        const LONG: Duration = Duration::from_secs(1000);
+        let around = Around::new(own("198.18.0.1"), Box::new(Network::default));
+        assert!(around.is_due(Duration::ZERO));
+        assert!(!around.is_due(LONG));
         around.forget();
-        around.outside();
-        assert_eq!(looks.load(Ordering::Relaxed), 3);
+        assert!(around.is_due(LONG));
+        around.refresh();
+        assert!(!around.is_due(LONG));
+    }
+
+    #[test]
+    fn what_was_seen_later_counts() {
+        static AROUND: OnceLock<Around> = OnceLock::new();
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        let look = || {
+            let look = LOOKS.fetch_add(1, Ordering::Relaxed);
+            if look == 1 {
+                // While this one takes its time, something fails, and another
+                // look begins and ends.
+                let around = AROUND.get().unwrap();
+                around.forget();
+                around.refresh();
+            }
+            if look == 3 {
+                AROUND.get().unwrap().forget();
+            }
+            Network {
+                domains: vec![look.to_string()],
+                ..Network::default()
+            }
+        };
+        let around = AROUND.get_or_init(|| Around::new(own("198.18.0.1"), Box::new(look)));
+        around.refresh();
+        assert_eq!(around.outside().network.domains, ["2"]);
+        assert!(!around.is_due(Duration::from_secs(1000)));
+        around.refresh();
+        assert_eq!(around.outside().network.domains, ["3"]);
+        assert!(
+            around.is_due(Duration::from_secs(1000)),
+            "it failed after that look began"
+        );
     }
 
     #[test]
     fn the_same_network_keeps_its_answers() {
         let around = Around::new(own("198.18.0.1"), Box::new(Network::default));
         let first = around.outside();
-        around.forget();
+        around.refresh();
         assert!(Arc::ptr_eq(&first, &around.outside()));
     }
 

@@ -834,7 +834,7 @@ async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAn
     let sock = UdpSocket::bind(bind).await.map_err(|_| Failure::Failed)?;
     #[cfg(feature = "client")]
     if let Some(around) = crate::client::around::current() {
-        around.tie(&sock, server).map_err(|_| Failure::Failed)?;
+        around.tie(&sock, server).await.map_err(|_| Failure::Failed)?;
     }
     sock.connect(server).await.map_err(|_| Failure::Failed)?;
     sock.send(&q).await.map_err(|_| Failure::Failed)?;

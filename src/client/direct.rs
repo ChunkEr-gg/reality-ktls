@@ -722,10 +722,10 @@ mod tests {
 
         // An answer, while nothing else happens, to a socket that is new.
         *device.lock().unwrap() = None;
-        around.forget();
+        around.refresh();
         sockets.send(&data(b"lost"), to).await;
         *device.lock().unwrap() = Some(LOOPBACK.to_owned());
-        around.forget();
+        around.refresh();
         let answered = async {
             sockets.send(&data(b"three"), to).await;
             let (n, from) = echo.recv_from(&mut buf).await.unwrap();
