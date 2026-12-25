@@ -29,17 +29,14 @@ struct Nets<T>(BTreeMap<T, T>);
 
 impl<T: Copy + Ord> Nets<T> {
     fn insert(&mut self, first: T, last: T) {
-        if self.contains(last) && self.contains(first) {
+        // One that has both ends has all between them, but two may not.
+        if self.find(first).is_some_and(|(_, end)| last <= end) {
             return;
         }
         while let Some((&inside, _)) = self.0.range(first..=last).next() {
             self.0.remove(&inside);
         }
         self.0.insert(first, last);
-    }
-
-    fn contains(&self, ip: T) -> bool {
-        self.find(ip).is_some()
     }
 
     fn find(&self, ip: T) -> Option<(T, T)> {
@@ -443,6 +440,14 @@ mod tests {
         ] {
             assert_eq!(v6.ip_hit(ip.parse().unwrap()), hit, "{ip}");
         }
+    }
+
+    #[test]
+    fn a_network_counts_even_if_smaller_ones_hold_both_its_ends() {
+        let r = rules(&["10.0.0.0/24", "10.0.255.0/24", "10.0.0.0/16"]);
+        assert!(r.ip_hit("10.0.7.7".parse().unwrap()));
+        let r = rules(&["::/8", "ff00::/8", "::/0"]);
+        assert!(r.ip_hit("2001:db8::1".parse().unwrap()));
     }
 
     /// Lists of all networks of a country or of advertisers are that long.
