@@ -368,6 +368,16 @@ def home(work, binary, pin, user):
         took = [eventually(lambda: reach(DIRECT) == "direct", "nothing goes through the new network"),
                 eventually(lambda: reach(SITE) == "server", "no way to the server through the new network", 30)]
         assert ask(DIRECT) == "direct" and ask("site.test") == "server"
+        settings_before = settings.read_text()
+        settings.write_text(f"nameserver {ROUTERS[1]}\n")
+        eventually(lambda: PUBLIC.encode() in question("site.test", TXT, ROUTERS[1], 1),
+                   "the resolver of the new network is asked past the device", 5)
+        asked.write_text("")
+        assert reach("site.test") == "server" and reach("direct.test") == "direct"
+        eventually(lambda: ROUTERS[1].encode() in question("direct.test", TXT, ROUTERS[1]), "the old router is asked")
+        nearby = {line.split()[1] for line in asked.read_text().splitlines() if not line.startswith(PUBLIC)}
+        assert nearby == {"direct.test"}, f"the new router heard of {nearby}"
+        settings.write_text(settings_before)
         ip("link", "set", "wlan0", "down")
         time.sleep(1.5)
         ip("link", "set", "eth0", "up")

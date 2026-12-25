@@ -108,6 +108,9 @@ fn serve(socket: &str) -> Result<(), String> {
     followed.map_err(|e| e.to_string()).and(undone)
 }
 
+/// How soon a change of the resolvers is noticed.
+const GLANCE: Duration = Duration::from_secs(1);
+
 /// Does what the client says until that is gone, or the system shuts down.
 async fn follow(client: UnixStream, takeover: &mut Takeover) -> io::Result<()> {
     client.set_nonblocking(true)?;
@@ -119,6 +122,10 @@ async fn follow(client: UnixStream, takeover: &mut Takeover) -> io::Result<()> {
     loop {
         let request = tokio::select! {
             request = requests.next_line() => request?,
+            () = tokio::time::sleep(GLANCE) => {
+                takeover.follow_resolvers();
+                continue;
+            }
             _ = terminate.recv() => None,
             _ = interrupt.recv() => None,
             _ = hangup.recv() => None,
@@ -504,6 +511,31 @@ pub mod tests {
         let (dir, _listener) = meeting_place().unwrap();
         let mode = dir.path().metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_new_resolver_is_noticed_while_the_device_is_up() {
+        let (ours, its) = UnixStream::pair().unwrap();
+        let (send, commands) = mpsc::channel();
+        let root = crate::test_dir();
+        let conf = root.path().join("etc/resolv.conf");
+        std::fs::create_dir(root.path().join("etc")).unwrap();
+        std::fs::write(&conf, "nameserver 192.168.1.1\n").unwrap();
+        let path = root.path().to_owned();
+        std::thread::spawn(move || {
+            let run: Runner = Box::new(move |program, args| {
+                let _ = send.send(format!("{program} {}", args.join(" ")));
+                Ok(String::new())
+            });
+            help(its, Takeover::new(run, "tun7".into(), false, &path).unwrap());
+        });
+        let (device, _end) = UnixStream::pair().unwrap();
+        let link = link(ours, device);
+        (link.setup().unwrap().ready)().unwrap();
+        next(&commands, "route add 192.168.1.1 dev tun7");
+        std::fs::write(&conf, "nameserver 10.7.0.1\n").unwrap();
+        next(&commands, "route add 10.7.0.1 dev tun7");
+        link.down().unwrap();
     }
 
     #[test]

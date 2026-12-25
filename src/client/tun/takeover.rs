@@ -56,6 +56,8 @@ pub struct Takeover {
     root: PathBuf,
     /// Without an address, IPv6 would go past the device.
     has_v6: bool,
+    /// The `resolv.conf` whose resolvers lead to the device, once it is up.
+    resolvers: Option<String>,
     /// What to put back into the file for all interfaces.
     checks: Option<String>,
     /// Whom the services of a Mac asked.
@@ -73,6 +75,7 @@ impl Takeover {
             mac,
             root: root.into(),
             has_v6: false,
+            resolvers: None,
             checks: None,
             servers: None,
             routes: Vec::new(),
@@ -139,17 +142,9 @@ impl Takeover {
         } else if default_v6(&self.read("proc/net/ipv6_route")).is_some() {
             return Err(NO_V6.into());
         }
-        // Those nearby would be asked past the device. Where somebody else
-        // has a route to one, it is not nearby.
-        for server in read_resolv_conf(&self.read("etc/resolv.conf")).servers {
-            let family = if server.is_ipv4() { "-4" } else { "-6" };
-            if server.is_ipv4() || self.has_v6 {
-                match add(family, &server.ip().to_string()) {
-                    Err(error) if !error.contains("File exists") => return Err(error),
-                    _ => {}
-                }
-            }
-        }
+        let resolvers = self.read("etc/resolv.conf");
+        self.take_resolvers(&resolvers)?;
+        self.resolvers = Some(resolvers);
         if self.has_resolved() {
             let peer = PEER_V4.to_string();
             self.resolved(&["dns", &device, &peer])?;
@@ -163,7 +158,35 @@ impl Takeover {
         Ok(())
     }
 
+    /// Those nearby would be asked past the device. Where somebody else has a
+    /// route to one, it is not nearby.
+    fn take_resolvers(&self, conf: &str) -> Result<(), String> {
+        for server in read_resolv_conf(conf).servers {
+            let family = if server.is_ipv4() { "-4" } else { "-6" };
+            if server.is_ipv4() || self.has_v6 {
+                let ip = server.ip().to_string();
+                match self.ip(&[family, "route", "add", &ip, "dev", &self.device, "proto", "static"]) {
+                    Err(error) if !error.contains("File exists") => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Another network has others, whom Linux would ask from then on. A Mac
+    /// has its services ask the device wherever it is.
+    pub fn follow_resolvers(&mut self) {
+        let Some(before) = &self.resolvers else { return };
+        let now = self.read("etc/resolv.conf");
+        // What failed is tried again.
+        if *before != now && self.take_resolvers(&now).is_ok() {
+            self.resolvers = Some(now);
+        }
+    }
+
     fn down_linux(&mut self) -> Vec<Result<(), String>> {
+        self.resolvers = None;
         let device = &self.device;
         let flush = |family| self.ip(&[family, "route", "flush", "dev", device, "proto", "static"]);
         let mut results = vec![flush("-4")];
@@ -386,6 +409,41 @@ mod tests {
         );
         takeover.down().unwrap();
         assert_eq!(system.take(), FLUSH);
+    }
+
+    /// Another network has others, and nobody tells.
+    #[test]
+    fn new_resolvers_nearby_are_not_asked_past_the_device() {
+        let (system, root) = (System::default(), crate::test_dir());
+        let conf = "etc/resolv.conf";
+        put(root.path(), conf, "nameserver 192.168.1.1\n");
+        let mut takeover = Takeover::new(system.runner(), "tun7".into(), false, root.path()).unwrap();
+        takeover.follow_resolvers();
+        assert_eq!(system.take(), ADDRESSES, "nothing goes to the device yet");
+        takeover.up().unwrap();
+        system.take();
+        takeover.follow_resolvers();
+        assert!(system.take().is_empty(), "nothing is new");
+
+        put(root.path(), conf, "nameserver 10.7.0.1\nnameserver 2001:db8::53\n");
+        system.fail("10.7.0.1", "RTNETLINK answers: No buffer space available");
+        takeover.follow_resolvers();
+        system.take();
+        system.fail("nothing", "");
+        takeover.follow_resolvers();
+        let routes = [
+            "ip -4 route add 10.7.0.1 dev tun7 proto static",
+            "ip -6 route add 2001:db8::53 dev tun7 proto static",
+        ];
+        assert_eq!(system.take(), routes, "what failed is tried again");
+        takeover.follow_resolvers();
+        assert!(system.take().is_empty());
+
+        takeover.down().unwrap();
+        assert_eq!(system.take(), FLUSH);
+        put(root.path(), conf, "nameserver 10.8.0.1\n");
+        takeover.follow_resolvers();
+        assert!(system.take().is_empty(), "it is not ours any more");
     }
 
     #[test]
