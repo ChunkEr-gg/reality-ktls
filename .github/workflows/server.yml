@@ -36,6 +36,8 @@ jobs:
         run: tar -czf target/reality-ktls-client-linux-x86_64.tar.gz -C target/release reality-ktls
       - name: Smoke test the client from the release tarball
         run: python3 tests/client_smoke.py target/reality-ktls-client-linux-x86_64.tar.gz
+      - name: Test the TUN device of the client
+        run: python3 tests/tun.py target/release/reality-ktls
       - name: Package the server without the client
         run: |
           cp target/release/reality-ktls target/native-test-client
@@ -79,6 +81,8 @@ jobs:
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "$ARCHIVE" -C target/release reality-ktls
       - name: Smoke test the client from the release tarball
         run: python3 tests/client_smoke.py "$ARCHIVE"
+      - name: Test the TUN device of the client
+        run: python3 tests/tun.py target/release/reality-ktls
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: reality-ktls-client-macos-arm64

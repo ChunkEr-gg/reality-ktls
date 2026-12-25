@@ -351,6 +351,12 @@ terminal opens the client directly; on any platform, `./reality-ktls client`
   current macOS network service proxy settings via `networksetup` before
   enabling SOCKS5/HTTP/HTTPS proxies and restores them on disconnect, quit,
   signal, panic, or the next launch after a crash.
+- **Whole system (TUN):** press `n` while connected to take the traffic of all apps,
+  also of those that know nothing of proxies, and `n` again to stop. The client
+  reconnects each time. `sudo` asks for your password on the terminal the first time,
+  and the client then keeps the device ready until it quits. *TUN on connect* in `s`
+  Settings does it on every connect. [The whole system](#the-whole-system-tun) has the
+  details.
 - **Updates:** when it opens, the client asks GitHub once, in the background,
   whether there is a newer release, and says so in the title. Being offline is not
   reported. `u` asks you to confirm, downloads the release, disconnects, restores the
@@ -388,7 +394,8 @@ The client listens on `127.0.0.1:1080` by default. Options:
 - `--http-listen LOOPBACK:PORT`: optional local HTTP/1.1 proxy supporting `CONNECT` and plain `http://` request forwarding.
 - `--link-file FILE`: read one `vless://` link from `FILE`, or `-` for stdin.
 - `--tls-pin SHA256`: 64-hex leaf certificate SHA-256 fingerprint for TLS links.
-- `--routes FILE`: rules for what to block or to connect to directly, see [Routing rules](#routing-rules). Without it everything goes through the server.
+- `--routes FILE`: rules for what to block or to connect to directly, see [Routing rules](#routing-rules). Without it everything goes through the server, but with `--tun` the local network is reached directly.
+- `--tun`: take the traffic of the whole system, see [The whole system](#the-whole-system-tun). Asks for a password through `sudo` if it needs one.
 - `--xudp` multiplexes SOCKS5 UDP over full-cone XUDP (up to 8192 B per datagram). Without it, each destination gets a separate plain VLESS UDP tunnel. One live tunnel shares the UDP association's connection slot. Each additional tunnel uses one slot from `--max-connections` until it closes.
 - `--no-kernel-tls`: keep TLS in userspace even when kernel `SOL_TLS` is available.
 - `--spare-tunnels N`: most tunnels to open ahead of use (0..=256, default 16). A new
@@ -453,6 +460,55 @@ Things to know:
 - macOS 15 and later ask before a program reaches the local network. If you declined,
   local addresses fail as unreachable; allow your terminal under *System Settings →
   Privacy & Security → Local Network*.
+
+#### The whole system (TUN)
+
+Many programs ignore proxy settings. With `n` in the terminal UI or `--tun` on the
+command line, macOS and Linux send the TCP and UDP traffic of every program to the
+client, which treats it by the same [routing rules](#routing-rules). The proxies keep
+working next to it.
+
+```sh
+reality-ktls client --link-file alice.link --tun
+curl https://example.com/       # through the server, without any proxy setting
+```
+
+Start the client as yourself, not with `sudo`. Only a small helper gets the rights of
+an administrator, through `sudo`. It makes the network device, sets the routes and
+DNS, and undoes that when the client ends, even if the client is killed. On Linux all
+routes belong to the device and vanish with it. macOS keeps DNS servers in its network
+settings, so the client also notes the old ones in a file; if both programs were killed
+or the Mac lost power, the next start of the client restores them. Do not add a
+`NOPASSWD` rule to `sudoers` for a program that your user can overwrite: that would
+give the administrator's rights to anything you run.
+
+How names work: apps ask for a name and get a placeholder from `198.18.0.0/15`. When
+they connect to it, the client goes to the *name*, so the rules see it and the server
+looks it up. Your network's own names (see rule 4 above, and its search domains) are
+still answered by its own resolver. The resolver nearby hears only of names that go
+there directly.
+
+Things to know:
+
+- **What stays outside:** computers on your own subnet, multicast, and anything that is
+  neither TCP nor UDP. `ping` gets no answer.
+- **Open connections** break when you switch it on or off. Apps connect again.
+- **Rules for names** cannot apply to apps that look names up themselves, by encrypted
+  DNS or by DNS over TCP from another resolver. The client sees only an address then.
+  Firefox is told not to do that unless you chose it yourself.
+- **Another VPN** that already takes all traffic is left alone, and the client says so.
+- **Firewalls:** if one drops what comes from the device, the client says so and stops.
+  With `ufw`, run `sudo ufw allow in on northstar0`. macOS may ask once whether the
+  client may accept connections.
+- **Changing networks** is noticed within a second or two, on macOS within 15 at most.
+  Resolvers that you configure while the device is in use count only after you switch
+  it off and on.
+- **A caching resolver on your own machine** (Linux, other than systemd-resolved): names
+  that go around the server are asked at 1.1.1.1, because that resolver would ask through
+  the device.
+- **Linux** needs `/dev/net/tun`, `ip` and `sudo`. If reverse path filtering is strict
+  (`rp_filter = 1`), the helper makes it loose meanwhile. Only that setting stays if
+  somebody kills the helper itself with `SIGKILL`; a restart brings it back.
 
 #### Looking like a browser
 
@@ -611,9 +667,11 @@ into an empty directory with `PATH=""` and verifies closed-pipe exits, socket
 activation, clean client shutdown, and an end-to-end round trip),
 `python3 tests/client_smoke.py` (which sends TCP and UDP through each client
 archive on its own platform, over TLS and REALITY, both from the CLI and through
-the interactive terminal UI, including macOS system proxy restoration on CI) and Python
-self-tests for the harnesses (`tests/test_e2e_fixtures.py`,
-`tests/test_uml_runner.py`).
+the interactive terminal UI, including macOS system proxy restoration on CI),
+`python3 tests/tun.py target/release/reality-ktls` (which checks the TUN device with
+real routes: between network namespaces on Linux, which leaves your own network alone,
+and on the machine itself on macOS, only on CI) and Python self-tests for the harnesses
+(`tests/test_e2e_fixtures.py`, `tests/test_uml_runner.py`).
 
 The e2e suite drives the built-in client and Xray-core against one port, with
 nginx as the cover. It covers:
