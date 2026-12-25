@@ -5,10 +5,18 @@
 //! about names are answered here, see [`names`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::OwnedFd;
 
+use super::around::Look;
+
+mod device;
+pub mod helper;
 mod names;
 mod nat;
+mod network;
 mod packet;
+mod services;
+mod takeover;
 
 pub use names::is_placeholder;
 
@@ -28,4 +36,14 @@ pub fn is_own(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => ip.octets()[0] == 198 && ip.octets()[1] & !1 == 18,
         IpAddr::V6(ip) => ip.segments()[..4] == V6.segments()[..4],
     }
+}
+
+/// A device to serve.
+pub struct Setup {
+    pub device: OwnedFd,
+    pub name: String,
+    /// Tells what the network is without the device.
+    pub look: Look,
+    /// Has the system send everything there. Called once that can be served.
+    pub ready: Box<dyn FnOnce() -> Result<(), String> + Send>,
 }
