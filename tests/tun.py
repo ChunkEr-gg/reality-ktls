@@ -158,12 +158,20 @@ def ask(host, size=100):
     raise TimeoutError(f"no answer from {host}")
 
 
-def question(name, kind, server, limit=5):
+def tie(sock, device):
+    """Has a socket use this interface, as the client does it on a Mac."""
+    ip_bound_if = 25
+    sock.setsockopt(socket.IPPROTO_IP, ip_bound_if, socket.if_nametoindex(device))
+
+
+def question(name, kind, server, limit=5, device=None):
     """Asks a resolver itself, as `dig` does."""
     packet = struct.pack("!6H", 77, 0x100, 1, 0, 0, 0)
     packet += b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
     packet += b"\0" + struct.pack("!HH", kind, 1)
     with udp("0.0.0.0", 0) as sock:
+        if device:
+            tie(sock, device)
         sock.settimeout(limit)
         sock.sendto(packet, (server, 53))
         answer, peer = sock.recvfrom(65535)
@@ -495,29 +503,42 @@ def settings_of_mac():
     return routes, {service: run("networksetup", "-getdnsservers", service) for service in services}
 
 
+def ways_out(resolvers):
+    """Shows what gets past the device on a Mac. A program that may not use the
+    local network hears at once that there is no route to a resolver there."""
+    def connect(device):
+        with socket.socket() as sock:
+            tie(sock, device)
+            sock.settimeout(5)
+            sock.connect((PUBLIC, 443))
+
+    routes = [line.split() for line in run("netstat", "-rn", "-f", "inet").splitlines()]
+    for device in sorted({route[3] for route in routes if route[:1] == ["default"]}):
+        attempts = {f"{PUBLIC}:443": connect}
+        for server in dict.fromkeys((PUBLIC, *resolvers)):
+            attempts[f"the resolver {server}"] = lambda device, server=server: question(
+                "github.com", A, server, 2, device)
+        for what, attempt in attempts.items():
+            result = "yes"
+            try:
+                attempt(device)
+            except (OSError, AssertionError) as error:
+                result = repr(error)
+            print(f"{what} through {device}: {result}", file=sys.stderr, flush=True)
+
+
 @contextlib.contextmanager
-def explained():
+def explained(resolvers):
     """Shows how things are when something fails: nobody can look at a Mac of
     GitHub later."""
     try:
         yield
     except BaseException:
         if sys.platform == "darwin":
-            routes = ""
             for command in ("ifconfig", "scutil --dns", "netstat -rn"):
-                routes = subprocess.run(command.split(), stdout=subprocess.PIPE, text=True).stdout
-                print(f"$ {command}\n{routes}", file=sys.stderr)
-            for name in sorted({line.split()[3] for line in routes.splitlines() if line.startswith("default")}):
-                result = "connected"
-                try:
-                    with socket.socket() as sock:
-                        sock.settimeout(5)
-                        # IP_BOUND_IF, as the client does it.
-                        sock.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(name))
-                        sock.connect(("1.1.1.1", 443))
-                except OSError as error:
-                    result = error
-                print(f"1.1.1.1 through {name}: {result}", file=sys.stderr, flush=True)
+                output = subprocess.run(command.split(), stdout=subprocess.PIPE, text=True).stdout
+                print(f"$ {command}\n{output}", file=sys.stderr, flush=True)
+            ways_out(resolvers)
         raise
 
 
@@ -536,12 +557,13 @@ def here(work, binary, pin, borrowed):
     (work / "link").write_text(run(binary, "share", "-c", work / "server.toml", "test", "--address", "127.0.0.1"))
     # Whatever else goes on here has to go on.
     (work / "routes.toml").write_text('proxy_by_default = false\nproxy = ["site.test"]\nblock = ["blocked.test"]\n')
+    resolvers = []
     if sys.platform == "darwin":
         # Ones of its own, to see that they come back.
         service = next(iter(borrowed()[1]))
-        used = [line.split()[1] for line in Path("/etc/resolv.conf").read_text().splitlines()
-                if line.startswith("nameserver")]
-        run("sudo", "-n", "networksetup", "-setdnsservers", service, *used)
+        resolvers = [line.split()[1] for line in Path("/etc/resolv.conf").read_text().splitlines()
+                     if line.startswith("nameserver")]
+        run("sudo", "-n", "networksetup", "-setdnsservers", service, *resolvers)
     before = borrowed()
 
     def browse():
@@ -552,7 +574,7 @@ def here(work, binary, pin, borrowed):
             sock.sendall(b"HEAD / HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
             assert sock.recv(5) == b"HTTP/"
 
-    with contextlib.ExitStack() as stack, explained():
+    with contextlib.ExitStack() as stack, explained(resolvers):
         def start(*args, **options):
             process = subprocess.Popen([binary, *args], cwd=work, stderr=subprocess.PIPE, text=True, **options)
             stack.callback(end, process)
@@ -586,6 +608,8 @@ def here(work, binary, pin, borrowed):
             else:
                 raise AssertionError("a blocked site was reached")
             browse()
+            if sys.platform == "darwin":
+                ways_out(resolvers)
             client.send_signal(stop)
             client.wait(20)
             eventually(lambda: not is_helped(), "the helper stays", 20)
