@@ -2033,19 +2033,22 @@ mod tests {
     async fn cancelling_a_forwarded_batch_counts_every_byte_accepted_by_the_socket() {
         use tokio::io::AsyncReadExt;
 
+        // Far more than the buffers in between: macOS loopback keeps larger
+        // ones than asked for, and took a batch of single records whole.
+        const PART: usize = 16 * MAX_PLAINTEXT;
         let (out, mut sink) = tuned_pair(
             |s| s.set_send_buffer_size(4096).unwrap(),
             |s| s.set_recv_buffer_size(4096).unwrap(),
         )
         .await;
-        let data: Vec<_> = (0..MAX_RX_BATCH * MAX_PLAINTEXT).map(|i| (i % 251) as u8).collect();
+        let data: Vec<_> = (0..MAX_RX_BATCH * PART).map(|i| (i % 251) as u8).collect();
         let batch = RxBatch {
-            slices: std::array::from_fn(|i| IoSlice::new(&data[i * MAX_PLAINTEXT..(i + 1) * MAX_PLAINTEXT])),
+            slices: std::array::from_fn(|i| IoSlice::new(&data[i * PART..(i + 1) * PART])),
             len: MAX_RX_BATCH,
         };
         let sent = Cell::new(0);
         // Cross the first descriptor, then cancel with more bytes in flight.
-        let mut got = vec![0; MAX_PLAINTEXT + 1];
+        let mut got = vec![0; PART + 1];
         tokio::select! {
             r = batch.write_to(&out, |n| sent.set(sent.get() + n)) => panic!("ended early: {r:?}"),
             r = timeout(Duration::from_secs(5), sink.read_exact(&mut got)) => r.unwrap().unwrap(),
