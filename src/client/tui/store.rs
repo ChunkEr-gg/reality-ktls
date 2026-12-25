@@ -281,21 +281,7 @@ fn fingerprint(text: &str) -> Vec<u8> {
 
 impl Store {
     pub fn open() -> Result<(Self, Book), String> {
-        // An empty or relative HOME would load profiles from the launch directory.
-        let absolute = |key: &str| {
-            std::env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        };
-        #[cfg(target_os = "macos")]
-        let root = absolute("HOME")
-            .map(|home| home.join("Library/Application Support"))
-            .ok_or("Set HOME to an absolute path to store profiles.")?;
-        #[cfg(not(target_os = "macos"))]
-        let root = absolute("XDG_CONFIG_HOME")
-            .or_else(|| absolute("HOME").map(|home| home.join(".config")))
-            .ok_or("Set HOME or XDG_CONFIG_HOME to an absolute path to store profiles.")?;
-        Self::open_at(root.join("reality-ktls"))
+        Self::open_at(super::super::config_dir()?)
     }
 
     pub fn dir(&self) -> &Path {

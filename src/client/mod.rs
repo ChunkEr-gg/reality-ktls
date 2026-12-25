@@ -7,6 +7,8 @@ mod hello;
 mod http;
 mod pool;
 mod profile;
+#[cfg(feature = "tui")]
+mod programs;
 mod reality;
 mod route;
 mod socks;
@@ -19,6 +21,8 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
+#[cfg(feature = "tui")]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -192,6 +196,26 @@ fn parse_listen(flag: &str, listen: &str) -> Result<SocketAddr, String> {
         return Err(format!("{flag} must be a loopback address"));
     }
     Ok(addr)
+}
+
+/// Where the client keeps what it has to remember.
+#[cfg(feature = "tui")]
+fn config_dir() -> Result<PathBuf, String> {
+    // An empty or relative HOME would load profiles from the launch directory.
+    let absolute = |key: &str| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    #[cfg(target_os = "macos")]
+    let root = absolute("HOME")
+        .map(|home| home.join("Library/Application Support"))
+        .ok_or("Set HOME to an absolute path to store profiles.")?;
+    #[cfg(not(target_os = "macos"))]
+    let root = absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".config")))
+        .ok_or("Set HOME or XDG_CONFIG_HOME to an absolute path to store profiles.")?;
+    Ok(root.join("reality-ktls"))
 }
 
 type Reporter = Arc<dyn Fn(Event) + Send + Sync>;

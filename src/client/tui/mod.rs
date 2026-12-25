@@ -26,6 +26,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
 
+use super::programs;
 use crate::update;
 use app::{App, Clipboard, Notice};
 use store::Store;
@@ -50,9 +51,9 @@ pub fn run() -> Result<(), String> {
     crate::util::set_log_level(0);
     let (store, book) = Store::open()?;
     let mac = cfg!(target_os = "macos");
-    let proxy = mac.then(|| Arc::new(SystemProxy::new(sysproxy::system(), store.dir())));
+    let proxy = mac.then(|| Arc::new(SystemProxy::new(programs::system(), store.dir())));
     let clipboard = mac.then(|| {
-        let run = sysproxy::system();
+        let run = programs::system();
         Box::new(move || run("/usr/bin/env", &["LC_CTYPE=UTF-8", "/usr/bin/pbpaste"])) as Clipboard
     });
     let find: updater::Find = Arc::new(|socks| {
