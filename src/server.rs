@@ -22,7 +22,7 @@ use crate::net::{self, LocalAddrs};
 use crate::outbound::Outbound;
 use crate::reality::{self, Outcome, RealityState};
 use crate::session::ctx::Activity;
-use crate::session::mux::XudpCache;
+use crate::session::mux::{SubLimit, XudpCache};
 use crate::session::{run, stream, tcp};
 use crate::tls::hello::{self, ClientHello, ReadHello};
 use crate::worker::WorkerThreads;
@@ -67,6 +67,8 @@ pub struct Shared {
     pub outbound: Outbound,
     /// Process-wide, so a reload does not split a XUDP GlobalID's mapping.
     pub xudp: Arc<XudpCache>,
+    /// Process-wide, so sessions from before a reload count as well.
+    pub subs: Arc<SubLimit>,
     /// Process-wide session & traffic counters for `/metrics`.
     pub stats: Arc<Stats>,
     /// Per-AEAD kernel TLS support, probed once per generation. Independent of
@@ -149,6 +151,9 @@ impl Shared {
             xudp: previous
                 .map(|p| Arc::clone(&p.xudp))
                 .unwrap_or_else(|| Arc::new(XudpCache::new())),
+            subs: previous
+                .map(|p| Arc::clone(&p.subs))
+                .unwrap_or_else(|| Arc::new(SubLimit::new())),
             stats: previous
                 .map(|p| Arc::clone(&p.stats))
                 .unwrap_or_else(|| Arc::new(Stats::default())),
@@ -1186,6 +1191,13 @@ mod tests {
         assert_eq!(worker.load.load(Ordering::Relaxed), 1);
         drop(active);
         assert_eq!(worker.load.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn sub_sessions_from_before_a_reload_still_count() {
+        let old = Shared::build(test_config(), true, None).unwrap();
+        let new = Shared::build(test_config(), true, Some(&old)).unwrap();
+        assert!(Arc::ptr_eq(&old.subs, &new.subs));
     }
 
     #[tokio::test]

@@ -193,7 +193,7 @@ async fn queued_data_and_end_cannot_reach_a_reused_id() {
     let st = empty_state();
     let (dl_tx, dl_rx) = mpsc::channel(4);
     let old = super::super::Worker {
-        _permit: super::super::SubPermit::take().unwrap(),
+        _permit: ctx.shared.subs.take(&ctx.shared.config.users, 0).unwrap(),
         id: 7,
         gen_id: 6,
         dl_tx,
