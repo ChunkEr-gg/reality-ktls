@@ -92,8 +92,15 @@ impl Version {
             plain.then(|| text.parse::<u64>().ok())?
         };
         let text = text.strip_prefix('v').unwrap_or(text);
+        let is_word = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
         // What was built from the same version is the same version.
-        let text = text.split_once('+').map_or(text, |(version, _)| version);
+        let text = match text.split_once('+') {
+            Some((version, build)) => {
+                let is_fine = build.split('.').all(|word| !word.is_empty() && is_word(word));
+                is_fine.then_some(version)?
+            }
+            None => text,
+        };
         let (core, pre) = match text.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
             None => (text, None),
@@ -103,8 +110,7 @@ impl Version {
             if text.bytes().all(|b| b.is_ascii_digit()) {
                 return number(text).map(Identifier::Number);
             }
-            let word = text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-            word.then(|| Identifier::Word(text.into()))
+            is_word(text).then(|| Identifier::Word(text.into()))
         };
         let pre = pre.map(|pre| pre.split('.').map(identifier).collect::<Option<_>>());
         Some(Version {
@@ -221,7 +227,8 @@ impl Source {
 
     fn tagged(&self, tag: &str) -> Result<Release, String> {
         let archive = self.archive()?;
-        if Version::parse(tag).is_none() || !tag.starts_with('v') {
+        // It becomes a part of the address, so there must be nothing else in it.
+        if Version::parse(tag).is_none_or(|version| tag != format!("v{version}")) {
             return Err(format!("{tag:?} is not the tag of a release, such as v2.0.0"));
         }
         let release = self.ask(&format!("{RELEASES}/tags/{tag}"))?;
@@ -615,6 +622,11 @@ pub mod tests {
             "1.2.3-a_b",
             "1.2.3-é",
             "+1.2.3",
+            "1.2.3+",
+            "1.2.3+a..b",
+            "1.2.3+a_b",
+            "1.2.3+a+b",
+            "1.2.3+/../1.2.3",
             "1.2.-3",
             "vv1.2.3",
             "nightly",
@@ -771,6 +783,10 @@ pub mod tests {
             ("a/b", "tag"),
             ("..", "tag"),
             ("x y", "tag"),
+            ("0.1.0", "tag"),
+            // Ours have none, whatever it says.
+            ("v0.1.0+build", "tag"),
+            ("v0.1.0+/../../../../../repos/evil/repo/releases/tags/v0.1.0", "tag"),
         ] {
             let error = run(&source, &exe, &["--version", tag]).unwrap_err();
             assert!(error.contains(why), "{tag}: {error}");
