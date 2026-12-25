@@ -15,15 +15,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use super::ctx::Ctx;
 use super::io::{PlainRead, PlainWrite};
+use crate::config::User;
 
 pub(crate) mod codec;
 mod tcp;
@@ -86,18 +89,46 @@ impl Msg {
     }
 }
 
-/// Live sub-sessions across every Mux session in the process. Each holds at
+/// Counts the sub-sessions of all Mux sessions in the process. Each holds at
 /// least one socket, and `MAX_SUBS` is per session only: past half the fd
 /// limit a new one is refused, so accept() and other users' dials go on
-/// working. Held by the sub-session's task, so it is given back when the task
-/// ends or is aborted.
-struct SubPermit;
+/// working. Nobody may have more of them than are still free: one user gets
+/// no more than half, the next one half of the rest, and so on.
+pub struct SubLimit {
+    max: usize,
+    live: Mutex<Live>,
+}
 
-static LIVE_SUBS: AtomicUsize = AtomicUsize::new(0);
+#[derive(Default)]
+struct Live {
+    total: usize,
+    /// By uuid: sessions from before a reload may have the user at another
+    /// index. Nobody is in here without a sub-session.
+    users: HashMap<[u8; 16], usize>,
+    /// When a refusal was logged.
+    logged: Option<Instant>,
+}
 
-fn max_live_subs() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
+impl Live {
+    /// Whether to log a refusal. A client may ask thousands of times a second.
+    fn is_news(&mut self, now: Instant) -> bool {
+        let is_news = self.logged.is_none_or(|at| now >= at + Duration::from_secs(1));
+        if is_news {
+            self.logged = Some(now);
+        }
+        is_news
+    }
+}
+
+/// Held by the sub-session's task, so it is given back when the task ends or
+/// is aborted.
+struct SubPermit {
+    limit: Arc<SubLimit>,
+    user: [u8; 16],
+}
+
+impl SubLimit {
+    pub fn new() -> Self {
         let mut lim = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -109,24 +140,53 @@ fn max_live_subs() -> usize {
             1024
         };
         // Leave half the limit for client sockets, listeners, and other work.
-        fds / 2
-    })
-}
+        Self::with_max(fds / 2)
+    }
 
-impl SubPermit {
-    fn take() -> Option<Self> {
-        if LIVE_SUBS.fetch_add(1, Ordering::Relaxed) >= max_live_subs() {
-            LIVE_SUBS.fetch_sub(1, Ordering::Relaxed);
-            crate::log!(1, "mux_subs_exhausted", max = max_live_subs());
+    fn with_max(max: usize) -> Self {
+        SubLimit {
+            max,
+            live: Mutex::default(),
+        }
+    }
+
+    fn live(&self) -> MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(self: &Arc<Self>, users: &[User], user: usize) -> Option<SubPermit> {
+        let User { name, uuid, .. } = &users[user];
+        let mut live = self.live();
+        let held = live.users.get(uuid).copied().unwrap_or(0);
+        let free = self.max.saturating_sub(live.total);
+        // Without other users there is nobody to leave room for.
+        if free == 0 || (held >= free && users.len() > 1) {
+            let is_news = live.is_news(Instant::now());
+            drop(live);
+            if is_news {
+                crate::log!(1, "mux_subs_exhausted", user = name, held = held, max = self.max);
+            }
             return None;
         }
-        Some(SubPermit)
+        live.total += 1;
+        *live.users.entry(*uuid).or_default() += 1;
+        Some(SubPermit {
+            limit: Arc::clone(self),
+            user: *uuid,
+        })
     }
 }
 
 impl Drop for SubPermit {
     fn drop(&mut self) {
-        LIVE_SUBS.fetch_sub(1, Ordering::Relaxed);
+        let mut live = self.limit.live();
+        live.total -= 1;
+        if let Entry::Occupied(mut held) = live.users.entry(self.user) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
     }
 }
 
@@ -455,7 +515,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
                 return;
             }
             let Some(dest) = f.dest else { return };
-            let Some(permit) = SubPermit::take() else {
+            let Some(permit) = ctx.shared.subs.take(&ctx.shared.config.users, ctx.user) else {
                 send_end(dl_tx, f.id, OPT_ERROR).await;
                 return;
             };

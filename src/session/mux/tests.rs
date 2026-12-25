@@ -60,6 +60,7 @@ pub(super) fn test_ctx_with(idle_secs: u64, tail: &str) -> Ctx {
         local: Arc::new(LocalAddrs::new()),
         outbound,
         xudp: Arc::new(XudpCache::new()),
+        subs: Arc::new(SubLimit::new()),
         stats: Arc::default(),
         kernel: crate::ktls::sol::KernelCaps::NONE,
     });
@@ -156,6 +157,105 @@ where
     .await
     .unwrap();
     r.unwrap();
+}
+
+/// The first of three users, who share room for `max` sub-sessions.
+fn one_of_three(max: usize) -> Ctx {
+    let user = |name, digit: &str| format!("[[users]]\nname = \"{name}\"\nuuid = \"{}\"\n", uuid_of(digit));
+    let mut ctx = test_ctx_with(30, &(user("b", "2") + &user("c", "3")));
+    Arc::get_mut(&mut ctx.shared).unwrap().subs = Arc::new(SubLimit::with_max(max));
+    ctx
+}
+
+fn uuid_of(digit: &str) -> String {
+    format!(
+        "{0}-{1}-4{2}-8{2}-{3}",
+        digit.repeat(8),
+        digit.repeat(4),
+        digit.repeat(3),
+        digit.repeat(12)
+    )
+}
+
+#[test]
+fn one_user_leaves_room_for_the_others() {
+    let ctx = one_of_three(8);
+    let (subs, users) = (&ctx.shared.subs, &ctx.shared.config.users);
+    let most = |user| {
+        std::iter::from_fn(|| subs.take(users, user))
+            .take(9)
+            .collect::<Vec<_>>()
+    };
+    let (a, b, c) = (most(0), most(1), most(2));
+    assert_eq!([a.len(), b.len(), c.len()], [4, 2, 1]);
+    drop(a);
+    assert_eq!(most(1).len(), 2, "with 4 of its own, 3 are free");
+    drop((b, c));
+    assert_eq!(most(2).len(), 4);
+    assert!(subs.live().users.is_empty(), "nobody is remembered");
+}
+
+#[test]
+fn refusals_are_logged_once_a_second() {
+    let mut live = Live::default();
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let logged = [0, 1, 999, 1000, 1001, 2500].map(|ms| live.is_news(at(ms)));
+    assert_eq!(logged, [true, false, false, true, false, true]);
+}
+
+#[test]
+fn a_user_without_others_may_have_all_sub_sessions() {
+    let mut ctx = test_ctx();
+    Arc::get_mut(&mut ctx.shared).unwrap().subs = Arc::new(SubLimit::with_max(8));
+    let (subs, users) = (&ctx.shared.subs, &ctx.shared.config.users);
+    let all: Vec<_> = std::iter::from_fn(|| subs.take(users, 0)).take(9).collect();
+    assert_eq!(all.len(), 8);
+}
+
+#[tokio::test]
+async fn a_user_with_too_many_connections_does_not_stop_another() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut from, mut to) = sock.split();
+                let _ = tokio::io::copy(&mut from, &mut to).await;
+            });
+        }
+    });
+    let open = |id| {
+        let (address, port) = v4(port);
+        frame(
+            id,
+            STATUS_NEW,
+            OPT_DATA,
+            Some((NET_TCP, address, port)),
+            &[],
+            Some(b"x"),
+        )
+    };
+    let ctx = one_of_three(4);
+    let other = Ctx::new(Arc::clone(&ctx.shared), 1);
+    run_mux(&ctx, async |up, mut out| {
+        up.send([open(1), open(2), open(3)].concat()).unwrap();
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            let answer = out.next().await;
+            answers.push((answer.id, answer.status, answer.option));
+        }
+        answers.sort_unstable();
+        let echo = |id| (id, STATUS_KEEP, OPT_DATA);
+        assert_eq!(answers, [echo(1), echo(2), (3, STATUS_END, OPT_ERROR)]);
+        run_mux(&other, async |up, mut out| {
+            up.send(open(1)).unwrap();
+            let answer = out.next().await;
+            assert_eq!((answer.id, answer.status, answer.option), echo(1));
+        })
+        .await;
+    })
+    .await;
 }
 
 #[test]

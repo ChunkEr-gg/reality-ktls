@@ -5,7 +5,7 @@ use super::*;
 use tokio::net::UdpSocket;
 
 use super::super::tests::test_ctx_with;
-use super::super::{DOWN_BYTES, DOWN_QUEUE, Frame, SubPermit};
+use super::super::{DOWN_BYTES, DOWN_QUEUE, Frame};
 use tokio::sync::Semaphore;
 
 fn ukey(user: u8, gid: u8) -> CacheKey {
@@ -579,7 +579,7 @@ async fn an_idle_udp_sub_session_holds_no_budget() {
     let lease = open_udp(&ctx, None).unwrap();
     let (_end, closed) = oneshot::channel();
     let worker = Worker {
-        _permit: SubPermit::take().unwrap(),
+        _permit: ctx.shared.subs.take(&ctx.shared.config.users, 0).unwrap(),
         id: 1,
         gen_id: 1,
         dl_tx,
