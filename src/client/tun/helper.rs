@@ -22,12 +22,15 @@ use super::takeover::Takeover;
 use super::{Setup, device, network};
 use crate::client::config_dir;
 use crate::client::programs::{self, Runner};
-use crate::util::{SYSTEM_PATH, is_root};
+use crate::util::{SYSTEM_PATH, is_root, private_dir};
 
 /// After `client` on the command line. The path of a socket follows.
 pub const COMMAND: &str = "tun-helper";
 /// After that, if it is the helper itself and not what `sudo` waits for.
 const STAY: &str = "stay";
+
+/// The name of the socket in its directory.
+const SOCKET: &str = "helper";
 
 const MAC: bool = cfg!(target_os = "macos");
 const PROMPT: &str = "The TUN device needs the rights of an administrator.\nPassword of %p: ";
@@ -253,14 +256,8 @@ impl Link {
     /// the terminal, or this fails if it `may_ask` nothing.
     pub fn open(may_ask: bool) -> Result<Self, String> {
         let failed = |e: io::Error| format!("Could not wait for the helper: {e}");
-        // Nobody else can enter it.
-        let dir = tempfile::Builder::new()
-            .prefix("northstar-")
-            .tempdir()
-            .map_err(failed)?;
-        let socket = dir.path().join("helper");
-        let listener = UnixListener::bind(&socket).map_err(failed)?;
-        start(&socket, may_ask)?;
+        let (dir, listener) = meeting_place().map_err(failed)?;
+        start(&dir.path().join(SOCKET), may_ask)?;
         let stream = accept(&listener).map_err(|e| match e.kind() {
             io::ErrorKind::TimedOut => "The helper of the client did not come.".into(),
             _ => failed(e),
@@ -422,6 +419,14 @@ fn start(socket: &Path, may_ask: bool) -> Result<(), String> {
     }
 }
 
+/// Where the helper comes to, in a directory that goes away with the first of
+/// these. Nobody else can enter it.
+fn meeting_place() -> io::Result<(tempfile::TempDir, UnixListener)> {
+    let dir = private_dir(&std::env::temp_dir(), "northstar-")?;
+    let listener = UnixListener::bind(dir.path().join(SOCKET))?;
+    Ok((dir, listener))
+}
+
 fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + ARRIVAL;
@@ -447,6 +452,7 @@ pub mod tests {
     use crate::client::programs::NETWORKSETUP;
     use std::fs::File;
     use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::mpsc;
 
     fn link(stream: UnixStream, device: UnixStream) -> Link {
@@ -490,6 +496,14 @@ pub mod tests {
     fn next(commands: &mpsc::Receiver<String>, what: &str) {
         let wait = Duration::from_secs(5);
         while !commands.recv_timeout(wait).expect(what).contains(what) {}
+    }
+
+    /// Whoever comes first hands over the device.
+    #[test]
+    fn only_the_helper_can_come_to_the_meeting_place() {
+        let (dir, _listener) = meeting_place().unwrap();
+        let mode = dir.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

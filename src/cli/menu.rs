@@ -481,10 +481,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &mut
     let before = crate::config::read_file(path)?;
     // Isolate swap files and editor-created backups along with the draft.
     // The config parser still resolves paths relative to the live config.
-    let dir = tempfile::Builder::new()
-        .prefix("reality-ktls-")
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .tempdir()
+    let dir = util::private_dir(&std::env::temp_dir(), "reality-ktls-")
         .map_err(|e| format!("creating editor directory: {e}"))?;
     let draft = dir.path().join("config.toml");
     {
