@@ -68,7 +68,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// How long a resolver has until the next one is asked, too.
 const NEXT_RESOLVER: Duration = Duration::from_secs(1);
 /// How often to look whether the client is still in the same place, and how
-/// often at all of the network. A Mac has to run some programs for that.
+/// often at all of the network, if nothing fails. A Mac has to run some
+/// programs for that.
 const GLANCE: Duration = Duration::from_secs(1);
 const LOOK: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 15 } else { 1 });
 
@@ -146,12 +147,13 @@ impl Tun {
         let mut listeners = vec![TcpListener::bind((V4, 0)).await?];
         // There may be no IPv6.
         listeners.extend(TcpListener::bind((V6, 0)).await);
+        let around = tokio::task::spawn_blocking(|| Around::new(OWN, setup.look));
         Ok(Tun {
             shared,
             name: setup.name,
             listeners,
             ready: setup.ready,
-            _guard: Guard::new(Around::new(OWN, setup.look)),
+            _guard: Guard::new(around.await.map_err(io::Error::other)?),
         })
     }
 
@@ -197,22 +199,19 @@ async fn check(name: &str) -> io::Result<()> {
 
 /// Keeps what is known about the network fresh, without anybody waiting.
 async fn follow_network(dialer: &Dialer) -> io::Result<()> {
-    let (mut last, mut looked) = (None, None::<Instant>);
+    let mut last = None;
     while let Some(around) = around::current() {
-        let is_due = looked.is_none_or(|at| at.elapsed() >= LOOK);
+        let looking = Arc::clone(&around);
         let look = move || {
-            if is_due {
-                around.refresh();
+            if looking.is_due(LOOK) {
+                looking.refresh();
             }
-            around.place()
+            looking.place()
         };
         let place = tokio::task::spawn_blocking(look).await.map_err(io::Error::other)?;
-        if is_due {
-            looked = Some(Instant::now());
-        }
         if last.replace(place).is_some_and(|last| last != place) {
             dialer.start_over();
-            looked = None;
+            around.forget();
         }
         tokio::time::sleep(GLANCE).await;
     }
@@ -447,7 +446,7 @@ async fn ask_network(question: Vec<u8>) -> io::Result<Vec<u8>> {
                 SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
             })
             .await?;
-            around.tie(&socket, server)?;
+            around.tie(&socket, server).await?;
             socket.connect(server).await?;
             socket.send(&question).await?;
             let mut answer = vec![0; 1 << 16];
