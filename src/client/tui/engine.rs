@@ -14,6 +14,7 @@ pub struct Engine {
     pub socks: SocketAddr,
     pub http: Option<SocketAddr>,
     pub stats: Arc<ClientStats>,
+    pub routes: Arc<Routes>,
     events: Receiver<Event>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<io::Result<()>>>,
@@ -23,10 +24,11 @@ impl Engine {
     /// Returns as soon as apps can connect.
     pub fn start(profile: Profile, opts: ClientOptions, routes: Routes, listen: Listen) -> Result<Self, String> {
         let stats = Arc::<ClientStats>::default();
+        let routes = Arc::new(routes);
         let (stop, stopped) = oneshot::channel();
         let (send, events) = sync_channel(1024);
         let serve = {
-            let stats = Arc::clone(&stats);
+            let (stats, routes) = (Arc::clone(&stats), Arc::clone(&routes));
             move || {
                 // A flood of errors may lose some: sessions must not wait.
                 let report = move |event| drop(send.try_send(event));
@@ -44,6 +46,7 @@ impl Engine {
             socks: listen.socks,
             http: None,
             stats,
+            routes,
             events,
             stop: Some(stop),
             thread: Some(thread),

@@ -2,6 +2,7 @@
 //! and what goes through it.
 
 mod app;
+mod connections;
 mod engine;
 mod input;
 mod probe;

@@ -6,10 +6,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, RenderDirection, Sparkline, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, RenderDirection, Row as TableRow, Sparkline, Table,
+    TableState, Wrap,
+};
 
 use super::super::route::Routing;
 use super::app::{App, Form, Modal, Running, Test, Value};
+use super::connections::{Connections, Row, State};
+use super::input::Input;
 
 /// Below this the panels would hide more than they show.
 const SMALLEST: (u16, u16) = (60, 16);
@@ -61,16 +66,20 @@ pub fn draw(frame: &mut Frame, app: &App) {
     };
     let mut all = vec![
         ("Enter", enter),
+        ("/", "filter"),
         ("s", "settings"),
         ("r", "routing"),
+        ("c", "connections"),
         ("l", "log"),
         ("q", "quit"),
     ];
-    // Few need that one. It still works where it does not fit. The blank at
-    // the end of the line needs no room.
-    let filter = ("/", "filter");
-    if key_line(&all).width() + key_line(&[filter]).width() <= usize::from(area.width) + 1 {
-        all.insert(1, filter);
+    all.retain(|&(key, _)| key != "c" || running.is_some());
+    // Few need these. They still work where they do not fit. The blank at the
+    // end of the line needs no room.
+    for rare in ["/", "l", "s"] {
+        if key_line(&all).width() > usize::from(area.width) + 1 {
+            all.retain(|&(key, _)| key != rare);
+        }
     }
     frame.render_widget(key_line(&all), keys);
     if let Some(modal) = &app.modal {
@@ -117,11 +126,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(block, area);
     if app.filtering || !app.filter.text().is_empty() {
         let [line, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
-        let (text, cursor) = app.filter.view(usize::from(line.width.saturating_sub(1)));
-        frame.render_widget(Line::from(vec![Span::styled("/", KEY), Span::raw(text)]), line);
-        if app.filtering {
-            frame.set_cursor_position((line.x + 1 + cursor as u16, line.y));
-        }
+        draw_filter(frame, &app.filter, app.filtering, line);
         inner = rest;
     }
     if shown.is_empty() {
@@ -144,6 +149,14 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let selected = app.selection().and_then(|i| shown.iter().position(|&s| s == i));
     let list = List::new(items).highlight_style(Style::new().reversed());
     frame.render_stateful_widget(list, inner, &mut ListState::default().with_selected(selected));
+}
+
+fn draw_filter(frame: &mut Frame, filter: &Input, typing: bool, area: Rect) {
+    let (text, cursor) = filter.view(usize::from(area.width.saturating_sub(1)));
+    frame.render_widget(Line::from(vec![Span::styled("/", KEY), Span::raw(text)]), area);
+    if typing {
+        frame.set_cursor_position((area.x + 1 + cursor as u16, area.y));
+    }
 }
 
 fn row<'a>(label: &'a str, value: impl Into<Span<'a>>) -> Line<'a> {
@@ -307,6 +320,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         Modal::Edit(form, _) => draw_form(frame, "Edit profile", form, None),
         Modal::Settings(form) => draw_form(frame, "Settings", form, None),
         Modal::Routing(form) => draw_form(frame, "Routing", form, None),
+        Modal::Connections(connections) => draw_connections(frame, connections),
         Modal::Delete(i) => {
             let inner = popup(frame, "Delete", 56, 5);
             let lines = vec![
@@ -329,6 +343,137 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             frame.render_widget(Paragraph::new(lines), inner);
         }
     }
+}
+
+fn draw_connections(frame: &mut Frame, list: &Connections) {
+    let active = list.rows.iter().filter(|row| row.state == State::Active).count();
+    let mut title = format!("Connections: {active} active, {} recent", list.rows.len() - active);
+    if list.paused {
+        title += ", paused";
+    }
+    let inner = popup(
+        frame,
+        &title,
+        120,
+        frame.area().height.saturating_sub(2).max(SMALLEST.1),
+    );
+    let filtered = !list.filter.text().is_empty();
+    let rows = [
+        Constraint::Length(u16::from(list.filtering || filtered)),
+        Constraint::Fill(1),
+        Constraint::Length(7),
+        Constraint::Length(1),
+    ];
+    let [filter, table, details, keys] = Layout::vertical(rows).areas(inner);
+    if !filter.is_empty() {
+        draw_filter(frame, &list.filter, list.filtering, filter);
+    }
+    let all = if list.filtering {
+        vec![("Enter", "done"), ("Esc", "clear")]
+    } else {
+        vec![
+            ("/", "filter"),
+            ("p", if list.paused { "resume" } else { "pause" }),
+            ("a", if list.active_only { "all" } else { "active only" }),
+            ("Esc", if filtered { "clear" } else { "close" }),
+        ]
+    };
+    frame.render_widget(key_line(&all), keys);
+
+    let shown = list.shown();
+    let selected = list.selection(&shown);
+    let Some(&row) = shown.get(selected) else {
+        let text = match (list.rows.is_empty(), filtered) {
+            (true, _) => "None yet. They show up here when apps connect.",
+            (_, true) => "Nothing matches. Esc clears the filter.",
+            _ => "None is active. Press a to see the others.",
+        };
+        return frame.render_widget(Paragraph::new(text).style(DIM).wrap(Wrap { trim: true }), table);
+    };
+    draw_table(frame, &shown, selected, table);
+
+    let when = match (row.state, row.ended) {
+        (State::Active, _) => format!("active since {}, {}", list.time(row.age), duration(row.age)),
+        (State::Blocked, ended) => format!("blocked at {}", list.time(ended.unwrap_or(row.age))),
+        (state, ended) => {
+            let ended = ended.unwrap_or_default();
+            let how = if state == State::Failed { "failed" } else { "closed" };
+            format!(
+                "{how} at {}, after {}",
+                list.time(ended),
+                duration(row.age.saturating_sub(ended))
+            )
+        }
+    };
+    let detail = |label, text| Line::from(vec![Span::styled(format!("{label:<7}"), DIM), Span::raw(text)]);
+    let mut lines = vec![Line::raw(row.destination()).bold()];
+    lines.extend(row.flow.error.get().map(|error| Line::styled(error.as_str(), BAD)));
+    lines.extend([
+        detail("App", format!("{}, {}", row.flow.app, row.flow.protocol)),
+        detail("Route", format!("{}, {}", row.route(), list.why(row))),
+        detail("State", when),
+    ]);
+    let block = Block::new().borders(Borders::TOP).border_style(DIM);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: true }).block(block);
+    frame.render_widget(text, details);
+}
+
+/// The part of the connections around the selected one.
+fn draw_table(frame: &mut Frame, shown: &[&Row], selected: usize, area: Rect) {
+    // The details of the selected one have the rest.
+    let wide = area.width >= 72;
+    let cells = |all: [Line<'static>; 6]| {
+        let [destination, protocol, route, up, down, age] = all;
+        let (up, down, age) = (up.right_aligned(), down.right_aligned(), age.right_aligned());
+        TableRow::new(if wide {
+            vec![destination, protocol, route, up, down, age]
+        } else {
+            vec![destination, route, up, down]
+        })
+    };
+    let mut widths = vec![Constraint::Fill(1), 6.into(), 8.into(), 8.into()];
+    if wide {
+        widths.insert(1, 6.into());
+        widths.push(3.into());
+    }
+    let room = usize::from(area.width) - if wide { 36 } else { 25 } - 2;
+    let height = usize::from(area.height.saturating_sub(1));
+    let first = selected
+        .saturating_sub(height / 2)
+        .min(shown.len().saturating_sub(height));
+    let rows = shown.iter().skip(first).take(height).map(|row| {
+        let (mark, mark_style, style) = match row.state {
+            State::Active => ("● ", GOOD, Style::new()),
+            State::Closed => ("○ ", DIM, DIM),
+            State::Failed => ("× ", BAD, Style::new()),
+            State::Blocked => ("○ ", BAD, DIM),
+        };
+        let destination = Span::raw(end_of(&row.destination(), room));
+        cells([
+            Line::from(vec![Span::styled(mark, mark_style), destination]),
+            row.flow.protocol.into(),
+            row.route().into(),
+            bytes(row.up).into(),
+            bytes(row.down).into(),
+            short(row.age).into(),
+        ])
+        .style(style)
+    });
+    let table = Table::new(rows, widths)
+        .header(cells(["  Destination", "Type", "Route", "Up", "Down", "Age"].map(Line::raw)).style(DIM))
+        .row_highlight_style(Style::new().reversed());
+    let mut state = TableState::new().with_selected(selected - first);
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+/// As much of the end of `text` as fits.
+fn end_of(text: &str, width: usize) -> String {
+    if Span::raw(text).width() <= width {
+        return text.to_owned();
+    }
+    let fits = |&(i, _): &(usize, char)| Span::raw(&text[i..]).width() < width;
+    let start = text.char_indices().rev().take_while(fits).last();
+    format!("…{}", start.map_or("", |(i, _)| &text[i..]))
 }
 
 fn draw_form(frame: &mut Frame, title: &str, form: &Form, help: Option<&str>) {
@@ -400,16 +545,31 @@ fn duration(time: Duration) -> String {
     format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
 
+/// In at most three characters, for a century or two.
+fn short(time: Duration) -> String {
+    let seconds = time.as_secs();
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::super::route::Route;
     use super::super::app::tests::{Fixture, REALITY, TLS, fixture};
+    use super::super::connections::tests as connections;
     use super::super::probe::Report;
     use super::*;
     use crate::update::Version;
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     /// The screen as lines of text.
     fn screen(app: &App, width: u16, height: u16) -> String {
@@ -625,13 +785,117 @@ mod tests {
     fn a_narrow_window_has_the_keys_that_matter() {
         let mut f = fixture(&[REALITY]);
         f.press(KeyCode::Enter);
-        for (width, filter) in [(60, false), (65, true), (80, true)] {
+        let rest = ["s settings", "l log", "/ filter"];
+        for (width, more) in [(60, 0), (63, 1), (70, 2), (80, 3)] {
             let text = screen(&f.app, width, 24);
             let keys = text.lines().last().unwrap();
-            for key in ["Enter disconnect", "s settings", "r routing", "l log", "q quit"] {
+            for key in ["Enter disconnect", "r routing", "c connections", "q quit"] {
+                assert!(keys.contains(key), "{keys}");
+            }
+            for (i, key) in rest.into_iter().enumerate() {
+                assert_eq!(keys.contains(key), i < more, "{width}: {keys}");
+            }
+        }
+        f.press(KeyCode::Enter);
+        for (width, filter) in [(60, false), (80, true)] {
+            let text = screen(&f.app, width, 24);
+            let keys = text.lines().last().unwrap();
+            for key in ["Enter connect", "s settings", "r routing", "l log", "q quit"] {
                 assert!(keys.contains(key), "{keys}");
             }
             assert_eq!(keys.contains("/ filter"), filter, "{width}: {keys}");
+            assert!(!keys.contains("connections"));
+        }
+    }
+
+    #[test]
+    fn connections_are_listed_with_the_details_of_one() {
+        let mut f = fixture(&[REALITY]);
+        f.press(KeyCode::Enter);
+        f.press(KeyCode::Char('c'));
+        shows(&f, &["Connections: 0 active", "None yet.", "Esc close"]);
+        let stats = Arc::clone(&f.app.running.as_ref().unwrap().engine.stats);
+        let web = connections::open(
+            &stats,
+            50_001,
+            "SOCKS5",
+            connections::to("www.example.com"),
+            Route::Proxy,
+        );
+        web.sent(1_500);
+        web.received(34_100_000);
+        let long = format!("{}.cdn.example.net", "a".repeat(60));
+        let refused = connections::open(&stats, 50_002, "HTTP", connections::to(&long), Route::Proxy);
+        refused.fail(&std::io::Error::other("Connection refused"));
+        drop(refused);
+        f.app.tick(Instant::now() + Duration::from_secs(75));
+
+        for (width, height) in [(60, 16), (80, 24), (130, 40)] {
+            let text = screen(&f.app, width, height);
+            for part in [
+                "Connections: 1 active, 1 recent",
+                "Destination",
+                "Route",
+                "● www.example.com:443",
+                "1.5 kB",
+                "34.1 MB",
+                "× ",
+                // The end of a name says more than its start.
+                "cdn.example.net:443",
+                "127.0.0.1:50002, HTTP",
+                "proxy, by default",
+                "failed at ",
+                "Connection refused",
+                "/ filter",
+                "p pause",
+                "a active only",
+                "Esc close",
+            ] {
+                assert!(text.contains(part), "no {part:?} in:\n{text}");
+            }
+            for part in ["SOCKS5", "1m"] {
+                assert_eq!(text.contains(part), width > 60, "{part:?} in:\n{text}");
+            }
+        }
+        f.press(KeyCode::Down);
+        shows(
+            &f,
+            &[
+                "127.0.0.1:50001, SOCKS5",
+                "proxy, by default",
+                "active since ",
+                "0:01:15",
+            ],
+        );
+        f.press(KeyCode::Char('p'));
+        shows(&f, &["1 recent, paused", "p resume"]);
+        f.press(KeyCode::Char('a'));
+        shows(&f, &["a all"]);
+        assert!(!screen(&f.app, 80, 24).contains("example.net"));
+        f.press(KeyCode::Char('/'));
+        f.write("nowhere");
+        shows(&f, &["/nowhere", "Nothing matches.", "Enter done", "Esc clear"]);
+    }
+
+    #[test]
+    fn the_selected_connection_is_always_in_sight() {
+        let mut f = fixture(&[REALITY]);
+        f.press(KeyCode::Enter);
+        let stats = Arc::clone(&f.app.running.as_ref().unwrap().engine.stats);
+        let _open: Vec<_> = (100..150)
+            .map(|i| connections::open(&stats, i, "HTTP", connections::to(&format!("no{i}.test")), Route::Proxy))
+            .collect();
+        f.press(KeyCode::Char('c'));
+        for i in (100..150).rev() {
+            for height in [16, 24] {
+                let text = screen(&f.app, 60, height);
+                assert!(text.contains(&format!("● no{i}.test")), "{i}:\n{text}");
+                assert!(text.contains(&format!("127.0.0.1:{i}")), "{i}:\n{text}");
+                // No row is wasted at the ends.
+                let rows = text.matches("● no").count();
+                assert_eq!(rows, usize::from(height) - if height > 16 { 13 } else { 11 }, "{text}");
+            }
+            f.press(KeyCode::Down);
         }
     }
 
@@ -684,7 +948,14 @@ mod tests {
         f.app.running.as_mut().unwrap().traffic.rates.extend([[u64::MAX; 2]; 3]);
         assert!(screen(&f.app, 59, 24).contains("60 x 16"));
         f.app.updater.newer = Some(crate::update::tests::newer().newest().unwrap().unwrap());
-        for key in ['l', 'a', 's', 'r', 'd', 'u', '/'] {
+        let stats = Arc::clone(&f.app.running.as_ref().unwrap().engine.stats);
+        let name = "wide-世界.".repeat(30);
+        let _open = [(); 60].map(|()| {
+            let flow = connections::open(&stats, 1, "SOCKS5", connections::to(&name), Route::Proxy);
+            flow.sent(usize::MAX);
+            flow
+        });
+        for key in ['l', 'a', 's', 'r', 'd', 'u', 'c', '/'] {
             if key != 'l' {
                 f.press(KeyCode::Esc);
             }
