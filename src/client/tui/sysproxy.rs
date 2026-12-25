@@ -3,23 +3,15 @@
 //! The settings found are written to a file before the first change. Should
 //! the client be killed, the next one puts them back.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::SocketAddr;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-/// Runs a program and returns what it printed.
-pub type Runner = Box<dyn Fn(&str, &[&str]) -> Result<String, String> + Send + Sync>;
-
-const NETWORKSETUP: &str = "/usr/sbin/networksetup";
-const ROUTE: &str = "/sbin/route";
-/// A program that prints more than this is cut short.
-const MAX_ANSWER: u64 = 1024 * 1024;
+use super::super::programs::{NETWORKSETUP, ROUTE, Runner, service_of, services};
 
 /// The options of networksetup that read, set and switch one kind of proxy.
 const KINDS: [[&str; 3]; 3] = [
@@ -374,54 +366,6 @@ fn parse_proxy(text: &str) -> Option<Proxy> {
     })
 }
 
-/// Runs a real program. One that hangs is stopped.
-pub fn system() -> Runner {
-    run_limited(Duration::from_secs(10))
-}
-
-fn run_limited(limit: Duration) -> Runner {
-    Box::new(move |program, args| {
-        let error = |e: std::io::Error| format!("{program}: {e}");
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // What ends the client must not end a change halfway.
-            .process_group(0)
-            .spawn()
-            .map_err(error)?;
-        // Read on the side: a long answer would fill the pipe and stop there.
-        let stdout = child.stdout.take().expect("it is piped");
-        let answer = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            stdout.take(MAX_ANSWER).read_to_end(&mut text).map(|_| text)
-        });
-        let deadline = Instant::now() + limit;
-        while child.try_wait().map_err(error)?.is_none() {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{program} did not finish."));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let output = child.wait_with_output().map_err(error)?;
-        let text = answer.join().expect("reading does not panic").map_err(error)?;
-        let text = String::from_utf8_lossy(&text).into_owned();
-        if output.status.success() && !text.contains("** Error") {
-            return Ok(text);
-        }
-        let all = text + &String::from_utf8_lossy(&output.stderr);
-        let reason = all.lines().map(str::trim).filter(|line| !line.is_empty());
-        let reason = reason.collect::<Vec<_>>().join(" ");
-        Err(match reason.as_str() {
-            "" => format!("{program}: {}", output.status),
-            reason => reason.into(),
-        })
-    })
-}
-
 /// The network service the default route goes through.
 fn primary_service(run: &Runner) -> Result<String, String> {
     let route = run(ROUTE, &["-n", "get", "default"])?;
@@ -440,26 +384,9 @@ fn interface(route: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Finds the service of a device in `networksetup -listnetworkserviceorder`.
-/// People rename services, so the hardware port's name would not do.
-fn service_of<'a>(order: &'a str, device: &str) -> Option<&'a str> {
-    services(order)
-        .find(|&(enabled, _, its)| enabled && its == device)
-        .map(|(_, name, _)| name)
-}
-
-/// Whether each service is enabled, its name and its device.
-fn services(order: &str) -> impl Iterator<Item = (bool, &str, &str)> {
-    order.lines().zip(order.lines().skip(1)).filter_map(|(first, second)| {
-        let (number, name) = first.strip_prefix('(')?.split_once(") ")?;
-        let port = second.strip_prefix("(Hardware Port: ")?.strip_suffix(')')?;
-        let (_, device) = port.rsplit_once(", Device: ")?;
-        Some((number != "*", name, device))
-    })
-}
-
 #[cfg(test)]
 pub mod tests {
+    use super::super::super::programs::tests::{ORDER, SERVICE};
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -476,13 +403,6 @@ pub mod tests {
         pub broken: Mutex<Vec<&'static str>>,
         pub changes: Mutex<Vec<String>>,
     }
-
-    const ORDER: &str = "An asterisk (*) denotes that a network service is disabled.\n\
-        (1) USB 10/100 (LAN)\n(Hardware Port: USB 10/100 LAN, Device: en7)\n\n\
-        (*) Old Wi-Fi\n(Hardware Port: Wi-Fi, Device: en1)\n\n\
-        (2) Home, sweet home\n(Hardware Port: Wi-Fi, Device: en0)\n\n\
-        (3) Thunderbolt Bridge\n(Hardware Port: Thunderbolt Bridge, Device: bridge0)\n\n";
-    const SERVICE: &str = "Home, sweet home";
 
     impl Mac {
         pub fn new() -> Arc<Self> {
@@ -755,23 +675,6 @@ pub mod tests {
     }
 
     #[test]
-    fn the_primary_service_is_found_by_its_device() {
-        assert_eq!(service_of(ORDER, "en0"), Some(SERVICE));
-        assert_eq!(service_of(ORDER, "en7"), Some("USB 10/100 (LAN)"));
-        assert_eq!(service_of(ORDER, "en1"), None, "it is disabled");
-        assert_eq!(service_of(ORDER, "en"), None);
-        assert_eq!(service_of(ORDER, "utun3"), None);
-        assert_eq!(interface("  interface: en0\n"), Some("en0"));
-        assert_eq!(interface("route: writing to routing socket: not in table\n"), None);
-
-        let other_vpn: Runner = Box::new(|program, _| {
-            let answer = if program == ROUTE { "interface: utun3" } else { ORDER };
-            Ok(answer.into())
-        });
-        assert!(primary_service(&other_vpn).unwrap_err().contains("utun3"));
-    }
-
-    #[test]
     fn a_record_of_a_deleted_service_is_dropped() {
         let dir = crate::test_dir();
         let mac = Mac::new();
@@ -817,25 +720,16 @@ pub mod tests {
     }
 
     #[test]
-    fn programs_report_their_errors_and_cannot_hang() {
-        let run = run_limited(Duration::from_millis(300));
-        assert_eq!(run("/bin/sh", &["-c", "echo a; echo b >&2"]).unwrap(), "a\n");
-        assert_eq!(
-            run("/bin/sh", &["-c", "echo a; echo b >&2; exit 1"]).unwrap_err(),
-            "a b"
-        );
-        assert_eq!(
-            run("/bin/sh", &["-c", "echo '** Error: no'"]).unwrap_err(),
-            "** Error: no"
-        );
-        assert!(run("/bin/sh", &["-c", "exit 3"]).unwrap_err().contains('3'));
-        assert!(run("/nonexistent/x", &[]).unwrap_err().contains("/nonexistent/x"));
-        let started = Instant::now();
-        assert!(
-            run("/bin/sh", &["-c", "exec sleep 20"])
-                .unwrap_err()
-                .contains("did not finish")
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
+    fn the_primary_service_is_the_one_with_the_default_route() {
+        assert_eq!(interface("  interface: en0\n"), Some("en0"));
+        assert_eq!(interface("route: writing to routing socket: not in table\n"), None);
+
+        let other_vpn: Runner = Box::new(|program, _| {
+            let answer = if program == ROUTE { "interface: utun3" } else { ORDER };
+            Ok(answer.into())
+        });
+        assert!(primary_service(&other_vpn).unwrap_err().contains("utun3"));
+        let mac = Mac::new();
+        assert_eq!(primary_service(&mac.runner()).unwrap(), SERVICE);
     }
 }
