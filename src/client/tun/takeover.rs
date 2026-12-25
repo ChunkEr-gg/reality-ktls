@@ -213,6 +213,15 @@ impl Takeover {
         results
     }
 
+    /// Has a Mac use the resolvers from before a client that was killed, see
+    /// [`Servers::lines`].
+    pub fn put_back(&self, line: &str) -> Result<(), String> {
+        if Servers::parse(line).put_back(&self.run)? {
+            self.forget_names();
+        }
+        Ok(())
+    }
+
     fn add_route(&mut self, route: [&'static str; 2]) -> Result<(), String> {
         self.route("add", route)?;
         self.routes.push(route);

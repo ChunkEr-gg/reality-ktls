@@ -794,7 +794,10 @@ impl App {
             Some(link) => link,
             None => (self.open_tun)()?,
         };
-        self.link.insert(link).setup()
+        // One whose helper is gone is of no use for the next connection.
+        let setup = link.setup()?;
+        self.link = Some(link);
+        Ok(setup)
     }
 
     /// Has the system send everything where it went before.

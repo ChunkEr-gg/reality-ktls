@@ -478,7 +478,8 @@ an administrator, through `sudo`. It makes the network device, sets the routes a
 DNS, and undoes that when the client ends, even if the client is killed. On Linux all
 routes belong to the device and vanish with it. macOS keeps DNS servers in its network
 settings, so the client also notes the old ones in a file; if both programs were killed
-or the Mac lost power, the next start of the client restores them. Do not add a
+or the Mac lost power, the next start of the client restores them. Where that takes an
+administrator, the next start with the TUN device does. Do not add a
 `NOPASSWD` rule to `sudoers` for a program that your user can overwrite: that would
 give the administrator's rights to anything you run.
 
