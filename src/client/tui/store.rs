@@ -49,6 +49,8 @@ pub struct Settings {
     pub max_connections: usize,
     /// Whether to ask GitHub for a newer version at each start.
     pub check_updates: bool,
+    /// Takes the traffic of the whole system with each connection.
+    pub tun: bool,
     /// Points the system at the proxy with each connection (macOS).
     pub system_proxy: bool,
     /// Checked when it is saved here and with each connection, so a mistake
@@ -65,6 +67,7 @@ impl Default for Settings {
             spare_tunnels: 16,
             max_connections: 1024,
             check_updates: true,
+            tun: false,
             system_proxy: false,
             routing: Routing::default(),
         }
