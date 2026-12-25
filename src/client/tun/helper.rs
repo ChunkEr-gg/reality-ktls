@@ -37,11 +37,15 @@ const ARRIVAL: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(60);
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    match args {
-        [socket] => detach(socket),
-        [socket, stay] if stay == STAY => serve(socket),
-        _ => Err("only the client itself starts its helper".into()),
+    let start: fn(&str) -> _ = match args {
+        [_] => detach,
+        [_, stay] if stay == STAY => serve,
+        _ => return Err("only the client itself starts its helper".into()),
+    };
+    if !is_administrator() {
+        return Err("this needs the rights of an administrator".into());
     }
+    start(&args[0])
 }
 
 /// Undoes what a client left behind on a Mac that lost its power, or whose
@@ -61,9 +65,6 @@ fn is_administrator() -> bool {
 /// Starts the helper apart from the terminal, whose end or Ctrl+C must not
 /// keep it from cleaning up. `sudo` need not wait for it.
 fn detach(socket: &str) -> Result<(), String> {
-    if !is_administrator() {
-        return Err("this needs the rights of an administrator".into());
-    }
     let mut helper = Command::new(crate::update::running_program()?);
     helper
         .args(["client", COMMAND, socket, STAY])
@@ -530,7 +531,9 @@ pub mod tests {
         assert!(run(&[]).is_err());
         assert!(run(&["a".into(), "b".into()]).is_err());
         if !is_administrator() {
-            assert!(run(&["/nonexistent".into()]).unwrap_err().contains("administrator"));
+            for args in [&["/nonexistent".into()][..], &["/nonexistent".into(), STAY.into()]] {
+                assert!(run(args).unwrap_err().contains("administrator"));
+            }
         }
     }
 }
