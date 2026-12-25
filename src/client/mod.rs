@@ -15,6 +15,8 @@ mod socks;
 mod stats;
 #[cfg(feature = "tui")]
 mod tui;
+#[allow(dead_code)] // Nobody opens a device yet.
+mod tun;
 mod tunnel;
 
 use std::future::Future;
