@@ -339,6 +339,13 @@ terminal opens the client directly; on any platform, `./reality-ktls client`
 - **Routing:** press `r` to choose what goes around the server or nowhere. The local
   network is reached directly unless you switch that off. The panel counts what went
   direct and what was blocked. [Routing rules](#routing-rules) has the details.
+- **Connections:** press `c` while connected to see what apps connect to: the
+  destination, the app's own address, SOCKS5, HTTP, UDP or XUDP, the route and the
+  rule that chose it, bytes up and down, and when it began, ended or failed. `↑`/`↓`,
+  `PgUp`/`PgDn` select one, `/` filters by any of this, `p` holds the list still,
+  `a` leaves out what is over, and `Esc` closes it. Only while the list is open does
+  the client note destinations of UDP and connections that are over (the last 500).
+  They stay in memory and are gone when it closes.
 - **macOS system proxy:** press `p` while connected (or enable *System proxy* in
   `s` Settings to switch automatically on connect). The client snapshots the
   current macOS network service proxy settings via `networksetup` before

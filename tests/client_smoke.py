@@ -6,8 +6,9 @@ The binary from the release archive runs as the client and as two servers on
 loopback: one with a TLS certificate, and one with REALITY that has the first
 as its cover. TCP goes through the SOCKS5 and the HTTP proxy, UDP through
 SOCKS5 with and without XUDP, first with options and then with profiles added
-on the client's screen. Rules send some of it around the server. On a Mac of GitHub Actions the screen also switches the
-system proxy. Needs Python 3.9 or newer and openssl.
+on the client's screen. Rules send some of it around the server, and the list
+of connections tells what went where. On a Mac of GitHub Actions the screen
+also switches the system proxy. Needs Python 3.9 or newer and openssl.
 """
 import codecs
 import contextlib
@@ -319,6 +320,7 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
         check_blocked(socks_port)
         screen.expect("2 direct, 1 blocked")
         print("PASS rules from the screen", flush=True)
+        check_connections(screen, socks_port, tcp_port, udp_port)
         if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS"):
             check_system_proxy(screen, socks_port, http_port)
         else:
@@ -337,6 +339,29 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
     for mode in (0o700, 0o600):
         name = {0o700: "", 0o600: "client.toml"}[mode]
         assert (folder / name).stat().st_mode & 0o777 == mode
+
+
+def check_connections(screen, socks_port, tcp_port, udp_port):
+    # Nothing is noted before the list is open.
+    screen.press("c")
+    screen.expect("Connections: 0 active, 0 recent", "None yet.")
+    sock = socks(socks_port, 1, tcp_port)[0]
+    with sock:
+        sock.sendall(bytes(2048))
+        read(sock, 2048)
+        screen.expect("Connections: 1 active, 0 recent", f"127.0.0.1:{tcp_port}", "2.0 kB", "active since",
+                      f"App    127.0.0.1:{sock.getsockname()[1]}, SOCKS5", "Route  direct, local network")
+    screen.expect("Connections: 0 active, 1 recent", "closed at")
+    check_udp(socks_port, udp_port)
+    check_blocked(socks_port)
+    screen.expect("Connections: 0 active, 3 recent", "blocked at", "Route  block, rule port:9")
+    screen.press("/udp\r")
+    screen.expect("Route  direct, local network", f"127.0.0.1:{udp_port}", "Esc clear")
+    screen.press("\x1b")
+    screen.expect("Route  block, rule port:9", "Esc close")
+    screen.press("\x1b")
+    screen.expect("c connections", "4 direct, 2 blocked")
+    print("PASS the list of connections", flush=True)
 
 
 def check_system_proxy(screen, socks_port, http_port):
