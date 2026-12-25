@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -13,6 +13,14 @@ pub const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() == 0 }
+}
+
+/// A new directory in `parent` that nobody else can enter, whatever the
+/// umask would let them do. It goes away with the returned value.
+pub fn private_dir(parent: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let ours_alone = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    let mut dir = tempfile::Builder::new();
+    dir.prefix(prefix).permissions(ours_alone).tempdir_in(parent)
 }
 
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(2);

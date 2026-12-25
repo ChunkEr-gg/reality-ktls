@@ -21,7 +21,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 pub use https::{Dial, direct};
 use json::Json;
 
-use crate::util::SYSTEM_PATH;
+use crate::util::{SYSTEM_PATH, private_dir};
 
 const API: &str = "https://api.github.com";
 const RELEASES: &str = "/repos/ChunkEr-gg/reality-ktls/releases";
@@ -258,10 +258,7 @@ impl Source {
         // It must be on the same file system to replace the program at once.
         let folder = exe.parent().unwrap_or(Path::new("/"));
         let room = || {
-            let dir = tempfile::Builder::new()
-                .prefix(".reality-ktls-update.")
-                .tempdir_in(folder);
-            dir.map_err(|e| {
+            private_dir(folder, ".reality-ktls-update.").map_err(|e| {
                 let hint = match e.kind() {
                     io::ErrorKind::PermissionDenied => "; run the update command with sudo",
                     _ => "",
@@ -673,6 +670,8 @@ pub mod tests {
         let dir = crate::test_dir();
         let exe = installed(dir.path());
         let staged = source.stage(&release, &exe).unwrap();
+        let mode = staged.dir.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "nobody else can change what was checked");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old", "not yet");
         let backup = staged.swap().unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), program(NEW));
