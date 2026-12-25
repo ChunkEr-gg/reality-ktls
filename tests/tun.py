@@ -39,7 +39,7 @@ ECHO, BULK = 7, 9
 A, TXT, AAAA = 1, 16, 28
 # The resolver nearby has its own idea of where the site is.
 LIES = {"site.test": "66.6.6.6", "direct.test": DIRECT, "nas.lan": ROUTERS[0]}
-TRUTH = {"site.test": SITE, "direct.test": "66.6.6.6", "blocked.test": BLOCKED}
+TRUTH = {"site.test": SITE, "direct.test": "66.6.6.6", "blocked.test": BLOCKED, "open.test": DIRECT}
 # Wants a password, which the real one here does not.
 SUDO = """#!/bin/sh
 if [ "$1" = -n ]; then
@@ -158,13 +158,13 @@ def ask(host, size=100):
     raise TimeoutError(f"no answer from {host}")
 
 
-def question(name, kind, server):
+def question(name, kind, server, limit=5):
     """Asks a resolver itself, as `dig` does."""
     packet = struct.pack("!6H", 77, 0x100, 1, 0, 0, 0)
     packet += b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
     packet += b"\0" + struct.pack("!HH", kind, 1)
     with udp("0.0.0.0", 0) as sock:
-        sock.settimeout(5)
+        sock.settimeout(limit)
         sock.sendto(packet, (server, 53))
         answer, peer = sock.recvfrom(65535)
     assert peer == (server, 53) and answer[:2] == packet[:2], peer
@@ -295,7 +295,7 @@ def home(work, binary, pin, user):
             assert reach(SITE) == ask(DIRECT) == "direct"
 
         rules = work / "routes.toml"
-        rules.write_text('block = ["blocked.test", "port:23"]\ndirect = ["direct.test", "46.0.0.0/8"]\n')
+        rules.write_text('block = ["blocked.test", "port:23"]\ndirect = ["direct.test", "open.test", "46.0.0.0/8"]\n')
         process = client("--routes", rules)
         asked.write_text("")
         assert reach(SITE) == reach("site.test") == reach(SITE_V6) == "server"
@@ -324,6 +324,20 @@ def home(work, binary, pin, user):
         nearby = {name for address, name in names if address != PUBLIC}
         assert nearby == {"direct.test", "nas.lan"}, f"the router heard of {nearby}"
         print("PASS the resolver nearby hears only of names that go there", flush=True)
+
+        # A Mac forbids this to programs that may not use the local network.
+        forbidden = ("OUTPUT", "-o", "eth0", "-d", ROUTERS[0], "-j", "DROP")
+        run("iptables", "-A", *forbidden)
+        asked.write_text("")
+        assert reach("open.test") == "direct"
+        assert PUBLIC.encode() in question("open.test", TXT, "9.9.9.9")
+        with contextlib.suppress(TimeoutError):
+            raise AssertionError(question("nas.lan", A, "9.9.9.9", 1))
+        run("iptables", "-D", *forbidden)
+        heard = {tuple(line.split()[:2]) for line in asked.read_text().splitlines()}
+        assert heard == {(PUBLIC, "open.test")}, heard
+        assert reach("nas.lan") == "direct"
+        print("PASS a public one is asked if that is forbidden, but not for names nearby", flush=True)
 
         with contextlib.ExitStack() as connections:
             many = [connections.enter_context(socket.create_connection(("site.test", ECHO), 10)) for _ in range(200)]
