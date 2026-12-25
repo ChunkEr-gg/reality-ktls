@@ -16,7 +16,7 @@ use super::flows::Association;
 use super::route::{Route, Routes};
 use super::stats::ClientStats;
 use super::tunnel::{self, Job, TcpReply};
-use super::{Event, LocalProxy, direct};
+use super::{Event, LocalProxy, direct, tun};
 use crate::net::DualUdp;
 use crate::session::mux::codec;
 use crate::session::vless::Address;
@@ -171,6 +171,15 @@ pub async fn reply(sock: &mut (impl AsyncWrite + Unpin), status: u8, bound: Opti
     sock.write_all(&bytes).await
 }
 
+/// What an app of the SOCKS5 proxy sends for a datagram to `dest`.
+pub(super) fn datagram(dest: &Destination, data: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(3 + 19 + data.len());
+    bytes.extend_from_slice(&[0; 3]);
+    encode_destination(&mut bytes, &dest.0, dest.1);
+    bytes.extend_from_slice(data);
+    bytes
+}
+
 fn encode_destination(bytes: &mut Vec<u8>, address: &Address, port: u16) {
     match address {
         Address::V4(ip) => {
@@ -190,17 +199,57 @@ fn encode_destination(bytes: &mut Vec<u8>, address: &Address, port: u16) {
     bytes.extend_from_slice(&port.to_be_bytes());
 }
 
-/// The only app socket and address that may receive this tunnel's replies.
+/// Where the datagrams of an app come from, each with the header that SOCKS5
+/// gives it.
+pub(super) enum Source {
+    Socks(Rc<DualUdp>),
+    Tun(Rc<tun::Back>, mpsc::Receiver<Vec<u8>>),
+}
+
+impl Source {
+    /// Waits for some of them, unless there will be no more.
+    async fn receive(&mut self, mut take: impl FnMut(&[(&[u8], SocketAddr)])) -> io::Result<bool> {
+        match self {
+            Source::Socks(socket) => socket.recv_batch(take).await.map(|()| true),
+            Source::Tun(back, datagrams) => {
+                let mut list = Vec::new();
+                datagrams.recv_many(&mut list, UDP_QUEUE).await;
+                back.activity.touch();
+                let batch: Vec<_> = list.iter().map(|datagram| (&datagram[..], back.app)).collect();
+                take(&batch);
+                Ok(!list.is_empty())
+            }
+        }
+    }
+}
+
+/// The way back to the app.
+#[derive(Clone)]
+pub(super) enum Sink {
+    Socks(Rc<DualUdp>),
+    Tun(Rc<tun::Back>),
+}
+
+impl Sink {
+    fn label(&self) -> &'static str {
+        match self {
+            Sink::Socks(_) => "SOCKS5",
+            Sink::Tun(_) => "TUN",
+        }
+    }
+}
+
+/// The only app that may receive this tunnel's replies.
 pub struct Answers {
-    socket: Rc<DualUdp>,
+    sink: Sink,
     app: SocketAddr,
     flows: Rc<Association>,
 }
 
 impl Answers {
-    fn new(socket: &Rc<DualUdp>, app: SocketAddr, flows: &Rc<Association>) -> Self {
+    fn new(sink: &Sink, app: SocketAddr, flows: &Rc<Association>) -> Self {
         Self {
-            socket: Rc::clone(socket),
+            sink: sink.clone(),
             app,
             flows: Rc::clone(flows),
         }
@@ -212,7 +261,10 @@ impl Answers {
                 self.flows.received(&from, data.len());
             }
         }
-        self.socket.send_packed(&batch.datagrams, &batch.ends, self.app).await;
+        match &self.sink {
+            Sink::Socks(socket) => socket.send_packed(&batch.datagrams, &batch.ends, self.app).await,
+            Sink::Tun(back) => back.send(batch.answers()),
+        }
     }
 }
 
@@ -277,7 +329,7 @@ impl AnswerBatch {
 }
 
 /// The app of one UDP association.
-struct App {
+pub(super) struct App {
     ip: IpAddr,
     /// The port it announced, or 0.
     port: u16,
@@ -365,7 +417,7 @@ impl Datagrams {
 type UdpRequest = (Destination, Datagrams);
 
 impl App {
-    fn new(ip: IpAddr, port: u16, xudp: bool, routes: &Arc<Routes>, stats: &Arc<ClientStats>) -> Self {
+    pub(super) fn new(ip: IpAddr, port: u16, xudp: bool, routes: &Arc<Routes>, stats: &Arc<ClientStats>) -> Self {
         App {
             ip,
             port,
@@ -502,8 +554,19 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
     };
     socket.expect_bursts();
     reply(&mut control, 0, Some(socket.sock.local_addr()?)).await?;
-    let mut app = App::new(peer.ip(), port, opts.xudp, &proxy.routes, &proxy.dialer.stats);
+    let app = App::new(peer.ip(), port, opts.xudp, &proxy.routes, &proxy.dialer.stats);
+    let (from, back) = (Source::Socks(Rc::clone(&socket)), Sink::Socks(socket));
     let mut control_byte = [0];
+    tokio::select! {
+        _ = control.read(&mut control_byte) => Ok(()),
+        ended = carry(app, from, &back, proxy) => ended,
+    }
+}
+
+/// Takes the datagrams of an app where the rules say, and brings the answers.
+pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &LocalProxy) -> io::Result<()> {
+    let opts = proxy.opts;
+    let label = back.label();
     let mut tasks = JoinSet::new();
     let mut targets = UdpTargets::default();
     let mut xudp_tx: Option<mpsc::Sender<UdpRequest>> = None;
@@ -516,7 +579,6 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
 
     loop {
         tokio::select! {
-            _ = control.read(&mut control_byte) => return Ok(()),
             _ = tasks.join_next(), if !tasks.is_empty() => {
                 targets.prune();
                 if xudp_tx.as_ref().is_some_and(mpsc::Sender::is_closed) {
@@ -527,12 +589,16 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
             answers = direct_answers(direct.as_ref()) => {
                 let answers = answers?;
                 if let Some(source) = app.source {
-                    Answers::new(&socket, source, &app.flows).send(&answers).await;
+                    Answers::new(back, source, &app.flows).send(&answers).await;
                 }
                 answers.give();
                 continue;
             }
-            result = socket.recv_batch(|batch| app.receive(batch, xudp_tx.as_ref(), &mut pending)) => result?,
+            more = from.receive(|batch| app.receive(batch, xudp_tx.as_ref(), &mut pending)) => {
+                if !more? {
+                    return Ok(());
+                }
+            }
         };
         let Some(source) = app.source else {
             continue;
@@ -563,12 +629,12 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
                 let (tx, rx) = mpsc::channel(XUDP_QUEUE);
                 let _ = tx.try_send(request);
                 xudp_tx = Some(tx);
-                let answers = Answers::new(&socket, source, &app.flows);
+                let answers = Answers::new(back, source, &app.flows);
                 let dialer = Arc::clone(&proxy.dialer);
                 let report = Arc::clone(&proxy.report);
                 tasks.spawn_local(async move {
                     if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
-                        report(Event::SessionError(format!("SOCKS5 XUDP tunnel: {e}")));
+                        report(Event::SessionError(format!("{label} XUDP tunnel: {e}")));
                     }
                 });
                 continue;
@@ -584,12 +650,12 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
             let Some(send) = targets.open(&dest, data, &proxy.limit) else {
                 continue;
             };
-            let answers = Answers::new(&socket, source, &app.flows);
+            let answers = Answers::new(back, source, &app.flows);
             let dialer = Arc::clone(&proxy.dialer);
             let report = Arc::clone(&proxy.report);
             tasks.spawn_local(async move {
                 if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, answers }, &dest).await {
-                    report(Event::SessionError(format!("SOCKS5 UDP tunnel: {e}")));
+                    report(Event::SessionError(format!("{label} UDP tunnel: {e}")));
                 }
             });
         }
@@ -621,7 +687,7 @@ impl Answers {
     pub(super) fn for_test() -> Self {
         let socket = DualUdp::on(Ipv4Addr::LOCALHOST.into()).unwrap();
         let flows = Rc::new(Association::new(&Arc::default()));
-        Self::new(&Rc::new(socket), (Ipv4Addr::LOCALHOST, 9).into(), &flows)
+        Self::new(&Sink::Socks(Rc::new(socket)), (Ipv4Addr::LOCALHOST, 9).into(), &flows)
     }
 }
 

@@ -195,6 +195,13 @@ impl<T> Spares<T> {
         None
     }
 
+    /// The network is another one. Nobody hears the spares from the last one,
+    /// and what failed there may work here.
+    fn start_over(&mut self) {
+        self.ready.clear();
+        self.retry_at = None;
+    }
+
     /// Removes the spares that are too old to use.
     fn expire(&mut self, now: Now) -> Vec<T> {
         let old = self.ready.iter().take_while(|(t, _)| now.since(t) >= LIFE).count();
@@ -268,6 +275,13 @@ impl Dialer {
             }
         };
         opened?.adopt(allow_vision)
+    }
+
+    /// Call this when the network is another one.
+    pub fn start_over(&self) {
+        let mut spares = self.spares();
+        spares.start_over();
+        self.count(&spares);
     }
 
     /// Opens tunnels in the background until there are `want` spares.
@@ -396,6 +410,19 @@ mod tests {
         s.retry_at = Some(t.mono + RETRY);
         assert_eq!(s.shortfall(2, t), 0);
         assert_eq!(s.shortfall(2, at(t, 5_000)), 2);
+    }
+
+    #[test]
+    fn nothing_is_left_from_another_network() {
+        let t = Now::get();
+        let mut s = with_ready(t, &[(0, 1), (100, 2)]);
+        s.retry_at = Some(t.mono + RETRY);
+        let mut waiting = s.wait();
+        s.start_over();
+        assert_eq!(s.take(at(t, 200), |_| true), None);
+        assert_eq!(s.shortfall(2, at(t, 200)), 2);
+        assert!(s.settle(at(t, 200), Ok(3)).is_none());
+        assert_eq!(waiting.try_recv().unwrap().unwrap(), 3, "it is still served");
     }
 
     #[test]

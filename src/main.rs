@@ -41,7 +41,7 @@ USAGE:
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
   reality-ktls client [tui]                the client in the terminal, with saved profiles
-  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--spare-tunnels N] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
+  reality-ktls client --link-file FILE [--listen LOOPBACK:PORT] [--http-listen LOOPBACK:PORT] [--routes FILE] [--tun] [--tls-pin SHA256] [--xudp] [--no-kernel-tls] [--spare-tunnels N] [--max-connections N] [--connect-timeout SECS] [--idle-timeout SECS]
   reality-ktls generate x25519 | uuid | short-id
   reality-ktls update [--check] [--version TAG]   install the newest release from GitHub
   reality-ktls version
