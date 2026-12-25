@@ -61,6 +61,7 @@ impl Head {
             _ => return None,
         };
         let inner = packet.get(start..end)?;
+        let whole = end;
         let (kind, header, end) = match protocol {
             TCP => {
                 let flags = inner.first_chunk::<20>()?[13];
@@ -70,7 +71,8 @@ impl Head {
             _ => return None,
         };
         let least = if protocol == TCP { 20 } else { UDP_HEADER };
-        if header < least || start + header > end || end > packet.len() {
+        // What comes after the packet belongs to nobody.
+        if header < least || start + header > end || end > whole {
             return None;
         }
         Some(Head {
@@ -417,6 +419,18 @@ pub mod tests {
         assert_eq!(changed(0, 0x55), None, "neither IPv4 nor IPv6");
         assert_eq!(changed(25, 7), None, "a datagram shorter than its header");
         assert_eq!(changed(25, 13), None, "a datagram longer than the packet");
+        for udp in [V4, V6].map(|[from, to]| {
+            let mut udp = Vec::new();
+            write_udp(&mut udp, at(from), at(to), b"data");
+            udp
+        }) {
+            // The low byte of the length of a datagram of 12 bytes.
+            let length = udp.len() - 12 + 5;
+            let mut packet = [&udp[..], b"padding"].concat();
+            assert_eq!(Head::read(&packet).unwrap().data(&packet), b"data");
+            packet[length] += 1;
+            assert_eq!(Head::read(&packet), None, "a datagram that goes on in the padding");
+        }
         let mut packet = tcp(at(V4[0]), at(V4[1]), SYN, b"");
         packet[32] = 4 << 4;
         assert_eq!(Head::read(&packet), None, "a TCP header too short");
