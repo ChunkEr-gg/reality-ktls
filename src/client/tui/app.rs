@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::super::route::{Routes, Routing};
+use super::super::tun::Setup;
+use super::super::tun::helper::Link;
 use super::super::{ClientOptions, ClientStats, Listen, Profile, parse_listen};
 use super::connections::Connections;
 use super::engine::Engine;
@@ -34,6 +36,10 @@ pub struct App {
     pub book: Book,
     /// Only where the system can be pointed at the client.
     pub proxy: Option<Arc<SystemProxy>>,
+    open_tun: OpenTun,
+    /// The TUN device from its first use on, so that nobody is asked for the
+    /// password again.
+    link: Option<Link>,
     /// Reads the clipboard, where that is possible.
     clipboard: Option<Clipboard>,
     selected: usize,
@@ -59,6 +65,8 @@ pub struct App {
     pub farewell: Option<Notice>,
 }
 
+/// This may ask for a password on the terminal.
+pub type OpenTun = Box<dyn Fn() -> Result<Link, String>>;
 pub type Clipboard = Box<dyn Fn() -> Result<String, String>>;
 
 pub struct Notice {
@@ -80,6 +88,7 @@ enum Work {
     Disconnect,
     Delete(usize),
     Proxy(bool),
+    Tun(bool),
     Update,
     Quit,
 }
@@ -90,6 +99,8 @@ pub struct Running {
     pub profile: SavedProfile,
     /// Where the book has it.
     pub index: usize,
+    /// Whether it takes the traffic of the whole system.
+    pub tun: bool,
     pub since: Instant,
     pub last_error: Option<String>,
     pub traffic: Traffic,
@@ -233,6 +244,7 @@ impl App {
         store: Store,
         book: Book,
         proxy: Option<Arc<SystemProxy>>,
+        open_tun: OpenTun,
         clipboard: Option<Clipboard>,
         updater: Updater,
     ) -> Self {
@@ -240,6 +252,8 @@ impl App {
             store,
             book,
             proxy,
+            open_tun,
+            link: None,
             clipboard,
             selected: 0,
             filter: Input::default(),
@@ -346,15 +360,19 @@ impl App {
             KeyCode::Char('l') => self.show_log = !self.show_log,
             KeyCode::Char('t') if connected => self.self_test(),
             KeyCode::Char('p') if self.proxy.is_none() => {
-                self.complain("The system proxy can only be set on macOS. Point your apps at the addresses above.");
+                self.complain("The system proxy can only be set on macOS. Press n to take all traffic instead.");
             }
             KeyCode::Char('p') if connected => {
                 let on = self.proxy.as_ref().is_some_and(|proxy| proxy.is_on());
                 self.later(Work::Proxy(!on), "Changing the system proxy.");
             }
+            KeyCode::Char('n') if connected => {
+                let on = self.running.as_ref().is_some_and(|running| running.tun);
+                self.later(Work::Tun(!on), "Connecting again.");
+            }
             KeyCode::Char('u') => self.update_key(),
             KeyCode::Char('c') if connected => self.open_connections(),
-            KeyCode::Char('t' | 'p' | 'c') => self.complain("Connect first: select a profile and press Enter."),
+            KeyCode::Char('t' | 'p' | 'n' | 'c') => self.complain("Connect first: select a profile and press Enter."),
             KeyCode::Char('q') => self.later(Work::Quit, "Closing."),
             _ => {}
         }
@@ -526,6 +544,7 @@ impl App {
             spare_tunnels,
             max_connections,
             check_updates,
+            tun,
             system_proxy,
             routing: _,
         } = self.book.settings;
@@ -558,6 +577,11 @@ impl App {
                 check_updates,
                 "Asks GitHub for a newer version at each start. Pressing u does it at any time.",
             ),
+            switch(
+                "TUN on connect",
+                tun,
+                "Takes all traffic of the system, not only of apps that use the proxy. Asks for your password.",
+            ),
         ];
         if self.proxy.is_some() {
             fields.push(switch(
@@ -580,8 +604,9 @@ impl App {
             spare_tunnels: number(4),
             max_connections: number(5),
             check_updates: form.switch(6),
+            tun: form.switch(7),
             system_proxy: match self.proxy {
-                Some(_) => form.switch(7),
+                Some(_) => form.switch(8),
                 None => self.book.settings.system_proxy,
             },
             routing: self.book.settings.routing.clone(),
@@ -673,7 +698,14 @@ impl App {
     pub fn work(&mut self) -> bool {
         let Some(work) = self.work.take() else { return false };
         let result = match work {
-            Work::Connect(i) => self.connect(i),
+            Work::Connect(i) => {
+                let tun = self.running.as_ref().map_or(self.book.settings.tun, |old| old.tun);
+                self.connect(i, tun)
+            }
+            Work::Tun(on) => match self.running.as_ref().map(|running| running.index) {
+                Some(i) => self.connect(i, on),
+                None => Ok(()),
+            },
             Work::Disconnect => self.disconnect(),
             Work::Delete(i) => self.delete(i),
             Work::Proxy(on) => self.set_proxy(on),
@@ -686,7 +718,7 @@ impl App {
         true
     }
 
-    fn connect(&mut self, index: usize) -> Result<(), String> {
+    fn connect(&mut self, index: usize, tun: bool) -> Result<(), String> {
         let saved = self.book.profiles[index].clone();
         let profile = Profile::parse(&saved.link, saved.pin.as_deref())?;
         let settings = &self.book.settings;
@@ -701,31 +733,38 @@ impl App {
             spare_tunnels: settings.spare_tunnels,
             ..ClientOptions::default()
         };
-        let listen = Listen {
-            socks: self.book.listen,
-            http: settings.http.then_some(settings.http_listen),
-            tun: None,
-        };
+        let (socks, http) = (self.book.listen, settings.http.then_some(settings.http_listen));
+        // Without a password everything stays as it is.
+        let device = tun.then(|| self.device()).transpose()?;
+        if !tun && let Err(error) = self.leave_tun() {
+            self.complain(error);
+        }
         // The old one has to give up its ports first.
         let old = self.running.take().map(|old| (old.engine.socks, old.engine.http));
         self.test = Test::None;
+        let listen = Listen {
+            socks,
+            http,
+            tun: device,
+        };
         let engine = match Engine::start(profile, opts, routes, listen) {
             Ok(engine) => engine,
             Err(error) => {
-                // Nothing answers there any more.
-                if let Err(error) = self.set_proxy(false) {
-                    self.complain(error);
-                }
+                self.let_go();
                 return Err(error);
             }
         };
         let now = (engine.socks, engine.http);
-        self.say(format!("{} is ready on {}.", saved.label, engine.socks));
+        self.say(match tun {
+            true => format!("All traffic of the system goes to {} now.", saved.label),
+            false => format!("{} is ready on {}.", saved.label, engine.socks),
+        });
         let since = Instant::now();
         self.running = Some(Running {
             engine,
             profile: saved,
             index,
+            tun,
             since,
             last_error: None,
             traffic: Traffic::new(since),
@@ -741,11 +780,41 @@ impl App {
         self.set_proxy(false)
             .map_err(|e| format!("Still connected, because the system proxy could not be turned off: {e}"))?;
         self.test = Test::None;
+        let undone = self.leave_tun();
         if let Some(running) = self.running.take() {
             running.engine.stop()?;
             self.say("Disconnected.");
         }
-        Ok(())
+        undone
+    }
+
+    /// The TUN device, for the next connection.
+    fn device(&mut self) -> Result<Setup, String> {
+        let link = match self.link.take() {
+            Some(link) => link,
+            None => (self.open_tun)()?,
+        };
+        self.link.insert(link).setup()
+    }
+
+    /// Has the system send everything where it went before.
+    fn leave_tun(&mut self) -> Result<(), String> {
+        let done = self.link.as_ref().map_or(Ok(()), Link::down);
+        if done.is_err() {
+            // The helper cleans up when nobody holds it any more.
+            self.link = None;
+        }
+        done
+    }
+
+    /// Nothing answers any more, so nothing may lead here.
+    fn let_go(&mut self) {
+        let undone = [self.set_proxy(false), self.leave_tun()];
+        // The device or its helper may have been the reason.
+        self.link = None;
+        for error in undone.into_iter().filter_map(Result::err) {
+            self.complain(error);
+        }
     }
 
     fn delete(&mut self, i: usize) -> Result<(), String> {
@@ -788,6 +857,12 @@ impl App {
             }
             self.farewell = Some(Notice {
                 text: format!("{error}\nThe next start of the client tries again."),
+                error: true,
+            });
+        }
+        if let Err(error) = self.leave_tun() {
+            self.farewell = Some(Notice {
+                text: error,
                 error: true,
             });
         }
@@ -935,9 +1010,7 @@ impl App {
             if let Some(Modal::Connections(_)) = self.modal {
                 self.modal = None;
             }
-            if let Err(error) = self.set_proxy(false) {
-                self.complain(error);
-            }
+            self.let_go();
             let reason = running.engine.stop().err().unwrap_or_default();
             self.complain(format!("The client stopped. {reason}"));
         }
@@ -1029,7 +1102,8 @@ pub mod tests {
         let proxy = Arc::new(SystemProxy::new(mac.runner(), dir.path()));
         let clipboard: Clipboard = Box::new(|| Ok(format!("look:\n{TLS}\n")));
         let updater = Updater::new(Arc::new(|_| Err("no network".into())), Err("no program".into()));
-        let app = App::new(store, book, Some(proxy), Some(clipboard), updater);
+        let open_tun: OpenTun = Box::new(|| Err("no password".into()));
+        let app = App::new(store, book, Some(proxy), open_tun, Some(clipboard), updater);
         Fixture { app, mac, dir }
     }
 
@@ -1341,6 +1415,51 @@ pub mod tests {
     }
 
     #[test]
+    fn without_a_tun_device_everything_stays_as_it_is() {
+        let mut f = fixture(&[REALITY, TLS]);
+        f.press(KeyCode::Char('n'));
+        assert!(f.app.running.is_none() && f.notice().starts_with("Connect first"));
+        f.press(KeyCode::Enter);
+        let first = f.socks();
+        f.press(KeyCode::Char('n'));
+        assert_eq!(f.notice(), "no password");
+        assert!(f.app.notice.as_ref().unwrap().error);
+        assert!(f.socks() == first && !closed(first));
+        assert!(!f.app.running.as_ref().unwrap().tun);
+
+        // The setting is about new connections, and not about switching.
+        f.app.book.settings.tun = true;
+        f.press(KeyCode::Down);
+        f.press(KeyCode::Enter);
+        assert_eq!(f.app.running.as_ref().unwrap().index, 1);
+        f.press(KeyCode::Enter);
+        assert!(f.app.running.is_none());
+        f.press(KeyCode::Enter);
+        assert!(f.app.running.is_none());
+        assert_eq!(f.notice(), "no password");
+    }
+
+    #[test]
+    fn a_tun_device_that_fails_is_let_go() {
+        use super::super::super::tun::helper::tests::helper;
+        // Nobody gave the system the addresses of this one.
+        let mut f = fixture(&[REALITY]);
+        let (link, commands, _end) = helper("");
+        f.app.open_tun = Box::new(move || Ok(link.clone()));
+        f.press(KeyCode::Enter);
+        f.press(KeyCode::Char('p'));
+        assert!(f.proxy_on());
+        f.press(KeyCode::Char('n'));
+        assert!(f.app.running.is_none() && !f.proxy_on());
+        assert!(f.app.notice.as_ref().unwrap().error, "{}", f.notice());
+        assert!(f.app.link.is_none());
+        f.app.open_tun = Box::new(|| Err("no password".into()));
+        while let Ok(command) = commands.recv_timeout(Duration::from_secs(5)) {
+            assert!(!command.contains("route add"), "the system never used it: {command}");
+        }
+    }
+
+    #[test]
     fn quitting_restores_the_system_or_says_that_it_could_not() {
         let mut f = fixture(&[REALITY]);
         f.press(KeyCode::Enter);
@@ -1367,10 +1486,11 @@ pub mod tests {
         let mut f = fixture(&[REALITY]);
         f.press(KeyCode::Char('s'));
         let field = |f: &Fixture, label: &str| f.form().fields.iter().position(|field| field.label == label).unwrap();
-        let (http, spares, updates, auto) = (
+        let (http, spares, updates, tun, auto) = (
             field(&f, "HTTP proxy"),
             field(&f, "Spare tunnels"),
             field(&f, "Look for updates"),
+            field(&f, "TUN on connect"),
             field(&f, "System proxy on connect"),
         );
         f.write("x");
@@ -1394,7 +1514,11 @@ pub mod tests {
             f.press(KeyCode::Tab);
         }
         f.press(KeyCode::Char(' '));
-        for _ in updates..auto {
+        for _ in updates..tun {
+            f.press(KeyCode::Tab);
+        }
+        f.press(KeyCode::Char(' '));
+        for _ in tun..auto {
             f.press(KeyCode::Tab);
         }
         f.press(KeyCode::Char(' '));
@@ -1406,6 +1530,7 @@ pub mod tests {
         assert_eq!(saved.listen.port(), 1081);
         assert!(!saved.settings.http && saved.settings.system_proxy && saved.settings.xudp);
         assert!(!saved.settings.check_updates && Settings::default().check_updates);
+        assert!(saved.settings.tun && !Settings::default().tun);
         assert_eq!(saved.settings.spare_tunnels, 3);
 
         let mut f = fixture(&[REALITY]);

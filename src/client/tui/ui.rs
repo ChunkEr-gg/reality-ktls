@@ -172,7 +172,13 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
         return frame.render_widget(block, area);
     };
     if running.is_some() {
-        block = block.title_bottom(key_line(&[("p", "system proxy"), ("t", "self-test")]));
+        let mut keys = vec![("n", "TUN"), ("p", "system proxy"), ("t", "self-test")];
+        keys.retain(|&(key, _)| key != "p" || app.proxy.is_some());
+        if key_line(&keys).width() > usize::from(area.width) - 2 {
+            // Its row names the key as well.
+            keys.pop();
+        }
+        block = block.title_bottom(key_line(&keys));
     }
     let block = block.title(format!(" {} ", profile.label));
     let inner = block.inner(area);
@@ -196,9 +202,9 @@ fn draw_panel(frame: &mut Frame, app: &App, area: Rect) {
     rows.push(row(
         "System",
         match &app.proxy {
+            _ if running.tun => Span::styled("all traffic (TUN)", GOOD),
             Some(proxy) if proxy.is_on() => Span::styled("on", GOOD),
-            Some(_) => Span::raw("off"),
-            None => Span::styled("only on macOS", DIM),
+            _ => Span::raw("off"),
         },
     ));
     let count = |count: &std::sync::atomic::AtomicUsize, what: &str| {
@@ -683,7 +689,10 @@ mod tests {
         shows(&f, &["Log", "Home is ready on", "↓ 2.0 MB/s"]);
         f.app.test = Test::Done(None);
         f.app.proxy = None;
-        shows(&f, &["Self-test  failed", "System     only on macOS"]);
+        shows(&f, &["Self-test  failed", "System     off", "n TUN"]);
+        assert!(!screen(&f.app, 80, 24).contains("p system proxy"));
+        f.app.running.as_mut().unwrap().tun = true;
+        shows(&f, &["System     all traffic (TUN)"]);
     }
 
     #[test]
@@ -721,6 +730,7 @@ mod tests {
                 "Connections",
                 "1024",
                 "Look for updates",
+                "TUN on connect",
                 "System proxy on connect",
                 "[ ]",
             ],

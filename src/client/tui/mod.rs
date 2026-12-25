@@ -21,14 +21,17 @@ use std::time::{Duration, Instant};
 use crossterm::cursor::Show;
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyModifiers};
 use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
 
 use super::programs;
+use super::tun::helper::{self, Link};
 use crate::update;
-use app::{App, Clipboard, Notice};
+use app::{App, Clipboard, Notice, OpenTun};
 use store::Store;
 use sysproxy::SystemProxy;
 use updater::Updater;
@@ -38,6 +41,10 @@ const PASTE: usize = 8;
 
 /// Held while drawing. A panic takes it for good.
 static SCREEN: Mutex<()> = Mutex::new(());
+/// Whether another program has the terminal.
+static LENT: AtomicBool = AtomicBool::new(false);
+/// Whether nothing is left of what was drawn.
+static BLANK: AtomicBool = AtomicBool::new(false);
 
 pub fn usable() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
@@ -63,11 +70,17 @@ pub fn run() -> Result<(), String> {
         })
     });
     let updater = Updater::new(find, update::running_program());
-    let mut app = App::new(store, book, proxy.clone(), clipboard, updater);
+    let open_tun: OpenTun = Box::new(|| Link::open(false).or_else(|_| lend_terminal(|| Link::open(true))));
+    let mut app = App::new(store, book, proxy.clone(), open_tun, clipboard, updater);
     match proxy.as_ref().map(|proxy| proxy.recover()) {
         Some(Ok(true)) => app.say("The last client was killed. The system proxy is as it was before."),
         Some(Err(error)) => app.complain(format!("The system proxy could not be restored: {error}")),
         _ => {}
+    }
+    match helper::recover() {
+        Ok(true) => app.say(super::RECOVERED),
+        Ok(false) => {}
+        Err(error) => app.complain(format!("The DNS servers could not be restored: {error}")),
     }
 
     if app.book.settings.check_updates {
@@ -91,9 +104,16 @@ pub fn run() -> Result<(), String> {
 }
 
 fn show(app: &mut App, stop: &AtomicBool) -> io::Result<()> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let blank = || {
+        execute!(io::stdout(), Clear(ClearType::All))?;
+        Terminal::new(CrosstermBackend::new(io::stdout()))
+    };
+    let mut terminal = blank()?;
     let mut draw = |app: &App| {
         let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if BLANK.swap(false, Ordering::Relaxed) {
+            terminal = blank()?;
+        }
         terminal.draw(|frame| ui::draw(frame, app)).map(drop)
     };
     // Drawing costs more than everything else an idle client does.
@@ -196,6 +216,19 @@ impl Drop for Screen {
     }
 }
 
+/// Gives the terminal to a program that asks for something there.
+fn lend_terminal<T>(ask: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    LENT.store(true, Ordering::Relaxed);
+    Screen::close();
+    let answer = ask();
+    let back = Screen::open();
+    LENT.store(false, Ordering::Relaxed);
+    BLANK.store(true, Ordering::Relaxed);
+    // There is one already, to close it in the end.
+    std::mem::forget(back.map_err(|e| format!("The terminal failed: {e}"))?);
+    answer
+}
+
 /// Released builds abort after a panic, without dropping anything.
 fn restore_after_panic(proxy: Option<Arc<SystemProxy>>) {
     let report = panic::take_hook();
@@ -234,10 +267,14 @@ fn watch_signals(proxy: Option<Arc<SystemProxy>>) -> io::Result<Arc<AtomicBool>>
     let flag = Arc::clone(&stop);
     std::thread::Builder::new().name("signals".into()).spawn(move || {
         runtime.block_on(async {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = hangup.recv() => {}
-                _ = interrupt.recv() => {}
+            loop {
+                tokio::select! {
+                    _ = terminate.recv() => break,
+                    _ = hangup.recv() => break,
+                    // Ctrl+C is for whoever has the terminal. The screen
+                    // gets it as a key.
+                    _ = interrupt.recv() => if !LENT.load(Ordering::Relaxed) { break },
+                }
             }
         });
         flag.store(true, Ordering::Relaxed);
