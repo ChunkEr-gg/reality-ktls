@@ -6,6 +6,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::util::SYSTEM_PATH;
+
 /// Runs a program and returns what it printed.
 pub type Runner = Box<dyn Fn(&str, &[&str]) -> Result<String, String> + Send + Sync>;
 
@@ -24,6 +26,8 @@ fn run_limited(limit: Duration) -> Runner {
         let error = |e: std::io::Error| format!("{program}: {e}");
         let mut child = Command::new(program)
             .args(args)
+            // Some of them change the system, and not all have a full path.
+            .env("PATH", SYSTEM_PATH)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -98,6 +102,13 @@ pub mod tests {
         assert_eq!(service_of(ORDER, "en1"), None, "it is disabled");
         assert_eq!(service_of(ORDER, "en"), None);
         assert_eq!(service_of(ORDER, "utun3"), None);
+    }
+
+    #[test]
+    fn programs_are_the_ones_of_the_system() {
+        // Whatever the shell of the user, or `sudo`, looks through.
+        let path = system()("/bin/sh", &["-c", "echo $PATH"]).unwrap();
+        assert_eq!(path.trim(), SYSTEM_PATH);
     }
 
     #[test]
