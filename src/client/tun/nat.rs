@@ -45,7 +45,8 @@ pub struct Nat {
     ports: HashMap<Ends, u16>,
     /// By port, up to the highest one used so far.
     entries: Vec<Option<Entry>>,
-    free: Vec<u16>,
+    /// The one that rested the longest first.
+    free: VecDeque<u16>,
     /// When the state of a port began, the oldest first.
     opening: VecDeque<(Instant, u16)>,
     closing: VecDeque<(Instant, u16)>,
@@ -68,7 +69,7 @@ impl Nat {
         if !opens {
             return None;
         }
-        let port = match self.free.pop() {
+        let port = match self.free.pop_front() {
             Some(port) => port,
             None if self.entries.len() < PORTS => {
                 self.entries.push(None);
@@ -107,7 +108,7 @@ impl Nat {
             if self.ports.get(&entry.ends) == Some(&port) {
                 self.ports.remove(&entry.ends);
             }
-            self.free.push(port);
+            self.free.push_back(port);
         }
     }
 
@@ -218,6 +219,19 @@ mod tests {
         }
         assert_eq!(nat.ends(all[7]), Some(ends(7)), "it is still open");
         assert_eq!(nat.ports.len(), 101);
+    }
+
+    #[test]
+    fn a_port_rests_as_long_as_there_are_others() {
+        let (mut nat, mut now) = (Nat::default(), Instant::now());
+        let ports = [1, 2, 3].map(|app| nat.port(ends(app), true, now).unwrap());
+        for port in ports {
+            nat.accept(port);
+            nat.close(port, now);
+        }
+        now += CLOSING + SECOND;
+        // Something may still be on its way to the last one.
+        assert_eq!([4, 5, 6].map(|app| nat.port(ends(app), true, now).unwrap()), ports);
     }
 
     #[test]
