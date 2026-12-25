@@ -43,6 +43,10 @@ const PASTE: usize = 8;
 static SCREEN: Mutex<()> = Mutex::new(());
 /// Whether another program has the terminal.
 static LENT: AtomicBool = AtomicBool::new(false);
+/// Brief grace window after `lend_terminal` returns so an async SIGINT
+/// wakeup from Ctrl+C during `sudo` never quits the TUI after `LENT` clears.
+static LENT_GRACE: Mutex<Option<Instant>> = Mutex::new(None);
+const LENT_GRACE_WINDOW: Duration = Duration::from_millis(250);
 /// Whether nothing is left of what was drawn.
 static BLANK: AtomicBool = AtomicBool::new(false);
 
@@ -218,15 +222,26 @@ impl Drop for Screen {
 
 /// Gives the terminal to a program that asks for something there.
 fn lend_terminal<T>(ask: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    LENT.store(true, Ordering::Relaxed);
+    LENT.store(true, Ordering::Release);
     Screen::close();
     let answer = ask();
     let back = Screen::open();
-    LENT.store(false, Ordering::Relaxed);
+    *LENT_GRACE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + LENT_GRACE_WINDOW);
+    LENT.store(false, Ordering::Release);
     BLANK.store(true, Ordering::Relaxed);
     // There is one already, to close it in the end.
     std::mem::forget(back.map_err(|e| format!("The terminal failed: {e}"))?);
     answer
+}
+
+fn interrupt_from_lent_terminal() -> bool {
+    if LENT.load(Ordering::Acquire) {
+        return true;
+    }
+    LENT_GRACE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|until| Instant::now() < until)
 }
 
 /// Released builds abort after a panic, without dropping anything.
@@ -273,7 +288,7 @@ fn watch_signals(proxy: Option<Arc<SystemProxy>>) -> io::Result<Arc<AtomicBool>>
                     _ = hangup.recv() => break,
                     // Ctrl+C is for whoever has the terminal. The screen
                     // gets it as a key.
-                    _ = interrupt.recv() => if !LENT.load(Ordering::Relaxed) { break },
+                    _ = interrupt.recv() => if !interrupt_from_lent_terminal() { break },
                 }
             }
         });
