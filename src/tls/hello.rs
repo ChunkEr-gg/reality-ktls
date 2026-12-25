@@ -313,6 +313,43 @@ fn u16_list(b: &[u8]) -> Option<Vec<u16>> {
     Some(b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect())
 }
 
+/// The numbers that came up so far. An ordinary ClientHello has 10-20
+/// extensions and few key shares, which need no 8 KiB of memory. One that is
+/// packed with thousands of them must not take long either.
+#[derive(Default)]
+struct Seen {
+    few: [u16; 32],
+    len: usize,
+    many: Option<Box<[u64; 1024]>>,
+}
+
+impl Seen {
+    fn is_new(&mut self, number: u16) -> bool {
+        let place = |number: u16| (usize::from(number >> 6), 1_u64 << (number & 63));
+        if self.many.is_none() {
+            if self.few[..self.len].contains(&number) {
+                return false;
+            }
+            if let Some(free) = self.few.get_mut(self.len) {
+                *free = number;
+                self.len += 1;
+                return true;
+            }
+        }
+        let many = self.many.get_or_insert_with(|| {
+            let mut bits = Box::new([0; 1024]);
+            for (word, bit) in self.few.map(place) {
+                bits[word] |= bit;
+            }
+            bits
+        });
+        let (word, bit) = place(number);
+        let is_new = many[word] & bit == 0;
+        many[word] |= bit;
+        is_new
+    }
+}
+
 /// Parses a handshake message (header included). Fills every field but `wire`.
 #[cfg(any(feature = "client", test))]
 #[cfg(test)]
@@ -362,33 +399,12 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
         return None;
     }
     let mut e = Rd::new(ext_block);
-    // Avoid an 8 KiB stack memset for ordinary ClientHellos (typically 10-20
-    // extensions) while keeping O(1) duplicate checks for adversarial blocks.
-    let mut seen_small = [0u16; 32];
-    let mut seen_small_len = 0_usize;
-    let mut seen_big: Option<Box<[u64; 1024]>> = None;
+    let mut seen = Seen::default();
     while e.left() > 0 {
         let ty = e.u16()?;
         let body = e.vec16()?;
-        if let Some(bits) = seen_big.as_deref_mut() {
-            let (word, bit) = (usize::from(ty >> 6), 1u64 << (ty & 63));
-            if bits[word] & bit != 0 {
-                return None;
-            }
-            bits[word] |= bit;
-        } else if seen_small[..seen_small_len].contains(&ty) {
+        if !seen.is_new(ty) {
             return None;
-        } else if seen_small_len < seen_small.len() {
-            seen_small[seen_small_len] = ty;
-            seen_small_len += 1;
-        } else {
-            let mut bits = Box::new([0u64; 1024]);
-            for prev in seen_small {
-                bits[usize::from(prev >> 6)] |= 1u64 << (prev & 63);
-            }
-            let (word, bit) = (usize::from(ty >> 6), 1u64 << (ty & 63));
-            bits[word] |= bit;
-            seen_big = Some(bits);
         }
         #[cfg(test)]
         h.extension_types.push(ty);
@@ -444,10 +460,11 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
                 if b.left() != 0 {
                     return None;
                 }
+                let mut groups = Seen::default();
                 while l.left() > 0 {
                     let g = l.u16()?;
                     let k = l.vec16()?;
-                    if k.is_empty() || h.key_shares.iter().any(|(prev, _)| *prev == g) {
+                    if k.is_empty() || !groups.is_new(g) {
                         return None;
                     }
                     h.key_shares.push((g, k.to_vec()));
@@ -927,6 +944,30 @@ mod tests {
         // Quadratic was ~10^8 comparisons; linear is well under this even in debug.
         assert!(
             started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// So is one packed with key shares.
+    #[test]
+    fn many_key_shares_parse_in_linear_time() {
+        let hello = |last: u16| {
+            let mut shares = Vec::new();
+            for group in (0..13_000u16).chain([last]) {
+                shares.extend(group.to_be_bytes());
+                shares.extend([0, 1, 7]);
+            }
+            let mut body = (shares.len() as u16).to_be_bytes().to_vec();
+            body.extend(shares);
+            build(&[], Some(&ext(51, &body)))
+        };
+        let (distinct, repeated) = (hello(13_000), hello(12_999));
+        let started = std::time::Instant::now();
+        assert_eq!(parse_client_hello(&distinct).unwrap().key_shares.len(), 13_001);
+        assert!(parse_client_hello(&repeated).is_none(), "duplicate");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
             "{:?}",
             started.elapsed()
         );
