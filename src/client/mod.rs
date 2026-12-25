@@ -9,7 +9,6 @@ mod hello;
 mod http;
 mod pool;
 mod profile;
-#[cfg(feature = "tui")]
 mod programs;
 mod reality;
 mod route;
@@ -25,7 +24,6 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-#[cfg(feature = "tui")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,6 +76,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if args.first().is_some_and(|arg| arg == "update") {
         return crate::update::run(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == tun::helper::COMMAND) {
+        return tun::helper::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "tui") {
         if args.len() > 1 {
@@ -203,7 +204,6 @@ fn parse_listen(flag: &str, listen: &str) -> Result<SocketAddr, String> {
 }
 
 /// Where the client keeps what it has to remember.
-#[cfg(feature = "tui")]
 fn config_dir() -> Result<PathBuf, String> {
     // An empty or relative HOME would load profiles from the launch directory.
     let absolute = |key: &str| {
