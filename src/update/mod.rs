@@ -21,6 +21,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 pub use https::{Dial, direct};
 use json::Json;
 
+use crate::util::SYSTEM_PATH;
+
 const API: &str = "https://api.github.com";
 const RELEASES: &str = "/repos/ChunkEr-gg/reality-ktls/releases";
 /// The only file in an archive.
@@ -300,6 +302,9 @@ impl Staged {
         fs::write(&archive, data)?;
         let tar = |options: &str| {
             let mut tar = Command::new("tar");
+            // With sudo this may run as root, but with the PATH of the user.
+            // Some tar look for gzip there as well.
+            tar.env_clear().env("PATH", SYSTEM_PATH);
             tar.arg(options).arg(&archive);
             tar.stdin(Stdio::null()).stderr(Stdio::null());
             tar
@@ -482,6 +487,7 @@ pub mod tests {
         }
         let names = files.iter().map(|(name, _)| name);
         let packed = Command::new("tar")
+            .env("PATH", SYSTEM_PATH)
             .arg("-czf-")
             .arg("-C")
             .arg(dir.path())
@@ -679,6 +685,27 @@ pub mod tests {
         source.stage(&release, &exe).unwrap().swap().unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), program(NEW));
         assert_eq!(files(dir.path()), ["client", "client.bak"]);
+    }
+
+    #[test]
+    fn programs_that_a_user_planted_are_not_started() {
+        let dir = crate::test_dir();
+        let trace = dir.path().join("trace");
+        for name in ["tar", "gzip"] {
+            let planted = dir.path().join(name);
+            std::fs::write(&planted, format!("#!/bin/sh\necho >'{}'\n", trace.display())).unwrap();
+            std::fs::set_permissions(&planted, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        // An update by a process of its own that would find them first.
+        let update = "update::tests::an_update_replaces_the_program_and_keeps_the_old_one";
+        let again = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", update])
+            .env("PATH", dir.path())
+            .output();
+        let again = again.unwrap();
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(!trace.exists(), "{said}");
+        assert!(again.status.success() && said.contains("1 passed"), "{said}");
     }
 
     #[test]

@@ -6,6 +6,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+/// Where the programs of the system are, and nothing that a user could have
+/// put in their way. The last place is that of NixOS.
+pub const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
+
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(2);
 static HAS_LOG_FILE: AtomicBool = AtomicBool::new(false);
 
