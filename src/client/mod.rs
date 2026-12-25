@@ -165,7 +165,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         crate::ktls::sol::probe()
     };
-    match tun::helper::recover() {
+    // With the device, its helper does that.
+    let recovered = if tun { Ok(false) } else { tun::helper::recover() };
+    match recovered {
         Ok(true) => crate::util::diagnostic(RECOVERED),
         Ok(false) => {}
         Err(error) => crate::util::diagnostic(format_args!("The DNS servers could not be restored: {error}")),

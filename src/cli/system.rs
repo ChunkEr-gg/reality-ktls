@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use super::files;
 use super::term::Res;
 use crate::net::Reload;
+pub use crate::util::is_root;
 
 pub const SERVICE: &str = "reality-ktls";
 pub const ACCOUNT: &str = "reality-ktls";
@@ -20,11 +21,6 @@ const UNIT: &str = include_str!("../../deploy/reality-ktls.service");
 const MODULES_LOAD: &str = "/etc/modules-load.d/reality-ktls.conf";
 pub const SYSCTL_PATH: &str = "/etc/sysctl.d/90-reality-ktls.conf";
 const SYSCTL: &str = include_str!("../../deploy/sysctl.conf");
-
-pub fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
-}
 
 /// Whether `cmd` is an executable file on PATH.
 pub fn have(cmd: &str) -> bool {

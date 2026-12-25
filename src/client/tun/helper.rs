@@ -22,7 +22,7 @@ use super::takeover::Takeover;
 use super::{Setup, device, network};
 use crate::client::config_dir;
 use crate::client::programs::{self, Runner};
-use crate::util::SYSTEM_PATH;
+use crate::util::{SYSTEM_PATH, is_root};
 
 /// After `client` on the command line. The path of a socket follows.
 pub const COMMAND: &str = "tun-helper";
@@ -42,24 +42,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         [_, stay] if stay == STAY => serve,
         _ => return Err("only the client itself starts its helper".into()),
     };
-    if !is_administrator() {
+    if !is_root() {
         return Err("this needs the rights of an administrator".into());
     }
     start(&args[0])
 }
 
 /// Undoes what a client left behind on a Mac that lost its power, or whose
-/// helper was killed as well. Returns whether there was anything.
+/// helper was killed as well. Returns whether there was anything. A Mac does
+/// not let every user do that, but [`Link::setup`] has the helper do it.
 pub fn recover() -> Result<bool, String> {
-    match MAC {
-        true => Record::recover(&config_dir()?, &programs::system()),
-        false => Ok(false),
+    if !MAC {
+        return Ok(false);
     }
-}
-
-fn is_administrator() -> bool {
-    // SAFETY: the call has no conditions.
-    unsafe { libc::geteuid() == 0 }
+    let run = programs::system();
+    Record::recover(&config_dir()?, |servers| servers.put_back(&run))
+        .map_err(|e| format!("{e} Switching the TUN device on restores them as an administrator."))
 }
 
 /// Starts the helper apart from the terminal, whose end or Ctrl+C must not
@@ -125,13 +123,18 @@ async fn follow(client: UnixStream, takeover: &mut Takeover) -> io::Result<()> {
         let done = match request.as_deref() {
             Some("up") => takeover.up(),
             Some("down") => takeover.down(),
-            Some(_) => Err("The helper does not know what the client wants.".into()),
+            Some(other) => match other.strip_prefix(PUT_BACK) {
+                Some(servers) => takeover.put_back(servers),
+                None => Err("The helper does not know what the client wants.".into()),
+            },
             None => return Ok(()),
         };
         answers.write_all(answer(done).as_bytes()).await?;
     }
 }
 
+/// Before a line of a [`Record`], which a client that was killed has left.
+const PUT_BACK: &str = "put back ";
 const ERROR: &str = "error: ";
 
 fn answer(done: Result<(), String>) -> String {
@@ -225,6 +228,7 @@ pub struct Link(Arc<Inner>);
 struct Inner {
     device: OwnedFd,
     name: String,
+    mac: bool,
     helper: Mutex<Helper>,
     /// Whom the services of a Mac asked before.
     servers: Mutex<Servers>,
@@ -248,8 +252,6 @@ impl Link {
     /// Starts the helper. If that takes a password, `sudo` asks for it on
     /// the terminal, or this fails if it `may_ask` nothing.
     pub fn open(may_ask: bool) -> Result<Self, String> {
-        // The next record would take the place of the last one.
-        recover()?;
         let failed = |e: io::Error| format!("Could not wait for the helper: {e}");
         // Nobody else can enter it.
         let dir = tempfile::Builder::new()
@@ -265,7 +267,7 @@ impl Link {
         })?;
         let (words, device) = take_over(&stream).map_err(failed)?;
         match device {
-            Some(device) => Ok(Self::new(stream, device, words, programs::system(), config_dir())),
+            Some(device) => Ok(Self::new(stream, device, words, MAC, programs::system(), config_dir())),
             None => Err(match words.strip_prefix(ERROR) {
                 Some(error) => error.into(),
                 None => GONE.into(),
@@ -273,10 +275,18 @@ impl Link {
         }
     }
 
-    fn new(stream: UnixStream, device: OwnedFd, name: String, run: Runner, dir: Result<PathBuf, String>) -> Self {
+    fn new(
+        stream: UnixStream,
+        device: OwnedFd,
+        name: String,
+        mac: bool,
+        run: Runner,
+        dir: Result<PathBuf, String>,
+    ) -> Self {
         Link(Arc::new(Inner {
             device,
             name,
+            mac,
             helper: Mutex::new(Helper {
                 stream: BufReader::new(stream),
                 is_up: false,
@@ -291,8 +301,17 @@ impl Link {
     /// What the client needs to serve the device. Its system uses the device
     /// from when that works until [`Self::down`].
     pub fn setup(&self) -> Result<Setup, String> {
-        if MAC && !lock(&self.0.helper).is_up {
-            *lock(&self.0.servers) = Servers::read(&self.0.run)?;
+        if self.0.mac {
+            let mut helper = lock(&self.0.helper);
+            if !helper.is_up {
+                // The next record will take the place of the last one.
+                Record::recover(self.0.dir.as_ref()?, |servers| {
+                    let mut lines = servers.lines();
+                    lines.try_for_each(|line| helper.ask(&format!("{PUT_BACK}{line}")))?;
+                    Ok(true)
+                })?;
+                *lock(&self.0.servers) = Servers::read(&self.0.run)?;
+            }
         }
         let device = self.0.device.try_clone();
         let (link, looking) = (self.clone(), self.clone());
@@ -305,7 +324,7 @@ impl Link {
     }
 
     fn look(&self) -> crate::client::around::Network {
-        if MAC {
+        if self.0.mac {
             let servers = lock(&self.0.servers).clone();
             return network::mac(&self.0.run, &servers);
         }
@@ -317,7 +336,7 @@ impl Link {
         if helper.is_up {
             return Ok(());
         }
-        if MAC {
+        if self.0.mac {
             helper.record = Some(Record::write(self.0.dir.as_ref()?, &lock(&self.0.servers))?);
         }
         let done = helper.ask("up");
@@ -341,8 +360,9 @@ impl Link {
         self.settle(&mut helper).and(done)
     }
 
-    /// Checks that nothing of ours is left where it could outlive us. A user
-    /// may change that, too, so the helper is not needed for it.
+    /// Checks that nothing of ours is left where it could outlive us. The
+    /// helper may be gone, and many a Mac lets a user change that, too. If
+    /// not, the record stays for the next helper.
     fn settle(&self, helper: &mut Helper) -> Result<(), String> {
         if let Some(record) = helper.record.take() {
             lock(&self.0.servers).put_back(&self.0.run)?;
@@ -373,7 +393,7 @@ impl Helper {
 
 fn start(socket: &Path, may_ask: bool) -> Result<(), String> {
     let program = crate::update::running_program()?;
-    let mut command = if is_administrator() {
+    let mut command = if is_root() {
         Command::new(program)
     } else {
         let mut sudo = Command::new("sudo");
@@ -387,7 +407,7 @@ fn start(socket: &Path, may_ask: bool) -> Result<(), String> {
     };
     command.args(["client", COMMAND]).arg(socket);
     let failed = |e| format!("Could not start the helper with sudo: {e}");
-    if may_ask && !is_administrator() {
+    if may_ask && !is_root() {
         // What went wrong is on the terminal already.
         return match command.status().map_err(failed)?.success() {
             true => Ok(()),
@@ -422,7 +442,9 @@ fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
 
 #[cfg(test)]
 pub mod tests {
+    use super::super::services::tests::{LAN, Mac, WIFI};
     use super::*;
+    use crate::client::programs::NETWORKSETUP;
     use std::fs::File;
     use std::io::Read as _;
     use std::sync::mpsc;
@@ -430,7 +452,7 @@ pub mod tests {
     fn link(stream: UnixStream, device: UnixStream) -> Link {
         let dir = crate::test_dir().path().join("new");
         let run: Runner = Box::new(|_, _| Ok(String::new()));
-        Link::new(stream, device.into(), "tun7".into(), run, Ok(dir))
+        Link::new(stream, device.into(), "tun7".into(), false, run, Ok(dir))
     }
 
     /// A helper on a thread, whose commands arrive at the returned end.
@@ -449,17 +471,20 @@ pub mod tests {
                 result
             });
             let root = crate::test_dir();
-            let mut takeover = Takeover::new(run, "tun7".into(), false, root.path()).unwrap();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(follow(its, &mut takeover)).unwrap();
-            takeover.down().unwrap();
+            help(its, Takeover::new(run, "tun7".into(), false, root.path()).unwrap());
         });
         let (device, other_end) = UnixStream::pair().unwrap();
         let link = link(ours, device);
         (link, commands, File::from(OwnedFd::from(other_end)))
+    }
+
+    fn help(client: UnixStream, mut takeover: Takeover) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(follow(client, &mut takeover)).unwrap();
+        takeover.down().unwrap();
     }
 
     fn next(commands: &mpsc::Receiver<String>, what: &str) {
@@ -527,10 +552,45 @@ pub mod tests {
     }
 
     #[test]
+    fn what_a_client_that_was_killed_left_on_a_mac_is_undone_by_the_helper() {
+        let mac = Mac::default();
+        mac.put(WIFI, &["9.9.9.9", "2620:fe::fe"]);
+        let all = |mac: Mac| -> Runner {
+            Box::new(move |program, args| match program {
+                NETWORKSETUP => mac.answer(args),
+                _ => Ok(String::new()),
+            })
+        };
+        let dir = crate::test_dir();
+        let servers = Servers::read(&all(mac.clone())).unwrap();
+        drop(Record::write(dir.path(), &servers).unwrap());
+        servers.replace(&all(mac.clone())).unwrap();
+
+        let (ours, its) = UnixStream::pair().unwrap();
+        let run = all(mac.clone());
+        std::thread::spawn(move || help(its, Takeover::new(run, "utun7".into(), true, "/".as_ref()).unwrap()));
+        // The client itself may look, but not change anything.
+        let its_mac = mac.clone();
+        let run: Runner = Box::new(move |_, args| match args[0] {
+            "-setdnsservers" => Err("** Error: Command requires admin privileges.".into()),
+            _ => its_mac.answer(args),
+        });
+        let (device, _end) = UnixStream::pair().unwrap();
+        let link = Link::new(ours, device.into(), "utun7".into(), true, run, Ok(dir.path().into()));
+        for _ in 0..2 {
+            (link.setup().unwrap().ready)().unwrap();
+            assert_eq!(mac.get(WIFI), ["198.18.0.2"]);
+            link.down().unwrap();
+            assert_eq!(mac.get(WIFI), ["9.9.9.9", "2620:fe::fe"]);
+            assert!(mac.get(LAN).is_empty());
+        }
+    }
+
+    #[test]
     fn nobody_else_starts_it() {
         assert!(run(&[]).is_err());
         assert!(run(&["a".into(), "b".into()]).is_err());
-        if !is_administrator() {
+        if !is_root() {
             for args in [&["/nonexistent".into()][..], &["/nonexistent".into(), STAY.into()]] {
                 assert!(run(args).unwrap_err().contains("administrator"));
             }

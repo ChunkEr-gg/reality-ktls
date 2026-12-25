@@ -496,6 +496,12 @@ def here(work, binary, pin, borrowed):
     (work / "link").write_text(run(binary, "share", "-c", work / "server.toml", "test", "--address", "127.0.0.1"))
     # Whatever else goes on here has to go on.
     (work / "routes.toml").write_text('proxy_by_default = false\nproxy = ["site.test"]\nblock = ["blocked.test"]\n')
+    if sys.platform == "darwin":
+        # Ones of its own, to see that they come back.
+        service = next(iter(borrowed()[1]))
+        used = [line.split()[1] for line in Path("/etc/resolv.conf").read_text().splitlines()
+                if line.startswith("nameserver")]
+        run("sudo", "-n", "networksetup", "-setdnsservers", service, *used)
     before = borrowed()
 
     def browse():
@@ -519,10 +525,14 @@ def here(work, binary, pin, borrowed):
 
         browse()
         start("run", "-c", work / "server.toml")
+
+        def tun():
+            return start("client", "--link-file", work / "link", "--tls-pin", pin, "--tun", "--xudp",
+                         "--listen", f"127.0.0.1:{listen}", "--routes", work / "routes.toml",
+                         env={"PATH": os.environ["PATH"], "HOME": str(work)})
+
         for stop in (signal.SIGTERM, signal.SIGKILL):
-            client = start("client", "--link-file", work / "link", "--tls-pin", pin, "--tun", "--xudp",
-                           "--listen", f"127.0.0.1:{listen}", "--routes", work / "routes.toml",
-                           env={"PATH": os.environ["PATH"], "HOME": str(work)})
+            client = tun()
             assert borrowed() != before
             site = ("site.test", tcp.getsockname()[1])
             check_tcp(socket.create_connection(site, 10), 16 << 20)
@@ -542,6 +552,22 @@ def here(work, binary, pin, borrowed):
             assert borrowed() == before, (borrowed(), before)
             browse()
             print("PASS the TUN device until", stop.name, flush=True)
+
+        client = tun()
+        # The brackets keep this from finding itself.
+        run("sudo", "-n", "pkill", "-KILL", "-f", "[c]lient tun-helper")
+        eventually(lambda: not is_helped(), "the helper stays", 20)
+        client.kill()
+        client.wait(20)
+        if sys.platform == "darwin":
+            assert borrowed() != before, "nothing was left to restore"
+        client = tun()
+        client.terminate()
+        client.wait(20)
+        eventually(lambda: not is_helped(), "the helper stays", 20)
+        assert borrowed() == before, (borrowed(), before)
+        browse()
+        print("PASS the TUN device after both were killed", flush=True)
 
 
 def main():
