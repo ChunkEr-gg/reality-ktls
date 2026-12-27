@@ -62,7 +62,16 @@ pub async fn serve(
                     write_all(&dest, &first).await?;
                 }
                 drop(first);
-                tcp::relay(client, rx, tx, &dest, activity, false, &tcp::Totals::default()).await
+                tcp::relay(
+                    client,
+                    rx,
+                    tx,
+                    &dest,
+                    activity,
+                    tcp::Peer::Stranger,
+                    &tcp::Totals::default(),
+                )
+                .await
             };
             let res = tokio::select! {
                 r = r => r,

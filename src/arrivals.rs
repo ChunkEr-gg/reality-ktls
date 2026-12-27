@@ -22,9 +22,9 @@ const WAITS: u32 = 32;
 /// Bytes per wait that make resting worth it: what two packets carry.
 const FEW: usize = 2048;
 
-/// A download over a network slower than this machine wakes its thread for
+/// A transfer over a network slower than this machine wakes its thread for
 /// every few packets, and the app behind it as well. At 200 Mbit/s that costs
-/// ten times the CPU per byte of a download at full speed.
+/// a client ten times the CPU per byte of a download at full speed.
 ///
 /// So a stream that keeps coming takes a rest before each read: the kernel
 /// reports it only once `REST_BYTES` are there, and the relay looks for itself
@@ -67,7 +67,6 @@ impl<'a> Arrivals<'a> {
 
     /// The stream may rest while `sent`, a count of what goes the other way,
     /// stands still.
-    #[cfg(any(feature = "client", test))]
     pub fn steady(sent: &'a Cell<u64>) -> Self {
         Arrivals {
             sent: Some(sent),
