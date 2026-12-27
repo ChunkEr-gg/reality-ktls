@@ -426,6 +426,18 @@ pub fn raise_open_file_limit() {
     }
 }
 
+/// Tells macOS that this thread does lasting work nobody watches: its scheduler
+/// then weighs energy over speed. Not `BACKGROUND`, which would tie the thread
+/// to the slow cores and hold back its network traffic.
+#[cfg(feature = "client")]
+pub fn utility_thread() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: it takes two numbers and changes the calling thread only.
+    let _ = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+    #[cfg(all(test, not(target_os = "macos")))]
+    tests::UTILITY.set(true);
+}
+
 /// A random (version 4) UUID.
 pub fn random_uuid() -> [u8; 16] {
     let mut u = random_bytes::<16>();
@@ -723,8 +735,43 @@ pub mod fairness {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[cfg(all(feature = "client", not(target_os = "macos")))]
+    thread_local! {
+        pub static UTILITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether this thread has called `utility_thread`.
+    #[cfg(feature = "client")]
+    pub fn is_utility() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let (mut class, mut priority) = (0_u32, 0);
+            // SAFETY: the call writes a C enum, which has 32 bits, and an int.
+            let failed = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), (&raw mut class).cast(), &raw mut priority)
+            };
+            assert_eq!((failed, priority), (0, 0));
+            class == libc::qos_class_t::QOS_CLASS_UTILITY as u32
+        }
+        #[cfg(not(target_os = "macos"))]
+        UTILITY.get()
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_utility_thread_is_one_and_the_threads_it_starts_are_not() {
+        std::thread::spawn(|| {
+            assert!(!is_utility());
+            utility_thread();
+            assert!(is_utility());
+            assert!(!std::thread::spawn(is_utility).join().unwrap());
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn a_log_line_and_its_end_are_one_write() {

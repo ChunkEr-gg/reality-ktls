@@ -520,8 +520,10 @@ fn run_proxy(
     report: impl Fn(Event) + Send + Sync + 'static,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
+    crate::util::utility_thread();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .on_thread_start(crate::util::utility_thread)
         .build_local(Default::default())?;
     let report: Reporter = Arc::new(report);
     let serve = async |workers: &mut WorkerThreads| {
@@ -579,7 +581,7 @@ fn run_proxy(
         tokio::try_join!(socks, http, tun).map(drop)
     };
     let result = runtime.block_on(async {
-        let mut workers = WorkerThreads::new();
+        let mut workers = WorkerThreads::new(crate::util::utility_thread);
         // Signal registration happens on the first poll. Do that before
         // opening or announcing either listener, even on an immediate bind.
         let result = tokio::select! {
@@ -596,6 +598,7 @@ fn run_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::tests::is_utility;
     use aws_lc_rs::digest::{SHA256, digest};
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject;
@@ -836,9 +839,11 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 move |event| match event {
                     Event::Listening(at) => listening.send(at).unwrap(),
                     // Reported by the thread that carried the session.
-                    _ => tx.send(std::thread::current().id()).unwrap(),
+                    _ => tx.send((std::thread::current().id(), is_utility())).unwrap(),
                 },
                 async move {
+                    // Such as the lookup of a name.
+                    assert!(tokio::task::spawn_blocking(is_utility).await.unwrap());
                     let _ = cancel.await;
                     Ok(())
                 },
@@ -866,14 +871,16 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
                 drop(apps);
                 let mut used = std::collections::HashSet::new();
                 for _ in 0..n {
-                    used.insert(rx.recv().await.unwrap());
+                    let (thread, utility) = rx.recv().await.unwrap();
+                    assert!(utility);
+                    used.insert(thread);
                 }
                 assert_eq!(used.len(), n, "one session on each thread");
             }
             // One at a time, they stay on the thread that accepts them.
             for _ in 0..3 {
                 greet().await.write_all(&[5]).await.unwrap();
-                assert_eq!(rx.recv().await.unwrap(), client.thread().id());
+                assert_eq!(rx.recv().await.unwrap(), (client.thread().id(), true));
             }
             let mut apps = Vec::new();
             for _ in 0..n {

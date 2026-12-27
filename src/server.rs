@@ -668,7 +668,7 @@ async fn spawn_workers(
     covers: &Arc<Limiter>,
 ) -> Result<(Workers, WorkerThreads), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut threads = WorkerThreads::new();
+    let mut threads = WorkerThreads::new(|| {});
     let mut senders = Vec::with_capacity(n);
     let mut active = Vec::with_capacity(n);
     for i in 0..n {

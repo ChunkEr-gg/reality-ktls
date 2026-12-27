@@ -22,7 +22,7 @@ use super::takeover::Takeover;
 use super::{Setup, device, network};
 use crate::client::config_dir;
 use crate::client::programs::{self, Runner};
-use crate::util::{SYSTEM_PATH, is_root, private_dir};
+use crate::util::{SYSTEM_PATH, is_root, private_dir, utility_thread};
 
 /// After `client` on the command line. The path of a socket follows.
 pub const COMMAND: &str = "tun-helper";
@@ -89,6 +89,7 @@ fn detach(socket: &str) -> Result<(), String> {
 }
 
 fn serve(socket: &str) -> Result<(), String> {
+    utility_thread();
     let mut client = UnixStream::connect(socket).map_err(|e| format!("{socket}: {e}"))?;
     let make = || {
         let (device, name) = device::create().map_err(|e| format!("The system gives no TUN device: {e}"))?;
