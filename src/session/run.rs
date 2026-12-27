@@ -274,9 +274,11 @@ async fn dispatch(
                 Ok(dest) => {
                     activity.touch();
                     let totals = tcp::Totals::default();
-                    let sniff = shared.outbound.block_bittorrent();
+                    let peer = tcp::Peer::User {
+                        sniff_bt: shared.outbound.block_bittorrent(),
+                    };
                     let r = tokio::select! {
-                        r = tcp::relay(client, rx, tx, &dest, activity, sniff, &totals) => r,
+                        r = tcp::relay(client, rx, tx, &dest, activity, peer, &totals) => r,
                         _ = activity.idle_expired(idle) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
                     };
                     if r.is_err() {

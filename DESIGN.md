@@ -37,15 +37,20 @@ the transfer ends. They charge what they moved to that budget and wait for the
 next turn before a read, never after one, so a dropped future loses no data.
 New loops around `try_read` or `try_io` need the same.
 
-A download that keeps coming over a network slower than the machine would wake
-the client for every few packets, at ten times the CPU per byte of a download
-at full speed. After 32 waits in 32 ms with nothing sent the other way the
-client's receive side therefore rests (`arrivals.rs`): `SO_RCVLOWAT` keeps the
-kernel quiet until 64 KiB are there, and after 1 ms the relay looks for itself,
-past tokio's readiness, which has not heard of what is there. Any byte sent the
-other way ends the rest, as do 32 rests that brought less than 64 KiB in all.
-It covers userspace TLS, Vision's raw stage and the splice; the server's relays
-and kernel TLS receive handle every arrival at once.
+A transfer that keeps coming over a network slower than the machine would wake
+the relay for every few packets, at several times the CPU per byte of one at
+full speed. After 32 waits in 32 ms with nothing sent the other way the
+client's receive side and both of the server's splices therefore rest
+(`arrivals.rs`): `SO_RCVLOWAT` keeps the kernel quiet until 64 KiB are there,
+and after 1 ms the relay looks for itself, past tokio's readiness, which has not
+heard of what is there. Any byte sent the other way ends the rest, as do 32
+rests that brought less than 64 KiB in all. On the client it covers userspace
+TLS, Vision's raw stage and the splice, on the server the splice alone. On one
+core with the production kernel, four connections sharing 200 Mbit/s cost the
+server 40% less CPU per byte into kernel TLS and two thirds less in Vision's raw
+stage; message exchanges and transfers at full speed cost the same as before.
+Kernel TLS receive reports whole records and needs no rest. What a stranger can
+time, the cover site and the fallback website, never rests.
 
 Apps, destinations and idle timers end connections with a reset as often as
 not, so the client reports a hang-up only as "server closed before the VLESS
@@ -77,7 +82,7 @@ pool can outlive the cancelled lookup and must not hold up process exit.
   `max_chunk` is the largest chunk one `write_chunk` call accepts (Vision is the
   binding constraint: a chunk is reshaped into frames and any piece over the
   frame limit aborts the session). Batchers must split at that boundary.
-- `arrivals.rs`: `Arrivals::{prompt, steady, read, next}`, `Wait::on`, `try_read`: when a steady download rests before a read.
+- `arrivals.rs`: `Arrivals::{prompt, steady, read, next}`, `Wait::on`, `try_read`: when a steady transfer rests before a read.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, touch_at, idle_expired}`.
 - `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (cached fixed responses and single-sample queue/admission scrapes).
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.

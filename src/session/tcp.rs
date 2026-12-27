@@ -28,23 +28,36 @@ fn add(total: &Cell<u64>, n: u64) {
     total.set(total.get() + n);
 }
 
+/// Who is at the other end.
+#[derive(Clone, Copy)]
+pub enum Peer {
+    /// With `sniff_bt`, an uplink that opens with a BitTorrent handshake, in
+    /// one chunk or several, ends the session before the handshake is complete
+    /// at the destination.
+    User { sniff_bt: bool },
+    /// Perhaps a probe.
+    Stranger,
+}
+
 /// Runs until both directions finish or one fails. On `Err` the caller
 /// resets both connections. `totals` is kept current as bytes move, so a
 /// session that fails still reports what it carried, spliced bytes included.
-/// With `sniff_bt`, an uplink that opens with a BitTorrent handshake, in one
-/// chunk or several, ends the session before the handshake is complete at the
-/// destination.
 pub async fn relay(
     client: &TcpStream,
     rx: &mut Rx<'_>,
     tx: &mut Tx<'_>,
     dest: &TcpStream,
     activity: &Activity,
-    sniff_bt: bool,
+    peer: Peer,
     totals: &Totals,
 ) -> io::Result<()> {
+    let arrivals = |other_way| match peer {
+        Peer::User { .. } => Arrivals::steady(other_way),
+        // It sees the timing of the website and nothing else.
+        Peer::Stranger => Arrivals::prompt(),
+    };
     let uplink = async {
-        let mut sniff = crate::outbound::BtTcpSniff::new(sniff_bt);
+        let mut sniff = crate::outbound::BtTcpSniff::new(matches!(peer, Peer::User { sniff_bt: true }));
         loop {
             if rx.raw_drained() && !sniff.active() {
                 rx.release_splice_buffers();
@@ -57,7 +70,7 @@ pub async fn relay(
                     add(&totals.up, n as u64);
                     totals.up_spliced.set(true);
                 };
-                sol::splice_counted(client, dest, activity, &count, &mut Arrivals::prompt()).await?;
+                sol::splice_counted(client, dest, activity, &count, &mut arrivals(&totals.down)).await?;
                 break;
             }
             match rx.read_batch().await? {
@@ -96,7 +109,7 @@ pub async fn relay(
             add(&totals.down, n as u64);
             totals.down_spliced.set(true);
         };
-        sol::splice_counted(dest, client, activity, &count, &mut Arrivals::prompt()).await?;
+        sol::splice_counted(dest, client, activity, &count, &mut arrivals(&totals.up)).await?;
         tx.close().await?;
         Ok::<_, io::Error>(())
     };
@@ -119,4 +132,109 @@ pub async fn splice_pair(a: &TcpStream, b: &TcpStream, activity: &Activity) -> i
         Ok::<_, io::Error>(n)
     };
     tokio::try_join!(ab, ba)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::super::io::PlainRead;
+    use super::super::vision::TrafficState;
+    use super::*;
+    use crate::arrivals::tests::{rests, trickle};
+    use crate::crypto::Hash;
+    use crate::tls::record::{Aead, DirectionKeys};
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ends = (
+            TcpStream::connect(l.local_addr().unwrap()).await.unwrap(),
+            l.accept().await.unwrap().0,
+        );
+        // Or the kernel would hold packets back to send them together.
+        ends.0.set_nodelay(true).unwrap();
+        ends.1.set_nodelay(true).unwrap();
+        ends
+    }
+
+    /// The start of a TLS 1.3 session, after which Vision drops the outer TLS.
+    fn server_hello() -> Vec<u8> {
+        let mut hello = vec![0x16, 3, 3, 0, 91, 2, 0, 0, 87, 3, 3];
+        hello.extend([7; 32]);
+        hello.push(32);
+        hello.extend([8; 32]);
+        hello.extend([0x13, 1, 0, 0, 15, 0, 0x2b, 0, 2, 3, 4, 0, 0x33, 0, 5, 0, 0x1d, 0, 1, 9]);
+        hello
+    }
+    const RECORD: &[u8] = b"\x17\x03\x03\x00\x04data";
+
+    /// Whether a splice rested while 1 MB came from `from` to `to`.
+    async fn carried(from: &mut TcpStream, to: &mut TcpStream, relay_end: &TcpStream) -> bool {
+        let data: Vec<u8> = (0..1_000_000_usize).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        let (mut got, mut rested) = (vec![0; data.len()], false);
+        tokio::join!(trickle(from, &data), async {
+            for part in got.chunks_mut(10_000) {
+                to.read_exact(part).await.unwrap();
+                rested |= rests(relay_end);
+            }
+        });
+        assert!(got == data);
+        rested
+    }
+
+    #[tokio::test]
+    async fn only_a_users_transfer_rests_and_only_while_nothing_goes_the_other_way() {
+        for user in [true, false] {
+            let peer = if user {
+                Peer::User { sniff_bt: false }
+            } else {
+                Peer::Stranger
+            };
+            let ((mut app, client), (dest, mut site)) = (pair().await, pair().await);
+            let keys = || DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7; 32]);
+            let (activity, totals) = (Activity::new(), Totals::default());
+            let (near, far) = (RefCell::new(TrafficState::new()), RefCell::new(TrafficState::new()));
+            let relayed = async {
+                let mut rx = Rx::new(&client, keys(), Vec::new(), false, &near, &activity).unwrap();
+                let mut tx = Tx::new(&client, keys(), false, &near, &activity).unwrap();
+                rx.set_vision([1; 16]);
+                tx.set_vision([1; 16]);
+                relay(&client, &mut rx, &mut tx, &dest, &activity, peer, &totals).await
+            };
+            let transfers = async {
+                {
+                    let mut rx = Rx::new(&app, keys(), Vec::new(), false, &far, &activity).unwrap();
+                    let mut tx = Tx::new(&app, keys(), false, &far, &activity).unwrap();
+                    rx.set_vision([1; 16]);
+                    tx.set_vision([1; 16]);
+                    for part in [&server_hello(), RECORD] {
+                        site.write_all(part).await.unwrap();
+                        assert_eq!(rx.read_chunk().await.unwrap().unwrap(), part);
+                    }
+                    tx.write_chunk(RECORD).await.unwrap();
+                    site.read_exact(&mut [0; RECORD.len()]).await.unwrap();
+                    assert!(rx.raw_drained());
+                }
+                assert_eq!(carried(&mut site, &mut app, &dest).await, user);
+                assert_eq!(carried(&mut app, &mut site, &client).await, user);
+                // An exchange of messages, however quick, waits for nothing.
+                let mut message = [0; 1448];
+                for round in 0..200 {
+                    site.write_all(&message).await.unwrap();
+                    app.read_exact(&mut message).await.unwrap();
+                    app.write_all(&message).await.unwrap();
+                    site.read_exact(&mut message).await.unwrap();
+                    assert!(round < 2 || !rests(&client) && !rests(&dest), "round {round}");
+                }
+                drop((app, site));
+            };
+            let (ended, ()) = tokio::join!(relayed, transfers);
+            ended.unwrap();
+            assert!(totals.up_spliced.get() && totals.down_spliced.get());
+            assert!(totals.up.get() > 1_289_600 && totals.down.get() > 1_289_600);
+        }
+    }
 }
