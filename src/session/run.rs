@@ -273,7 +273,7 @@ async fn dispatch(
                 Err(e) => Err(io::Error::new(e.kind(), format!("dial: {e}"))),
                 Ok(dest) => {
                     activity.touch();
-                    let totals = std::cell::Cell::new(tcp::Totals::default());
+                    let totals = tcp::Totals::default();
                     let sniff = shared.outbound.block_bittorrent();
                     let r = tokio::select! {
                         r = tcp::relay(client, rx, tx, &dest, activity, sniff, &totals) => r,
@@ -282,8 +282,8 @@ async fn dispatch(
                     if r.is_err() {
                         abort(&dest);
                     }
-                    let t = totals.get();
-                    moved = (t.up, t.down, Some((t.up_spliced, t.down_spliced)));
+                    let spliced = (totals.up_spliced.get(), totals.down_spliced.get());
+                    moved = (totals.up.get(), totals.down.get(), Some(spliced));
                     r
                 }
             }
