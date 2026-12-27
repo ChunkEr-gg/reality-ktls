@@ -13,12 +13,19 @@ use super::stream::{Rx, Tx, shutdown_write};
 use crate::arrivals::Arrivals;
 use crate::ktls::sol;
 
-#[derive(Default, Debug, Clone, Copy)]
+/// What a session has carried so far.
+#[derive(Default)]
 pub struct Totals {
-    pub up: u64,
-    pub down: u64,
-    pub up_spliced: bool,
-    pub down_spliced: bool,
+    pub up: Cell<u64>,
+    pub down: Cell<u64>,
+    /// Whether bytes really moved through splice(2): a splice that hits EOF
+    /// at once proves nothing, and the e2e suite asserts on these flags.
+    pub up_spliced: Cell<bool>,
+    pub down_spliced: Cell<bool>,
+}
+
+fn add(total: &Cell<u64>, n: u64) {
+    total.set(total.get() + n);
 }
 
 /// Runs until both directions finish or one fails. On `Err` the caller
@@ -34,13 +41,8 @@ pub async fn relay(
     dest: &TcpStream,
     activity: &Activity,
     sniff_bt: bool,
-    totals: &Cell<Totals>,
+    totals: &Totals,
 ) -> io::Result<()> {
-    let add = |f: &dyn Fn(&mut Totals)| {
-        let mut t = totals.get();
-        f(&mut t);
-        totals.set(t);
-    };
     let uplink = async {
         let mut sniff = crate::outbound::BtTcpSniff::new(sniff_bt);
         loop {
@@ -49,15 +51,11 @@ pub async fn relay(
                 // Restore the host low-water default on the destination socket
                 // before splicing raw TCP, matching the downlink splice path.
                 crate::net::restore_default_notsent_lowat(dest);
-                // `spliced` means bytes actually moved through splice(2): a
-                // splice that hits EOF immediately proves nothing, and the
-                // e2e suite asserts on this flag. Counted as they move, so a
-                // splice cut short still reports what it carried.
+                // Counted as they move, so a splice cut short still reports
+                // what it carried.
                 let count = |n| {
-                    add(&|t| {
-                        t.up += n as u64;
-                        t.up_spliced = true;
-                    })
+                    add(&totals.up, n as u64);
+                    totals.up_spliced.set(true);
                 };
                 sol::splice_counted(client, dest, activity, &count, &mut Arrivals::prompt()).await?;
                 break;
@@ -72,7 +70,7 @@ pub async fn relay(
                     }
                     batch
                         .write_to(dest, |n| {
-                            add(&|t| t.up += n);
+                            add(&totals.up, n);
                             activity.touch();
                         })
                         .await?;
@@ -84,7 +82,7 @@ pub async fn relay(
         Ok::<_, io::Error>(())
     };
     let downlink = async {
-        if tx.send_from(dest, |n| add(&|t| t.down += n as u64)).await? {
+        if tx.send_from(dest, |n| add(&totals.down, n as u64)).await? {
             return Ok(());
         }
         tx.release_splice_buffers();
@@ -95,10 +93,8 @@ pub async fn relay(
         // GiB with the override left on the kTLS path).
         crate::net::restore_default_notsent_lowat(client);
         let count = |n| {
-            add(&|t| {
-                t.down += n as u64;
-                t.down_spliced = true;
-            })
+            add(&totals.down, n as u64);
+            totals.down_spliced.set(true);
         };
         sol::splice_counted(dest, client, activity, &count, &mut Arrivals::prompt()).await?;
         tx.close().await?;

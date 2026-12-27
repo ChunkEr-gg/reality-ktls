@@ -62,8 +62,7 @@ pub async fn serve(
                     write_all(&dest, &first).await?;
                 }
                 drop(first);
-                let totals = std::cell::Cell::default();
-                tcp::relay(client, rx, tx, &dest, activity, false, &totals).await
+                tcp::relay(client, rx, tx, &dest, activity, false, &tcp::Totals::default()).await
             };
             let res = tokio::select! {
                 r = r => r,
