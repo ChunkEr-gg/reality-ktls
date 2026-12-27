@@ -72,7 +72,11 @@ impl Updater {
         match &mut self.state {
             State::Idle => {
                 let find = Arc::clone(&self.find);
-                self.state = State::Looking(start(move || find(socks)?.newest()), asked);
+                let look = move || {
+                    crate::util::utility_thread();
+                    find(socks)?.newest()
+                };
+                self.state = State::Looking(start(look), asked);
             }
             State::Looking(_, waiting) => *waiting |= asked,
             State::Fetching(_) => {}
@@ -101,5 +105,22 @@ impl Updater {
         };
         self.state = State::Idle;
         Some(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::tests::is_utility;
+
+    #[test]
+    fn a_look_for_updates_is_the_work_of_a_utility_thread() {
+        let (send, looked) = channel();
+        let find = move |_| {
+            send.send(is_utility()).unwrap();
+            Err("no network".into())
+        };
+        Updater::new(Arc::new(find), Err(String::new())).look(None, false);
+        assert!(looked.recv().unwrap());
     }
 }
