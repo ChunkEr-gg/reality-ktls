@@ -812,13 +812,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_error_says_that_it_is_about_the_server() {
-        // Without `listen` nobody can connect to it.
-        let closed = tokio::net::TcpSocket::new_v4().unwrap();
-        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = closed.local_addr().unwrap().port();
-        let link =
-            format!("vless://eeeeeeee-1111-4111-8111-111111111111@127.0.0.1:{port}/?sni=server.test&security=tls");
-        let mut profile = Profile::parse(&link, Some(&"cd".repeat(32))).unwrap();
+        // Nobody listens on port 1. A socket without `listen` would do on Linux
+        // only: macOS drops what comes for one, instead of refusing it.
+        let link = "vless://eeeeeeee-1111-4111-8111-111111111111@127.0.0.1:1/?sni=server.test&security=tls";
+        let mut profile = Profile::parse(link, Some(&"cd".repeat(32))).unwrap();
         let error = async |profile: &Profile| {
             let opened = open(profile, false, Instant::now() + Duration::from_secs(5)).await;
             opened.err().unwrap()
