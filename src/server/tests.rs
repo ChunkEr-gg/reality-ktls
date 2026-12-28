@@ -40,6 +40,15 @@ async fn a_relayed_cover_is_watched_for_a_dead_peer() {
     assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT), 30_000);
 }
 
+fn one_slot_each(shared: &Arc<Shared>) -> WorkerState {
+    WorkerState {
+        load: Arc::default(),
+        current: Arc::new(RwLock::new(Arc::clone(shared))),
+        handshakes: Limiter::new(1),
+        covers: Limiter::new(1),
+    }
+}
+
 /// Runs `client` against the server's side of one connection, with `cover`
 /// as the website behind it.
 async fn beside_a_cover(client: impl AsyncFnOnce(TcpStream), cover: impl AsyncFnOnce(tokio::net::TcpListener)) {
@@ -54,12 +63,7 @@ async fn beside_a_cover(client: impl AsyncFnOnce(TcpStream), cover: impl AsyncFn
         ..test_config()
     };
     let shared = Arc::new(Shared::build(config, true, None).unwrap());
-    let worker = WorkerState {
-        load: Arc::default(),
-        current: Arc::new(RwLock::new(Arc::clone(&shared))),
-        handshakes: Limiter::new(1),
-        covers: Limiter::new(1),
-    };
+    let worker = one_slot_each(&shared);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     app.set_nodelay(true).unwrap();
@@ -152,6 +156,61 @@ async fn a_hello_that_comes_slowly_is_still_understood() {
             assert!(more.is_err(), "the website was asked twice");
         })
         .await;
+    }
+}
+
+/// The website is asked beside a slow hello, which takes a relay slot. A visitor
+/// of our own certificate's name must not keep it: such sessions would fill the
+/// slots, and strangers would be reset instead of seeing the website.
+#[tokio::test]
+async fn a_slow_hello_to_our_own_certificate_gives_its_relay_slot_back() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let website = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = crate::ktls::accept::fixture::write_pair();
+    let mut config = test_config();
+    config.reality.as_mut().unwrap().covers = vec![website.local_addr().unwrap().to_string()];
+    config.ktls = Some(crate::config::Ktls {
+        domains: vec!["test.local".into()],
+        cert: dir.path().join("cert.pem"),
+        key: dir.path().join("key.pem"),
+        alpn: vec![b"http/1.1".to_vec()],
+        kernel: false,
+        fallback: crate::config::Fallback {
+            http1: None,
+            h2c: None,
+            proxy_protocol: false,
+        },
+    });
+    let shared = Arc::new(Shared::build(config, true, None).unwrap());
+    let worker = one_slot_each(&shared);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut app = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (sock, peer) = listener.accept().await.unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let browser = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let mut hello = Vec::new();
+    rustls::ClientConnection::new(Arc::new(browser), "test.local".try_into().unwrap())
+        .unwrap()
+        .write_tls(&mut hello)
+        .unwrap();
+    let (first, rest) = hello.split_at(hello.len() / 2);
+    let visitor = async {
+        app.write_all(first).await.unwrap();
+        let _asked = website.accept().await.unwrap();
+        assert_eq!(worker.covers.available(), 0);
+        app.write_all(rest).await.unwrap();
+        // A handshake record: our own ServerHello.
+        assert_eq!(app.read_u8().await.unwrap(), 22);
+        assert_eq!(worker.covers.available(), 1);
+    };
+    tokio::select! {
+        () = handle(&worker, shared, sock, peer) => panic!("the session is over"),
+        done = tokio::time::timeout(Duration::from_secs(5), visitor) => done.unwrap(),
     }
 }
 
