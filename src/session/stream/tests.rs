@@ -186,7 +186,11 @@ async fn a_busy_download_lets_others_run() {
     let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
     let sent = Rc::new(Cell::new(0));
     let count = Rc::clone(&sent);
-    let work = async { tx.send_from(&from, |n| count.set(count.get() + n)).await.unwrap() };
+    let work = async {
+        tx.send_from(&from, &mut Room::default(), |n| count.set(count.get() + n))
+            .await
+            .unwrap()
+    };
     let longest = fairness::longest(Rc::clone(&sent), work).await;
     assert_eq!(sent.get(), BUSY);
     assert!(longest <= TURN, "{longest} bytes in one turn");
@@ -617,9 +621,10 @@ async fn a_download_arrives_whole() {
         }
         let sent = Cell::new(0);
         let mut wire = Vec::new();
+        let mut room = Room::default();
         let transfer = async {
             tokio::join!(
-                tx.send_from(&from, |n| sent.set(sent.get() + n)),
+                tx.send_from(&from, &mut room, |n| sent.set(sent.get() + n)),
                 async {
                     origin.write_all(&data).await.unwrap();
                     drop(origin);
@@ -635,7 +640,7 @@ async fn a_download_arrives_whole() {
 }
 
 /// A connection whose buffer sizes do not depend on the system's defaults.
-async fn tuned_pair(ours: impl Fn(&TcpSocket), theirs: impl Fn(&TcpSocket)) -> (TcpStream, TcpStream) {
+pub async fn tuned_pair(ours: impl Fn(&TcpSocket), theirs: impl Fn(&TcpSocket)) -> (TcpStream, TcpStream) {
     let (sock, listener) = (TcpSocket::new_v4().unwrap(), TcpSocket::new_v4().unwrap());
     ours(&sock);
     theirs(&listener);
@@ -660,15 +665,6 @@ async fn holding(data: &[u8]) -> (TcpStream, TcpStream) {
     (sock, peer)
 }
 
-/// What `sock` still keeps back of what was written to it.
-#[cfg(target_os = "linux")]
-fn unsent(sock: &TcpStream) -> usize {
-    let mut n = 0_i32;
-    // SAFETY: `SIOCOUTQNSD` writes one int.
-    assert_eq!(unsafe { libc::ioctl(sock.as_raw_fd(), 0x894B, &raw mut n) }, 0);
-    n as usize
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_full_read_waits_for_what_is_queued_behind_it() {
@@ -678,7 +674,10 @@ async fn a_full_read_waits_for_what_is_queued_behind_it() {
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
         let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
         let keeps = RefCell::new(Vec::new());
-        let sending = tx.send_from(&from, |_| keeps.borrow_mut().push(unsent(&sock) > 0));
+        let mut room = Room::default();
+        let sending = tx.send_from(&from, &mut room, |_| {
+            keeps.borrow_mut().push(crate::net::unsent(&sock) > 0)
+        });
         assert!(timeout(Duration::from_millis(50), sending).await.is_err());
         assert_eq!(*keeps.borrow(), kept, "{queued}");
     }
@@ -737,7 +736,8 @@ async fn reads_go_past_one_record_once_one_is_filled() {
     let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
     let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
     let reads = RefCell::new(Vec::new());
-    let mut sending = pin!(tx.send_from(&from, |n| reads.borrow_mut().push(n)));
+    let mut room = Room::default();
+    let mut sending = pin!(tx.send_from(&from, &mut room, |n| reads.borrow_mut().push(n)));
     let drain = tokio::spawn(async move { tokio::io::copy(&mut { peer }, &mut tokio::io::sink()).await });
     let short = async {
         while reads.borrow().iter().sum::<usize>() < data.len() {
@@ -811,8 +811,9 @@ async fn a_cancelled_batch_counts_what_arrived() {
     let sent = Cell::new(0);
     let mut wire = vec![0; 3 * (MAX_PLAINTEXT + 22)];
     let receive = tokio::io::AsyncReadExt::read_exact(&mut peer, &mut wire);
+    let mut room = Room::default();
     tokio::select! {
-        r = tx.send_from(&from, |n| sent.set(sent.get() + n)) => panic!("ended early: {r:?}"),
+        r = tx.send_from(&from, &mut room, |n| sent.set(sent.get() + n)) => panic!("ended early: {r:?}"),
         r = timeout(Duration::from_secs(5), receive) => r.unwrap().unwrap(),
     };
     let arrived = opened(wire).0.len() - 2;
@@ -834,7 +835,13 @@ async fn waiting_senders_hold_no_read_buffer() {
         ((from_b, origin_b), (sock_b, peer_b)),
     ] = &mut ends;
     let [mut a, mut b] = [sock_a, sock_b].map(|s| Tx::new(s, keys(), false, &traffic, &activity));
-    let mut sending = pin!(async { tokio::join!(a.send_from(from_a, |_| {}), b.send_from(from_b, |_| {})) });
+    let mut rooms = <(Room, Room)>::default();
+    let mut sending = pin!(async {
+        tokio::join!(
+            a.send_from(from_a, &mut rooms.0, |_| {}),
+            b.send_from(from_b, &mut rooms.1, |_| {})
+        )
+    });
     let (mut wire_a, mut wire_b) = (Vec::new(), Vec::new());
     for round in 1..=2_u8 {
         // A sender goes back to waiting in the same poll that writes.
@@ -876,7 +883,8 @@ async fn an_idle_sender_gives_its_buffers_back() {
     let sent = std::cell::Cell::new(0);
     let count = |n| sent.set(sent.get() + n);
     {
-        let send = tx.send_from(&from, count);
+        let mut room = Room::default();
+        let send = tx.send_from(&from, &mut room, count);
         tokio::pin!(send);
         let total = 4 << 20;
         let data = vec![1; total];
@@ -892,7 +900,7 @@ async fn an_idle_sender_gives_its_buffers_back() {
     assert_eq!(tx.out.capacity(), 0);
     origin.write_all(b"more").await.unwrap();
     drop(origin);
-    assert!(tx.send_from(&from, count).await.unwrap());
+    assert!(tx.send_from(&from, &mut Room::default(), count).await.unwrap());
     assert!(drain.await.unwrap() > sent.get());
 }
 

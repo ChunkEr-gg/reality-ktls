@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use super::ctx::Activity;
 use super::io::{PlainRead, PlainWrite};
 use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncoder};
-use crate::arrivals::{self, Arrivals, Wait};
+use crate::arrivals::{self, Arrivals, Room, Wait};
 use crate::ktls::sol::{self, Direction, KernelCaps};
 use crate::tls::record::{
     self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, RecordError, Sealer, Version,
@@ -895,8 +895,8 @@ impl<'a> Tx<'a> {
 
     /// Sends what arrives on `from`, reporting to `sent` how much went out,
     /// until it ends or the caller may splice the rest. Whether it ended; the
-    /// stream is closed then.
-    pub async fn send_from(&mut self, from: &TcpStream, sent: impl Fn(usize)) -> io::Result<bool> {
+    /// stream is closed then. `room` is that of `from`.
+    pub async fn send_from(&mut self, from: &TcpStream, room: &mut Room<'_>, sent: impl Fn(usize)) -> io::Result<bool> {
         if self.bypasses_userspace() {
             return Ok(false);
         }
@@ -912,6 +912,7 @@ impl<'a> Tx<'a> {
                         spare::give(std::mem::take(&mut buf));
                     }
                     self.out = Vec::new();
+                    room.ran_dry();
                     waiting.await?;
                 }
             }
@@ -929,6 +930,7 @@ impl<'a> Tx<'a> {
                 read => read?,
             };
             turn::spend(n / turn::BYTES);
+            room.read(n, 1);
             // Reading into several places costs small messages more.
             records = if n < MAX_PLAINTEXT { 1 } else { spare::RECORDS };
             if n == 0 {
@@ -1206,4 +1208,4 @@ impl PlainWrite for Tx<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

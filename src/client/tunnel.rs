@@ -18,7 +18,7 @@ use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
 use super::socks::{self, AnswerBatch, Answers, Destination, UdpRequest};
 use super::stats::ClientStats;
-use crate::arrivals::Arrivals;
+use crate::arrivals::{Arrivals, Room};
 use crate::ktls::sol;
 use crate::reality::cover::RecReader;
 use crate::session::ctx::Activity;
@@ -600,7 +600,7 @@ async fn relay_tcp<'a>(
             rest = later;
         }
         drop(initial);
-        if tx.send_from(local, count).await? {
+        if tx.send_from(local, &mut Room::default(), count).await? {
             return Ok(());
         }
         tx.release_splice_buffers();

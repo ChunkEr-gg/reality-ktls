@@ -241,6 +241,17 @@ BBR applies to new connections at once. The fq qdisc applies to network interfac
 come up later. For one that is up, reboot or run `tc qdisc replace dev <iface> root fq`.
 BBR works without it until then.
 
+With about 1 GiB of memory, also give TCP more of it. By itself, Linux keeps all connections
+together below some 6% of the memory: past that, it slows them all down and drops data. Many
+downloads at once can get there. `nstat -az TcpExtTCPMemoryPressures` counts how often that
+happened. These limits (96, 128 and 192 MiB, in pages of 4 KiB) are about what a machine with
+2 GiB has by itself:
+
+```sh
+echo 'net.ipv4.tcp_mem = 24576 32768 49152' | sudo tee /etc/sysctl.d/99-tcp-mem.conf
+sudo sysctl -p /etc/sysctl.d/99-tcp-mem.conf
+```
+
 In a container whose network settings are read-only, the installation lists the keys it
 could not set.
 

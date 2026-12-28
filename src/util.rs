@@ -387,6 +387,11 @@ pub mod turn {
         .await
     }
 
+    /// Whether the turn is over: what is ready then waits like the rest.
+    pub fn over() -> bool {
+        !coop::has_budget_remaining()
+    }
+
     /// Counts work that is done. Never waits.
     pub fn spend(units: usize) {
         for _ in 0..units {

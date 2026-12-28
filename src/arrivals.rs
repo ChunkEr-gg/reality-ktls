@@ -40,6 +40,7 @@ pub struct Arrivals<'a> {
     waits: u32,
     bytes: usize,
     since: Instant,
+    room: Room<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,7 @@ impl<'a> Arrivals<'a> {
             waits: 0,
             bytes: 0,
             since: Instant::now(),
+            room: Room::default(),
         }
     }
 
@@ -75,13 +77,20 @@ impl<'a> Arrivals<'a> {
         }
     }
 
-    /// Counts what was read.
+    /// For a stream that has this `room`.
+    pub fn with(self, room: Room<'a>) -> Self {
+        Arrivals { room, ..self }
+    }
+
+    /// Counts what was read, before it is sent.
     pub fn read(&mut self, bytes: usize) {
         self.bytes += bytes;
+        self.room.read(bytes, if self.resting { REST_BYTES } else { 1 });
     }
 
     /// How to wait now that `sock` has nothing more to read.
     pub fn next(&mut self, sock: &TcpStream) -> Wait {
+        self.room.ran_dry();
         let Some(sent) = self.sent else { return Wait::Report };
         let rest = self.decide(sent.get());
         let lowat = if rest { REST_BYTES } else { 1 };
@@ -108,6 +117,63 @@ impl<'a> Arrivals<'a> {
         };
         (self.waits, self.bytes, self.since) = (0, 0, now);
         quiet && pays
+    }
+}
+
+/// How much of a stream the kernel may hold for the relay.
+///
+/// By itself, Linux enlarges a receive buffer up to the limit in `tcp_rmem`,
+/// often after one large read. A website that sends faster than the client
+/// takes it fills all of that: 64 downloads at once held 100 MB. Past
+/// `tcp_mem` the kernel then drops what arrives, on any connection.
+///
+/// So the relay enlarges the buffer, and only when the client would otherwise
+/// have to wait. More room makes the website send more a round trip later. If
+/// the client has enough to do for longer than that, it would only wait here.
+#[derive(Default)]
+pub struct Room<'a> {
+    /// Where the stream comes from and goes to, and the size of the first
+    /// one's receive buffer. `None`: the kernel decides.
+    held: Option<(&'a TcpStream, &'a TcpStream, i32)>,
+    /// Bytes since it has that size.
+    read: usize,
+    /// Whether nothing more was waiting after them.
+    dry: bool,
+}
+
+impl<'a> Room<'a> {
+    pub fn new(from: &'a TcpStream, to: &'a TcpStream) -> Self {
+        Room {
+            held: net::hold_receive_buffer(from).ok().map(|size| (from, to, size)),
+            ..Room::default()
+        }
+    }
+
+    /// Counts what was read, before it is sent. `lowat` is what
+    /// [`net::set_receive_lowat`] has set.
+    pub fn read(&mut self, bytes: usize, lowat: i32) {
+        self.read += bytes;
+        if !mem::take(&mut self.dry) {
+            return;
+        }
+        let Some((from, to, size)) = self.held else { return };
+        if self.read < size as usize / 4 || !net::runs_out(to, from) {
+            return;
+        }
+        // The website sends more only gradually: few large steps lose less
+        // time than many small ones.
+        let released = net::release_receive_buffer(from, size.saturating_mul(8), lowat);
+        // At the limit it stays with the kernel.
+        *self = if released.is_ok_and(|now| now > size) {
+            Room::new(from, to)
+        } else {
+            Room::default()
+        };
+    }
+
+    /// There is nothing more to read, or the turn is over.
+    pub fn ran_dry(&mut self) {
+        self.dry = !turn::over();
     }
 }
 
@@ -229,6 +295,81 @@ pub(crate) mod tests {
             let all = waits(&mut arrivals, &sock, 3, QUICK, 8192).await;
             assert_eq!(all, [Wait::Report; 3]);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn option(sock: &TcpStream, name: libc::c_int) -> i32 {
+        getsockopt_int(sock.as_raw_fd(), libc::SOL_SOCKET, name)
+    }
+
+    /// Sends until nothing has gone out for a while.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn fill(peer: &TcpStream) {
+        let block = vec![7; 256 * 1024];
+        while timeout(Duration::from_millis(200), peer.writable()).await.is_ok() {
+            let _ = peer.try_write(&block);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_buffer_grows_when_the_client_runs_out_and_the_kernel_gets_it_back_at_the_limit() {
+        use tokio::io::AsyncReadExt;
+
+        let ((sock, peer), (client, mut app)) = (pair().await, pair().await);
+        let first = option(&sock, libc::SO_RCVBUF);
+        let mut arrivals = Arrivals::prompt().with(Room::new(&sock, &client));
+        // Much read, but not all: the turn is over.
+        for _ in 0..3 {
+            fill(&peer).await;
+            let mut buf = vec![0; 1024 * 1024];
+            while let Ok(n) = sock.try_read(&mut buf) {
+                arrivals.read(n);
+            }
+            turn::spend(256);
+            assert_eq!(arrivals.next(&sock), Wait::Report);
+            assert_eq!(option(&sock, libc::SO_RCVBUF), first);
+        }
+        tokio::task::yield_now().await;
+
+        // The client needs a quarter of a second for what it has.
+        let pace = |rate: u32| {
+            let fd = client.as_raw_fd();
+            net::setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_MAX_PACING_RATE, rate as i32).unwrap();
+        };
+        pace(1 << 20);
+        let mut much = vec![0; 256 * 1024];
+        assert!(client.try_write(&much).unwrap() == much.len());
+        assert_eq!(arrivals.next(&sock), Wait::Report);
+        arrivals.read(first as usize);
+        assert!(net::unsent(&client) > 0);
+        assert_eq!(option(&sock, libc::SO_RCVBUF), first);
+        pace(u32::MAX);
+        app.read_exact(&mut much).await.unwrap();
+
+        assert_eq!(arrivals.next(&sock), Wait::Report);
+        arrivals.read(1);
+        let mut sizes = vec![first, option(&sock, libc::SO_RCVBUF)];
+        while option(&sock, libc::SO_BUF_LOCK) != 0 {
+            let size = option(&sock, libc::SO_RCVBUF);
+            // Little read since then.
+            for bytes in [0, size / 4 - 1] {
+                assert_eq!(arrivals.next(&sock), Wait::Report);
+                arrivals.read(bytes as usize);
+                assert_eq!(option(&sock, libc::SO_RCVBUF), size);
+            }
+            assert_eq!(arrivals.next(&sock), Wait::Report);
+            arrivals.read(1);
+            sizes.push(option(&sock, libc::SO_RCVBUF));
+        }
+        let limit: Vec<i32> = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_rmem")
+            .unwrap()
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert!(sizes.is_sorted() && sizes[1] >= 8 * first, "{sizes:?}");
+        assert!(sizes[sizes.len() - 1] >= limit[2] / 2, "{sizes:?} {limit:?}");
+        assert_eq!(lowat(&sock), 1);
     }
 
     /// The kernel keeps quiet about less than `REST_BYTES`.

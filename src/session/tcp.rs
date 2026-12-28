@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use super::ctx::Activity;
 use super::io::PlainWrite;
 use super::stream::{Rx, Tx, shutdown_write};
-use crate::arrivals::Arrivals;
+use crate::arrivals::{Arrivals, Room};
 use crate::ktls::sol;
 
 /// What a session has carried so far.
@@ -95,7 +95,8 @@ pub async fn relay(
         Ok::<_, io::Error>(())
     };
     let downlink = async {
-        if tx.send_from(dest, |n| add(&totals.down, n as u64)).await? {
+        let mut room = Room::new(dest, client);
+        if tx.send_from(dest, &mut room, |n| add(&totals.down, n as u64)).await? {
             return Ok(());
         }
         tx.release_splice_buffers();
@@ -109,7 +110,7 @@ pub async fn relay(
             add(&totals.down, n as u64);
             totals.down_spliced.set(true);
         };
-        sol::splice_counted(dest, client, activity, &count, &mut arrivals(&totals.up)).await?;
+        sol::splice_counted(dest, client, activity, &count, &mut arrivals(&totals.up).with(room)).await?;
         tx.close().await?;
         Ok::<_, io::Error>(())
     };
@@ -183,6 +184,60 @@ mod tests {
         });
         assert!(got == data);
         rested
+    }
+
+    /// Left alone, the kernel takes in as much as `tcp_rmem` allows.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_a_slow_client_has_not_taken_waits_at_the_site() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        use tokio::net::TcpSocket;
+
+        use super::super::stream::tests::tuned_pair;
+        use crate::arrivals::tests::fill;
+        use crate::net::tests::getsockopt_int;
+
+        for path in ["sealed here", "sealed in the kernel"] {
+            let small = |s: &TcpSocket| s.set_send_buffer_size(4096).unwrap();
+            let (client, mut app) = tuned_pair(small, |s| s.set_recv_buffer_size(4096).unwrap()).await;
+            let (dest, site) = pair().await;
+            let size = || getsockopt_int(dest.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF);
+            let first = size();
+            let keys = || DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7; 32]);
+            let (activity, totals) = (Activity::new(), Totals::default());
+            let traffic = RefCell::new(TrafficState::new());
+            let mut rx = Rx::new(&client, keys(), Vec::new(), false, &traffic, &activity);
+            let mut tx = Tx::new(&client, keys(), false, &traffic, &activity);
+            let relayed = async {
+                match path {
+                    "sealed here" => {
+                        let peer = Peer::User { sniff_bt: false };
+                        relay(&client, &mut rx, &mut tx, &dest, &activity, peer, &totals).await
+                    }
+                    _ => {
+                        let mut arrivals = Arrivals::prompt().with(Room::new(&dest, &client));
+                        sol::splice_counted(&dest, &client, &activity, &|_| {}, &mut arrivals)
+                            .await
+                            .map(drop)
+                    }
+                }
+            };
+            // On loopback, the first packet alone would do for more room.
+            fill(&site).await;
+            let slowly = async {
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    app.read_exact(&mut [0; 64 * 1024]).await.unwrap();
+                }
+            };
+            tokio::select! {
+                r = relayed => panic!("ended early: {r:?}"),
+                _ = async { tokio::join!(fill(&site), slowly) } => {}
+            }
+            assert_eq!(size(), first, "{path}");
+        }
     }
 
     #[tokio::test]

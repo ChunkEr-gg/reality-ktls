@@ -91,7 +91,7 @@ module; short ones end its file.
   `max_chunk` is the largest chunk one `write_chunk` call accepts (Vision is the
   binding constraint: a chunk is reshaped into frames and any piece over the
   frame limit aborts the session). Batchers must split at that boundary.
-- `arrivals.rs`: `Arrivals::{prompt, steady, read, next}`, `Wait::on`, `try_read`: when a steady transfer rests before a read.
+- `arrivals.rs`: `Arrivals::{prompt, steady, with, read, next}`, `Wait::on`, `try_read`: when a steady transfer rests before a read. `Room::{new, read, ran_dry}`: how much of a stream the kernel may hold.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, touch_at, idle_expired}`.
 - `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, subs: Arc<SubLimit>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (which samples the queues and the admission once per scrape).
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.
@@ -299,6 +299,23 @@ authenticated client and outbound destination sockets; all best effort.
 downlink splice, on the destination socket for Vision Direct uplink splice, and
 on both sockets for cover fallback splice (`tcp::splice_pair`). `sd_notify`:
 `std::os::unix::net::UnixDatagram`; abstract sockets start with `@`.
+
+The receive buffer of a destination socket grows on the relay's word, not the
+kernel's (`arrivals::Room`, on `SO_BUF_LOCK`, Linux 5.14 or later). By itself, Linux
+lets one large read raise it to the maximum in `tcp_rmem`, and a destination that
+sends faster than the client reads then fills it. At 350 Mbit/s and 40 ms, 64
+downloads from sites 4 ms away held 112 MB that way. On a machine with 1 GiB that is
+past `tcp_mem`, and the kernel drops data of every connection. With `Room` they hold
+24 MB at the same speed; from sites 20 ms away it is no better than without.
+
+More room makes the destination send more, a round trip later. So the relay enlarges
+the buffer when the client would run out before that: when data arrives after nothing
+was waiting, and the client's socket sends what it still holds within one round trip of
+the destination (`net::runs_out`, from `tcpi_pacing_rate` and `tcpi_rtt`). Each step
+asks for eight times as much, once a quarter of the buffer was read since the last. At
+the maximum the kernel takes over again. "Nothing was waiting" alone is not enough: 64
+downloads still got to 900 KiB each. Without the look at the client's speed, 4 MiB from
+a site 20 ms away took 550 ms instead of 400.
 
 ## VLESS and Vision — `src/session/{vless,vision}.rs`
 

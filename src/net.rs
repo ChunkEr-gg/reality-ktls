@@ -282,6 +282,77 @@ pub fn set_receive_lowat(s: &TcpStream, bytes: i32) -> io::Result<()> {
     setsockopt_int(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, bytes)
 }
 
+/// Keeps the kernel from enlarging the receive buffer of `s` by itself, and
+/// tells its size. Since Linux 5.14.
+#[cfg(target_os = "linux")]
+pub fn hold_receive_buffer(s: &TcpStream) -> io::Result<i32> {
+    let fd = s.as_raw_fd();
+    // SOCK_RCVBUF_LOCK
+    setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_BUF_LOCK, 2)?;
+    getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_RCVBUF)
+}
+
+/// Gives the receive buffer of `s` back to the kernel, with room for at least
+/// `window` bytes if `tcp_rmem` allows it, and tells its size. `lowat` is what
+/// [`set_receive_lowat`] has set.
+#[cfg(target_os = "linux")]
+pub fn release_receive_buffer(s: &TcpStream, window: i32, lowat: i32) -> io::Result<i32> {
+    setsockopt_int(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BUF_LOCK, 0)?;
+    // The kernel makes room for the low-water mark. `SO_RCVBUF` does not go
+    // past `rmem_max` and leaves the window as it is.
+    set_receive_lowat(s, window)?;
+    set_receive_lowat(s, lowat)?;
+    getsockopt_i32(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn hold_receive_buffer(_: &TcpStream) -> io::Result<i32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn release_receive_buffer(_: &TcpStream, _: i32, _: i32) -> io::Result<i32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Bytes that `s` has yet to send for the first time.
+#[cfg(target_os = "linux")]
+pub fn unsent(s: &TcpStream) -> usize {
+    const SIOCOUTQNSD: libc::Ioctl = 0x894B;
+    let mut n = 0_i32;
+    // SAFETY: `SIOCOUTQNSD` writes one int.
+    let r = unsafe { libc::ioctl(s.as_raw_fd(), SIOCOUTQNSD, &raw mut n) };
+    if r < 0 { 0 } else { n.max(0) as usize }
+}
+
+/// Whether `to` sends all it holds within a round trip of `from`.
+#[cfg(target_os = "linux")]
+pub fn runs_out(to: &TcpStream, from: &TcpStream) -> bool {
+    let info = |s: &TcpStream| {
+        // SAFETY: all-zero is a valid `tcp_info`. It stays that if the call fails.
+        let mut info: libc::tcp_info = unsafe { mem::zeroed() };
+        let mut len = size_of_val(&info) as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes to `info`.
+        unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut info).cast(),
+                &raw mut len,
+            )
+        };
+        info
+    };
+    let round_trip = u64::from(info(from).tcpi_rtt);
+    unsent(to) as u64 <= info(to).tcpi_pacing_rate.saturating_mul(round_trip) / 1_000_000
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn runs_out(_: &TcpStream, _: &TcpStream) -> bool {
+    false
+}
+
 /// Bytes that wait in `s` to be read, without the end of the stream.
 pub fn queued(s: &TcpStream) -> usize {
     let mut n = 0_i32;
