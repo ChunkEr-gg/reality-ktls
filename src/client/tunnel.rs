@@ -24,9 +24,9 @@ use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
 use crate::session::mux::codec;
 pub(crate) use crate::session::mux::codec::MAX_UDP_PAYLOAD as MAX_XUDP_PAYLOAD;
-use crate::session::stream::{Rx, Tx, read_some, shutdown_write, write_all};
+use crate::session::stream::{self, Rx, Tx, read_some, shutdown_write, write_all};
 use crate::session::vision::TrafficState;
-use crate::session::vless::{Address, RESPONSE_HEADER, write_port_addr};
+use crate::session::vless::{RESPONSE_HEADER, write_port_addr};
 use crate::tls::record::{DirectionKeys, Version};
 
 /// How long one address may take until the next one is tried too.
@@ -163,17 +163,8 @@ pub async fn run_xudp(
     let sock = opened.sock;
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
-    let rx_ktls = opts.kernel_tls.supports(opened.keys.rx.aead);
-    let tx_ktls = opts.kernel_tls.supports(opened.keys.tx.aead);
-    let mut rx = Rx::new(
-        &sock,
-        opened.keys.rx,
-        opened.keys.buffered,
-        rx_ktls,
-        &traffic,
-        &activity,
-    )?;
-    let mut tx = Tx::new(&sock, opened.keys.tx, tx_ktls, &traffic, &activity)?;
+    let reality::Keys { rx, tx, buffered } = opened.keys;
+    let (mut rx, mut tx) = stream::pair(&sock, (rx, tx), buffered, opts.kernel_tls, &traffic, &activity);
     rx.allow_server_tickets();
     // XUDP manages its own idle timer below; avoid duplicate Instant::now() calls.
     rx.clear_activity();
@@ -547,7 +538,7 @@ impl Opened {
         let end = async {
             let activity = Activity::new();
             let traffic = RefCell::new(TrafficState::new());
-            Tx::new(&sock, keys.tx, false, &traffic, &activity)?.close().await?;
+            Tx::new(&sock, keys.tx, false, &traffic, &activity).close().await?;
             let mut buf = [0; 1024];
             let mut unread = 0;
             while unread < MAX_UNREAD {
@@ -566,7 +557,7 @@ impl Opened {
         dialer: &Dialer,
         opts: &ClientOptions,
         job: &mut Job<'_>,
-        dest: &(Address, u16),
+        dest: &Destination,
         deadline: Instant,
         answered: &Cell<bool>,
     ) -> io::Result<()> {
@@ -578,10 +569,8 @@ impl Opened {
         let activity = Activity::new();
         let traffic = RefCell::new(TrafficState::new());
         let sent = Cell::new(0);
-        let rx_ktls = opts.kernel_tls.supports(self.keys.rx.aead);
-        let tx_ktls = opts.kernel_tls.supports(self.keys.tx.aead);
-        let mut rx = Rx::new(&sock, self.keys.rx, self.keys.buffered, rx_ktls, &traffic, &activity)?;
-        let mut tx = Tx::new(&sock, self.keys.tx, tx_ktls, &traffic, &activity)?;
+        let reality::Keys { rx, tx, buffered } = self.keys;
+        let (mut rx, mut tx) = stream::pair(&sock, (rx, tx), buffered, opts.kernel_tls, &traffic, &activity);
         rx.allow_server_tickets();
         if is_udp {
             rx.clear_activity();
@@ -797,7 +786,7 @@ impl Job<'_> {
     }
 }
 
-fn request(uuid: &[u8; 16], (addr, port): &(Address, u16), udp: bool, vision: bool) -> Vec<u8> {
+fn request(uuid: &[u8; 16], (addr, port): &Destination, udp: bool, vision: bool) -> Vec<u8> {
     let addon = if vision { VISION_ADDON } else { &[] };
     let mut header = Vec::with_capacity(19 + addon.len() + 32);
     header.push(0);
@@ -868,6 +857,7 @@ pub fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
 mod tests {
     use super::*;
     use crate::crypto::Hash;
+    use crate::session::vless::Address;
     use crate::tls::record::Aead;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;

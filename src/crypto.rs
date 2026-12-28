@@ -118,6 +118,18 @@ impl PartialEq<[u8]> for SecretBuf {
     }
 }
 
+/// Where `wanted` is among `items`, by the secret that `key` takes from each.
+/// Compares with every one and never stops early: the time taken tells nothing.
+pub fn find_secret<T>(items: &[T], wanted: &[u8], key: impl Fn(&T) -> &[u8]) -> Option<usize> {
+    let mut found = usize::MAX;
+    for (i, item) in items.iter().enumerate() {
+        let hit = aws_lc_rs::constant_time::verify_slices_are_equal(key(item), wanted).is_ok();
+        let mask = usize::from(std::hint::black_box(hit)).wrapping_neg();
+        found = (found & !mask) | (i & mask);
+    }
+    (found != usize::MAX).then_some(found)
+}
+
 /// Incremental TLS 1.3 transcript hash that avoids copying and re-hashing
 /// earlier messages at each handshake checkpoint.
 #[derive(Clone)]

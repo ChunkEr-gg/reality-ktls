@@ -198,16 +198,16 @@ mod tests {
             let (activity, totals) = (Activity::new(), Totals::default());
             let (near, far) = (RefCell::new(TrafficState::new()), RefCell::new(TrafficState::new()));
             let relayed = async {
-                let mut rx = Rx::new(&client, keys(), Vec::new(), false, &near, &activity).unwrap();
-                let mut tx = Tx::new(&client, keys(), false, &near, &activity).unwrap();
+                let mut rx = Rx::new(&client, keys(), Vec::new(), false, &near, &activity);
+                let mut tx = Tx::new(&client, keys(), false, &near, &activity);
                 rx.set_vision([1; 16]);
                 tx.set_vision([1; 16]);
                 relay(&client, &mut rx, &mut tx, &dest, &activity, peer, &totals).await
             };
             let transfers = async {
                 {
-                    let mut rx = Rx::new(&app, keys(), Vec::new(), false, &far, &activity).unwrap();
-                    let mut tx = Tx::new(&app, keys(), false, &far, &activity).unwrap();
+                    let mut rx = Rx::new(&app, keys(), Vec::new(), false, &far, &activity);
+                    let mut tx = Tx::new(&app, keys(), false, &far, &activity);
                     rx.set_vision([1; 16]);
                     tx.set_vision([1; 16]);
                     for part in [&server_hello(), RECORD] {

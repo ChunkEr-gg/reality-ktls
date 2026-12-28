@@ -136,7 +136,7 @@ impl Authenticator {
         }
         let ts = i64::from(u32::from_be_bytes(plain[4..8].try_into().ok()?));
         let short_id: [u8; 8] = plain[8..16].try_into().ok()?;
-        let user = self.find_user(&short_id)?;
+        let user = crypto::find_secret(&self.short_ids, &short_id, |id| id)?;
         let diff_ms = (unix_now - ts).unsigned_abs().saturating_mul(1000);
         if diff_ms > self.max_diff_ms {
             return None;
@@ -171,17 +171,6 @@ impl Authenticator {
             h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
         }
         (h as usize) & (REPLAY_SHARDS - 1)
-    }
-
-    /// Compares against every configured short id, never exiting early.
-    fn find_user(&self, short_id: &[u8; 8]) -> Option<usize> {
-        let mut found = usize::MAX;
-        for (i, s) in self.short_ids.iter().enumerate() {
-            let hit = aws_lc_rs::constant_time::verify_slices_are_equal(s, short_id).is_ok();
-            let mask = usize::from(std::hint::black_box(hit)).wrapping_neg();
-            found = (found & !mask) | (i & mask);
-        }
-        (found != usize::MAX).then_some(found)
     }
 }
 
