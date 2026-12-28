@@ -39,48 +39,33 @@ pub async fn serve(
     let idle = shared.config.idle_timeout;
     let result = match upstream {
         Some(addr) => {
-            let dest = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr.as_str())).await {
-                Ok(Ok(d)) => d,
-                Ok(Err(e)) => {
-                    crate::log!(3, "fallback_ended", error = e);
-                    net::set_linger_zero(client);
-                    return;
+            let relay = async {
+                let dest = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr.as_str()))
+                    .await
+                    .unwrap_or_else(|_| Err(io::Error::other("fallback connect")))?;
+                net::tune_stream(&dest);
+                activity.touch();
+                let relay = async {
+                    if k.fallback.proxy_protocol {
+                        let hdr = net::proxy_v2_header(peer, local);
+                        write_pair_counted(&dest, &hdr, &first, |_| activity.touch()).await?;
+                    } else {
+                        write_all(&dest, &first).await?;
+                    }
+                    drop(first);
+                    let (user, totals) = (tcp::Peer::Stranger, tcp::Totals::default());
+                    tcp::relay(client, rx, tx, &dest, activity, user, &totals).await
+                };
+                let relayed = tokio::select! {
+                    r = relay => r,
+                    _ = activity.idle_expired(idle.min(Duration::from_secs(120))) => Err(io::ErrorKind::TimedOut.into()),
+                };
+                if relayed.is_err() {
+                    net::set_linger_zero(&dest);
                 }
-                Err(_) => {
-                    crate::log!(3, "fallback_ended", error = "fallback connect");
-                    net::set_linger_zero(client);
-                    return;
-                }
+                relayed
             };
-            crate::net::tune_stream(&dest);
-            activity.touch();
-            let r = async {
-                if k.fallback.proxy_protocol {
-                    let hdr = net::proxy_v2_header(peer, local);
-                    write_pair_counted(&dest, &hdr, &first, |_| activity.touch()).await?;
-                } else {
-                    write_all(&dest, &first).await?;
-                }
-                drop(first);
-                tcp::relay(
-                    client,
-                    rx,
-                    tx,
-                    &dest,
-                    activity,
-                    tcp::Peer::Stranger,
-                    &tcp::Totals::default(),
-                )
-                .await
-            };
-            let res = tokio::select! {
-                r = r => r,
-                _ = activity.idle_expired(idle.min(Duration::from_secs(120))) => Err(io::ErrorKind::TimedOut.into()),
-            };
-            if res.is_err() {
-                net::set_linger_zero(&dest);
-            }
-            res
+            relay.await
         }
         None => {
             tokio::select! {
@@ -562,26 +547,18 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// IMF-fixdate, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
-pub fn http_date(t: SystemTime) -> String {
-    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days.rem_euclid(7)) as usize];
-    let mon = [
+fn http_date(t: SystemTime) -> String {
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ][(month - 1) as usize];
+    ];
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let (year, month, day) = crate::util::civil_from_days(days as i64);
     format!(
-        "{weekday}, {day:02} {mon} {year} {:02}:{:02}:{:02} GMT",
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[(days % 7) as usize],
+        MONTHS[month as usize - 1],
         rem / 3600,
         rem / 60 % 60,
         rem % 60

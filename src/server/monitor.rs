@@ -1,6 +1,5 @@
 //! Optional loopback HTTP listener. Bound request size, concurrency and duration.
 use super::{Arc, Duration, Limiter, Ordering, SocketAddr, Stats, Workers};
-use std::sync::LazyLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -29,34 +28,6 @@ fn request(head: &[u8]) -> Option<(&str, &str)> {
         crate::http1::header_name(line.strip_suffix(b"\r\n")?).ok()?;
     }
     Some((method, target))
-}
-
-/// Fixed replies are formatted once. HEAD uses the same headers as GET.
-struct Response {
-    wire: String,
-    header_len: usize,
-}
-
-impl Response {
-    fn text(status: &str, body: &str) -> Self {
-        Self::new(status, "text/plain", body)
-    }
-
-    fn new(status: &str, content_type: &str, body: &str) -> Self {
-        let wire = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        Self {
-            header_len: wire.len() - body.len(),
-            wire,
-        }
-    }
-
-    fn bytes(&self, head: bool) -> &[u8] {
-        let data = self.wire.as_bytes();
-        if head { &data[..self.header_len] } else { data }
-    }
 }
 
 impl Monitor {
@@ -159,24 +130,31 @@ impl Monitor {
             Some(("GET" | "HEAD", path)) => path,
             _ => "",
         };
-        static HEALTHY: LazyLock<Response> = LazyLock::new(|| Response::text("200 OK", "ok\n"));
-        static READY: LazyLock<Response> = LazyLock::new(|| Response::text("200 OK", "ready\n"));
-        static UNAVAILABLE: LazyLock<Response> =
-            LazyLock::new(|| Response::text("503 Service Unavailable", "admission or workers unavailable\n"));
-        static TOO_LARGE: LazyLock<Response> =
-            LazyLock::new(|| Response::text("431 Request Header Fields Too Large", "request header too large\n"));
-        static INVALID: LazyLock<Response> = LazyLock::new(|| Response::text("400 Bad Request", "bad request\n"));
-        static UNKNOWN: LazyLock<Response> = LazyLock::new(|| Response::text("404 Not Found", "unknown endpoint\n"));
-        let response: &Response = match endpoint {
-            _ if end.is_none() => &TOO_LARGE,
-            _ if parsed.is_none() => &INVALID,
-            "/healthz" => &HEALTHY,
-            "/readyz" if self.ready() => &READY,
-            "/readyz" => &UNAVAILABLE,
-            "/metrics" => &Response::new("200 OK", "text/plain; version=0.0.4", &self.metrics()),
-            _ => &UNKNOWN,
+        const TEXT: &str = "text/plain";
+        let metrics;
+        let (status, kind, body) = match endpoint {
+            _ if end.is_none() => (
+                "431 Request Header Fields Too Large",
+                TEXT,
+                "request header too large\n",
+            ),
+            _ if parsed.is_none() => ("400 Bad Request", TEXT, "bad request\n"),
+            "/healthz" => ("200 OK", TEXT, "ok\n"),
+            "/readyz" if self.ready() => ("200 OK", TEXT, "ready\n"),
+            "/readyz" => ("503 Service Unavailable", TEXT, "admission or workers unavailable\n"),
+            "/metrics" => {
+                metrics = self.metrics();
+                ("200 OK", "text/plain; version=0.0.4", metrics.as_str())
+            }
+            _ => ("404 Not Found", TEXT, "unknown endpoint\n"),
         };
-        socket.write_all(response.bytes(head)).await
+        // HEAD gets the same headers as GET, and only those.
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            if head { "" } else { body }
+        );
+        socket.write_all(response.as_bytes()).await
     }
 }
 

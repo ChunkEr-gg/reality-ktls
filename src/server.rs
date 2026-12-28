@@ -136,31 +136,26 @@ impl Shared {
         let mut policy = config.outbound.clone();
         policy.monitor = config.metrics_listen;
         let outbound = Outbound::new(policy, resolver);
-        let local = match previous {
-            Some(old) => {
-                old.local.refresh();
-                Arc::clone(&old.local)
-            }
-            None => Arc::new(LocalAddrs::new()),
-        };
+        if let Some(old) = previous {
+            old.local.refresh();
+        }
         Ok(Shared {
             config,
             reality,
             ktls,
-            local,
+            local: kept(previous, |p| &p.local, LocalAddrs::new),
             outbound,
-            xudp: previous
-                .map(|p| Arc::clone(&p.xudp))
-                .unwrap_or_else(|| Arc::new(XudpCache::new())),
-            subs: previous
-                .map(|p| Arc::clone(&p.subs))
-                .unwrap_or_else(|| Arc::new(SubLimit::new())),
-            stats: previous
-                .map(|p| Arc::clone(&p.stats))
-                .unwrap_or_else(|| Arc::new(Stats::default())),
+            xudp: kept(previous, |p| &p.xudp, XudpCache::new),
+            subs: kept(previous, |p| &p.subs, SubLimit::new),
+            stats: kept(previous, |p| &p.stats, Stats::default),
             kernel,
         })
     }
+}
+
+/// What a reload takes over from the running server, or a new one.
+fn kept<T>(previous: Option<&Shared>, part: impl Fn(&Shared) -> &Arc<T>, new: impl Fn() -> T) -> Arc<T> {
+    previous.map_or_else(|| Arc::new(new()), |p| Arc::clone(part(p)))
 }
 
 /// Reject a literal star in the requested name. Check it only on a match
