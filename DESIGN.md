@@ -69,10 +69,14 @@ pool can outlive the cancelled lookup and must not hold up process exit.
 
 ## Shared interfaces
 
+Long unit tests are in a `tests.rs` of their own, in the directory named after the
+module; short ones end its file.
+
 - `tls/record.rs`: `Copy` `DirectionKeys { version, aead, key: [u8; 32], iv, seq }`, `Sealer::{seal, seal_prefixed, seal_slices, seal_in_place}`,
   `Opener::open(&mut record) -> (inner_ct, range)`, `record_len(buf)`, `DirectionKeys::tls13(aead, hash, secret)`,
   `DirectionKeys::from_rustls(..)`, `Aead::from_tls13_suite`.
-- `crypto.rs`: `hmac_buf`, `hmac_sha256`, `hmac_sha512`, `hkdf_extract_buf`, `hkdf_expand_with_key_into`,
+- `tls/read.rs`: `Reader`, bounds-checked reading of handshake messages. `tls/conn.rs`: what a handshake through rustls needs on either side: `flush`, `feed`, `traffic_keys`, and `verifier` for certificates that are judged by something other than a CA.
+- `crypto.rs`: `hmac_buf`, `hmac_sha256`, `hmac_sha512`, `hkdf_extract_buf`,
   `hkdf_expand_label_with_key_into`, `hkdf_expand_label_with_key_buf`, `hkdf_expand_label_buf`,
   `TranscriptHash`, `SecretBuf`, `Hash::{Sha256,Sha384}`, `StaticX25519`, `generate_x25519`,
   `key_exchange(group, client_share) -> (server_share, secret)`,
@@ -84,7 +88,7 @@ pool can outlive the cancelled lookup and must not hold up process exit.
   frame limit aborts the session). Batchers must split at that boundary.
 - `arrivals.rs`: `Arrivals::{prompt, steady, read, next}`, `Wait::on`, `try_read`: when a steady transfer rests before a read.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, touch_at, idle_expired}`.
-- `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (cached fixed responses and single-sample queue/admission scrapes).
+- `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, subs: Arc<SubLimit>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (which samples the queues and the admission once per scrape).
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.
 - `fallback.rs`: ALPN-aware kTLS fallback relay (`http1`/`h2c`, optional PROXY v2) or built-in nginx-style HTTP/1 responder.
 - `share.rs`: `vless://` URI and Xray outbound JSON export (`links`, `prepare`, `MAX_LINK_SIZE = 16 KiB`).
@@ -130,8 +134,8 @@ a hex fixture). Cover fragmentation across 2+ records, truncation at every byte
 
 **Auth** (match Xray REALITY exactly). Inputs: `hello.reality_x25519()`,
 `hello.random`, `hello.session_id` (must be 32 bytes), and the REALITY AAD
-(`hello.write_reality_aad_slice` into a 2 KiB stack buffer, falling back to
-`hello.write_reality_aad`).
+(`hello.write_reality_aad` into a 2 KiB stack buffer, or a heap one for a
+longer hello).
 `shared = X25519(server_private, client_x25519)` (reject all-zero);
 `auth_key = HKDF-SHA256(salt = random[0..20], ikm = shared, info = "REALITY", L = 32)`;
 `plaintext(16) = AES-256-GCM-open(key = auth_key, nonce = random[20..32], aad = reality_aad, ct = session_id[0..16] ‖ tag = session_id[16..32])`.
@@ -561,8 +565,8 @@ eviction of idle entries, and session id ≠ 0.
 - `cli/`: `setup` (wizard), `menu` (numbered management menu), `user` (scripted
   add, remove and list), and `reload` (matching active-service reload), backed by
   `actions.rs`, `args.rs`, `doc.rs`, `files.rs`, `system.rs`, and `term.rs`.
-  `term.rs` holds prompts generic over BufRead/Write so tests can script them.
-  `doc.rs` edits the TOML as text so comments survive; reads go through the real
+  `term.rs` holds the prompts, whose input and output a test can replace.
+  `doc.rs` edits the TOML in place (`toml_edit`) so comments survive; reads go through the real
   parser. Every save is validated with `config::parse_at` and `server::preflight`
   before `files.rs` locks the original, writes a durable backup, and replaces it
   atomically. `system.rs` wraps systemctl, journalctl, useradd and file
