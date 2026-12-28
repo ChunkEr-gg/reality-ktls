@@ -41,7 +41,6 @@ pub struct Answers {
     pub users: Vec<(String, String)>,
     pub block_bittorrent: bool,
     pub ip: &'static str,
-    pub log_file: Option<String>,
 }
 
 /// What the wizard needs from the outside world, so tests can stand in.
@@ -260,18 +259,6 @@ pub fn wizard(t: &mut Term, env: &Env) -> Res<Option<Answers>> {
     ];
     let labels: Vec<&str> = ip.iter().map(|(_, l)| *l).collect();
     let ip = ip[t.choose("How should the server reach websites?", &labels, 0)?].0;
-    let log_file = match t.choose(
-        "Where should logs go?",
-        &[
-            "The systemd journal (journalctl -u reality-ktls)",
-            "A file: /var/log/reality-ktls/server.log",
-        ],
-        0,
-    )? {
-        0 => None,
-        _ => Some("/var/log/reality-ktls/server.log".to_owned()),
-    };
-
     let a = Answers {
         port,
         public_address,
@@ -280,7 +267,6 @@ pub fn wizard(t: &mut Term, env: &Env) -> Res<Option<Answers>> {
         users,
         block_bittorrent,
         ip,
-        log_file,
     };
     summary(t, &a);
     Ok(t.confirm("Write this configuration?", true)?.then_some(a))
@@ -308,7 +294,6 @@ fn summary(t: &mut Term, a: &Answers) {
     row(t, "Users", &names.join(", "));
     row(t, "BitTorrent", if a.block_bittorrent { "blocked" } else { "allowed" });
     row(t, "IP family", a.ip);
-    row(t, "Logs", a.log_file.as_deref().unwrap_or("journal"));
 }
 
 /// The config file for `a`, with comments.
@@ -325,9 +310,6 @@ pub fn render(a: &Answers) -> String {
         s += &format!("public_address = {}   # used by share links\n", string(addr));
     }
     s += "log_level = \"info\"\n";
-    if let Some(f) = &a.log_file {
-        s += &format!("log_file = {}\n", string(f));
-    }
     if a.block_bittorrent || a.ip != "auto" {
         s += "\n[outbound]\n";
         if a.ip != "auto" {
@@ -507,8 +489,8 @@ mod tests {
     fn a_reality_setup_writes_a_valid_config() {
         // Mode 1, port default, the detected address, the second suggested
         // cover (whose probe fails), then a custom one, two users, no
-        // BitTorrent block, prefer IPv4, log file, confirm.
-        let input = "1\n\n1\n2\nn\n5\ncover.example:8443\nalice\ny\n\nn\nn\n2\n2\n\n";
+        // BitTorrent block, prefer IPv4, confirm.
+        let input = "1\n\n1\n2\nn\n5\ncover.example:8443\nalice\ny\n\nn\nn\n2\n\n";
         let mut t = scripted(input);
         let probe = |target: &Target, port: u16| {
             assert_eq!(port, 443);
@@ -536,7 +518,6 @@ mod tests {
         assert_eq!(names, ["alice", "user2"]);
         assert!(!a.block_bittorrent);
         assert_eq!(a.ip, "prefer_ipv4");
-        assert!(a.log_file.is_some());
         assert!(out.contains("Use it anyway?"), "{out}");
 
         let text = render(&a);
@@ -574,7 +555,7 @@ mod tests {
         // to the REALITY name is refused; default cert paths (missing); a
         // fallback; one user; defaults for the rest; confirm.
         let input =
-            "3\n8443\n2\nvpn.example.org\n\nwww.microsoft.com\nvpn.example.org\n\n\n127.0.0.1:8080\nbob\nn\n\n\n\n\n";
+            "3\n8443\n2\nvpn.example.org\n\nwww.microsoft.com\nvpn.example.org\n\n\n127.0.0.1:8080\nbob\nn\n\n\n\n";
         let mut t = scripted(input);
         let probed = std::cell::Cell::new(0);
         let probe = |_: &Target, port: u16| {
@@ -597,12 +578,11 @@ mod tests {
         assert_eq!(c.listen[0].port(), 8443);
         assert!(c.reality.is_some() && c.ktls.is_some());
         assert!(c.outbound.block.bittorrent);
-        assert!(c.log_file.is_none());
     }
 
     #[test]
     fn declining_the_summary_writes_nothing() {
-        let input = "1\n\n1\n\nalice\nn\n\n\n\nn\n";
+        let input = "1\n\n1\n\nalice\nn\n\n\nn\n";
         let mut t = scripted(input);
         assert!(wizard(&mut t, &env(&|_, _| None, &|_| true)).unwrap().is_none());
     }

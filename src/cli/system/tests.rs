@@ -98,10 +98,6 @@ fn reload_acknowledgement_must_be_new_and_from_the_same_process() {
         before.confirmation(&status(123, "Config reload 3 rejected")),
         Some(Reload::Rejected)
     );
-    assert_eq!(
-        before.confirmation(&status(123, "Config reload 3 log-file-failed")),
-        Some(Reload::LogFileFailed)
-    );
 }
 
 #[test]

@@ -155,8 +155,6 @@ check_kernel() {
   # TLS_RX_EXPECT_NO_PAD (6.0+): the kernel took the option, and the clients
   # do not pad, so no record was decrypted twice.
   if grep -qs '^TlsRxNoPadViolation' /proc/net/tls_stat; then
-    # server.log only: this run's, while server-file.log may be an earlier
-    # run's until the reload test below clears it.
     ! grep -qs ktls_rx_no_pad_unavailable server.log && pass "the kernel accepted TLS_RX_EXPECT_NO_PAD" \
       || fail "TLS_RX_EXPECT_NO_PAD refused: $(grep -s ktls_rx_no_pad_unavailable server.log | head -1)"
     [ "$(tls_stat_val TlsRxNoPadViolation)" = "$DL0_NOPAD" ] && pass "no padded record undid the no-pad receive path" \
@@ -476,8 +474,6 @@ grep -qE "session path=ktls user=bob command=udp vision=false secs=[0-9.]+ up=[1
 # Add a user the running generation has never seen: a reload that builds but
 # fails to swap the new Shared still logs "reloaded" and still serves alice, so
 # only a new credential can tell the two apart.
-sed -i '1i log_file = "server-file.log"' server.toml || exit 2
-rm -f -- server-file.log || exit 2
 cat >> server.toml <<EOF || exit 2
 
 [[users]]
@@ -486,27 +482,25 @@ uuid = "$CUUID"
 EOF
 jobs -pr | grep -qx "$SERVER_PID" && kill -HUP "$SERVER_PID" || exit 2
 for _ in $(seq 1 100); do
-  grep -qs "reloaded" server.log server-file.log && break
+  grep -q "reloaded" server.log && break
   sleep 0.05
 done
-grep -q "reloaded" server.log server-file.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
+grep -q "reloaded" server.log && pass "SIGHUP reload" || fail "reload: $(grep reload server.log | tail -1)"
 xray_client ktls-carol 11092 "$(ktls_out k $PORT $CUUID '')"
 expect_small C 11092 http://127.0.0.1:18080/small.txt \
   && pass "user added by the reload is served" || fail "reload did not install the new generation"
 expect_small C 11080 http://127.0.0.1:18080/small.txt && pass "serving after reload" || fail "after reload"
 sleep 0.3
-[ "$(stat -c %a server-file.log 2>/dev/null)" = 600 ] && pass "log_file created by the reload, mode 0600" || fail "log_file: $(ls -l server-file.log* 2>&1)"
-grep -qE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\.[0-9]+)?Z .*session path=ktls user=carol command=tcp .*up=[1-9][0-9]* down=[1-9][0-9]* detail=ok" server-file.log \
-  && pass "log_file carries timestamped session lines with user and bytes" || fail "log_file content: $(tail -2 server-file.log)"
+grep -qE "session path=ktls user=carol command=tcp .*up=[1-9][0-9]* down=[1-9][0-9]* detail=ok" server.log \
+  && pass "a session line names the user and the bytes" || fail "session line: $(tail -2 server.log)"
 
 # --- 9. outbound rules -----------------------------------------------------------------------
-LOGS() { cat server.log server-file.log 2>/dev/null; }
-blocked0=$(LOGS | grep -c "error=dial: blocked by rule")
+blocked0=$(grep -c "error=dial: blocked by rule" server.log)
 for u in http://blocked.test:18080/ http://www.blocked.test:18080/ http://127.0.0.1:18099/ http://127.0.0.2:18080/; do
   C 11081 --max-time 10 "$u" > /dev/null 2>&1 && fail "blocked destination $u was served"
 done
 sleep 0.3
-n=$(( $(LOGS | grep -c "error=dial: blocked by rule") - blocked0 ))
+n=$(( $(grep -c "error=dial: blocked by rule" server.log) - blocked0 ))
 [ "$n" = 4 ] && pass "block rules refuse domain, subdomain, port and IP before dialling" || fail "block rules: $n of 4 refused"
 expect_small C 11081 http://127.0.0.1:18082/small.txt && grep -q "^CONNECT 127.0.0.1:18082$" socks5.log \
   && pass "via_proxy destination went through the authenticated SOCKS5 upstream" || fail "proxy: $(cat socks5.log)"
@@ -532,7 +526,7 @@ except OSError:
 PY
 )
 sleep 0.3
-[ "$bt" = closed ] && LOGS | grep -c "error=blocked: bittorrent" > /dev/null && pass "a BitTorrent handshake ends the session" || fail "bittorrent: $bt"
+[ "$bt" = closed ] && grep -q "error=blocked: bittorrent" server.log && pass "a BitTorrent handshake ends the session" || fail "bittorrent: $bt"
 
 # --- 10. check-cover -----------------------------------------------------------------------
 "$BIN" check-cover 127.0.0.1:$COVER_PORT --sni cover.test > check-cover.out 2>&1; rc=$?
@@ -543,7 +537,7 @@ sleep 0.3
 grep -q "loop back" check-cover-loop.out && pass "check-cover refuses a cover that is this server" || fail "check-cover loop: $(cat check-cover-loop.out)"
 
 echo "tls_stat after: $(tls_stat)"
-echo "--- session summary"; LOGS | grep -oE "session path=[a-z]+ .*command=[a-z]+ vision=[a-z]+ .*detail=[a-z]+" \
+echo "--- session summary"; grep -oE "session path=[a-z]+ .*command=[a-z]+ vision=[a-z]+ .*detail=[a-z]+" server.log \
   | sed -E 's/ user=[^ ]*//; s/ secs=.* detail=/ /' | sort | uniq -c
 echo "RESULT: $FAILS failure(s)"
 exit $FAILS

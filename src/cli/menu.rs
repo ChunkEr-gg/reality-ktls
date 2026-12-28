@@ -171,7 +171,9 @@ pub fn run(t: &mut Term, path: &Path) -> Res<()> {
             "7" => service(t, "stop"),
             "8" => service(t, "restart"),
             "9" => actions::reload(t, path),
-            "10" => logs(path),
+            "10" => {
+                system::run_foreground(Command::new("journalctl").args(["-u", SERVICE, "-n", "50", "-f", "-o", "cat"]))
+            }
             "11" => toggle_boot(t),
             "12" => check(t, path),
             "13" => check_covers(t, path),
@@ -202,13 +204,6 @@ fn service(t: &mut Term, verb: &str) -> Res<()> {
     system::systemctl(&[verb, SERVICE])?;
     t.ok(&format!("{verb}: done"));
     Ok(())
-}
-
-fn logs(path: &Path) -> Res<()> {
-    match settings(path).ok().and_then(|c| c.log_file) {
-        Some(f) => system::run_foreground(Command::new("tail").args(["-n", "50", "-F", "--"]).arg(f.path)),
-        None => system::run_foreground(Command::new("journalctl").args(["-u", SERVICE, "-n", "50", "-f", "-o", "cat"])),
-    }
 }
 
 fn toggle_boot(t: &mut Term) -> Res<()> {

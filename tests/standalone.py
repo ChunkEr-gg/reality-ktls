@@ -191,12 +191,10 @@ uuid = "{uuid}"
     assert b"backup-check" in cli("user", "list", "-c", unusual)
     cli("check", "-c", unusual)
 
-    write_config(user, 'log_file = "future/logs/service.log"')
-    cli("check", "-c", config)
-    assert not (work / "future").exists(), "check should never create runtime directories"
-    for invalid in (".", "cert.pem/service.log", config.name, "cert.pem", "key.pem"):
-        write_config(user, f'log_file = "{invalid}"')
-        assert subprocess.run([binary, "check", "-c", config], capture_output=True, timeout=5).returncode != 0
+    write_config(user, 'log_file = "service.log"')
+    refused = subprocess.run([binary, "check", "-c", config], capture_output=True, timeout=5)
+    assert refused.returncode != 0 and b"the journal" in refused.stderr, refused
+    assert not (work / "service.log").exists()
     write_config(user)
     cli("check", "-c", config)
     check_closed_output(binary, client_binary, config)
@@ -265,22 +263,10 @@ uuid = "{uuid}"
             finally:
                 saved.replace(source)
             assert subprocess.check_output(request) == b"standalone round trip"
-        # A misplaced log must not append to a live config or its credentials.
-        for source in (config, work / "cert.pem", work / "key.pem"):
-            write_config(user, f'log_file = "{source.name}"')
-            before = source.read_bytes()
-            reload("rejected")
-            assert source.read_bytes() == before
-            assert subprocess.check_output(request) == b"standalone round trip"
         config.write_text("invalid = [")
         reload("rejected")
         # A rejected reload must leave the old generation serving.
         assert subprocess.check_output(request) == b"standalone round trip"
-        os.mkfifo(work / "log-pipe")
-        for target in (".", "log-pipe"):
-            write_config(user, f'allow_private_destinations = true\nlog_file = "{target}"')
-            reload("log-file-failed")
-            assert subprocess.check_output(request) == b"standalone round trip"
         # A deferred monitoring change must still install the credential revocation.
         write_config("22222222-2222-4222-8222-222222222222",
                      f'allow_private_destinations = true\nmetrics_listen = "127.0.0.1:{monitor}"')

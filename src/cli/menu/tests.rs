@@ -257,7 +257,14 @@ fn a_listener_change_requires_restart() {
 fn a_failed_preflight_can_be_cancelled_or_saved_without_applying() {
     let path = temp_config("preflight");
     let (mut doc, _) = load(&path).unwrap();
-    doc.set(None, "log_file", ".").unwrap();
+    doc.set(
+        Some("ktls"),
+        "domains",
+        toml_edit::Array::from_iter(["vpn.example.org"]),
+    )
+    .unwrap();
+    doc.set(Some("ktls"), "cert", "missing.pem").unwrap();
+    doc.set(Some("ktls"), "key", "missing.pem").unwrap();
     assert_eq!(actions::save(&mut scripted("n\n"), &path, &doc).unwrap(), None);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.source());
     assert!(!files::backup_path(&path).exists());

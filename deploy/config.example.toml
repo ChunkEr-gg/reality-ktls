@@ -15,14 +15,6 @@ log_level = "info"            # error | warn | info | debug; client IPs are neve
 # max_handshakes = 1024
 # connect_timeout_ms = 10000    # dialling a destination, all addresses together
 
-# Logs go to stderr (the journal under systemd) unless log_file is set. The file
-# is kept 0600 (its directory is created 0750 if missing) and rotated by size:
-# log_file.1 ... log_file.<keep>. With the shipped unit, /var/log/reality-ktls is
-# writable (LogsDirectory=).
-# log_file = "/var/log/reality-ktls/server.log"
-# log_file_max_mb = 16
-# log_file_keep = 5
-
 # Destination DNS. Without servers, the system resolver is used and its answers
 # are cached for system_ttl_secs; names are looked up as absolute (no search
 # domains), so /etc/hosts entries are not used, and "localhost" is loopback. With servers, queries go to them directly

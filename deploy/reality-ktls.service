@@ -45,10 +45,6 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @mount @reboot @swap @raw-io @obsolete
 NoNewPrivileges=yes
 ProtectSystem=strict
-# The only writable place under ProtectSystem=strict: /var/log/reality-ktls,
-# owned by the service user, for `log_file` (unused when logging to the journal).
-LogsDirectory=reality-ktls
-LogsDirectoryMode=0750
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

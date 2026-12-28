@@ -80,16 +80,6 @@ pub struct Shared {
 
 /// Offline validation for administrative commands. No workers, probes or caches.
 pub fn preflight(config: &Config) -> Result<(), String> {
-    if let Some(log) = &config.log_file {
-        match std::fs::metadata(&log.path) {
-            Ok(meta) if meta.is_dir() => return Err(format!("log_file: `{}` is a directory", log.path.display())),
-            // Startup creates any missing parent directories.
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("log_file: `{}`: {e}", log.path.display()));
-            }
-            _ => {}
-        }
-    }
     if let Some(r) = &config.reality {
         reality::auth::load_key(r)?;
     }
@@ -337,7 +327,6 @@ pub async fn serve(
     notify: impl Fn(&str),
 ) -> Result<(), String> {
     crate::util::set_log_level(config.log_level);
-    crate::util::set_log_file(config.log_file.as_ref())?;
     net::configure_listeners(&listeners);
     let active_addresses = listeners
         .iter()
@@ -450,15 +439,6 @@ pub async fn serve(
                 let outcome = match completed.unwrap_or_else(|e| Err(format!("preparing reload: {e}"))) {
                     Ok(new) => {
                         crate::util::set_log_level(new.config.log_level);
-                        // A file that cannot be opened keeps the old sink: the
-                        // reload itself is still good.
-                        let outcome = match crate::util::set_log_file(new.config.log_file.as_ref()) {
-                            Ok(()) => net::Reload::Applied,
-                            Err(e) => {
-                                crate::log!(0, "log_file_failed", error = e);
-                                net::Reload::LogFileFailed
-                            }
-                        };
                         // Retire the old generation's prober only now that the
                         // new one is built: a failed reload must leave the live
                         // generation still probing its covers.
@@ -476,7 +456,7 @@ pub async fn serve(
                         // Release the lock before freeing the old generation's user tables.
                         let _retired = std::mem::replace(&mut *write(&current), Arc::new(new));
                         crate::log!(2, "reloaded");
-                        outcome
+                        net::Reload::Applied
                     }
                     Err(e) => {
                         crate::log!(0, "reload_failed", error = e);

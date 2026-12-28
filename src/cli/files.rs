@@ -195,10 +195,9 @@ impl Drop for ConfigLock {
 
 /// The files a config names, which a backup must not replace.
 fn files_of(config: &Config) -> impl Iterator<Item = &PathBuf> {
-    let log = config.log_file.iter().map(|log| &log.path);
     let key = config.reality.iter().filter_map(|r| r.private_key_file.as_ref());
     let pair = config.ktls.iter().flat_map(|k| [&k.cert, &k.key]);
-    log.chain(key).chain(pair)
+    key.chain(pair)
 }
 
 /// Replaces the config and says where its previous version is.
@@ -313,18 +312,16 @@ mod tests {
         fs::write(dir.path().join("cert"), CERT).unwrap();
         fs::write(dir.path().join("key"), KEY).unwrap();
         std::os::unix::fs::symlink("config.toml.bak", dir.path().join("linked")).unwrap();
-        let config = |log: &str, cert: &str, key: &str| {
+        let config = |cert: &str, key: &str| {
             format!(
-                "listen = ['127.0.0.1:443']\nlog_file = '{log}'\n[ktls]\ndomains = ['test.local']\n\
-                 cert = '{cert}'\nkey = '{key}'\n\
+                "listen = ['127.0.0.1:443']\n[ktls]\ndomains = ['test.local']\ncert = '{cert}'\nkey = '{key}'\n\
                  [[users]]\nname = 'a'\nuuid = 'b831381d-6324-4d53-ad4f-8cda48b30811'\n"
             )
         };
-        let plain = config("log", "cert", "key");
+        let plain = config("cert", "key");
         for (used, content) in [
-            (config("log", "cert", "config.toml.bak"), KEY),
-            (config("log", "linked", "key"), CERT),
-            (config("linked", "cert", "key"), "a log"),
+            (config("cert", "config.toml.bak"), KEY),
+            (config("linked", "key"), CERT),
         ] {
             fs::write(&backup, content).unwrap();
             for (old, new) in [(&used, &plain), (&plain, &used)] {

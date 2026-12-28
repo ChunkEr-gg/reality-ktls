@@ -1092,7 +1092,6 @@ pub enum Reload {
     Ready,
     Applied,
     Rejected,
-    LogFileFailed,
 }
 
 impl Reload {
@@ -1101,7 +1100,6 @@ impl Reload {
             Self::Ready => "ready",
             Self::Applied => "applied",
             Self::Rejected => "rejected",
-            Self::LogFileFailed => "log-file-failed",
         };
         format!("READY=1\nSTATUS=Config reload {sequence} {outcome}")
     }
@@ -1113,7 +1111,6 @@ impl Reload {
             "ready" if sequence == 0 => Self::Ready,
             "applied" => Self::Applied,
             "rejected" => Self::Rejected,
-            "log-file-failed" => Self::LogFileFailed,
             _ => return None,
         };
         Some((sequence, result))

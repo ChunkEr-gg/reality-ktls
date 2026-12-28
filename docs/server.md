@@ -184,8 +184,7 @@ sudo reality-ktls reload -c /etc/reality-ktls/config.toml   # the same, and repo
 ```
 
 A reload keeps connections. Everything takes effect except `listen` and `metrics_listen`,
-which need a restart. If the new configuration is not valid, the old one stays. If only the
-log file cannot be opened, the new configuration runs with the old log.
+which need a restart. If the new configuration is not valid, the old one stays.
 
 `reload` finds the service that runs with that configuration file and leaves all others
 alone. If the result cannot be confirmed, look for `reloaded` or `reload_failed` in the log.
@@ -203,9 +202,8 @@ info session path=reality user=alice command=tcp vision=true secs=12.4 up=5321 d
 
 One that ended badly has `detail=failed` and an `error`. Client addresses are never logged.
 
-`log_file` writes to a file instead, readable by the service alone and rotated by size
-(`log_file_max_mb`, `log_file_keep`). It must not be one of the configuration, certificate
-or key files. A reload opens it again.
+`journalctl -u reality-ktls -f` follows them. For a file, send stderr there and let
+`logrotate` turn it over with `copytruncate`.
 
 ## Monitoring
 

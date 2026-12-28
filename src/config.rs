@@ -13,7 +13,7 @@ use crate::crypto;
 use crate::dns::DnsConfig;
 use crate::outbound::{IpPolicy, OutboundConfig, Proxy};
 use crate::rules::Rules;
-use crate::util::{LogFile, base64_decode, decode_hex, parse_uuid};
+use crate::util::{base64_decode, decode_hex, parse_uuid};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,9 +31,6 @@ struct RawConfig {
     handshake_timeout_ms: Option<u64>,
     max_handshakes: Option<usize>,
     connect_timeout_ms: Option<u64>,
-    log_file: Option<PathBuf>,
-    log_file_max_mb: Option<u64>,
-    log_file_keep: Option<u16>,
     dns: Option<RawDns>,
     outbound: Option<RawOutbound>,
     reality: Option<RawReality>,
@@ -188,7 +185,6 @@ pub struct Config {
     pub handshake_timeout: Duration,
     /// Handshakes in progress at once; more wait for a slot.
     pub max_handshakes: usize,
-    pub log_file: Option<LogFile>,
     pub dns: DnsConfig,
     pub outbound: OutboundConfig,
     pub reality: Option<Reality>,
@@ -364,25 +360,7 @@ pub fn valid_server_name(s: &str) -> bool {
 /// Parse a live config or a draft at its intended destination. Check the log
 /// against the inputs before opening it for append or changing its mode.
 pub fn parse_at(text: &str, path: &Path) -> Result<Config, String> {
-    let mut config = parse(text, path.parent().unwrap_or(Path::new(".")))?;
-    if let Some(log) = &mut config.log_file {
-        log.inputs.push(("configuration file", path.to_owned()));
-        if let Some(key) = config.reality.as_ref().and_then(|r| r.private_key_file.as_ref()) {
-            log.inputs.push(("reality.private_key_file", key.clone()));
-        }
-        if let Some(ktls) = &config.ktls {
-            log.inputs.push(("ktls.cert", ktls.cert.clone()));
-            log.inputs.push(("ktls.key", ktls.key.clone()));
-        }
-        // Creating a missing directory can make a previously invalid
-        // "missing/../config.toml" point at an existing file.
-        if log.path.ancestors().any(|p| p.ends_with("..") && !p.is_dir()) {
-            return Err("log_file: cannot resolve parent traversal through a missing directory".into());
-        }
-        log.check_inputs(log.path.metadata().ok().as_ref())
-            .map_err(|e| format!("log_file: {e}"))?;
-    }
-    Ok(config)
+    parse(text, path.parent().unwrap_or(Path::new(".")))
 }
 
 pub(crate) fn parse(text: &str, base: &Path) -> Result<Config, String> {
@@ -393,7 +371,12 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Config, String> {
         // Without the input, Display renders the message and the key path
         // (`in `users.uuid``) and no snippet.
         e.set_input(None);
-        let message = redact_strings(e.to_string().trim()).replace('\n', "; ");
+        let mut message = redact_strings(e.to_string().trim()).replace('\n', "; ");
+        if message.contains("unknown field `log_file") {
+            message = "log_file, log_file_max_mb and log_file_keep are gone, remove them: \
+                       logs go to stderr, which under systemd is the journal"
+                .into();
+        }
         match e.span() {
             Some(span) => {
                 let (line, column) = line_column(text, span.start);
@@ -620,8 +603,6 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Config, String> {
         ("handshake_timeout_ms", raw.handshake_timeout_ms),
         ("connect_timeout_ms", raw.connect_timeout_ms),
         ("max_handshakes", raw.max_handshakes.map(|n| n as u64)),
-        ("log_file_max_mb", raw.log_file_max_mb),
-        ("log_file_keep", raw.log_file_keep.map(u64::from)),
     ] {
         if value == Some(0) {
             return Err(format!("{key}: must be at least 1"));
@@ -642,25 +623,6 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Config, String> {
             ));
         }
     }
-    let max_bytes = raw
-        .log_file_max_mb
-        .unwrap_or(16)
-        .checked_mul(1024 * 1024)
-        .ok_or("log_file_max_mb: size in bytes is too large")?;
-    let log_file = match raw.log_file {
-        Some(path) => {
-            if path.as_os_str().is_empty() {
-                return Err("log_file: path must not be empty".into());
-            }
-            Some(LogFile {
-                inputs: Vec::new(),
-                path: resolve(path),
-                max_bytes,
-                keep: raw.log_file_keep.unwrap_or(5),
-            })
-        }
-        None => None,
-    };
     let dns = parse_dns(raw.dns.unwrap_or_default())?;
     let mut outbound = parse_outbound(raw.outbound.unwrap_or_default())?;
     outbound.allow_private = raw.allow_private_destinations;
@@ -684,7 +646,6 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Config, String> {
         max_connections: raw.max_connections.unwrap_or(16_384),
         handshake_timeout: Duration::from_millis(raw.handshake_timeout_ms.unwrap_or(10_000)),
         max_handshakes: raw.max_handshakes.unwrap_or(1024),
-        log_file,
         dns,
         outbound,
         reality,

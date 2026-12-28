@@ -135,7 +135,6 @@ pub fn reload(t: &mut Term, path: &Path) -> Res<()> {
     };
     match status.request_reload()? {
         Some(Reload::Applied) => t.ok("The service confirmed the reload."),
-        Some(Reload::LogFileFailed) => t.warn("The service reloaded but could not open the new log. The previous log remains active."),
         Some(Reload::Rejected) => return Err("The service rejected the reload. Its previous configuration is still active. Check the server log for reload_failed.".into()),
         Some(Reload::Ready) | None => t.note("Reload requested. Check the server log for reloaded or reload_failed to confirm the result."),
     }

@@ -63,76 +63,16 @@ fn a_settings_link_must_still_point_to_a_file_on_reload() {
 }
 
 #[test]
-fn log_rotation_size_must_fit_in_bytes() {
-    let config = |size, path| {
-        let text = format!(
-            "{path}\nlog_file_max_mb = {size}\n\
-             [reality]\nprivate_key = '{KEY}'\ncovers = ['a:443']\nserver_names = ['a']\n\
-             [[users]]\nname = 'alice'\nuuid = 'b831381d-6324-4d53-ad4f-8cda48b30811'\n"
-        );
-        parse(&text, Path::new("/"))
-    };
-    let max = u64::MAX / (1024 * 1024);
-    let path = "log_file = 'service.log'";
-    assert_eq!(
-        config(max, path).unwrap().log_file.unwrap().max_bytes,
-        max * 1024 * 1024
+fn a_config_with_a_log_file_says_where_the_logs_went() {
+    let rest = format!(
+        "[reality]\nprivate_key = '{KEY}'\ncovers = ['a:443']\nserver_names = ['a']\n\
+         [[users]]\nname = 'alice'\nuuid = 'b831381d-6324-4d53-ad4f-8cda48b30811'\n"
     );
-    for path in ["", path] {
-        for size in [0, max + 1, i64::MAX as u64] {
-            assert!(matches!(config(size, path), Err(e) if e.contains("log_file_max_mb")));
-        }
+    for setting in ["log_file = 'server.log'", "log_file_max_mb = 4", "log_file_keep = 2"] {
+        let error = parse(&format!("{setting}\n{rest}"), Path::new("/")).unwrap_err();
+        assert!(error.contains("line 1") && error.contains("the journal"), "{error}");
+        assert!(!error.contains(KEY));
     }
-}
-
-#[test]
-fn logs_and_rotations_do_not_overwrite_configuration_or_keys() {
-    let dir = crate::test_dir();
-    let dir = dir.path();
-    let path = dir.join("config.toml");
-    let private = dir.join("private");
-    std::fs::write(&private, KEY).unwrap();
-    std::fs::hard_link(&private, dir.join("same-key")).unwrap();
-    std::os::unix::fs::symlink("config.toml", dir.join("redirect")).unwrap();
-    let text = |log: &str| {
-        format!(
-            r#"log_file = "{log}"
-log_file_keep = 3
-[reality]
-private_key_file = "private"
-covers = ["www.example.com:443"]
-server_names = ["www.example.com"]
-[[users]]
-name = "a"
-uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
-"#
-        )
-    };
-    for log in [
-        "config.toml",
-        "./redirect",
-        "private",
-        "same-key",
-        "missing/../config.toml",
-    ] {
-        std::fs::write(&path, text(log)).unwrap();
-        let error = load(&path).unwrap_err();
-        assert!(error.contains("log_file") && !error.contains(KEY), "{log}: {error}");
-        assert!(snapshot(&path).is_err());
-    }
-    assert!(!dir.join("missing").exists());
-    std::fs::create_dir(dir.join("existing")).unwrap();
-    std::fs::write(&path, text("existing/../logs/service.log")).unwrap();
-    assert!(load(&path).is_ok());
-    let log = dir.join("server");
-    for suffix in ["1", "3", "4", "03", "+2", "0"] {
-        let source = log.with_added_extension(suffix);
-        std::fs::write(&source, text("server")).unwrap();
-        assert_eq!(load(&source).is_err(), matches!(suffix, "1" | "3"), "{suffix}");
-    }
-    std::fs::write(&path, text("logs/private")).unwrap();
-    assert!(load(&path).is_ok());
-    assert!(!dir.join("logs").exists());
 }
 
 #[test]
@@ -428,7 +368,6 @@ fn validates_server_names_users_ports_and_alpn() {
     );
     assert!(parse(&format!("listen=[\"[::]:0\"]\n{base}"), Path::new("/")).is_err());
     assert!(parse(&format!("[dns]\nservers=[\"1.1.1.1:0\"]\n{base}"), Path::new("/")).is_err());
-    assert!(parse(&format!("log_file=\"\"\n{base}"), Path::new("/")).is_err());
     let bad_user = format!(
         "[reality]\nprivate_key=\"{KEY}\"\ncovers=[\"a:443\"]\nserver_names=[\"a\"]\n\
          [[users]]\nname=\"-flag\"\nuuid=\"b831381d-6324-4d53-ad4f-8cda48b30811\"\n"

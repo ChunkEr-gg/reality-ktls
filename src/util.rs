@@ -1,9 +1,7 @@
 //! Small encoders and the process logger. Nothing here touches the network.
 
-use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Where the programs of the system are, and nothing that a user could have
@@ -46,7 +44,6 @@ pub fn private_dir(parent: &Path, prefix: &str) -> std::io::Result<tempfile::Tem
 }
 
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(2);
-static HAS_LOG_FILE: AtomicBool = AtomicBool::new(false);
 
 /// 0 = error, 1 = warn, 2 = info, 3 = debug.
 pub fn set_log_level(level: u8) {
@@ -55,192 +52,6 @@ pub fn set_log_level(level: u8) {
 
 pub fn log_enabled(level: u8) -> bool {
     level <= LOG_LEVEL.load(Ordering::Relaxed)
-}
-
-/// Where log lines go instead of stderr, and when the file is rotated.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogFile {
-    pub path: PathBuf,
-    /// Rotate once the file would grow past this.
-    pub max_bytes: u64,
-    /// Rotated files kept: `path.1` (newest) to `path.<keep>`.
-    pub keep: u16,
-    /// Recheck these paths when reopening after an external rotation.
-    pub inputs: Vec<(&'static str, PathBuf)>,
-}
-
-impl LogFile {
-    /// Validate the name during parsing and the actual file before writing
-    /// or chmod. Symlinks and hard links can hide a name collision.
-    pub fn check_inputs(&self, opened: Option<&std::fs::Metadata>) -> std::io::Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        let identity = |m: &std::fs::Metadata| (m.dev(), m.ino());
-        for (label, input) in &self.inputs {
-            let source = input.metadata().ok().as_ref().map(identity);
-            let aliases = |meta: Option<&std::fs::Metadata>| source.is_some() && source == meta.map(identity);
-            // Only a numeric suffix can collide with a rotation. Avoid a
-            // filesystem walk proportional to log_file_keep.
-            let backup = |path: &std::path::Path| {
-                let n = path.extension()?.to_str()?.parse::<u16>().ok()?;
-                (1..=self.keep)
-                    .contains(&n)
-                    .then(|| self.path.with_added_extension(n.to_string()))
-            };
-            let conflicts = |path: PathBuf| path == *input || aliases(path.metadata().ok().as_ref());
-            if *input == self.path
-                || aliases(opened)
-                || backup(input).is_some_and(conflicts)
-                || input
-                    .canonicalize()
-                    .ok()
-                    .and_then(|p| backup(&p))
-                    .is_some_and(conflicts)
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("log or a rotated log would overwrite {label}"),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-struct Sink {
-    cfg: LogFile,
-    file: std::fs::File,
-    size: u64,
-}
-
-static SINK: Mutex<Option<Sink>> = Mutex::new(None);
-
-fn open_log(cfg: &LogFile) -> std::io::Result<std::fs::File> {
-    let path = &cfg.path;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    // systemd creates /var/log/reality-ktls (LogsDirectory=); run any other
-    // way, the directory may not exist yet.
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::DirBuilder::new().recursive(true).mode(0o750).create(dir)?;
-    }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        // A log pipe without a reader must not stall reload or a worker.
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .mode(0o600)
-        .open(path)?;
-    // The mode only applies to a new file; an existing one (made by hand or
-    // by logrotate's `create`) must not show client addresses to others.
-    // Best effort: a file someone else owns cannot be changed.
-    use std::os::unix::fs::PermissionsExt;
-    // Only a regular file: a device such as /dev/null is shared.
-    let meta = f.metadata()?;
-    cfg.check_inputs(Some(&meta))?;
-    if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(f)
-}
-
-/// Sends log lines to `file`, or back to stderr with `None`. Re-opening the
-/// same path is how a reload picks up a file moved away by logrotate.
-pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
-    let sink = file.map(Sink::open).transpose()?;
-    let mut g = lock(&SINK);
-    HAS_LOG_FILE.store(sink.is_some(), Ordering::Release);
-    *g = sink;
-    Ok(())
-}
-
-impl Sink {
-    fn open(cfg: &LogFile) -> Result<Self, String> {
-        let file = open_log(cfg).map_err(|e| format!("log_file {}: {e}", cfg.path.display()))?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        Ok(Self {
-            cfg: cfg.clone(),
-            file,
-            size,
-        })
-    }
-
-    fn rotate(&mut self) -> std::io::Result<()> {
-        use std::io::ErrorKind;
-        use std::os::unix::fs::MetadataExt;
-
-        let open = self.file.metadata()?;
-        if !open.is_file() {
-            // Devices and pipes have no bytes on disk to rotate.
-            self.size = 0;
-            return Ok(());
-        }
-        let still_ours = match self.cfg.path.symlink_metadata() {
-            Ok(named) => (open.dev(), open.ino()) == (named.dev(), named.ino()),
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
-        };
-        if !still_ours {
-            // A link, deletion or external rotation: re-open the configured
-            // path without renaming someone else's file or shifting backups.
-            self.file = open_log(&self.cfg)?;
-            self.size = 0;
-            return Ok(());
-        }
-        self.cfg.check_inputs(Some(&open))?;
-        let name = |n: u16| self.cfg.path.with_added_extension(n.to_string());
-        // Rename replaces the oldest file. Do not unlink it in advance or
-        // move a directory that happens to have a rotation's name.
-        for n in (1..self.cfg.keep).rev() {
-            let from = name(n);
-            match from.symlink_metadata() {
-                Ok(m) if m.is_file() => std::fs::rename(from, name(n + 1))?,
-                Ok(_) => return Err(std::io::Error::other("expected a regular log backup")),
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        std::fs::rename(&self.cfg.path, name(1))?;
-        self.file = open_log(&self.cfg)?;
-        self.size = 0;
-        Ok(())
-    }
-
-    fn write(&mut self, line: &str) -> std::io::Result<()> {
-        let len = line.len() as u64;
-        if self.size > 0 && self.size + len > self.cfg.max_bytes && self.rotate().is_err() {
-            if !self.cfg.path.exists() {
-                // Gone and cannot be recreated: the line goes to stderr, and
-                // the next one tries to reopen again (which shifts nothing).
-                return Err(std::io::ErrorKind::NotFound.into());
-            }
-            // Keep writing where we are, and try again only after another
-            // `max_bytes`: retrying on every line would shift (and so delete)
-            // one kept rotation per line while nothing is gained.
-            self.size = 0;
-        }
-        self.file.write_all(line.as_bytes())?;
-        self.size += len;
-        Ok(())
-    }
-}
-
-/// Writes one finished log line: to the log file with a UTC timestamp, or to
-/// stderr without one (journald adds its own). If the file cannot be written
-/// the line still reaches stderr.
-pub fn emit(line: &str) {
-    if HAS_LOG_FILE.load(Ordering::Acquire) {
-        let mut g = lock(&SINK);
-        if let Some(sink) = g.as_mut() {
-            let mut stamped = String::with_capacity(26 + line.len());
-            write_rfc3339(&mut stamped, std::time::SystemTime::now());
-            stamped.push(' ');
-            stamped.push_str(line);
-            stamped.push('\n');
-            if sink.write(&stamped).is_ok() {
-                return;
-            }
-        }
-    }
-    diagnostic(line);
 }
 
 /// The log collector can close its pipe while the service is still running.
@@ -254,26 +65,19 @@ fn write_line(out: &mut impl std::io::Write, line: impl std::fmt::Display) {
     let _ = out.write_all(format!("{line}\n").as_bytes());
 }
 
-fn write_rfc3339(out: &mut String, t: std::time::SystemTime) {
+/// `2026-11-21T16:12:42.225Z`.
+pub fn rfc3339(t: std::time::SystemTime) -> String {
     let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = d.as_secs();
     let (y, m, day) = civil_from_days((secs / 86_400) as i64);
     let rem = secs % 86_400;
-    let _ = write!(
-        out,
+    format!(
         "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
         rem / 3600,
         rem / 60 % 60,
         rem % 60,
         d.subsec_millis()
-    );
-}
-
-/// `2026-11-21T16:12:42.225Z`.
-pub fn rfc3339(t: std::time::SystemTime) -> String {
-    let mut s = String::with_capacity(24);
-    write_rfc3339(&mut s, t);
-    s
+    )
 }
 
 /// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
@@ -302,9 +106,8 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// One log line: `level event key=value ...` on stderr (journald adds time),
-/// or in the configured log file. Client IP addresses are never passed to
-/// this macro.
+/// One log line: `level event key=value ...` on stderr (journald adds time).
+/// Client IP addresses are never passed to this macro.
 #[macro_export]
 macro_rules! log {
     ($level:expr, $event:expr $(, $key:ident = $value:expr)* $(,)?) => {
@@ -318,7 +121,7 @@ macro_rules! log {
                 use std::fmt::Write as _;
                 let _ = write!(line, " {}={}", stringify!($key), $value);
             } )*
-            $crate::util::emit(&line);
+            $crate::util::diagnostic(&line);
         }
     };
 }
@@ -514,6 +317,7 @@ const TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 pub fn trim_heap_soon() {
     #[cfg(target_env = "gnu")]
     {
+        use std::sync::atomic::AtomicBool;
         static PENDING: AtomicBool = AtomicBool::new(false);
         /// Also clears the flag when the runtime drops the task early.
         struct Pending;

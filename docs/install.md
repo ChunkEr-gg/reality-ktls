@@ -32,7 +32,8 @@ Without `--dir` it takes `/opt/homebrew/bin` on a Mac if you may write there, el
 ```sh
 northstar-client update --check   # only look
 northstar-client update           # install the newest release
-sudo reality-ktls update && sudo systemctl restart reality-ktls   # on a server
+# on a server; the check stops a restart with a config the new release refuses
+sudo reality-ktls update && sudo reality-ktls check && sudo systemctl restart reality-ktls
 ```
 
 `update` replaces the program it is called with. It downloads the archive for the same
