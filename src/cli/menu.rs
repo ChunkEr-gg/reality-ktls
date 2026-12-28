@@ -500,7 +500,7 @@ fn edit_with(t: &mut Term, path: &Path, editor: &mut Command) -> Res<()> {
         }
     };
     let backup = files::edit(path, &before, &after)?;
-    t.note(&format!("The previous version is kept at {}.", backup.display()));
+    t.note(&backup);
     match apply {
         None => {
             t.warn("Saved the invalid draft without applying it.");

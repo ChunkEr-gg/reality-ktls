@@ -114,11 +114,7 @@ pub fn save(t: &mut Term, path: &Path, doc: &Doc) -> Res<Option<EditApply>> {
         }
     };
     let backup = files::edit(path, doc.source(), &text)?;
-    t.ok(&format!(
-        "saved {} (the previous version is in {})",
-        path.display(),
-        backup.display()
-    ));
+    t.ok(&format!("saved {}. {backup}", path.display()));
     Ok(Some(action))
 }
 

@@ -236,19 +236,22 @@ uuid = "{uuid}"
     write_config(user)
     def cli(*args):
         return subprocess.check_output([binary, *args], cwd=work, timeout=10, env={"PATH": "", "HOME": str(work)})
-    # Both conventional snapshot names can already belong to the service.
-    # A successful edit must leave its TLS files usable on the next startup.
+    # The name of the backup can already belong to the service. An edit must
+    # leave the key alone, and then says so.
     unusual = work / "unusual.toml"
     secret = work / "unusual.toml.bak"
-    public = work / "unusual.toml.previous"
     secret.write_bytes((work / "key.pem").read_bytes())
-    public.write_bytes((work / "cert.pem").read_bytes())
-    original = config.read_text().replace("key.pem", secret.name).replace("cert.pem", public.name)
+    original = config.read_text().replace("key.pem", secret.name)
     unusual.write_text(original)
-    cli("user", "add", "backup-check", "-c", unusual)
+    refused = subprocess.run([binary, "user", "add", "backup-check", "-c", unusual], cwd=work,
+                             capture_output=True, timeout=10, env={"PATH": "", "HOME": str(work)})
+    assert refused.returncode != 0 and b"or a file it uses" in refused.stderr, refused
     assert secret.read_bytes() == (work / "key.pem").read_bytes()
-    assert public.read_bytes() == (work / "cert.pem").read_bytes()
-    assert (work / "unusual.toml.bak.1").read_text() == original
+    assert unusual.read_text() == original
+    unusual.write_text(config.read_text())
+    secret.unlink()
+    cli("user", "add", "backup-check", "-c", unusual)
+    assert secret.read_text() == config.read_text()
     assert b"backup-check" in cli("user", "list", "-c", unusual)
     cli("check", "-c", unusual)
 

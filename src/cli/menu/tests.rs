@@ -320,10 +320,6 @@ fn unchanged_activated_bindings_warn_and_preserve_unrelated_edits() {
     assert!(out.contains("Standalone startup would fail"));
     assert!(!out.contains("Keep the previous version"));
     assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), standalone);
-    assert_eq!(
-        std::fs::read_to_string(path.with_extension("toml.previous")).unwrap(),
-        previous
-    );
     assert!(std::fs::read_to_string(&path).unwrap().contains("log_level = \"info\""));
 }
 
@@ -347,10 +343,6 @@ fn retained_overlap_does_not_replace_the_working_backup() {
     replace_in_editor(&path, &revised, "n\n");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), revised);
     assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
-    assert_eq!(
-        std::fs::read_to_string(path.with_extension("toml.previous")).unwrap(),
-        draft
-    );
 
     let mut doc = Doc::new(&revised).unwrap();
     doc.set(None, "log_level", "info").unwrap();
@@ -359,74 +351,6 @@ fn retained_overlap_does_not_replace_the_working_backup() {
         Some(actions::EditApply::Reload)
     );
     assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
-}
-
-#[test]
-fn repairing_invalid_edits_preserves_both_bootable_snapshots() {
-    let path = temp_config("editor-preserves-recovery-pair");
-    let standalone = std::fs::read_to_string(&path).unwrap();
-    let active = format!("metrics_listen = \"127.0.0.1:443\"\n{standalone}");
-    std::fs::write(files::backup_path(&path), &standalone).unwrap();
-    std::fs::write(&path, &active).unwrap();
-    let invalid = format!("log_level = \"verbose\"\n{active}");
-    replace_in_editor(&path, &invalid, "n\n");
-    let another = format!("{invalid}# still invalid\n");
-    replace_in_editor(&path, &another, "n\n");
-    replace_in_editor(&path, &active, "n\n");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), active);
-    assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), standalone);
-    assert_eq!(
-        std::fs::read_to_string(path.with_added_extension("previous")).unwrap(),
-        active
-    );
-    assert_eq!(
-        std::fs::read_to_string(path.with_added_extension("draft")).unwrap(),
-        another
-    );
-}
-
-#[test]
-fn installing_certificates_protects_existing_overflow_snapshots() {
-    use crate::ktls::accept::fixture::{CERT, KEY};
-    let path = temp_config("overflow-certificate");
-    let dir = path.parent().unwrap();
-    let standalone = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(files::backup_path(&path), &standalone).unwrap();
-    std::fs::write(path.with_added_extension("previous"), &standalone).unwrap();
-    let with_cert = |name: &str| {
-        standalone.replace(
-            "[[users]]",
-            &format!("[ktls]\ndomains = [\"test.local\"]\ncert = \"{name}.pem\"\nkey = \"key.pem\"\n\n[[users]]"),
-        )
-    };
-    std::fs::write(dir.join("key.pem"), KEY).unwrap();
-    for (name, suffix) in [("first", "incomplete"), ("second", "incomplete.1")] {
-        let text = with_cert(name);
-        assert_eq!(files::config_tier(&path, &text), 1);
-        std::fs::write(&path, &text).unwrap();
-        files::edit(&path, &text, "next").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(path.with_added_extension(suffix)).unwrap(),
-            text
-        );
-        std::fs::write(dir.join(format!("{name}.pem")), CERT).unwrap();
-        assert_eq!(files::config_tier(&path, &text), 3);
-    }
-    let pending = with_cert("pending");
-    std::fs::write(&path, &pending).unwrap();
-    files::edit(&path, &pending, "next").unwrap();
-    assert_eq!(
-        std::fs::read_to_string(path.with_added_extension("incomplete.2")).unwrap(),
-        pending
-    );
-    assert_eq!(
-        std::fs::read_to_string(path.with_added_extension("incomplete.1")).unwrap(),
-        with_cert("second")
-    );
-    assert_eq!(
-        std::fs::read_to_string(path.with_added_extension("incomplete")).unwrap(),
-        with_cert("first")
-    );
 }
 
 #[test]
@@ -518,39 +442,29 @@ fn settings_change_through_the_menu() {
 fn a_second_invalid_edit_keeps_the_good_backup() {
     let path = temp_config("edit");
     let good = std::fs::read_to_string(&path).unwrap();
-    for draft in ["listen = [", "listen = ]"] {
-        let out = replace_in_editor(&path, draft, "n\n");
-        assert!(out.contains("the edited config is invalid"), "{out}");
-    }
+    let out = replace_in_editor(&path, "listen = [", "n\n");
+    assert!(out.contains("the edited config is invalid"), "{out}");
+    assert!(out.contains("The previous version is in "), "{out}");
+    let out = replace_in_editor(&path, "listen = ]", "n\n");
+    assert!(out.contains("the edited config is invalid"), "{out}");
+    assert!(
+        out.contains("still holds the last version that passed the check"),
+        "{out}"
+    );
     assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
     // A valid repair next: the invalid draft it replaces is not backed up
     // over the good copy either.
     let out = replace_in_editor(&path, &format!("{good}# repaired\n"), "n\n");
     assert!(out.contains("the edited config passed validation"), "{out}");
     assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
-}
-
-/// A backup that only parses (its certificate moved) is not replaced
-/// by a draft that does not parse, but is by one that parses too.
-#[test]
-fn a_parsing_backup_beats_an_unparseable_draft() {
-    let path = temp_config("tiers");
-    let good = std::fs::read_to_string(&path).unwrap();
-    let moved = good.replace(
-        "[[users]]",
-        "[ktls]\ndomains = [\"vpn.example.org\"]\ncert = \"/moved/c.pem\"\nkey = \"/moved/k.pem\"\n\n[[users]]",
-    );
-    assert_eq!(files::config_tier(&path, &moved), 1);
-    assert_eq!(files::config_tier(&path, "listen = ["), 0);
-    assert_eq!(files::config_tier(&path, &good), 3);
-    std::fs::write(files::backup_path(&path), &moved).unwrap();
-    std::fs::write(&path, "listen = [").unwrap();
-    files::edit(&path, "listen = [", "next").unwrap();
-    assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), moved);
-    let again = format!("{moved}# again\n");
-    std::fs::write(&path, &again).unwrap();
-    files::edit(&path, &again, "next").unwrap();
-    assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), again);
+    // There is one backup, whatever happened.
+    let mut names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("config.toml"))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["config.toml", "config.toml.bak"]);
 }
 
 /// With no backup yet, the replaced version is kept even if it no longer

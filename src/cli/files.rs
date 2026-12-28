@@ -8,6 +8,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use super::system::{self, ACCOUNT};
 use super::term::Res;
+use crate::config::Config;
 
 fn parent(path: &Path) -> &Path {
     path.parent()
@@ -156,7 +157,7 @@ pub fn install(path: &Path, previous: Option<&[u8]>, text: &str) -> Res<()> {
     sync_dir(path).map_err(|e| format!("{} was created but syncing its directory failed: {e}", path.display()))
 }
 
-pub fn edit(path: &Path, before: &str, text: &str) -> Res<PathBuf> {
+pub fn edit(path: &Path, before: &str, text: &str) -> Res<String> {
     crate::config::check_config_size(text)?;
     replace(path, Previous::Edit(before), text)
 }
@@ -164,7 +165,7 @@ pub fn edit(path: &Path, before: &str, text: &str) -> Res<PathBuf> {
 enum Previous<'a> {
     // Setup replaces the directory entry even for linked or non-UTF8 configs.
     Setup(&'a [u8]),
-    // Edits follow the symlink, keep ownership and mode, and protect stronger backups.
+    // Edits follow the symlink, and keep ownership and mode.
     Edit(&'a str),
 }
 
@@ -192,37 +193,24 @@ impl Drop for ConfigLock {
     }
 }
 
-/// A repair may start or end with a config that fails validation. Read just
-/// the file references from each TOML document so even a missing credential
-/// or a bad user entry cannot make an existing key look like a stale backup.
-fn referenced_files(path: &Path, text: &str) -> Vec<PathBuf> {
-    // Most inline-key configurations reference no files. Quoted TOML
-    // keys can use escapes, so skip the parse only in the unambiguous case.
-    if !text.contains('\\')
-        && !["private_key_file", "ktls", "log_file"]
-            .iter()
-            .any(|k| text.contains(k))
-    {
-        return Vec::new();
-    }
-    let Ok(doc) = toml::de::DeTable::parse(text) else {
-        return Vec::new();
-    };
-    let field = |section: &str, key: &str| doc.get_ref().get(section)?.get_ref().get(key);
-    [
-        doc.get_ref().get("log_file"),
-        field("reality", "private_key_file"),
-        field("ktls", "cert"),
-        field("ktls", "key"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|entry| entry.get_ref().as_str())
-    .map(|name| parent(path).join(name))
-    .collect()
+/// The files a config names, which a backup must not replace.
+fn files_of(config: &Config) -> impl Iterator<Item = &PathBuf> {
+    let log = config.log_file.iter().map(|log| &log.path);
+    let key = config.reality.iter().filter_map(|r| r.private_key_file.as_ref());
+    let pair = config.ktls.iter().flat_map(|k| [&k.cert, &k.key]);
+    log.chain(key).chain(pair)
 }
 
-fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
+fn starts(config: &Config) -> bool {
+    crate::config::check_monitor_bind(config).is_ok() && crate::server::preflight(config).is_ok()
+}
+
+/// Replaces the config and says where its previous version is.
+///
+/// There is one backup: the last version the server could start with. A
+/// broken version becomes the backup only while there is no other. Setup has
+/// asked first, and always keeps what it replaces.
+fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<String> {
     let conflict = || {
         format!(
             "not saved: {} changed since it was read; read it again and redo the change",
@@ -267,114 +255,45 @@ fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<PathBuf> {
         Ok(())
     };
     verify()?;
-    let mut protected = referenced_files(path, text);
-    if let Ok(old) = std::str::from_utf8(expected) {
-        protected.extend(referenced_files(path, old));
-    }
-    let (dest, backup, owner, mode) = match previous {
-        Previous::Setup(_) => (path, backup_path(path), None, 0o640),
-        Previous::Edit(before) => (
-            target.as_path(),
-            editor_backup(path, before, &meta, &protected)?,
-            Some(&meta),
-            meta.mode() & 0o777,
-        ),
+    let (dest, owner, mode) = match previous {
+        Previous::Setup(_) => (path, None, 0o640),
+        Previous::Edit(_) => (target.as_path(), Some(&meta), meta.mode() & 0o777),
     };
     let tmp = stage(dest, text.as_bytes(), owner, mode).map_err(|e| format!("{e}; nothing was changed"))?;
     verify()?;
-    if protected_backup(&backup, &meta, &protected)? {
+    let backup = backup_path(path);
+    let parse = |bytes| crate::config::parse_at(std::str::from_utf8(bytes).ok()?, path, None).ok();
+    let old = parse(expected);
+    let keep = matches!(previous, Previous::Setup(_))
+        || old.as_ref().is_some_and(starts)
+        || fs::symlink_metadata(&backup).is_err();
+    // Links can lead to the backup's name as well.
+    if let Ok(taken) = fs::canonicalize(&backup)
+        && [old, parse(text.as_bytes())]
+            .iter()
+            .flatten()
+            .flat_map(files_of)
+            .chain([&target])
+            .any(|file| fs::canonicalize(file).is_ok_and(|file| file == taken))
+    {
         return Err(format!(
-            "not saved: {} points to the live configuration or a file it uses",
+            "not saved: {} is the live configuration or a file it uses",
             backup.display()
         ));
     }
-    write_snapshot(&meta, expected, &backup)?;
-    verify()?;
+    if keep {
+        write_snapshot(&meta, expected, &backup)?;
+        verify()?;
+    }
     publish(tmp, dest)?;
-    Ok(backup)
-}
-
-/// A config link can reach the active file through the backup name itself.
-/// Comparing the resolved file identities catches intermediate links too.
-fn protected_backup(backup: &Path, config: &Metadata, files: &[PathBuf]) -> Res<bool> {
-    // A proposed log or credential might not exist yet. Compare directory
-    // entries too, including relative names and linked parent directories.
-    if files.iter().any(|path| {
-        path == backup
-            || (path.file_name() == backup.file_name()
-                && parent(path)
-                    .canonicalize()
-                    .is_ok_and(|dir| parent(backup).canonicalize().is_ok_and(|other| other == dir)))
-    }) {
-        return Ok(true);
-    }
-    match fs::metadata(backup) {
-        Ok(other) if other.is_file() => {
-            let same = |m: &Metadata| (m.dev(), m.ino()) == (other.dev(), other.ino());
-            Ok(same(config) || files.iter().any(|path| path.metadata().as_ref().is_ok_and(same)))
-        }
-        Ok(_) => Err(format!("{}: expected a regular backup file", backup.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{}: {e}", backup.display())),
-    }
-}
-
-/// Prefer the usual recovery files, but never evict a stronger configuration
-/// from either one. Overflow snapshots are separate for each weaker tier.
-fn editor_backup(path: &Path, previous: &str, meta: &Metadata, files: &[PathBuf]) -> Res<PathBuf> {
-    let tier = config_tier(path, previous);
-    let available = |candidate: &Path| -> Res<bool> {
-        Ok(!protected_backup(candidate, meta, files)?
-            && snapshot_tier(path, candidate)?.is_none_or(|saved| saved <= tier))
-    };
-    for backup in [backup_path(path), path.with_added_extension("previous")] {
-        if available(&backup)? {
-            return Ok(backup);
-        }
-    }
-    let suffix = match tier {
-        0 => "draft",
-        1 => "incomplete",
-        2 => "activated",
-        _ => "bak",
-    };
-    let overflow = path.with_added_extension(suffix);
-    // The standalone tier already tried .bak above.
-    if tier < 3 && available(&overflow)? {
-        return Ok(overflow);
-    }
-    for index in 1_u64.. {
-        let candidate = overflow.with_added_extension(index.to_string());
-        // Installing a certificate can make an old snapshot usable without
-        // changing its bytes. Recheck every destination, including numbered ones.
-        if available(&candidate)? {
-            return Ok(candidate);
-        }
-    }
-    Err(format!("no available recovery path for {}", path.display()))
-}
-
-fn snapshot_tier(config_path: &Path, backup: &Path) -> Res<Option<u8>> {
-    let error = |e: std::io::Error| format!("{}: {e}", backup.display());
-    let bytes = match crate::config::open_file(backup).and_then(crate::config::config_bytes) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(error(e)),
-    };
-    Ok(Some(
-        std::str::from_utf8(&bytes).map_or(0, |text| config_tier(config_path, text)),
-    ))
-}
-
-pub(super) fn config_tier(path: &Path, text: &str) -> u8 {
-    let Ok(c) = crate::config::parse_at(text, path, None) else {
-        return 0;
-    };
-    let standalone = crate::config::check_monitor_bind(&c).is_ok();
-    if crate::server::preflight(&c).is_err() {
-        return 1;
-    }
-    if standalone { 3 } else { 2 }
+    Ok(if keep {
+        format!("The previous version is in {}.", backup.display())
+    } else {
+        format!(
+            "{} still holds the last version that passed the check.",
+            backup.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -382,51 +301,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_oversized_draft_or_backup_cannot_replace_the_live_config() {
+    fn an_oversized_draft_is_refused() {
+        let dir = crate::test_dir();
+        let path = dir.path().join("draft.toml");
+        File::create(&path).unwrap().set_len((64 << 20) + 1).unwrap();
+        assert!(read_draft(&path).unwrap_err().contains("64 MiB"));
+    }
+
+    #[test]
+    fn a_backup_cannot_replace_a_file_the_config_uses() {
+        use crate::ktls::accept::fixture::{CERT, KEY};
         let dir = crate::test_dir();
         let path = dir.path().join("config.toml");
-        fs::write(&path, "old").unwrap();
         let backup = backup_path(&path);
-        let size = (64 << 20) + 1;
-        File::create(&backup).unwrap().set_len(size).unwrap();
-        assert!(read_draft(&backup).unwrap_err().contains("64 MiB"));
-        assert!(edit(&path, "old", "new").unwrap_err().contains("64 MiB"));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
-        assert_eq!(fs::metadata(&backup).unwrap().len(), size);
-    }
-
-    #[test]
-    fn a_snapshot_cannot_replace_an_existing_or_proposed_credential() {
-        let dir = crate::test_dir();
-        let path = dir.path().join("config.toml");
-        let key = backup_path(&path);
-        let cert = path.with_added_extension("previous");
-        fs::write(&key, "first credential").unwrap();
-        fs::write(&cert, "second credential").unwrap();
-        std::os::unix::fs::symlink("config.toml.bak", dir.path().join("key")).unwrap();
-        let old = "[reality]\nprivate_key_file = 'key'\n";
-        let new = "[ktls]\ncert = 'config.toml.previous'\nkey = 'secret'\n";
-        fs::write(&path, old).unwrap();
-        assert!(install(&path, Some(old.as_bytes()), new).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), old);
-        let snapshot = edit(&path, old, new).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), new);
-        assert_eq!(fs::read_to_string(snapshot).unwrap(), old);
-        assert_eq!(fs::read_to_string(&key).unwrap(), "first credential");
-        assert_eq!(fs::read_to_string(&cert).unwrap(), "second credential");
-    }
-
-    #[test]
-    fn a_proposed_log_keeps_its_name_even_before_the_first_start() {
-        let dir = crate::test_dir();
-        let path = dir.path().join("config.toml");
-        std::os::unix::fs::symlink(".", dir.path().join("alias")).unwrap();
-        fs::write(&path, "old").unwrap();
-        let proposed = r#""log\u005ffile" = "alias/config.toml.bak""#;
-        let backup = edit(&path, "old", proposed).unwrap();
-        assert_eq!(backup, path.with_added_extension("previous"));
-        assert_eq!(fs::read_to_string(backup).unwrap(), "old");
-        assert!(!backup_path(&path).exists());
+        fs::write(dir.path().join("cert"), CERT).unwrap();
+        fs::write(dir.path().join("key"), KEY).unwrap();
+        std::os::unix::fs::symlink("config.toml.bak", dir.path().join("linked")).unwrap();
+        let config = |log: &str, cert: &str, key: &str| {
+            format!(
+                "listen = ['127.0.0.1:443']\nlog_file = '{log}'\n[ktls]\ndomains = ['test.local']\n\
+                 cert = '{cert}'\nkey = '{key}'\n\
+                 [[users]]\nname = 'a'\nuuid = 'b831381d-6324-4d53-ad4f-8cda48b30811'\n"
+            )
+        };
+        let plain = config("log", "cert", "key");
+        for (used, content) in [
+            (config("log", "cert", "config.toml.bak"), KEY),
+            (config("log", "linked", "key"), CERT),
+            (config("linked", "cert", "key"), "a log"),
+        ] {
+            fs::write(&backup, content).unwrap();
+            for (old, new) in [(&used, &plain), (&plain, &used)] {
+                fs::write(&path, old).unwrap();
+                for error in [
+                    edit(&path, old, new).unwrap_err(),
+                    install(&path, Some(old.as_bytes()), new).unwrap_err(),
+                ] {
+                    assert!(error.contains("or a file it uses"), "{error}");
+                }
+                assert_eq!(&fs::read_to_string(&path).unwrap(), old);
+                assert_eq!(fs::read_to_string(&backup).unwrap(), content);
+            }
+        }
     }
 
     #[test]
@@ -480,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_files_cannot_replace_a_link_in_the_config_path() {
+    fn a_backup_cannot_replace_a_link_in_the_config_path() {
         use std::os::unix::fs::symlink;
         let dir = crate::test_dir();
         let path = dir.path().join("config.toml");
@@ -490,20 +406,15 @@ mod tests {
         symlink("active.toml", &backup).unwrap();
         symlink("config.toml.bak", &path).unwrap();
 
-        // Setup promises a specific backup name. A conflict must fail
-        // before publishing anything, preserving both links.
-        assert!(install(&path, Some(b"old"), "new").is_err());
+        for error in [
+            install(&path, Some(b"old"), "new").unwrap_err(),
+            edit(&path, "old", "new").unwrap_err(),
+        ] {
+            assert!(error.contains("the live configuration"), "{error}");
+        }
         assert_eq!(fs::read_link(&backup).unwrap(), Path::new("active.toml"));
         assert_eq!(fs::read_link(&path).unwrap(), Path::new("config.toml.bak"));
         assert_eq!(fs::read(&live).unwrap(), b"old");
-
-        // An edit can use a different recovery name and follow both links.
-        let saved = edit(&path, "old", "updated").unwrap();
-        assert_eq!(saved, path.with_added_extension("previous"));
-        assert_eq!(fs::read(&saved).unwrap(), b"old");
-        assert_eq!(fs::read(&live).unwrap(), b"updated");
-        assert_eq!(fs::canonicalize(&path).unwrap(), live);
-        assert!(backup.is_symlink());
     }
 
     #[test]

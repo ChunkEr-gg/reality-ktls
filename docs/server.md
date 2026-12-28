@@ -253,9 +253,9 @@ The menu and `reality-ktls user` never leave a half-written configuration:
 - They check the new version, back up the old one, and replace the file in one step. Owner,
   mode, comments and symlinks stay as they are.
 - If somebody else changed the file meanwhile, they stop.
-- The backup is `config.toml.bak`, or `config.toml.previous` if the first is still needed.
-  In special cases it has another ending, such as `.draft` for a file that could not be
-  read as TOML. Setup never overwrites a file that the configuration refers to.
+- The backup is `config.toml.bak`: the last version that passed the check. A broken version
+  never takes its place. If the configuration itself uses a file of that name, nothing is
+  saved.
 - After saving, they reload the service if it runs with this file. If they cannot tell, they
   save and leave the service alone.
 - In the editor you work on a private copy. If the result is not valid, you can discard it, or
