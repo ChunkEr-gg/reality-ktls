@@ -1,6 +1,7 @@
-//! Line-based prompts with optional ANSI colour. Generic over the input and
-//! output so the wizard and menu can be driven by tests.
+//! Line-based prompts with optional ANSI colour. Input and output can be
+//! anything, so the wizard and menu can be driven by tests.
 
+use std::any::Any;
 use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy)]
@@ -42,16 +43,18 @@ pub fn stdin_is_tty() -> bool {
 
 pub type Res<T> = Result<T, String>;
 
-pub struct Term<R, W> {
-    input: R,
-    out: W,
+/// Tests ask for what was written as the type it is.
+pub trait Output: Write + Any {}
+impl<T: Write + Any> Output for T {}
+
+pub struct Term {
+    input: Box<dyn BufRead>,
+    out: Box<dyn Output>,
     color: bool,
     output_error: Option<io::Error>,
 }
 
-pub type StdTerm = Term<io::StdinLock<'static>, io::Stdout>;
-
-pub fn std_term() -> StdTerm {
+pub fn std_term() -> Term {
     Term::new(io::stdin().lock(), io::stdout(), want_color())
 }
 
@@ -59,11 +62,11 @@ fn eof() -> String {
     "input closed".into()
 }
 
-impl<R: BufRead, W: Write> Term<R, W> {
-    pub fn new(input: R, out: W, color: bool) -> Self {
+impl Term {
+    pub fn new(input: impl BufRead + 'static, out: impl Output, color: bool) -> Self {
         Self {
-            input,
-            out,
+            input: Box::new(input),
+            out: Box::new(out),
             color,
             output_error: None,
         }
@@ -211,10 +214,10 @@ impl<R: BufRead, W: Write> Term<R, W> {
     }
 
     /// A numbered choice; returns the index into `options`.
-    pub fn choose(&mut self, q: &str, options: &[&str], default: usize) -> Res<usize> {
+    pub fn choose(&mut self, q: &str, options: &[impl AsRef<str>], default: usize) -> Res<usize> {
         for (i, o) in options.iter().enumerate() {
             let n = self.paint(Color::Green, &format!("{:>3}.", i + 1));
-            self.say(&format!("{n} {o}"));
+            self.say(&format!("{n} {}", o.as_ref()));
         }
         let d = (default + 1).to_string();
         let n = options.len();
@@ -235,12 +238,13 @@ impl<R: BufRead, W: Write> Term<R, W> {
 pub mod tests {
     use super::*;
 
-    pub fn scripted(input: &str) -> Term<io::Cursor<Vec<u8>>, Vec<u8>> {
+    pub fn scripted(input: &str) -> Term {
         Term::new(io::Cursor::new(input.as_bytes().to_vec()), Vec::new(), false)
     }
 
-    pub fn output(t: &Term<io::Cursor<Vec<u8>>, Vec<u8>>) -> String {
-        String::from_utf8_lossy(&t.out).into_owned()
+    pub fn output(t: &Term) -> String {
+        let out: &dyn Any = &*t.out;
+        String::from_utf8_lossy(out.downcast_ref::<Vec<u8>>().unwrap()).into_owned()
     }
 
     #[test]
@@ -282,7 +286,7 @@ pub mod tests {
             t.say("Preview");
             assert!(t.confirm("Proceed?", false).unwrap_err().starts_with("writing output:"));
             assert!(t.ask("Next", None).is_err());
-            assert_eq!(t.input.position(), 0);
+            assert_eq!(t.input.fill_buf().unwrap(), b"yes\n");
         }
     }
 

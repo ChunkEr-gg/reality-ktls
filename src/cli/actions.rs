@@ -1,6 +1,5 @@
 //! Steps shared by `setup` and `menu`.
 
-use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -16,12 +15,7 @@ pub const HOOK_PATH: &str = "/etc/letsencrypt/renewal-hooks/deploy/reality-ktls.
 const CERT_DIR: &str = "/etc/reality-ktls";
 
 /// Print one user's links, or everyone's in configuration order.
-pub fn print_links<R: BufRead, W: Write>(
-    t: &mut Term<R, W>,
-    config: &Config,
-    name: Option<&str>,
-    address: Option<&str>,
-) {
+pub fn print_links(t: &mut Term, config: &Config, name: Option<&str>, address: Option<&str>) {
     let opts = crate::share::Opts {
         address,
         sni: None,
@@ -61,11 +55,7 @@ pub enum EditApply {
 }
 
 /// The file being repaired may be a draft that has never run.
-pub fn check_edit_bindings<R: BufRead, W: Write>(
-    t: &mut Term<R, W>,
-    config: &Config,
-    previous: &str,
-) -> Res<EditApply> {
+pub fn check_edit_bindings(t: &mut Term, config: &Config, previous: &str) -> Res<EditApply> {
     let old = toml::from_str::<crate::config::FileBindings>(previous).ok();
     let unchanged = old.as_ref().is_some_and(|old| {
         old.metrics_listen == config.metrics_listen
@@ -106,7 +96,7 @@ pub fn check_edit_bindings<R: BufRead, W: Write>(
 
 /// Returns the action appropriate for the validated bindings. A cancelled
 /// edit returns None. A draft saved despite a failed check stays manual.
-pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) -> Res<Option<EditApply>> {
+pub fn save(t: &mut Term, path: &Path, doc: &Doc) -> Res<Option<EditApply>> {
     let text = doc.text();
     let config = crate::config::parse_at(&text, path, None).map_err(|e| format!("not saved: {e}"))?;
     let action = check_edit_bindings(t, &config, doc.source())?;
@@ -134,7 +124,7 @@ pub fn save<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, doc: &Doc) ->
 
 /// Check the running process, including when the installed unit has been
 /// modified since startup. Never guess which config a service uses.
-fn running_config<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Option<system::Status> {
+fn running_config(t: &mut Term, path: &Path) -> Option<system::Status> {
     match system::status() {
         Some(status) if status.active == "active" => {
             if status.uses_config(path) {
@@ -150,7 +140,7 @@ fn running_config<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Opti
     None
 }
 
-pub fn reload<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+pub fn reload(t: &mut Term, path: &Path) -> Res<()> {
     use crate::net::Reload;
     let Some(status) = running_config(t, path) else {
         return Ok(());
@@ -164,7 +154,14 @@ pub fn reload<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> 
     Ok(())
 }
 
-pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, action: EditApply) -> Res<()> {
+pub fn save_and_apply(t: &mut Term, path: &Path, doc: &Doc) -> Res<()> {
+    match save(t, path, doc)? {
+        Some(action) => apply(t, path, action),
+        None => Ok(()),
+    }
+}
+
+pub fn apply(t: &mut Term, path: &Path, action: EditApply) -> Res<()> {
     if action == EditApply::Manual || running_config(t, path).is_none() {
         return Ok(());
     }
@@ -184,7 +181,7 @@ pub fn apply<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, action: Edit
 /// Never change permissions on a certificate managed through another path.
 /// Change the group and permissions on the same open file, even if a renewal
 /// replaces its directory entry in between.
-fn share_file<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
+fn share_file(t: &mut Term, path: &Path) {
     use std::os::unix::fs::{MetadataExt, fchown};
 
     let share = || -> std::io::Result<()> {
@@ -221,12 +218,7 @@ fn absolute_path(path: &Path) -> Res<std::path::PathBuf> {
 /// start it. Needs root. `own_dir`: setup just created the config's
 /// directory (perhaps before the service group existed), so it is ours to
 /// regroup.
-pub fn install_service<R: BufRead, W: Write>(
-    t: &mut Term<R, W>,
-    config_path: &Path,
-    config: Option<&Config>,
-    own_dir: bool,
-) -> Res<()> {
+pub fn install_service(t: &mut Term, config_path: &Path, config: Option<&Config>, own_dir: bool) -> Res<()> {
     if !system::is_root() {
         return Err("installing the service needs root (sudo)".into());
     }
@@ -270,19 +262,13 @@ pub fn install_service<R: BufRead, W: Write>(
             dir == config_path.parent() || dir == Some(Path::new(CERT_DIR))
         })
     };
-    if let Some(f) = config
+    let private_key = config
         .and_then(|c| c.reality.as_ref())
-        .and_then(|r| r.private_key_file.as_ref())
-        && owned_file(f)
-    {
-        share_file(t, f);
-    }
-    if let Some(k) = config.and_then(|c| c.ktls.as_ref()) {
-        if owned_file(&k.cert) {
-            share_file(t, &k.cert);
-        }
-        if owned_file(&k.key) {
-            share_file(t, &k.key);
+        .and_then(|r| r.private_key_file.as_ref());
+    let pair = config.and_then(|c| c.ktls.as_ref()).map(|k| [&k.cert, &k.key]);
+    for file in private_key.into_iter().chain(pair.into_iter().flatten()) {
+        if owned_file(file) {
+            share_file(t, file);
         }
     }
     system::write_unit(&bin, &config_path)?;
@@ -318,7 +304,7 @@ pub fn install_service<R: BufRead, W: Write>(
 }
 
 /// Starts (or restarts) the service and reports whether it came up.
-pub fn start_service<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
+pub fn start_service(t: &mut Term) -> Res<()> {
     let running = system::status().is_some_and(|s| s.active == "active");
     system::systemctl(&[if running { "restart" } else { "start" }, SERVICE])
         .map_err(|e| format!("{e}\n  see: journalctl -u {SERVICE} -n 30"))?;
@@ -338,12 +324,7 @@ pub fn start_service<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
 
 /// After setup: install and start the service when possible, else explain.
 /// `own_dir`: the config's directory was created by this setup.
-pub fn offer_service<R: BufRead, W: Write>(
-    t: &mut Term<R, W>,
-    config_path: &Path,
-    config: &Config,
-    own_dir: bool,
-) -> Res<bool> {
+pub fn offer_service(t: &mut Term, config_path: &Path, config: &Config, own_dir: bool) -> Res<bool> {
     t.heading("Service");
     if !system::is_root() || system::status().is_none() {
         t.note("Start the server with:");
@@ -360,11 +341,6 @@ pub fn offer_service<R: BufRead, W: Write>(
     Ok(true)
 }
 
-/// For kTLS: get a certificate with certbot when it is missing, and install
-/// the renewal hook that copies it where the service can read it.
-/// The deploy hook with this install's lineage and config path filled in: it
-/// must check the config the service runs with, and renew only its own
-/// certificate.
 /// The certbot lineage for these domains: the first exact name, or the
 /// first wildcard's parent when there are only wildcards.
 fn lineage_name(domains: &[String]) -> Option<&str> {
@@ -485,7 +461,7 @@ fn renewal_conf(lineage: &str) -> Option<String> {
     crate::config::read_file(&Path::new("/etc/letsencrypt/renewal").join(format!("{lineage}.conf"))).ok()
 }
 
-fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res<()> {
+fn renew_lineage(t: &mut Term, lineage: &str) -> Res<()> {
     let args = renew_args(lineage, renewal_conf(lineage).as_deref());
     if args[0] == "certonly" {
         t.note("It was validated by hand, which `certbot renew` cannot repeat;");
@@ -494,6 +470,9 @@ fn renew_lineage<R: BufRead, W: Write>(t: &mut Term<R, W>, lineage: &str) -> Res
     system::run_foreground_checked(Command::new("certbot").args(args))
 }
 
+/// The deploy hook with this install's lineage and config path filled in: it
+/// must check the config the service runs with, and renew only its own
+/// certificate.
 fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> Res<String> {
     // Absolute: certbot runs hooks from its own working directory.
     let config_path = absolute_path(config_path)?;
@@ -506,12 +485,9 @@ fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> Res<String> {
     ))
 }
 
-pub fn offer_certbot_hook<R: BufRead, W: Write>(
-    t: &mut Term<R, W>,
-    config: &Config,
-    config_path: &Path,
-    renew: bool,
-) -> Res<()> {
+/// For kTLS: get a certificate with certbot when it is missing, and install
+/// the renewal hook that copies it where the service can read it.
+pub fn offer_certbot_hook(t: &mut Term, config: &Config, config_path: &Path, renew: bool) -> Res<()> {
     use crate::ktls::accept::{CertIssue, check_pair};
     let Some(k) = &config.ktls else { return Ok(()) };
     let Some(domain) = lineage_name(&k.domains) else {
@@ -584,14 +560,17 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
         let mut lineage = k.clone();
         lineage.cert = live.join("fullchain.pem");
         lineage.key = live.join("privkey.pem");
+        let usable = |else_say: &str| {
+            check_pair(&lineage).map_err(|e| match e {
+                CertIssue::Expired(e) | CertIssue::Unusable(e) => format!("{else_say}: {e}"),
+            })
+        };
         match check_pair(&lineage) {
             // certbot decides whether it is due, so this renews only when it
             // should; the copy below deploys whatever the lineage holds.
             Ok(()) if renew => {
                 let renewal = renew_lineage(t, domain);
-                check_pair(&lineage).map_err(|e| match e {
-                    CertIssue::Expired(e) | CertIssue::Unusable(e) => format!("not usable after renewal: {e}"),
-                })?;
+                usable("not usable after renewal")?;
                 if let Err(e) = renewal {
                     t.warn(&format!("certbot renewal failed: {e}. Using the valid lineage pair."));
                 }
@@ -607,9 +586,7 @@ pub fn offer_certbot_hook<R: BufRead, W: Write>(
                     return Ok(());
                 }
                 renew_lineage(t, domain)?;
-                check_pair(&lineage).map_err(|e| match e {
-                    CertIssue::Expired(e) | CertIssue::Unusable(e) => format!("still not usable after renewal: {e}"),
-                })?;
+                usable("still not usable after renewal")?;
             }
             // Renewal keeps the lineage's names, so it cannot add a missing
             // one: the certificate has to be requested again for them all.

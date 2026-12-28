@@ -1,7 +1,6 @@
 //! `reality-ktls setup`: a guided first configuration.
 
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -55,21 +54,20 @@ pub struct Env<'a> {
     pub exists: &'a dyn Fn(&str) -> bool,
 }
 
-fn ask_port<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<u16> {
-    t.ask_valid("Port to listen on", Some("443"), |s| match s.parse::<u16>() {
+pub(super) fn ask_port(t: &mut Term, question: &str, default: u16) -> Res<u16> {
+    t.ask_valid(question, Some(&default.to_string()), |s| match s.parse::<u16>() {
         Ok(p) if p > 0 => Ok(p),
         _ => Err("enter a port from 1 to 65535".into()),
     })
 }
 
-fn ask_address<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, required: bool) -> Res<Option<String>> {
+fn ask_address(t: &mut Term, env: &Env, required: bool) -> Res<Option<String>> {
     t.note("Clients need this server's public IP address or a DNS name that points to it.");
     t.note("It is only used in share links.");
     let mut options: Vec<String> = env.public_ips.iter().map(|ip| ip.to_string()).collect();
     if !options.is_empty() {
         options.push("Something else (a DNS name, or the address in front of NAT)".into());
-        let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-        let i = t.choose("Address clients will use", &refs, 0)?;
+        let i = t.choose("Address clients will use", &options, 0)?;
         if i < env.public_ips.len() {
             return Ok(Some(options[i].clone()));
         }
@@ -94,15 +92,12 @@ fn ask_address<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, required: bo
     })
 }
 
-fn ask_cover<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, port: u16) -> Res<(String, String)> {
+fn ask_cover(t: &mut Term, env: &Env, port: u16) -> Res<(String, String)> {
     t.note("Unauthenticated visitors are passed through to a real website (the cover),");
     t.note("so probes see that site. Pick a large HTTPS site that is reachable from this");
     t.note("server; one hosted near the server works best.");
     loop {
-        let mut options: Vec<String> = SUGGESTED_COVERS.iter().map(|s| s.to_string()).collect();
-        options.push("Another site".into());
-        let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-        let i = t.choose("Cover site", &refs, 0)?;
+        let i = t.choose("Cover site", &[&SUGGESTED_COVERS[..], &["Another site"]].concat(), 0)?;
         let (addr, sni) = if i < SUGGESTED_COVERS.len() {
             (format!("{}:443", SUGGESTED_COVERS[i]), SUGGESTED_COVERS[i].to_owned())
         } else {
@@ -151,7 +146,7 @@ fn ask_cover<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, port: u16) -> 
     }
 }
 
-fn ask_ktls<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, reality_name: Option<&str>) -> Res<KtlsAnswers> {
+fn ask_ktls(t: &mut Term, env: &Env, reality_name: Option<&str>) -> Res<KtlsAnswers> {
     t.note("kTLS needs a domain that points to this server and a certificate for it.");
     let domain = t.ask_valid("Domain", None, |s| {
         let s = s.to_ascii_lowercase();
@@ -190,7 +185,7 @@ fn ask_ktls<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env, reality_name: O
     })
 }
 
-fn ask_users<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<Vec<(String, String)>> {
+fn ask_users(t: &mut Term) -> Res<Vec<(String, String)>> {
     let mut users = Vec::new();
     let mut taken = HashSet::new();
     loop {
@@ -213,7 +208,7 @@ fn ask_users<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<Vec<(String, Strin
 }
 
 /// Asks everything; `None` when the user declines at the summary.
-pub fn wizard<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env) -> Res<Option<Answers>> {
+pub fn wizard(t: &mut Term, env: &Env) -> Res<Option<Answers>> {
     t.heading("1/5  How clients connect");
     let mode = t.choose(
         "Mode",
@@ -227,7 +222,7 @@ pub fn wizard<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env) -> Res<Option
     let (want_reality, want_ktls) = (mode != 1, mode != 0);
 
     t.heading("2/5  Network");
-    let port = ask_port(t)?;
+    let port = ask_port(t, "Port to listen on", 443)?;
     let public_address = ask_address(t, env, want_reality)?;
 
     t.heading("3/5  Transport");
@@ -288,16 +283,12 @@ pub fn wizard<R: BufRead, W: Write>(t: &mut Term<R, W>, env: &Env) -> Res<Option
         log_file,
     };
     summary(t, &a);
-    Ok(if t.confirm("Write this configuration?", true)? {
-        Some(a)
-    } else {
-        None
-    })
+    Ok(t.confirm("Write this configuration?", true)?.then_some(a))
 }
 
-fn summary<R: BufRead, W: Write>(t: &mut Term<R, W>, a: &Answers) {
+fn summary(t: &mut Term, a: &Answers) {
     t.heading("Summary");
-    let row = |t: &mut Term<R, W>, k: &str, v: &str| {
+    let row = |t: &mut Term, k: &str, v: &str| {
         let k = t.paint(Color::Dim, &format!("{k:<12}"));
         t.say(&format!("  {k} {v}"));
     };
@@ -337,18 +328,13 @@ pub fn render(a: &Answers) -> String {
     if let Some(f) = &a.log_file {
         s += &format!("log_file = {}\n", string(f));
     }
-    let block: Vec<String> = if a.block_bittorrent {
-        vec!["bittorrent".into()]
-    } else {
-        vec![]
-    };
-    if !block.is_empty() || a.ip != "auto" {
+    if a.block_bittorrent || a.ip != "auto" {
         s += "\n[outbound]\n";
         if a.ip != "auto" {
             s += &format!("ip = {}\n", string(a.ip));
         }
-        if !block.is_empty() {
-            s += &format!("block = {}\n", strings(&block));
+        if a.block_bittorrent {
+            s += "block = [\"bittorrent\"]\n";
         }
     }
     if let Some(r) = &a.reality {

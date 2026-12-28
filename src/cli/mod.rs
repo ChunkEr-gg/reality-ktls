@@ -9,7 +9,7 @@ mod setup;
 mod system;
 mod term;
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
 
 use crate::check_cover::{Line, Verdict};
@@ -51,7 +51,7 @@ fn valid_user_name(s: &str) -> Result<(), String> {
 }
 
 /// Prints check-cover lines in colour; true when nothing failed.
-fn show_cover_report<R: BufRead, W: Write>(t: &mut Term<R, W>, lines: &[Line]) -> bool {
+fn show_cover_report(t: &mut Term, lines: &[Line]) -> bool {
     for l in lines {
         match l.verdict {
             Verdict::Ok => t.ok(&l.text),

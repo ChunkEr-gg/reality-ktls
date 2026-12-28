@@ -1,7 +1,7 @@
 //! `reality-ktls menu`: a numbered management menu.
 
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -66,10 +66,10 @@ fn settings(path: &Path) -> Res<Config> {
     super::snapshot(path).map(|(_, config)| config)
 }
 
-fn header<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) {
+fn header(t: &mut Term, path: &Path) {
     t.blank();
     t.banner(&[&format!("reality-ktls {}  ·  management", env!("CARGO_PKG_VERSION"))]);
-    let row = |t: &mut Term<R, W>, k: &str, v: &str| {
+    let row = |t: &mut Term, k: &str, v: &str| {
         let k = t.paint(Color::Dim, &format!("{k:<9}"));
         t.say(&format!("  {k} {v}"));
     };
@@ -153,7 +153,7 @@ pub fn command(path: &Path) -> Res<()> {
     run(&mut t, path)
 }
 
-pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+pub fn run(t: &mut Term, path: &Path) -> Res<()> {
     loop {
         header(t, path);
         let Some(choice) = t.prompt("Choose", None)? else {
@@ -198,7 +198,7 @@ pub fn run<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     }
 }
 
-fn service<R: BufRead, W: Write>(t: &mut Term<R, W>, verb: &str) -> Res<()> {
+fn service(t: &mut Term, verb: &str) -> Res<()> {
     system::systemctl(&[verb, SERVICE])?;
     t.ok(&format!("{verb}: done"));
     Ok(())
@@ -211,7 +211,7 @@ fn logs(path: &Path) -> Res<()> {
     }
 }
 
-fn toggle_boot<R: BufRead, W: Write>(t: &mut Term<R, W>) -> Res<()> {
+fn toggle_boot(t: &mut Term) -> Res<()> {
     let enabled = system::status().is_some_and(|s| s.enabled == "enabled");
     let verb = if enabled { "disable" } else { "enable" };
     system::systemctl(&[verb, SERVICE])?;
@@ -227,7 +227,7 @@ fn user_names(c: &Config) -> Vec<&str> {
     c.users.iter().map(|u| u.name.as_str()).collect()
 }
 
-fn list_users<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn list_users(t: &mut Term, path: &Path) -> Res<()> {
     let c = settings(path)?;
     let head = t.paint(Color::Dim, &format!("  {:<20} {:<36}  {}", "name", "uuid", "short id"));
     t.say(&head);
@@ -243,12 +243,7 @@ fn list_users<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> 
 }
 
 /// The address for links: the config's, or asked for (and optionally saved).
-fn link_address<R: BufRead, W: Write>(
-    t: &mut Term<R, W>,
-    path: &Path,
-    source: &str,
-    c: &Config,
-) -> Res<Option<String>> {
+fn link_address(t: &mut Term, path: &Path, source: &str, c: &Config) -> Res<Option<String>> {
     if c.public_address.is_some() || c.reality.is_none() {
         return Ok(None);
     }
@@ -262,7 +257,7 @@ fn link_address<R: BufRead, W: Write>(
     Ok(Some(a))
 }
 
-fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn share(t: &mut Term, path: &Path) -> Res<()> {
     let (source, c) = super::snapshot(path)?;
     let mut names = user_names(&c);
     let name = if names.len() > 1 {
@@ -277,7 +272,7 @@ fn share<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn add_user(t: &mut Term, path: &Path) -> Res<()> {
     let (source, c) = super::snapshot(path)?;
     let taken: HashSet<_> = c.users.iter().map(|u| u.name.as_str()).collect();
     let default = super::suggest_user(1, |name| taken.contains(name));
@@ -306,7 +301,7 @@ fn add_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn remove_user(t: &mut Term, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
     if c.users.len() == 1 {
         return Err("this is the only user; add another first".into());
@@ -319,13 +314,10 @@ fn remove_user<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     if !doc.remove_user(name) {
         return Err(format!("could not find `{name}` in the file"));
     }
-    if let Some(action) = actions::save(t, path, &doc)? {
-        actions::apply(t, path, action)?;
-    }
-    Ok(())
+    actions::save_and_apply(t, path, &doc)
 }
 
-fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn check(t: &mut Term, path: &Path) -> Res<()> {
     let config = settings(path)?;
     let standalone = crate::config::check_monitor_bind(&config);
     crate::server::preflight(&config)?;
@@ -338,7 +330,7 @@ fn check<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn check_covers<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn check_covers(t: &mut Term, path: &Path) -> Res<()> {
     let c = settings(path)?;
     let r = c.reality.as_ref().ok_or("there is no [reality] section")?;
     let targets = crate::check_cover::targets_from_config(r, None);
@@ -360,7 +352,7 @@ fn check_covers<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()
     Ok(())
 }
 
-fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn change_port(t: &mut Term, path: &Path) -> Res<()> {
     let (mut doc, mut c) = load(path)?;
     // One port for every listener is the usual case, and they move together.
     // Listeners on different ports are changed one at a time: moving them all
@@ -370,15 +362,10 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
         None
     } else {
         let labels: Vec<String> = c.listen.iter().map(ToString::to_string).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        Some(t.choose("Change which listener", &refs, 0)?)
+        Some(t.choose("Change which listener", &labels, 0)?)
     };
     let current_port = c.listen[which.unwrap_or(0)].port();
-    let current = current_port.to_string();
-    let port = t.ask_valid("New port", Some(&current), |s| match s.parse::<u16>() {
-        Ok(p) if p > 0 => Ok(p),
-        _ => Err("enter a port from 1 to 65535".into()),
-    })?;
+    let port = super::setup::ask_port(t, "New port", current_port)?;
     if port == current_port {
         t.note("Port unchanged.");
         return Ok(());
@@ -397,7 +384,7 @@ fn change_port<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()>
     Ok(())
 }
 
-fn change_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn change_address(t: &mut Term, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
     let current = c.public_address.clone().unwrap_or_default();
     // Empty input keeps the current value, so removal needs its own answer.
@@ -421,7 +408,7 @@ fn change_address<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<
     actions::save(t, path, &doc).map(drop)
 }
 
-fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn change_log_level(t: &mut Term, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
     let levels = ["error", "warn", "info", "debug"];
     let i = t.choose(
@@ -434,13 +421,10 @@ fn change_log_level<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Re
         return Ok(());
     }
     doc.set(None, "log_level", levels[i])?;
-    if let Some(action) = actions::save(t, path, &doc)? {
-        actions::apply(t, path, action)?;
-    }
-    Ok(())
+    actions::save_and_apply(t, path, &doc)
 }
 
-fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn toggle_bittorrent(t: &mut Term, path: &Path) -> Res<()> {
     let (mut doc, c) = load(path)?;
     let on = c.outbound.block.bittorrent;
     let q = if on {
@@ -452,13 +436,10 @@ fn toggle_bittorrent<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> R
         return Ok(());
     }
     doc.set_bittorrent_block(!on)?;
-    if let Some(action) = actions::save(t, path, &doc)? {
-        actions::apply(t, path, action)?;
-    }
-    Ok(())
+    actions::save_and_apply(t, path, &doc)
 }
 
-fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn edit(t: &mut Term, path: &Path) -> Res<()> {
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
@@ -477,7 +458,7 @@ fn edit<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     edit_with(t, path, Command::new(cmd).args(parts))
 }
 
-fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &mut Command) -> Res<()> {
+fn edit_with(t: &mut Term, path: &Path, editor: &mut Command) -> Res<()> {
     let before = crate::config::read_file(path)?;
     // Isolate swap files and editor-created backups along with the draft.
     // The config parser still resolves paths relative to the live config.
@@ -536,7 +517,7 @@ fn edit_with<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path, editor: &mut
     }
 }
 
-fn install<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn install(t: &mut Term, path: &Path) -> Res<()> {
     let config = settings(path).ok();
     actions::install_service(t, path, config.as_ref(), false)?;
     if t.confirm("Start (or restart) it now?", true)? {
@@ -545,7 +526,7 @@ fn install<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn uninstall(t: &mut Term, path: &Path) -> Res<()> {
     if !system::is_root() {
         return Err("uninstalling needs root (sudo)".into());
     }
@@ -582,7 +563,7 @@ fn uninstall<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
 /// Installs or renews the kTLS certificate, alone: the rest of the config
 /// stays as it is. A valid certificate is still renewed through certbot,
 /// which decides whether it is due.
-fn certificate<R: BufRead, W: Write>(t: &mut Term<R, W>, path: &Path) -> Res<()> {
+fn certificate(t: &mut Term, path: &Path) -> Res<()> {
     let c = settings(path)?;
     if c.ktls.is_none() {
         t.note("There is no [ktls] section; REALITY needs no certificate.");
