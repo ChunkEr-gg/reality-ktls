@@ -2,8 +2,9 @@ name: Server
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+# The checks and the release are separate jobs, so neither waits for the other.
 jobs:
-  server:
+  checks:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -19,6 +20,10 @@ jobs:
         with:
           tool: cargo-audit@0.23.0
       - run: cargo audit --file Cargo.lock
+  server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo build --locked --release
       - run: python3 tests/test_e2e_fixtures.py target/release/reality-ktls
       - name: Test the release binary with the native client
@@ -63,6 +68,15 @@ jobs:
           name: reality-ktls-client-linux-x86_64
           path: target/reality-ktls-client-linux-x86_64.tar.gz
           if-no-files-found: error
+  checks-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
   client-macos:
     runs-on: macos-15
     timeout-minutes: 45
@@ -71,8 +85,6 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
       - run: cargo build --locked --release
       - name: Package the native client
         run: |
@@ -121,7 +133,8 @@ jobs:
           tests/uml/build.sh
           tests/uml/run.sh
   provenance:
-    needs: [server, client-macos]
+    # Nothing is signed that did not pass every check.
+    needs: [checks, server, checks-macos, client-macos]
     if: (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     permissions:
