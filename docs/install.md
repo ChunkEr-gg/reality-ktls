@@ -20,7 +20,7 @@ Options go after `sh -s --`:
 | Option | Meaning |
 |---|---|
 | `--server` | the server alone, as `reality-ktls` (Linux) |
-| `--version TAG` | a given release, such as `v2.0.0-alpha.8` |
+| `--version TAG` | a given release, such as `v2.0.0-alpha.9` |
 | `--dir PATH` | where to install |
 
 Without `--dir` it takes `/opt/homebrew/bin` on a Mac if you may write there, else
@@ -78,7 +78,7 @@ CI signs what it builds from `main`. The release has the signature for all of it
 in `provenance.sigstore.json`. Download it next to the archive, then:
 
 ```sh
-tag=v2.0.0-alpha.8                              # the release you downloaded from
+tag=v2.0.0-alpha.9                              # the release you downloaded from
 archive=reality-ktls-client-macos-arm64.tar.gz  # and the archive
 repo=ChunkEr-gg/reality-ktls
 commit=$(gh api repos/$repo/commits/$tag --jq .sha) &&
