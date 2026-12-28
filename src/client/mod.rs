@@ -2,7 +2,6 @@
 
 pub mod around;
 mod direct;
-#[cfg_attr(not(feature = "tui"), allow(dead_code))] // Only the TUI shows them.
 mod flows;
 mod hello;
 mod http;
@@ -13,7 +12,6 @@ mod reality;
 mod route;
 mod socks;
 mod stats;
-#[cfg(feature = "tui")]
 mod tui;
 mod tun;
 mod tunnel;
@@ -70,7 +68,6 @@ OPTIONS:\n\
   --idle-timeout SECS          idle TCP tunnel timeout (default 300)";
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "tui")]
     if args.is_empty() && tui::usable() {
         return tui::run();
     }
@@ -84,10 +81,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if args.len() > 1 {
             return Err("client tui takes no options; it has its own settings".into());
         }
-        #[cfg(feature = "tui")]
         return tui::run();
-        #[cfg(not(feature = "tui"))]
-        return Err("the client screen was not built into this binary (enable the tui feature)".into());
     }
     let mut link_file = None;
     let mut pin = None;

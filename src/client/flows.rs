@@ -227,10 +227,8 @@ impl Association {
 }
 
 /// Shows what is open and what ends from now on. There is one at a time.
-#[cfg(any(test, feature = "tui"))]
 pub struct List(Arc<ClientStats>);
 
-#[cfg(any(test, feature = "tui"))]
 impl List {
     pub fn open(stats: &Arc<ClientStats>) -> Self {
         let mut state = stats.flows.state();
@@ -250,7 +248,6 @@ impl List {
     }
 }
 
-#[cfg(any(test, feature = "tui"))]
 impl Drop for List {
     fn drop(&mut self) {
         let mut state = self.0.flows.state();

@@ -96,7 +96,6 @@ impl Routes {
     }
 
     /// The self-test is about the server, whatever the rules say.
-    #[cfg(feature = "tui")]
     pub fn with_test(self, test: Destination) -> Self {
         Routes {
             test: Some(test),
@@ -325,7 +324,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "tui")]
     fn no_rule_is_about_the_self_test() {
         let test = (Address::Domain("test.example".into()), 80);
         for proxy_by_default in [true, false] {

@@ -5,9 +5,8 @@
 ## Build
 
 ```sh
-cargo build --locked --release                                           # everything
-cargo build --locked --release --no-default-features                     # the server alone
-cargo build --locked --release --no-default-features --features client   # no terminal UI
+cargo build --locked --release                         # everything
+cargo build --locked --release --no-default-features   # the server alone
 ```
 
 [`rust-toolchain.toml`](../rust-toolchain.toml) pins the toolchain. On a Mac you also need

@@ -103,7 +103,7 @@ pub fn newer() -> Source {
 }
 
 /// A GitHub that has nothing newer.
-#[cfg(feature = "tui")]
+#[cfg(feature = "client")]
 pub fn up_to_date() -> Source {
     github(vec![asset(RUNNING, Vec::new())])
 }

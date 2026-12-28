@@ -219,7 +219,7 @@ fn run_server(service: impl Future<Output = Result<(), String>>) -> Result<(), S
 fn real_main(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first() else {
         // A Mac is where people use the client, not where the server runs.
-        #[cfg(all(target_os = "macos", feature = "tui"))]
+        #[cfg(all(target_os = "macos", feature = "client"))]
         if cli::stdin_is_tty() {
             util::raise_open_file_limit();
             return client::run(args);

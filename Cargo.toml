@@ -8,9 +8,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
-default = ["client", "tui"]
-client = ["dep:form_urlencoded"]
-tui = ["client", "dep:crossterm", "dep:ratatui", "toml/display"]
+default = ["client"]
+client = ["dep:crossterm", "dep:form_urlencoded", "dep:ratatui", "toml/display"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
