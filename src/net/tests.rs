@@ -665,6 +665,18 @@ async fn recv_batch_takes_all_that_is_waiting() {
 }
 
 #[tokio::test]
+async fn what_nobody_confirms_ends_a_connection_after_half_a_minute() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    enable_keepalive(&stream);
+    let limit = |name| getsockopt_int(stream.as_raw_fd(), libc::IPPROTO_TCP, name);
+    #[cfg(target_os = "linux")]
+    assert_eq!(limit(libc::TCP_USER_TIMEOUT), 30_000);
+    #[cfg(target_os = "macos")]
+    assert_eq!(limit(TCP_RXT_CONNDROPTIME), 30);
+}
+
+#[tokio::test]
 async fn linger_zero_sends_rst() {
     let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let c = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();

@@ -242,6 +242,10 @@ use libc::TCP_NOTSENT_LOWAT;
 /// From <netinet/tcp.h>. Missing in `libc`.
 #[cfg(target_os = "macos")]
 const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+/// From the same file: how many seconds to send something again. Without a
+/// limit that goes on for minutes, even from an address that is gone.
+#[cfg(target_os = "macos")]
+const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
 
 /// Unsent bytes a relayed socket may hold before it stops being writable.
 /// Data waits in the sender (the pipe or the peer's socket) instead of
@@ -256,9 +260,10 @@ pub fn tune_stream(s: &TcpStream) {
     let _ = setsockopt_int(s.as_raw_fd(), libc::IPPROTO_TCP, TCP_NOTSENT_LOWAT, NOTSENT_LOWAT);
 }
 
-/// Enables TCP keepalive and bounded retransmit timeout (`TCP_USER_TIMEOUT`)
-/// on authenticated client sockets and outbound destination sockets so silent
-/// NAT/network drops don't pin file descriptors and connection slots.
+/// Enables TCP keepalive and bounded retransmit timeout (`TCP_USER_TIMEOUT`,
+/// `TCP_RXT_CONNDROPTIME` on macOS) on tunnels, authenticated client sockets
+/// and outbound destination sockets so silent NAT/network drops don't pin file
+/// descriptors and connection slots.
 pub fn enable_keepalive(s: &TcpStream) {
     let fd = s.as_raw_fd();
     let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
@@ -270,6 +275,8 @@ pub fn enable_keepalive(s: &TcpStream) {
     let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4);
     #[cfg(target_os = "linux")]
     let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 30_000);
+    #[cfg(target_os = "macos")]
+    let _ = setsockopt_int(fd, libc::IPPROTO_TCP, TCP_RXT_CONNDROPTIME, 30);
 }
 
 /// Clear the per-socket override and use the kernel's tcp_notsent_lowat setting.
