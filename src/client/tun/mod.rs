@@ -124,8 +124,7 @@ impl Shared {
         let address = match site.ip() {
             IpAddr::V4(ip) if is_placeholder(ip) => Address::Domain(self.names().name(ip)?.to_owned()),
             ip if is_own(ip) => return None,
-            IpAddr::V4(ip) => Address::V4(ip),
-            IpAddr::V6(ip) => Address::V6(ip),
+            ip => ip.into(),
         };
         Some((address, site.port()))
     }

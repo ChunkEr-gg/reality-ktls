@@ -11,14 +11,14 @@ use tokio::net::TcpStream;
 use super::LocalProxy;
 use super::tunnel::{self, TcpReply};
 use crate::config::split_host_port;
-use crate::session::vless::Address;
+use crate::session::vless::{Address, Destination};
 
 const MAX_HEAD: usize = 16 * 1024;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum ParsedRequest {
-    Connect { dest: (Address, u16), initial: Vec<u8> },
-    Forward { dest: (Address, u16), rewritten: Vec<u8> },
+    Connect { dest: Destination, initial: Vec<u8> },
+    Forward { dest: Destination, rewritten: Vec<u8> },
 }
 
 pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> io::Result<()> {
@@ -192,7 +192,7 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
     Ok(Some(ParsedRequest::Forward { dest, rewritten }))
 }
 
-fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<(Address, u16)> {
+fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<Destination> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP proxy destination");
     let (host, port) = match split_host_port(authority) {
         Some((h, p)) => (h, p),
@@ -214,8 +214,7 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<(Ad
         return Err(invalid());
     }
     let addr = match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => Address::V4(ip),
-        Ok(IpAddr::V6(ip)) => Address::V6(ip),
+        Ok(ip) => ip.into(),
         Err(_) => {
             if host.len() > 255
                 || !host
