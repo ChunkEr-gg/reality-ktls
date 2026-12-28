@@ -209,6 +209,7 @@ fn rotation_reopens_an_externally_replaced_log_without_shifting_backups() {
 
 #[test]
 fn a_log_pipe_stays_a_pipe_after_the_rotation_threshold() {
+    use std::io::Read;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     let dir = crate::test_dir();
     let path = dir.path().join("log");
@@ -219,7 +220,7 @@ fn a_log_pipe_stays_a_pipe_after_the_rotation_threshold() {
             .unwrap()
             .success()
     );
-    let reader = std::fs::File::options()
+    let mut reader = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(&path)
@@ -227,9 +228,13 @@ fn a_log_pipe_stays_a_pipe_after_the_rotation_threshold() {
     let mut sink = test_sink(&path, 4, 1);
     sink.write("one\n").unwrap();
     sink.write("two\n").unwrap();
-    drop(sink);
     assert!(path.metadata().unwrap().file_type().is_fifo());
-    assert_eq!(std::io::read_to_string(reader).unwrap(), "one\ntwo\n");
+    // Not up to the end of the pipe: a process that another test starts holds
+    // a copy of the write end until it runs its program, and there is no end
+    // before that.
+    let mut held = [0; 64];
+    let n = reader.read(&mut held).unwrap();
+    assert_eq!(&held[..n], b"one\ntwo\n");
     assert!(!dir.path().join("log.1").exists());
 }
 
