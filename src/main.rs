@@ -37,7 +37,7 @@ USAGE:
   reality-ktls user  [-c CONFIG] list | add NAME [UUID] | remove NAME
   reality-ktls run   [-c CONFIG] [--no-kernel-tls]
   reality-ktls reload [-c CONFIG]         reload the matching running service
-  reality-ktls check [-c CONFIG] [--ignore-bind-overlap]
+  reality-ktls check [-c CONFIG]
   reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
   reality-ktls share [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
   reality-ktls client [tui]                the client in the terminal, with saved profiles
@@ -154,6 +154,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 o.config_explicit = true;
             }
             "--no-kernel-tls" if inline_val.is_none() => o.no_kernel = true,
+            // Changes nothing. Certificate hooks installed by earlier versions
+            // pass it, and a renewal must not fail on it.
             "--ignore-bind-overlap" if inline_val.is_none() => o.ignore_bind_overlap = true,
             "-h" | "--help" if inline_val.is_none() => o.help = true,
             "--address" => o.address = Some(value()?.to_owned()),
@@ -247,36 +249,18 @@ fn real_main(args: &[String]) -> Result<(), String> {
     match command.as_str() {
         "run" | "check" => {
             check_server_options(command, &opts)?;
-            let activated = net::activated_listeners().map_err(|e| format!("socket activation: {e}"))?;
-            let addresses = activated
-                .as_ref()
-                .map(|listeners| {
-                    listeners
-                        .iter()
-                        .map(std::net::TcpListener::local_addr)
-                        .collect::<std::io::Result<Vec<_>>>()
-                })
-                .transpose()
-                .map_err(|e| format!("socket activation address: {e}"))?;
-            let config = config::load_with_listeners(&opts.config, addresses.as_deref())?;
-            if activated.is_none() && !opts.ignore_bind_overlap {
-                config::check_monitor_bind(&config)?;
-            }
+            let config = config::load(&opts.config)?;
             if command == "check" {
-                if activated.is_some()
-                    && !opts.ignore_bind_overlap
-                    && let Some(addr) = config.metrics_listen
-                {
-                    std::net::TcpListener::bind(addr).map_err(|e| format!("metrics_listen {addr}: {e}"))?;
-                }
                 server::preflight(&config)?;
                 return cli::print_line("configuration OK");
             }
+            let listeners =
+                net::bind_listeners(&config.listen).map_err(|e| format!("bind {:?}: {e}", config.listen))?;
             run_server(server::serve(
                 opts.config,
                 config,
                 opts.no_kernel,
-                activated,
+                listeners,
                 net::sd_notify,
             ))
         }
@@ -303,7 +287,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
                     config::load(&opts.config)?.listen
                 } else {
                     match std::fs::File::open(&opts.config).and_then(config::config_text) {
-                        Ok(text) => config::parse_at(&text, &opts.config, None)?.listen,
+                        Ok(text) => config::parse_at(&text, &opts.config)?.listen,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_listen,
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                             util::diagnostic(format_args!(

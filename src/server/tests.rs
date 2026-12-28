@@ -65,7 +65,7 @@ async fn a_failed_monitor_bind_releases_the_proxy_listener() {
     let addr = listener.local_addr().unwrap();
     let mut config = test_config();
     config.metrics_listen = Some(occupied.local_addr().unwrap());
-    let error = serve("unused".into(), config, true, Some(vec![listener]), |state| {
+    let error = serve("unused".into(), config, true, vec![listener], |state| {
         panic!("failed startup notified the service manager: {state}");
     })
     .await
@@ -85,15 +85,9 @@ async fn cancelling_the_server_releases_its_listener_and_pending_probe() {
     let mut config = test_config();
     config.reality.as_mut().unwrap().covers = vec![cover.local_addr().unwrap().to_string()];
     let (notify, mut messages) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(serve(
-        "unused".into(),
-        config,
-        true,
-        Some(vec![listener]),
-        move |state| {
-            notify.send(state.to_owned()).unwrap();
-        },
-    ));
+    let server = tokio::spawn(serve("unused".into(), config, true, vec![listener], move |state| {
+        notify.send(state.to_owned()).unwrap();
+    }));
     let ready = timeout(Duration::from_secs(2), messages.recv()).await.unwrap().unwrap();
     assert_eq!(ready, "READY=1\nSTATUS=Config reload 0 ready");
     let (mut probe, _) = timeout(Duration::from_secs(5), cover.accept()).await.unwrap().unwrap();

@@ -74,7 +74,7 @@ reality-ktls user    [-c CONFIG] list | add NAME [UUID] | remove NAME
 reality-ktls share   [-c CONFIG] USER [--address HOST] [--sni NAME] [--port PORT] [--format uri|xray]
 reality-ktls run     [-c CONFIG] [--no-kernel-tls]
 reality-ktls reload  [-c CONFIG]            reload the matching running service
-reality-ktls check   [-c CONFIG] [--ignore-bind-overlap]
+reality-ktls check   [-c CONFIG]
 reality-ktls check-cover [-c CONFIG] [HOST:PORT ...] [--sni NAME]
 reality-ktls client  [tui]                  the client in the terminal
 reality-ktls client  --link-file FILE [OPTIONS]

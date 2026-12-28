@@ -678,23 +678,6 @@ async fn linger_zero_sends_rst() {
 }
 
 #[test]
-fn listen_fds_parsing() {
-    let parse = |pid, count| parse_listen_fds(pid, count, 42);
-    assert_eq!(parse(Some("42"), Some("2")).unwrap(), Some(2));
-    assert_eq!(parse(Some(" 42 "), Some("1\n")).unwrap(), Some(1));
-    assert_eq!(parse(Some("42"), Some("1024")).unwrap(), Some(1024));
-    for pid in [None, Some("41"), Some("x")] {
-        assert_eq!(parse(pid, Some("2")).unwrap(), None);
-        assert_eq!(parse(pid, Some("bogus")).unwrap(), None);
-    }
-    assert_eq!(parse(Some("42"), None).unwrap(), None);
-    assert_eq!(parse(Some("42"), Some("0")).unwrap(), None);
-    for count in ["", "-1", "abc", "1025", "18446744073709551616"] {
-        assert!(parse(Some("42"), Some(count)).is_err());
-    }
-}
-
-#[test]
 fn bind_listeners_binds() {
     let ls = bind_listeners(&["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()]);
     let ls = match ls {

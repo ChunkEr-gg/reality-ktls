@@ -28,7 +28,7 @@ pub fn print_line(line: impl std::fmt::Display) -> Res<()> {
 }
 
 fn snapshot(path: &Path) -> Res<(String, crate::config::Config)> {
-    crate::config::snapshot(path, None)
+    crate::config::snapshot(path)
 }
 
 fn suggest_user(start: usize, taken: impl Fn(&str) -> bool) -> String {
@@ -111,7 +111,7 @@ pub fn user(config_path: &Path, args: &[String]) -> Res<()> {
         _ => return Err("user: list | add NAME [UUID] | remove NAME".into()),
     };
     let proposed = d.text();
-    let new = crate::config::parse_at(&proposed, config_path, None)?;
+    let new = crate::config::parse_at(&proposed, config_path)?;
     crate::server::preflight(&new)?;
     files::edit(config_path, d.source(), &proposed)?;
     if action.0 == "add" {

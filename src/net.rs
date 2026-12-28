@@ -934,6 +934,7 @@ fn new_socket(domain: i32, ty: i32) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+#[cfg(any(feature = "client", not(target_os = "linux")))]
 pub fn close_on_exec(fd: &impl AsRawFd) -> io::Result<()> {
     // SAFETY: fcntl F_SETFD on a descriptor that is open for the borrow.
     checked(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }).map(drop)
@@ -1059,74 +1060,6 @@ fn getsockopt_i32(fd: RawFd, level: i32, name: i32) -> io::Result<i32> {
     Ok(v)
 }
 
-/// Ignore activation intended for another process. Once the PID matches,
-/// an invalid count must not silently fall back to binding configured ports.
-fn parse_listen_fds(pid: Option<&str>, fds: Option<&str>, my_pid: u32) -> io::Result<Option<usize>> {
-    if pid.and_then(|s| s.trim().parse().ok()) != Some(my_pid) {
-        return Ok(None);
-    }
-    let Some(fds) = fds else { return Ok(None) };
-    match fds.trim().parse::<usize>() {
-        Ok(0) => Ok(None),
-        Ok(n @ 1..=1024) => Ok(Some(n)),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "LISTEN_FDS must be in 0..=1024",
-        )),
-    }
-}
-
-/// Called once at startup before creating the runtime or opening other sockets.
-fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let fd = 3 + i as RawFd;
-        // LISTEN_FDS is a claim, not proof that the descriptor is open.
-        // Taking ownership of a closed fd violates OwnedFd's safety contract.
-        let unusable = |e: io::Error| io::Error::new(e.kind(), format!("inherited fd {fd}: {e}"));
-        let option = |name| getsockopt_i32(fd, libc::SOL_SOCKET, name).map_err(unusable);
-        #[cfg(target_os = "linux")]
-        let domain = option(libc::SO_DOMAIN)?;
-        #[cfg(not(target_os = "linux"))]
-        let domain = {
-            // SAFETY: sockaddr_storage is plain C data; all-zero is valid.
-            let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-            let mut len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            // SAFETY: getsockname writes into storage bounded by len.
-            checked(unsafe { libc::getsockname(fd, (&raw mut storage).cast(), &raw mut len) }).map_err(unusable)?;
-            i32::from(storage.ss_family)
-        };
-        if !matches!(domain, libc::AF_INET | libc::AF_INET6)
-            || option(libc::SO_TYPE)? != libc::SOCK_STREAM
-            // macOS cannot be asked this. Its launchd does not set LISTEN_FDS.
-            || (cfg!(target_os = "linux") && option(libc::SO_ACCEPTCONN)? == 0)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("inherited fd {fd} is not a listening TCP socket"),
-            ));
-        }
-        // SAFETY: the service manager handed us this open listener. Startup
-        // takes each descriptor once, before another thread could close it.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        close_on_exec(&owned)?;
-        // O_NONBLOCK is shared with the service manager. Only register_listener
-        // may set it, after a successful check and only when actually serving.
-        out.push(std::net::TcpListener::from(owned));
-    }
-    Ok(out)
-}
-
-pub fn activated_listeners() -> io::Result<Option<Vec<std::net::TcpListener>>> {
-    let pid = std::env::var("LISTEN_PID").ok();
-    let fds = std::env::var_os("LISTEN_FDS");
-    let count = fds.as_deref().map(|v| v.to_str().unwrap_or_default());
-    parse_listen_fds(pid.as_deref(), count, std::process::id())?
-        .map(inherit_listeners)
-        .transpose()
-}
-
-/// Binds configured sockets if the service manager did not pass open listeners.
 pub fn bind_listeners(addrs: &[SocketAddr]) -> io::Result<Vec<std::net::TcpListener>> {
     addrs.iter().map(|a| bind_listener(*a)).collect()
 }

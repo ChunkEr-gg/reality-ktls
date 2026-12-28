@@ -94,84 +94,18 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"standalone round trip")
 
 
-def check_socket_activation(binary, work, port, monitor):
+def check_management(binary, work, monitor):
     config = work / "config.toml"
-    config.write_text(config.read_text().replace(f'listen = ["127.0.0.1:{port}"]',
-                                                 f'listen = ["[::]:{monitor}"]'))
-    # Hand consecutive fds starting at 3 to check/run, with systemd's PID guard.
-    launcher = """
-import fcntl, os, sys
-fds = [int(s) for s in sys.argv[1].split(",") if s]
-copies = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3 + len(fds)) for fd in fds]
-for fd in fds: os.close(fd)
-for target, fd in enumerate(copies, 3): os.dup2(fd, target, inheritable=True)
-os.environ["LISTEN_PID"] = str(os.getpid())
-os.execv(sys.argv[2], sys.argv[2:])
-"""
-    def launch(sock, command, *others, count=None, **kwargs):
-        fds = tuple(s.fileno() for s in (sock, *others) if s is not None)
-        env = {"PATH": "", "HOME": str(work), "LISTEN_FDS": str(len(fds)) if count is None else count}
-        args = [sys.executable, "-I", "-c", launcher, ",".join(map(str, fds)), binary, command, "-c", config]
-        if command == "check":
-            return subprocess.run(args, cwd=work, pass_fds=fds, env=env, timeout=10, **kwargs)
-        return subprocess.Popen(args, cwd=work, pass_fds=fds, env=env, **kwargs)
-
-    def rejected(sock, count, reason):
-        proc = launch(sock, "check", count=count, stderr=subprocess.PIPE)
-        assert proc.returncode == 1 and b"socket activation:" in proc.stderr and reason in proc.stderr, proc.stderr
-
-    rejected(None, "1", b"inherited fd 3")
-    for count in ("-1", "bogus", "1025", b"\xff"):
-        rejected(None, count, b"LISTEN_FDS")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        rejected(udp, "1", b"listening TCP socket")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unbound:
-        rejected(unbound, "1", b"listening TCP socket")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as local:
-        local.bind("")  # Linux allocates a free abstract name.
-        local.listen()
-        rejected(local, "1", b"listening TCP socket")
-    with socket.create_server(("127.0.0.1", 0)) as inherited:
-        rejected(inherited, "2", b"inherited fd 4")
-        with socket.create_server(("127.0.0.1", 0)) as second:
-            assert launch(inherited, "check", second).returncode == 0
-            assert os.get_blocking(second.fileno())
-        assert launch(inherited, "check").returncode == 0
-        assert os.get_blocking(inherited.fileno()), "check changed the manager's socket flags"
-        config_text = config.read_text()
-        config.write_text(config_text.replace(f'metrics_listen = "127.0.0.1:{monitor}"',
-                                              f'metrics_listen = "127.0.0.1:{inherited.getsockname()[1]}"'))
-        assert launch(inherited, "check").returncode != 0
-        config.write_text(config_text)
-        proc = launch(inherited, "run")
-        try:
-            wait_port(proc, monitor)
-            assert subprocess.check_output(["curl", "--disable", "-fsS", "--noproxy", "*", "--max-time", "3",
-                                            f"http://127.0.0.1:{monitor}/readyz"]) == b"ready\n"
-            port = inherited.getsockname()[1]
-            status = subprocess.check_output(["curl", "--disable", "-ksS", "--noproxy", "*", "--max-time", "3",
-                                             "--resolve", f"standalone.test:{port}:127.0.0.1", "-o", os.devnull,
-                                             "-w", "%{http_code}", f"https://standalone.test:{port}/"])
-            assert status == b"404"
-        finally:
-            stop(proc)
-    # A v6-only wildcard and an IPv4 monitor may use exactly the same port.
-    with socket.create_server(("::", monitor), family=socket.AF_INET6, dualstack_ipv6=False) as v6:
-        assert v6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)
-        assert launch(v6, "check").returncode == 0
-        # A disappearing log collector must not terminate a running service.
-        with closed_pipe() as pipe:
-            proc = launch(v6, "run", stderr=pipe)
-        try:
-            wait_port(proc, monitor)
-            assert subprocess.check_output(["curl", "--disable", "-fsS", "--noproxy", "*", "--max-time", "3",
-                                            f"http://127.0.0.1:{monitor}/readyz"]) == b"ready\n"
-            status = subprocess.check_output(["curl", "--disable", "-ksS", "--noproxy", "*", "--max-time", "3",
-                                              "--resolve", f"standalone.test:{monitor}:[::1]", "-o", os.devnull,
-                                              "-w", "%{http_code}", f"https://standalone.test:{monitor}/"])
-            assert status == b"404"
-        finally:
-            stop(proc)
+    # A disappearing log collector must not terminate a running service.
+    with closed_pipe() as pipe:
+        proc = subprocess.Popen([binary, "run", "-c", config], cwd=work, stderr=pipe,
+                                env={"PATH": "", "HOME": str(work)})
+    try:
+        wait_port(proc, monitor)
+        assert subprocess.check_output(["curl", "--disable", "-fsS", "--noproxy", "*", "--max-time", "3",
+                                        f"http://127.0.0.1:{monitor}/readyz"]) == b"ready\n"
+    finally:
+        stop(proc)
     def manage(*args):
         return subprocess.check_output([binary, *args, "-c", config], cwd=work, timeout=10, env={"PATH": "", "HOME": str(work)})
     assert b"No active systemd service" in manage("reload")
@@ -191,7 +125,9 @@ os.execv(sys.argv[2], sys.argv[2:])
     manage("user", "remove", "explicit-user")
     manage("user", "remove", "temporary-user")
     assert b"temporary-user" not in manage("user", "list")
-    print("Socket activation validated and served the inherited listener and independent monitor.")
+    # Certificate hooks installed by earlier versions still pass this option.
+    manage("check", "--ignore-bind-overlap")
+    print("The management commands and the monitor work.")
 
 
 def smoke(work, archive, client_binary):
@@ -370,7 +306,7 @@ uuid = "{uuid}"
             with contextlib.suppress(ConnectionResetError):
                 assert pending.recv(1) == b""
     print("Standalone package passed userspace TLS, authenticated transfer, private egress, revocation and client shutdown checks.")
-    check_socket_activation(binary, work, port, monitor)
+    check_management(binary, work, monitor)
 
 
 if __name__ == "__main__":

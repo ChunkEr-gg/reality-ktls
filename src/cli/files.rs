@@ -201,10 +201,6 @@ fn files_of(config: &Config) -> impl Iterator<Item = &PathBuf> {
     log.chain(key).chain(pair)
 }
 
-fn starts(config: &Config) -> bool {
-    crate::config::check_monitor_bind(config).is_ok() && crate::server::preflight(config).is_ok()
-}
-
 /// Replaces the config and says where its previous version is.
 ///
 /// There is one backup: the last version the server could start with. A
@@ -262,10 +258,10 @@ fn replace(path: &Path, previous: Previous<'_>, text: &str) -> Res<String> {
     let tmp = stage(dest, text.as_bytes(), owner, mode).map_err(|e| format!("{e}; nothing was changed"))?;
     verify()?;
     let backup = backup_path(path);
-    let parse = |bytes| crate::config::parse_at(std::str::from_utf8(bytes).ok()?, path, None).ok();
+    let parse = |bytes| crate::config::parse_at(std::str::from_utf8(bytes).ok()?, path).ok();
     let old = parse(expected);
     let keep = matches!(previous, Previous::Setup(_))
-        || old.as_ref().is_some_and(starts)
+        || old.as_ref().is_some_and(|old| crate::server::preflight(old).is_ok())
         || fs::symlink_metadata(&backup).is_err();
     // Links can lead to the backup's name as well.
     if let Ok(taken) = fs::canonicalize(&backup)

@@ -78,8 +78,7 @@ pub struct Shared {
     pub kernel: KernelCaps,
 }
 
-/// Offline validation for administrative commands. Listener checks depend on
-/// socket activation and stay with the caller. No workers, probes or caches.
+/// Offline validation for administrative commands. No workers, probes or caches.
 pub fn preflight(config: &Config) -> Result<(), String> {
     if let Some(log) = &config.log_file {
         match std::fs::metadata(&log.path) {
@@ -334,15 +333,11 @@ pub async fn serve(
     config_path: std::path::PathBuf,
     config: Config,
     no_kernel: bool,
-    activated: Option<Vec<std::net::TcpListener>>,
+    listeners: Vec<std::net::TcpListener>,
     notify: impl Fn(&str),
 ) -> Result<(), String> {
     crate::util::set_log_level(config.log_level);
     crate::util::set_log_file(config.log_file.as_ref())?;
-    let listeners = match activated {
-        Some(listeners) => listeners,
-        None => net::bind_listeners(&config.listen).map_err(|e| format!("bind {:?}: {e}", config.listen))?,
-    };
     net::configure_listeners(&listeners);
     let active_addresses = listeners
         .iter()
@@ -355,7 +350,7 @@ pub async fn serve(
     let metrics_listen = config.metrics_listen;
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
     // Finish every fallible setup step before starting the accept loops.
-    // A failed bind must release even inherited sockets and never report ready.
+    // A failed bind must never report ready.
     let monitor = match metrics_listen {
         Some(addr) => Some(monitor::bind(addr).await?),
         None => None,
@@ -440,11 +435,10 @@ pub async fn serve(
             _ = hup.recv(), if reload.is_empty() => {
                 notify("RELOADING=1");
                 let path = config_path.clone();
-                let addresses = active_addresses.clone();
                 let previous = latest(&current);
                 let builder = std::thread::Builder::new().name("config-reload".into());
                 reload.spawn(prepare_reload(builder, move || {
-                    let (_, mut config) = crate::config::snapshot(&path, Some(&addresses))?;
+                    let (_, mut config) = crate::config::snapshot(&path)?;
                     if config.metrics_listen != metrics_listen {
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
                         config.metrics_listen = metrics_listen;

@@ -86,7 +86,7 @@ module; short ones end its file.
   `TranscriptHash`, `SecretBuf`, `Hash::{Sha256,Sha384}`, `StaticX25519`, `generate_x25519`,
   `key_exchange(group, client_share) -> (server_share, secret)`,
   `server_share_len(group)`, `aes_256_gcm_open`, group ids `X25519`, `SECP256R1`, `X25519MLKEM768`.
-- `config.rs`: `Config`, `Reality`, `Ktls`, `User { name, uuid, short_id }`, `load`, `load_with_listeners`, `snapshot`, `parse_at`, `check_monitor_bind`, `check_public_address`, `split_host_port`, `valid_server_name`.
+- `config.rs`: `Config`, `Reality`, `Ktls`, `User { name, uuid, short_id }`, `load`, `snapshot`, `parse_at`, `check_public_address`, `split_host_port`, `valid_server_name`.
 - `session/io.rs`: `PlainRead::read_chunk`, `PlainWrite::{max_chunk, write_chunk, close}`.
   `max_chunk` is the largest chunk one `write_chunk` call accepts (Vision is the
   binding constraint: a chunk is reshaped into frames and any piece over the
@@ -289,11 +289,9 @@ pending attempts. The first success wins. When racing targets via SOCKS5,
 all proxy address races share the same four slots for the request. Each slot
 covers TCP connect through completion of the SOCKS5 exchange.
 
-The server binds configured addresses or uses the sockets supplied by
-`LISTEN_FDS` and `LISTEN_PID` starting at descriptor 3. No `TCP_DEFER_ACCEPT` (it delays silent
+The server binds the configured addresses. No `TCP_DEFER_ACCEPT` (it delays silent
 connections on their way to the cover, which changes their timing), and `tune_stream` gives
-every relayed socket (client, destination, cover,
-fallback, proxy) `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` = 128 KiB; `enable_keepalive`
+every relayed socket (client, destination, cover, fallback, proxy) `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` = 128 KiB; `enable_keepalive`
 sets `SO_KEEPALIVE` (`60 s / 15 s / 4`) and `TCP_USER_TIMEOUT = 30 s` on
 authenticated client and outbound destination sockets; all best effort.
 `restore_default_notsent_lowat` clears the low-water override before every

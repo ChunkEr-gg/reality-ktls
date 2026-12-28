@@ -84,7 +84,7 @@ done
 rollback=yes
 mv -fT -- "$work/fullchain.pem.new" "$DEST/fullchain.pem"
 mv -fT -- "$work/privkey.pem.new" "$DEST/privkey.pem"
-if ! "$BIN" check --ignore-bind-overlap -c "$CONFIG" 9<&-; then
+if ! "$BIN" check -c "$CONFIG" 9<&-; then
   echo "reality-ktls: check failed with the new certificate. Restoring previous files." >&2
   exit 1
 fi

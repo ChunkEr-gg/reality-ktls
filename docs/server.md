@@ -191,7 +191,7 @@ log file cannot be opened, the new configuration runs with the old log.
 alone. If the result cannot be confirmed, look for `reloaded` or `reload_failed` in the log.
 
 Without systemd, send the process `SIGHUP`. The [systemd unit](../deploy/reality-ktls.service)
-uses `sd_notify`, and the server also accepts sockets from systemd (`LISTEN_FDS`).
+uses `sd_notify`.
 
 ## Logs
 
@@ -264,7 +264,5 @@ The menu and `reality-ktls user` never leave a half-written configuration:
 A configuration must be a regular file of at most 64 MiB, and certificates and keys of at most
 4 MiB. `check` can also read a configuration from a pipe.
 
-`check` and `run` refuse addresses that overlap, as `[::]:443` and `0.0.0.0:443` do. For
-`metrics_listen` and a listener it can still work if systemd hands over compatible sockets;
-`check --ignore-bind-overlap` leaves that check out. To give the proxy's port to the monitor,
-move the proxy first and restart.
+`check` and `run` refuse addresses that overlap, as `[::]:443` and `0.0.0.0:443` do. To give
+the proxy's port to the monitor, move the proxy first and restart.

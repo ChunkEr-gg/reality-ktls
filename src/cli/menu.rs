@@ -319,14 +319,8 @@ fn remove_user(t: &mut Term, path: &Path) -> Res<()> {
 
 fn check(t: &mut Term, path: &Path) -> Res<()> {
     let config = settings(path)?;
-    let standalone = crate::config::check_monitor_bind(&config);
     crate::server::preflight(&config)?;
-    match standalone {
-        Ok(()) => t.ok("the configuration is valid"),
-        Err(conflict) => t.warn(&format!(
-            "Standalone startup would fail: {conflict}. With socket activation, check the inherited listeners."
-        )),
-    }
+    t.ok("the configuration is valid");
     Ok(())
 }
 
@@ -483,7 +477,7 @@ fn edit_with(t: &mut Term, path: &Path, editor: &mut Command) -> Res<()> {
         t.note("No changes.");
         return Ok(());
     }
-    let result = crate::config::parse_at(&after, path, None).and_then(|config| {
+    let result = crate::config::parse_at(&after, path).and_then(|config| {
         let apply = actions::check_edit_bindings(t, &config, &before)?;
         crate::server::preflight(&config)?;
         Ok(apply)

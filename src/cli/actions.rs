@@ -65,21 +65,13 @@ pub fn check_edit_bindings(t: &mut Term, config: &Config, previous: &str) -> Res
                 .map(|s| s.parse().ok())
                 .eq(config.listen.iter().copied().map(Some))
     });
-    if let Err(conflict) = crate::config::check_monitor_bind(config) {
-        t.warn(&format!(
-            "Standalone startup would fail: {conflict}. Socket activation uses the inherited listeners."
-        ));
-        if !unchanged && !t.confirm("Are compatible inherited sockets configured for this change?", false)? {
-            return Err(conflict);
-        }
-    }
     if let Some(addr) = config.metrics_listen
         && old.as_ref().and_then(|c| c.metrics_listen) != Some(addr)
         && let Err(e) = std::net::TcpListener::bind(addr)
     {
         if old.is_none() && e.kind() == std::io::ErrorKind::AddrInUse {
             // A syntactically damaged file gives no reliable way to distinguish
-            // our running monitor from an occupied inherited or unrelated socket.
+            // our running monitor from an unrelated socket.
             t.warn(&format!(
                 "Previous bindings are unknown and {addr} is occupied. Verify the live listeners before restarting."
             ));
@@ -98,7 +90,7 @@ pub fn check_edit_bindings(t: &mut Term, config: &Config, previous: &str) -> Res
 /// edit returns None. A draft saved despite a failed check stays manual.
 pub fn save(t: &mut Term, path: &Path, doc: &Doc) -> Res<Option<EditApply>> {
     let text = doc.text();
-    let config = crate::config::parse_at(&text, path, None).map_err(|e| format!("not saved: {e}"))?;
+    let config = crate::config::parse_at(&text, path).map_err(|e| format!("not saved: {e}"))?;
     let action = check_edit_bindings(t, &config, doc.source())?;
     if action == EditApply::Manual {
         return Err("use the editor to stage this repair and check the live listeners before restarting".into());

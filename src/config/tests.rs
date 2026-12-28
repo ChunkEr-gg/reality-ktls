@@ -118,7 +118,7 @@ uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
         std::fs::write(&path, text(log)).unwrap();
         let error = load(&path).unwrap_err();
         assert!(error.contains("log_file") && !error.contains(KEY), "{log}: {error}");
-        assert!(snapshot(&path, Some(&[])).is_err());
+        assert!(snapshot(&path).is_err());
     }
     assert!(!dir.join("missing").exists());
     std::fs::create_dir(dir.join("existing")).unwrap();
@@ -375,11 +375,7 @@ fn duplicate_names_and_colliding_listeners_are_refused() {
     let one = user("b831381d-6324-4d53-ad4f-8cda48b30811");
     for listen in ["127.0.0.1:9108", "0.0.0.0:9108", "[::]:9108", "[::ffff:127.0.0.1]:9108"] {
         let text = format!("listen = [\"{listen}\"]\nmetrics_listen = \"127.0.0.1:9108\"\n{reality}{one}");
-        assert!(
-            check_monitor_bind(&parse(&text, Path::new("/")).unwrap())
-                .unwrap_err()
-                .contains("overlaps listener")
-        );
+        assert!(parse(&text, Path::new("/")).unwrap_err().contains("overlaps listener"));
     }
     for (listen, ok) in [
         (r#"["192.0.2.1:443", "192.0.2.1:8443"]"#, true),

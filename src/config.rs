@@ -197,7 +197,10 @@ pub struct Config {
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
-    load_with_listeners(path, None)
+    let text = File::open(path)
+        .and_then(config_text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_at(&text, path)
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -269,19 +272,10 @@ pub fn read_file(path: &Path) -> Result<String, String> {
 }
 
 /// Keep the exact source with the settings it produced for stale-edit checks.
-pub fn snapshot(path: &Path, active: Option<&[SocketAddr]>) -> Result<(String, Config), String> {
+pub fn snapshot(path: &Path) -> Result<(String, Config), String> {
     let text = read_file(path)?;
-    let config = parse_at(&text, path, active)?;
+    let config = parse_at(&text, path)?;
     Ok((text, config))
-}
-
-/// Already-open sockets are authoritative on activation and reload. Their
-/// bind properties (including IPV6_V6ONLY) are enforced by the kernel.
-pub fn load_with_listeners(path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
-    let text = File::open(path)
-        .and_then(config_text)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_at(&text, path, active)
 }
 
 /// The uuid that ships in `deploy/config.example.toml`. `parse_uuid` keeps the
@@ -343,17 +337,6 @@ fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 
-/// Administrative commands may operate on a config whose listeners are
-/// supplied by systemd. Only a standalone startup/preflight will bind these.
-pub fn check_monitor_bind(config: &Config) -> Result<(), String> {
-    if let Some(addr) = config.metrics_listen
-        && let Some(other) = config.listen.iter().find(|other| listeners_overlap(**other, addr))
-    {
-        return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
-    }
-    Ok(())
-}
-
 /// `public_address`: a host name or IP address, without a port. Shared with
 /// the setup prompts, so an answer they take is one the config takes.
 pub fn check_public_address(a: &str) -> Result<(), String> {
@@ -380,8 +363,8 @@ pub fn valid_server_name(s: &str) -> bool {
 
 /// Parse a live config or a draft at its intended destination. Check the log
 /// against the inputs before opening it for append or changing its mode.
-pub fn parse_at(text: &str, path: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
-    let mut config = parse_with_listeners(text, path.parent().unwrap_or(Path::new(".")), active)?;
+pub fn parse_at(text: &str, path: &Path) -> Result<Config, String> {
+    let mut config = parse(text, path.parent().unwrap_or(Path::new(".")))?;
     if let Some(log) = &mut config.log_file {
         log.inputs.push(("configuration file", path.to_owned()));
         if let Some(key) = config.reality.as_ref().and_then(|r| r.private_key_file.as_ref()) {
@@ -402,12 +385,7 @@ pub fn parse_at(text: &str, path: &Path, active: Option<&[SocketAddr]>) -> Resul
     Ok(config)
 }
 
-#[cfg(test)]
-pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
-    parse_with_listeners(text, base, None)
-}
-
-fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) -> Result<Config, String> {
+pub(crate) fn parse(text: &str, base: &Path) -> Result<Config, String> {
     // The message and its location, but not the default rendering's snippet:
     // that quotes the offending source line, which can be the private key, and
     // a reload failure is written to the journal.
@@ -428,7 +406,7 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
 
     // Validate configured `listen` entries even on reload so a broken edit is
     // surfaced immediately rather than on the next cold restart.
-    let parsed_listen = raw
+    let listen = raw
         .listen
         .iter()
         .map(|s| {
@@ -439,23 +417,21 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
             Ok(addr)
         })
         .collect::<Result<Vec<SocketAddr>, _>>()?;
-    let listen = if let Some(active) = active {
-        active.to_vec()
-    } else {
-        if parsed_listen.is_empty() {
-            return Err("listen: at least one address is required".into());
+    if listen.is_empty() {
+        return Err("listen: at least one address is required".into());
+    }
+    for (i, a) in listen.iter().enumerate() {
+        if let Some(b) = listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
+            return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
         }
-        for (i, a) in parsed_listen.iter().enumerate() {
-            if let Some(b) = parsed_listen[..i].iter().find(|b| listeners_overlap(**b, *a)) {
-                return Err(format!("listen: `{b}` and `{a}` cannot both be bound"));
-            }
+    }
+    if let Some(addr) = raw.metrics_listen {
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err("metrics_listen must use a loopback IP and nonzero port".into());
         }
-        parsed_listen
-    };
-    if let Some(addr) = raw.metrics_listen
-        && (!addr.ip().is_loopback() || addr.port() == 0)
-    {
-        return Err("metrics_listen must use a loopback IP and nonzero port".into());
+        if let Some(other) = listen.iter().find(|other| listeners_overlap(**other, addr)) {
+            return Err(format!("metrics_listen: `{addr}` overlaps listener `{other}`"));
+        }
     }
     let log_level = match raw.log_level.as_deref().unwrap_or("info") {
         "error" => 0,

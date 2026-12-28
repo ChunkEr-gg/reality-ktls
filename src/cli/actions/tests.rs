@@ -175,7 +175,7 @@ fn the_renewal_hook_asks_the_binary_to_reload_only_the_checked_config() {
     let name = config.to_str().unwrap();
     assert_eq!(
         actions.lines().collect::<Vec<_>>(),
-        ["check", "--ignore-bind-overlap", "-c", name, "reload", "-c", name,]
+        ["check", "-c", name, "reload", "-c", name]
     );
 }
 

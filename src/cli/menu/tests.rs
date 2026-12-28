@@ -289,38 +289,7 @@ fn menu_rejects_monitor_port_before_saving_or_restarting() {
     doc.set(None, "listen", toml_edit::Array::from_iter(["[::]:9108"]))
         .unwrap();
     std::fs::write(&path, doc.text()).unwrap();
-    let mut t = scripted("");
-    check(&mut t, &path).unwrap();
-    assert!(output(&t).contains("Standalone startup would fail"), "{}", output(&t));
-}
-
-#[test]
-fn unchanged_activated_bindings_warn_and_preserve_unrelated_edits() {
-    let path = temp_config("activated-menu-edit");
-    let source = std::fs::read_to_string(&path).unwrap();
-    let source = format!("metrics_listen = \"127.0.0.1:443\"\n{source}");
-    std::fs::write(&path, &source).unwrap();
-    let mut doc = Doc::new(&source).unwrap();
-    doc.set(None, "log_level", "debug").unwrap();
-    let mut t = scripted("");
-    assert_eq!(
-        actions::save(&mut t, &path, &doc).unwrap(),
-        Some(actions::EditApply::Reload)
-    );
-    assert!(output(&t).contains("Standalone startup would fail"));
-
-    let previous = std::fs::read_to_string(&path).unwrap();
-    let standalone = previous
-        .lines()
-        .filter(|line| !line.starts_with("metrics_listen"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(files::backup_path(&path), &standalone).unwrap();
-    let out = replace_in_editor(&path, &previous.replace("debug", "info"), "n\n");
-    assert!(out.contains("Standalone startup would fail"));
-    assert!(!out.contains("Keep the previous version"));
-    assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), standalone);
-    assert!(std::fs::read_to_string(&path).unwrap().contains("log_level = \"info\""));
+    assert!(check(&mut scripted(""), &path).unwrap_err().contains("overlaps"));
 }
 
 fn replace_in_editor(path: &Path, next: &str, answers: &str) -> String {
@@ -329,28 +298,6 @@ fn replace_in_editor(path: &Path, next: &str, answers: &str) -> String {
     let mut t = scripted(answers);
     edit_with(&mut t, path, Command::new("cp").arg(input)).unwrap();
     output(&t)
-}
-
-#[test]
-fn retained_overlap_does_not_replace_the_working_backup() {
-    let path = temp_config("rejected-listener-draft");
-    let good = std::fs::read_to_string(&path).unwrap();
-    let draft = format!("metrics_listen = \"127.0.0.1:443\"\n{good}");
-    let out = replace_in_editor(&path, &draft, "n\nn\n");
-    assert!(out.contains("Keep the previous version"));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), draft);
-    let revised = format!("log_level = \"debug\"\n{draft}");
-    replace_in_editor(&path, &revised, "n\n");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), revised);
-    assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
-
-    let mut doc = Doc::new(&revised).unwrap();
-    doc.set(None, "log_level", "info").unwrap();
-    assert_eq!(
-        actions::save(&mut scripted(""), &path, &doc).unwrap(),
-        Some(actions::EditApply::Reload)
-    );
-    assert_eq!(std::fs::read_to_string(files::backup_path(&path)).unwrap(), good);
 }
 
 #[test]

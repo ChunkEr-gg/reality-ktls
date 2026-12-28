@@ -431,7 +431,7 @@ pub fn command(config_path: &Path) -> Res<()> {
         return Ok(());
     };
     let text = render(&answers);
-    let config = crate::config::parse_at(&text, config_path, None)
+    let config = crate::config::parse_at(&text, config_path)
         .map_err(|e| format!("setup cannot save this configuration: {e}"))?;
     let new_dir = config_path
         .parent()
