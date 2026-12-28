@@ -1,4 +1,7 @@
-# reality-ktls v2 — design and module contract
+# Design
+
+How reality-ktls works inside, and why. The [README](README.md) and the guides in
+[`docs/`](docs) say how to use it.
 
 One binary and one public socket (`[::]:443`). Each connection's ClientHello is read
 record by record (never past its last byte) and routed on its SNI:
@@ -125,10 +128,8 @@ to 32 extensions before spilling to a bitmap; total length exactly consumed),
 and the extensions `server_name` (0), `supported_groups` (10),
 `signature_algorithms` (13), `alpn` (16), `supported_versions` (43), `key_share` (51).
 Extract SNI only for name type 0; lowercase it and strip a trailing dot. GREASE values
-are kept as they are. Tests: build ClientHellos by hand (also a real one: capture
-`openssl s_client` or Python `ssl` output to a local socket in a test helper, or embed
-a hex fixture). Cover fragmentation across 2+ records, truncation at every byte
-(must never panic), and the timeout path.
+are kept as they are. The tests parse hand-built hellos and a real one, split them over
+records and slow writes, cut and change them at every byte, and let them time out.
 
 ## REALITY handshake — `src/reality/{mod,auth,cert,cover,handshake}.rs`
 
@@ -214,11 +215,10 @@ after its Finished; default `[count 2, natural size]` when unknown). Return `Est
 seq 0, tx: server app keys with seq counting every app-key record sent, leftover: bytes
 read past the Finished record }`.
 
-Testing: unit-test auth with a synthetic transcript (seal with
-`crypto::aes_256_gcm_seal`), test cert DER parsing (feed it to
-`rustls::pki_types::CertificateDer` + `webpki::EndEntityCert` if convenient, or check
-the structure by hand), and test the key schedule against RFC 8448 §3 (simple 1-RTT)
-vectors. The loopback suite exercises the built-in REALITY client and Xray-core.
+The unit tests check the key schedule against the vectors of RFC 8448 §3 (simple 1-RTT),
+the structure and signature of the certificate, the exact lengths of the flight on the
+wire, and each reason to refuse a client. The loopback suite exercises the built-in
+REALITY client and Xray-core.
 
 ## Kernel TLS — `src/ktls/{accept,sol}.rs`
 
@@ -243,7 +243,7 @@ buffered `RecReader` reads to cut syscalls and returns any trailing bytes in
 `DirectionKeys::from_rustls(version, ..)`. On a rustls error, write its alert
 and return `Err(InvalidData)`. Overall `timeout`.
 
-`sol.rs` (Linux uapi, via `libc`; define any constants libc lacks): `SOL_TLS = 282`,
+`sol.rs` (Linux uapi, via `libc`): `SOL_TLS = 282`,
 `TCP_ULP = 31`, `TLS_TX = 1`, `TLS_RX = 2`, `TLS_SET_RECORD_TYPE = 1`,
 `TLS_GET_RECORD_TYPE = 2`, `TLS_1_3_VERSION = 0x0304`, cipher types AES_GCM_128 = 51
 (key 16, iv 8, salt 4, rec_seq 8), AES_GCM_256 = 52 (key 32), CHACHA20_POLY1305 = 54
@@ -259,16 +259,19 @@ and the `ENOENT` path. `splice`: thread-local pool of non-blocking pipes
 (`pipe2(O_NONBLOCK|O_CLOEXEC)`, `F_SETPIPE_SZ` to 256 KiB, at most 16 per worker and 64
 globally to stay well under `fs.pipe-user-pages-soft`). An idle splice holds no pipe: past
 that limit, about 250 pipes, an unprivileged user gets 8 KiB ones, and splicing through
-those costs over four times the CPU. Loop (`splice` / `splice_counted`): poll `turn::readable(from)` via `turn::at_once` (returning the pipe to the pool before waiting if not ready), then
+those costs over four times the CPU. Loop (`splice` / `splice_counted`): poll `turn::readable(from)`
+via `turn::at_once` (returning the pipe to the pool before waiting if not ready), then
 `try_io(Interest::READABLE, || splice(from → pipe, cap, SPLICE_F_MOVE|SPLICE_F_NONBLOCK))`;
-0 = EOF; then drain the pipe into `to` with `to.writable()` + try_io splice and charge `turn::spend(n / (4 * turn::BYTES))`. A pipe that
+0 = EOF; then drain the pipe into `to` with `to.writable()` + try_io splice and charge
+`turn::spend(n / (4 * turn::BYTES))`. A pipe that
 still holds data on error is closed, not pooled. Loopback unit tests verify `splice` and EOF
 propagation. The User-Mode Linux suite exercises kernel TLS transmit and receive.
 
 ## Sockets and destinations — `src/net.rs`
 
 `LocalAddrs` collects interface addresses through `getifaddrs`. The server
-refreshes the list every 60 seconds and on reload. Destination checks inspect embedded IPv4 addresses in mapped (`::ffff:0:0/96`), compatible (`::/96`), SIIT
+refreshes the list every 60 seconds and on reload. Destination checks inspect embedded IPv4
+addresses in mapped (`::ffff:0:0/96`), compatible (`::/96`), SIIT
 (`::ffff:0:0:0/96`), ISATAP (`0000:5efe:*` / `0200:5efe:*` interface IDs), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`
 unconditionally blocked), 6to4 (`2002::/16`), and Teredo (`2001::/32`) addresses. Even with private destinations enabled,
 the server rejects its own non-loopback addresses and infrastructure ranges
@@ -286,7 +289,8 @@ covers TCP connect through completion of the SOCKS5 exchange.
 
 The server binds configured addresses or uses the sockets supplied by
 `LISTEN_FDS` and `LISTEN_PID` starting at descriptor 3. No `TCP_DEFER_ACCEPT` (it delays silent
-connections on their way to the cover, which changes their timing), and `tune_stream` gives every relayed socket (client, destination, cover,
+connections on their way to the cover, which changes their timing), and `tune_stream` gives
+every relayed socket (client, destination, cover,
 fallback, proxy) `TCP_NODELAY` and `TCP_NOTSENT_LOWAT` = 128 KiB; `enable_keepalive`
 sets `SO_KEEPALIVE` (`60 s / 15 s / 4`) and `TCP_USER_TIMEOUT = 30 s` on
 authenticated client and outbound destination sockets; all best effort.
@@ -294,10 +298,7 @@ authenticated client and outbound destination sockets; all best effort.
 `splice(2)` handoff: on the client socket for both kTLS and Vision Direct
 downlink splice, on the destination socket for Vision Direct uplink splice, and
 on both sockets for cover fallback splice (`tcp::splice_pair`). `sd_notify`:
-`std::os::unix::net::UnixDatagram`; abstract sockets start with `@`. Tests:
-blocked/allowed address tables, PROXY v2 header byte checks, `race_connect` /
-`race_addresses`, `DualUdp` GRO/GSO, `tune_stream`, and `activated_listeners`
-(with `Outbound::dial_tcp` / `resolve_udp` tested in `outbound.rs`).
+`std::os::unix::net::UnixDatagram`; abstract sockets start with `@`.
 
 ## VLESS and Vision — `src/session/{vless,vision}.rs`
 
@@ -332,10 +333,14 @@ those waiting on writes and those in the spare pool. Dropping a buffer returns
 its permit even on cancellation. This adds at most about 512 KiB per worker.
 Vision keeps its 8 KiB framing limit and a pending kernel handoff still reads
 one record. When a read filled one record or more and `FIONREAD` says more is
-there, `MSG_MORE` lets the end share a packet with the next write. Only bytes that are certain to follow count: not the end of the stream,
-and on the way in not a next record, which may turn out to be empty.
+there, `MSG_MORE` lets the end share a packet with the next write. Only bytes that are
+certain to follow count: not the end of the stream, and on the way in not a next record,
+which may turn out to be empty.
 
-`Tx` reuses one empty flushed record buffer (`SPARE_RECORDS`, up to `4 * MAX_PLAINTEXT`) per worker between non-Vision bursts so idle Mux/UDP tunnels do not each retain a write buffer, and in userspace TLS lets the TCP `FIN` carry the closing alert (`MSG_MORE` before shutdown) so close sends one fewer packet.
+`Tx` reuses one empty flushed record buffer (`SPARE_RECORDS`, up to `4 * MAX_PLAINTEXT`) per
+worker between non-Vision bursts, so idle Mux/UDP tunnels do not each retain a write buffer.
+In userspace TLS it lets the TCP `FIN` carry the closing alert (`MSG_MORE` before shutdown),
+so close sends one fewer packet.
 
 `Rx` starts with a small buffer (4 KiB, `spare::SMALL`) and doubles it while
 reads fill it. In userspace TLS (`!kernel_ok`), read-ahead beyond one record
@@ -485,12 +490,10 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   moving (not stalled for `STALL_GRACE`): a destination that is slowly draining an upload
   keeps it, an idle session or one whose only backlog is stuck ends.
 
-Run all of this in the caller's task with `tokio::select!`/`join` and spawned
-sub-session tasks (`tokio::spawn` is fine for sub-sessions). Tests: frame codec round
-trips; a full in-memory test with mock `PlainRead`/`PlainWrite` (channels): New TCP to
-a loopback echo server, an XUDP New+Keep to a loopback UDP echo checking that the
-reply carries the source address, the GlobalID cache returning the same local port,
-eviction of idle entries, and session id ≠ 0.
+All of this runs in the caller's task, with a spawned task for each sub-session. The tests
+cover the frame codec, TCP and UDP sub-sessions against loopback servers, the source address
+in XUDP replies, the GlobalID cache keeping its port, and what happens when a destination
+stalls or a session ends early.
 
 ---
 
