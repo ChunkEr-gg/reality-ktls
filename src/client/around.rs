@@ -9,13 +9,15 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpSocket, TcpStream};
 
 use super::tun::{self, is_placeholder};
 use crate::dns::{DnsConfig, Resolver};
+use crate::net;
+use crate::util::{lock, read, write};
 
 /// For a network whose own resolver cannot be asked: it is on this machine and
 /// asks through the device itself, or the system does not allow it. A Mac lets
@@ -71,7 +73,7 @@ pub struct Guard(());
 
 impl Guard {
     pub fn new(around: Around) -> Self {
-        *AROUND.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(around));
+        *write(&AROUND) = Some(Arc::new(around));
         ON.store(true, Ordering::Release);
         Guard(())
     }
@@ -80,7 +82,7 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         ON.store(false, Ordering::Release);
-        *AROUND.write().unwrap_or_else(PoisonError::into_inner) = None;
+        *write(&AROUND) = None;
     }
 }
 
@@ -88,7 +90,7 @@ pub fn current() -> Option<Arc<Around>> {
     if !ON.load(Ordering::Acquire) {
         return None;
     }
-    AROUND.read().unwrap_or_else(PoisonError::into_inner).clone()
+    read(&AROUND).clone()
 }
 
 /// The addresses of a name, given what the system found.
@@ -118,7 +120,7 @@ impl Around {
     }
 
     fn latest(&self) -> MutexGuard<'_, Latest> {
-        self.latest.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.latest)
     }
 
     /// The network as it was when it was last looked at.
@@ -165,18 +167,7 @@ impl Around {
 
     /// Whether the device would get what goes to this address.
     pub fn is_taken(&self, to: SocketAddr) -> bool {
-        // Connecting a UDP socket sends nothing, but the system picks an
-        // address for it, which is that of the device or not.
-        let from = || {
-            let any: IpAddr = match to {
-                SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-                SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-            };
-            let probe = UdpSocket::bind((any, 0))?;
-            probe.connect(to)?;
-            probe.local_addr()
-        };
-        from().is_ok_and(|from| self.own.contains(&from.ip()))
+        source(to, |_| Ok(())).is_ok_and(|from| self.own.contains(&from))
     }
 
     /// Ties a new socket to the network outside if the device would get what
@@ -219,14 +210,8 @@ impl Around {
         // Nothing is sent there.
         const FAR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 53);
         [PUBLIC, FAR].map(|to| {
-            let any: IpAddr = match to {
-                SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-                SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-            };
-            let probe = UdpSocket::bind((any, 0)).ok()?;
-            bind_to_device(&probe, &self.device(to)?, to.is_ipv6()).ok()?;
-            probe.connect(to).ok()?;
-            Some(probe.local_addr().ok()?.ip())
+            let device = self.device(to)?;
+            source(to, |probe| bind_to_device(probe, &device, to.is_ipv6())).ok()
         })
     }
 
@@ -264,6 +249,15 @@ impl Outside {
     }
 }
 
+/// The address that the system would send from to reach `to`. Connecting a UDP
+/// socket sends nothing, but the system picks an address for it.
+fn source(to: SocketAddr, prepare: impl FnOnce(&UdpSocket) -> io::Result<()>) -> io::Result<IpAddr> {
+    let probe = UdpSocket::bind(net::any_port(to))?;
+    prepare(&probe)?;
+    probe.connect(to)?;
+    Ok(probe.local_addr()?.ip())
+}
+
 fn resolver(servers: Vec<SocketAddr>) -> Arc<Resolver> {
     Arc::new(Resolver::new(DnsConfig {
         servers,
@@ -275,23 +269,12 @@ fn resolver(servers: Vec<SocketAddr>) -> Arc<Resolver> {
 pub fn bind_to_device(socket: impl AsFd, device: &CStr, v6: bool) -> io::Result<()> {
     let fd = socket.as_fd().as_raw_fd();
     #[cfg(target_os = "linux")]
-    let result = {
+    {
         let _ = v6;
-        let name = device.to_bytes();
-        // SAFETY: the option takes a name and its length for the duration of
-        // the call.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                name.as_ptr().cast(),
-                name.len() as libc::socklen_t,
-            )
-        }
-    };
+        net::set_option(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, device.to_bytes())
+    }
     #[cfg(not(target_os = "linux"))]
-    let result = {
+    {
         const IP_BOUND_IF: libc::c_int = 25;
         const IPV6_BOUND_IF: libc::c_int = 125;
         // SAFETY: a valid C string.
@@ -304,22 +287,8 @@ pub fn bind_to_device(socket: impl AsFd, device: &CStr, v6: bool) -> io::Result<
         } else {
             (libc::IPPROTO_IP, IP_BOUND_IF)
         };
-        // SAFETY: the option takes an unsigned integer for the duration of
-        // the call.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                level,
-                option,
-                (&raw const index).cast(),
-                size_of_val(&index) as libc::socklen_t,
-            )
-        }
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
+        net::set_option(fd, level, option, &index)
     }
-    Ok(())
 }
 
 /// Reads `resolv.conf`. Questions to this machine or the device itself would

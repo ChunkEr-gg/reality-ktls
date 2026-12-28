@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -340,7 +340,7 @@ impl KnownChain {
     }
 
     fn accepted(&self) -> MutexGuard<'_, Option<Accepted>> {
-        self.accepted.lock().unwrap_or_else(PoisonError::into_inner)
+        util::lock(&self.accepted)
     }
 
     fn verify(

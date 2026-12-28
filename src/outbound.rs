@@ -212,8 +212,15 @@ impl Outbound {
                     return Err(io::Error::other("no proxy"));
                 };
                 let deadline = Instant::now() + self.cfg.connect_timeout;
-                let proxy_addrs = resolve_proxy_addrs(proxy, Some(&self.resolver), deadline).await?;
-                socks5_connect_resolved(Arc::new(proxy.clone()), proxy_addrs, &targets, deadline).await
+                let proxy_addrs = resolve_proxy_addrs(proxy, &self.resolver, deadline).await?;
+                race_proxy(
+                    Arc::new(proxy.clone()),
+                    proxy_addrs,
+                    &targets,
+                    deadline,
+                    TcpStream::connect,
+                )
+                .await
             }
         }
     }
@@ -229,12 +236,8 @@ impl Outbound {
         local: &LocalAddrs,
         prefer: Option<SocketAddr>,
     ) -> io::Result<SocketAddr> {
-        let ip = match address {
-            Address::V4(ip) => Some(IpAddr::V4(*ip)),
-            Address::V6(ip) => Some(IpAddr::V6(*ip).to_canonical()),
-            Address::Domain(_) => None,
-        };
-        if let Some(ip) = ip {
+        if let Some(ip) = address.ip() {
+            let ip = ip.to_canonical();
             if self.cfg.block.port_hit(port) || self.cfg.block.ip_hit(ip) {
                 return Err(blocked("blocked by rule"));
             }
@@ -249,29 +252,23 @@ impl Outbound {
             }
             return Ok(SocketAddr::new(ip, port));
         }
-        let Address::Domain(host) = address else {
-            unreachable!();
-        };
-        let addrs = self.resolve(host, port, local, None).await?;
-        let addrs = match self.route_resolved(host, port, addrs) {
+        let host = address.host();
+        let addrs = self.resolve(&host, port, local, None).await?;
+        let addrs = match self.route_resolved(&host, port, addrs) {
             Plan::Direct(addrs) => addrs,
             Plan::Proxy(_) => return Err(blocked("udp is not carried by the proxy")),
         };
-        if let Some(p) = prefer
-            && let Some(a) = addrs.iter().find(|a| a.is_ipv6() == p.is_ipv6())
-        {
-            return Ok(*a);
-        }
-        addrs
-            .into_iter()
-            .next()
+        let preferred = prefer.and_then(|p| addrs.iter().find(|a| a.is_ipv6() == p.is_ipv6()));
+        preferred
+            .or(addrs.first())
+            .copied()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no addresses"))
     }
 }
 
 async fn resolve_proxy_addrs(
     proxy: &Proxy,
-    resolver: Option<&Arc<Resolver>>,
+    resolver: &Arc<Resolver>,
     deadline: Instant,
 ) -> io::Result<Vec<SocketAddr>> {
     let (host, port) = crate::config::split_host_port(&proxy.addr)
@@ -279,39 +276,14 @@ async fn resolve_proxy_addrs(
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
     }
-    if let Some(resolver) = resolver {
-        // `IpPolicy` is about destinations. The proxy may be on the other family.
-        let ips = tokio::time::timeout_at(deadline, resolver.lookup(host, None))
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        return Ok(ips.iter().map(|ip| SocketAddr::new(ip.to_canonical(), port)).collect());
-    }
-    let resolved: Vec<SocketAddr> = tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
+    // `IpPolicy` is about destinations. The proxy may be on the other family.
+    let ips = tokio::time::timeout_at(deadline, resolver.lookup(host, None))
         .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
-        .collect();
-    if resolved.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "proxy has no addresses"));
-    }
-    Ok(resolved)
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    Ok(ips.iter().map(|ip| SocketAddr::new(ip.to_canonical(), port)).collect())
 }
 
 /// Race permitted targets through the proxy within the same budget as direct dials.
-#[cfg(test)]
-async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
-    let proxy_addrs = resolve_proxy_addrs(proxy, None, deadline).await?;
-    socks5_connect_resolved(Arc::new(proxy.clone()), proxy_addrs, targets, deadline).await
-}
-
-async fn socks5_connect_resolved(
-    proxy: Arc<Proxy>,
-    proxy_addrs: Vec<SocketAddr>,
-    targets: &[SocketAddr],
-    deadline: Instant,
-) -> io::Result<TcpStream> {
-    race_proxy(proxy, proxy_addrs, targets, deadline, TcpStream::connect).await
-}
-
 async fn race_proxy<F, C>(
     proxy: Arc<Proxy>,
     proxy_addrs: Vec<SocketAddr>,
@@ -372,19 +344,9 @@ async fn socks5_connect(proxy: &Proxy, mut s: TcpStream, target: SocketAddr) -> 
     match (choice[1], &proxy.auth) {
         (0, None) => {}
         (2, Some((user, pass))) => {
-            let mut m = [0_u8; 513];
-            let u = user.as_bytes();
-            let p = pass.as_bytes();
-            m[0] = 1;
-            m[1] = u.len() as u8;
-            let mut at = 2;
-            m[at..at + u.len()].copy_from_slice(u);
-            at += u.len();
-            m[at] = p.len() as u8;
-            at += 1;
-            m[at..at + p.len()].copy_from_slice(p);
-            at += p.len();
-            s.write_all(&m[..at]).await?;
+            let (user, pass) = (user.as_bytes(), pass.as_bytes());
+            let login = [&[1, user.len() as u8], user, &[pass.len() as u8], pass].concat();
+            s.write_all(&login).await?;
             let mut status = [0u8; 2];
             s.read_exact(&mut status).await?;
             if status[0] != 1 || status[1] != 0 {
@@ -393,22 +355,12 @@ async fn socks5_connect(proxy: &Proxy, mut s: TcpStream, target: SocketAddr) -> 
         }
         _ => return Err(fail("no acceptable authentication method")),
     }
-    let mut req = [0_u8; 22];
-    req[..3].copy_from_slice(&[5, 1, 0]);
-    let at = match target.ip().to_canonical() {
-        IpAddr::V4(a) => {
-            req[3] = 1;
-            req[4..8].copy_from_slice(&a.octets());
-            8
-        }
-        IpAddr::V6(a) => {
-            req[3] = 4;
-            req[4..20].copy_from_slice(&a.octets());
-            20
-        }
+    let port = target.port().to_be_bytes();
+    let request = match target.ip().to_canonical() {
+        IpAddr::V4(ip) => [&[5, 1, 0, 1], &ip.octets()[..], &port].concat(),
+        IpAddr::V6(ip) => [&[5, 1, 0, 4], &ip.octets()[..], &port].concat(),
     };
-    req[at..at + 2].copy_from_slice(&target.port().to_be_bytes());
-    s.write_all(&req[..at + 2]).await?;
+    s.write_all(&request).await?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head).await?;
     if head[0] != 5 {
@@ -446,13 +398,8 @@ async fn socks5_connect(proxy: &Proxy, mut s: TcpStream, target: SocketAddr) -> 
 
 // ------------------------------------------------------------- BitTorrent
 
+/// How a BitTorrent peer-wire handshake starts.
 const BT_HANDSHAKE: &[u8; 20] = b"\x13BitTorrent protocol";
-
-/// A BitTorrent peer-wire handshake: `\x13BitTorrent protocol`.
-#[cfg(test)]
-pub fn bittorrent_tcp(first: &[u8]) -> bool {
-    first.starts_with(BT_HANDSHAKE)
-}
 
 /// Watches the start of a TCP stream for a BitTorrent handshake, which a
 /// client may split across as many writes as it likes.
@@ -687,11 +634,7 @@ mod tests {
             }),
             ..OutboundConfig::default()
         };
-        let dns = DnsConfig {
-            servers,
-            ..DnsConfig::default()
-        };
-        let out = Outbound::new(cfg, Arc::new(Resolver::new(dns)));
+        let out = Outbound::new(cfg, crate::dns::tests::resolver(servers));
         let addrs = out.resolve("a.example", 443, &LocalAddrs::new(), None).await.unwrap();
         assert_eq!(
             addrs,
@@ -731,29 +674,48 @@ mod tests {
         }
     }
 
+    /// A proxy without authentication.
+    async fn proxy() -> (TcpListener, Proxy) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        (l, Proxy { addr, auth: None })
+    }
+
+    /// What it hears from a client: the type of an address, the address and
+    /// the port.
+    async fn request(s: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+        s.read_exact(&mut [0; 3]).await?;
+        s.write_all(&[5, 0]).await?;
+        let mut head = [0; 4];
+        s.read_exact(&mut head).await?;
+        let mut address = vec![0; if head[3] == 4 { 16 } else { 4 } + 2];
+        s.read_exact(&mut address).await?;
+        Ok((head[3], address))
+    }
+
+    /// Its answer, which is a refusal if `code` is not 0.
+    async fn answer(s: &mut TcpStream, code: u8) -> io::Result<()> {
+        s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
+    }
+
+    async fn socks5_connect_any(proxy: &Proxy, targets: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
+        let addrs = vec![sa(&proxy.addr)];
+        race_proxy(Arc::new(proxy.clone()), addrs, targets, deadline, TcpStream::connect).await
+    }
+
     /// A proxy that cannot reach the first address is asked for the next.
     #[tokio::test]
     async fn the_proxy_is_asked_for_each_address_in_turn() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = Proxy {
-            addr: l.local_addr().unwrap().to_string(),
-            auth: None,
-        };
+        let (l, proxy) = proxy().await;
         let server = tokio::spawn(async move {
             let mut asked = Vec::new();
             for _ in 0..2 {
                 let (mut s, _) = l.accept().await.unwrap();
-                let mut g = [0u8; 3];
-                s.read_exact(&mut g).await.unwrap();
-                s.write_all(&[5, 0]).await.unwrap();
-                let mut h = [0u8; 4];
-                s.read_exact(&mut h).await.unwrap();
-                let mut a = vec![0u8; if h[3] == 4 { 16 } else { 4 } + 2];
-                s.read_exact(&mut a).await.unwrap();
-                asked.push(h[3]);
+                let (kind, _) = request(&mut s).await.unwrap();
+                asked.push(kind);
                 // IPv4-only egress: "network unreachable" for IPv6.
-                let code = if h[3] == 4 { 3 } else { 0 };
-                s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                let code = if kind == 4 { 3 } else { 0 };
+                answer(&mut s, code).await.unwrap();
                 if code == 0 {
                     s.write_all(b"ok").await.unwrap();
                 }
@@ -774,25 +736,15 @@ mod tests {
     /// past its share and still wins.
     #[tokio::test]
     async fn a_slow_proxy_attempt_is_not_cut_off() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = Proxy {
-            addr: l.local_addr().unwrap().to_string(),
-            auth: None,
-        };
+        let (l, proxy) = proxy().await;
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 tokio::spawn(async move {
-                    let mut g = [0u8; 3];
-                    s.read_exact(&mut g).await?;
-                    s.write_all(&[5, 0]).await?;
-                    let mut h = [0u8; 4];
-                    s.read_exact(&mut h).await?;
-                    let mut a = vec![0u8; if h[3] == 4 { 16 } else { 4 } + 2];
-                    s.read_exact(&mut a).await?;
+                    let (kind, _) = request(&mut s).await?;
                     tokio::time::sleep(Duration::from_millis(700)).await;
-                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-                    s.write_all(&[h[3]]).await?;
+                    answer(&mut s, 0).await?;
+                    s.write_all(&[kind]).await?;
                     std::future::pending::<()>().await;
                     io::Result::Ok(())
                 });
@@ -811,29 +763,19 @@ mod tests {
     /// refusal, not at the end of the second's share, and fits the budget.
     #[tokio::test]
     async fn a_refusal_starts_the_next_address_at_once() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = Proxy {
-            addr: l.local_addr().unwrap().to_string(),
-            auth: None,
-        };
+        let (l, proxy) = proxy().await;
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 tokio::spawn(async move {
-                    let mut g = [0u8; 3];
-                    s.read_exact(&mut g).await?;
-                    s.write_all(&[5, 0]).await?;
-                    let mut h = [0u8; 4];
-                    s.read_exact(&mut h).await?;
-                    let mut a = [0u8; 6];
-                    s.read_exact(&mut a).await?;
-                    match a[3] {
-                        1 => std::future::pending::<()>().await,                  // silent
-                        2 => s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?, // refused
+                    let last = request(&mut s).await?.1[3];
+                    match last {
+                        1 => std::future::pending::<()>().await, // silent
+                        2 => answer(&mut s, 5).await?,           // refused
                         _ => {
                             tokio::time::sleep(Duration::from_millis(600)).await;
-                            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-                            s.write_all(&[a[3]]).await?;
+                            answer(&mut s, 0).await?;
+                            s.write_all(&[last]).await?;
                             std::future::pending::<()>().await;
                         }
                     }
@@ -909,29 +851,17 @@ mod tests {
     /// A CONNECT the proxy never answers takes only its share of the time.
     #[tokio::test]
     async fn four_unanswered_proxy_attempts_leave_time_for_the_fifth() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = Proxy {
-            addr: l.local_addr().unwrap().to_string(),
-            auth: None,
-        };
+        let (l, proxy) = proxy().await;
         tokio::spawn(async move {
             let mut held = Vec::new();
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
-                let mut g = [0u8; 3];
-                s.read_exact(&mut g).await.unwrap();
-                s.write_all(&[5, 0]).await.unwrap();
-                let mut h = [0u8; 4];
-                s.read_exact(&mut h).await.unwrap();
-                let mut a = vec![0u8; if h[3] == 4 { 16 } else { 4 } + 2];
-                s.read_exact(&mut a).await.unwrap();
-                if h[3] == 4 {
-                    held.push(s); // IPv6: silence
-                } else {
-                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                // IPv6: silence
+                if request(&mut s).await.unwrap().0 != 4 {
+                    answer(&mut s, 0).await.unwrap();
                     s.write_all(b"ok").await.unwrap();
-                    held.push(s);
                 }
+                held.push(s);
             }
         });
         let start = Instant::now();
@@ -1102,8 +1032,8 @@ mod tests {
         let mut hs = vec![19u8];
         hs.extend_from_slice(b"BitTorrent protocol");
         hs.extend_from_slice(&[0; 8]);
-        assert!(bittorrent_tcp(&hs));
-        assert!(!bittorrent_tcp(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(BtTcpSniff::new(true).blocks(&hs));
+        assert!(!BtTcpSniff::new(true).blocks(b"GET / HTTP/1.1\r\n\r\n"));
         assert!(bittorrent_udp(
             b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe",
             false

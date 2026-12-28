@@ -36,6 +36,15 @@ impl Address {
             Address::Domain(d) => d.clone(),
         }
     }
+
+    /// The address, unless it is a name.
+    pub fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Address::V4(ip) => Some((*ip).into()),
+            Address::V6(ip) => Some((*ip).into()),
+            Address::Domain(_) => None,
+        }
+    }
 }
 
 impl From<IpAddr> for Address {

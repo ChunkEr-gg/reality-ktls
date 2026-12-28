@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::oneshot;
@@ -24,6 +24,7 @@ use tokio::time::{Instant, timeout_at};
 use super::profile::{ClientOptions, Profile};
 use super::stats::ClientStats;
 use super::tunnel::{self, Opened};
+use crate::util::lock;
 
 /// How long a spare may wait. Servers drop a client that stays silent after
 /// the handshake: this one after `client_hello_timeout_ms` (10 s by default),
@@ -234,13 +235,14 @@ impl Dialer {
         &self.profile.uuid
     }
 
-    fn spares(&self) -> MutexGuard<'_, Spares<Opened>> {
-        self.spares.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Call with every lock that adds or removes spares, before it is released.
-    fn count(&self, spares: &Spares<Opened>) {
+    /// Does something with the spares under one lock, and counts them. The
+    /// clock is read inside it as well: a spare must not look as if it came
+    /// from the future.
+    fn with<T>(&self, act: impl FnOnce(&mut Spares<Opened>, Now) -> T) -> T {
+        let mut spares = lock(&self.spares);
+        let done = act(&mut spares, Now::get());
         self.stats.spare_tunnels.store(spares.ready.len(), Ordering::Relaxed);
+        done
     }
 
     /// A tunnel ready for its request, at the latest by `deadline`: a spare if
@@ -249,17 +251,12 @@ impl Dialer {
         if self.max == 0 {
             return tunnel::open_by(&self.profile, allow_vision, deadline).await;
         }
-        // Under one lock, so that no tunnel another thread opens slips in
-        // between. The clock is read inside it as well: a spare must not look
-        // as if it came from the future.
-        let (spare, peak) = {
-            let mut spares = self.spares();
-            let now = Now::get();
+        // At once, so that no tunnel another thread opens slips in between.
+        let (spare, peak) = self.with(|spares, now| {
             spares.used(now);
             let spare = spares.take(now, Opened::is_live).ok_or_else(|| spares.wait());
-            self.count(&spares);
             (spare, spares.peak(now))
-        };
+        });
         let opened = match spare {
             Ok(spare) => {
                 self.fill(peak);
@@ -279,19 +276,16 @@ impl Dialer {
 
     /// Call this when the network is another one.
     pub fn start_over(&self) {
-        let mut spares = self.spares();
-        spares.start_over();
-        self.count(&spares);
+        self.with(|spares, _| spares.start_over());
     }
 
     /// Opens tunnels in the background until there are `want` spares.
     fn fill(self: &Arc<Self>, want: usize) {
-        let missing = {
-            let mut spares = self.spares();
-            let missing = spares.shortfall(want, Now::get());
+        let missing = self.with(|spares, now| {
+            let missing = spares.shortfall(want, now);
             spares.opening += missing;
             missing
-        };
+        });
         for _ in 0..missing {
             self.dial(Instant::now() + self.connect_timeout);
         }
@@ -302,17 +296,12 @@ impl Dialer {
         let this = Arc::clone(self);
         tokio::task::spawn_local(async move {
             let opened = tunnel::open_by(&this.profile, true, deadline).await;
-            let surplus = {
-                let mut spares = this.spares();
-                let surplus = spares.settle(Now::get(), opened);
-                this.count(&spares);
-                surplus
-            };
+            let surplus = this.with(|spares, now| spares.settle(now, opened));
             if let Some(tunnel) = surplus {
                 tunnel.discard().await;
             }
         });
-        if !std::mem::replace(&mut self.spares().kept, true) {
+        if !std::mem::replace(&mut lock(&self.spares).kept, true) {
             tokio::task::spawn_local(Arc::clone(self).keep());
         }
     }
@@ -321,17 +310,14 @@ impl Dialer {
     async fn keep(self: Arc<Self>) {
         loop {
             tokio::time::sleep(TICK).await;
-            let (old, warm) = {
-                let mut spares = self.spares();
-                let now = Now::get();
+            let (old, warm) = self.with(|spares, now| {
                 let old = spares.expire(now);
-                self.count(&spares);
                 let warm = spares.peak(now).min(1);
                 // Decided under the lock: a dial on another thread starts a
                 // new task from here on.
                 spares.kept = warm > 0 || !spares.ready.is_empty() || spares.opening > 0;
                 (old, spares.kept.then_some(warm))
-            };
+            });
             for spare in old {
                 tokio::task::spawn_local(spare.discard());
             }
@@ -682,7 +668,7 @@ mod tests {
     }
 
     fn ready(d: &Dialer) -> usize {
-        d.spares().ready.len()
+        lock(&d.spares).ready.len()
     }
 
     /// Sends one proxied connection through `tunnel` and checks its answer.
@@ -768,7 +754,7 @@ mod tests {
             let _ = dialer.open(true, soon()).await.unwrap();
             until("a spare is ready", || ready(&dialer) == 1).await;
             relay.cut.notify_waiters();
-            until("its close arrives", || !dialer.spares().ready[0].1.is_live()).await;
+            until("its close arrives", || !lock(&dialer.spares).ready[0].1.is_live()).await;
             let before = *relay.accepted.borrow();
             let tunnel = dialer.open(true, soon()).await.unwrap();
             assert!(*relay.accepted.borrow() > before);
@@ -802,7 +788,7 @@ mod tests {
                 assert_eq!(error.to_string(), "TLS handshake timed out", "with {spares} spares");
                 // Even when a later tunnel is still being opened.
                 if spares > 0 {
-                    dialer.spares().opening += 1;
+                    lock(&dialer.spares).opening += 1;
                     let start = Instant::now();
                     let late = dialer.open(true, start + limit).await.err().unwrap();
                     assert!(start.elapsed() < 3 * limit);

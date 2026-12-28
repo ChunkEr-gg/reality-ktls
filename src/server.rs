@@ -25,6 +25,7 @@ use crate::session::ctx::Activity;
 use crate::session::mux::{SubLimit, XudpCache};
 use crate::session::{run, stream, tcp};
 use crate::tls::hello::{self, ClientHello, ReadHello};
+use crate::util::{checked, lock, read, write};
 use crate::worker::WorkerThreads;
 
 /// Process-wide lightweight counters exposed on `/metrics`, carried across reloads.
@@ -214,7 +215,7 @@ pub type Current = Arc<RwLock<Arc<Shared>>>;
 
 /// The settings in force now.
 pub fn latest(current: &Current) -> Arc<Shared> {
-    Arc::clone(&current.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+    Arc::clone(&read(current))
 }
 
 /// Admission control: one limit for the life of the process, resized in place
@@ -244,7 +245,7 @@ impl Limiter {
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.state)
     }
 
     /// Changes the limit; true if it changed. Connections over a lowered limit
@@ -445,7 +446,7 @@ pub async fn serve(
                 notify("RELOADING=1");
                 let path = config_path.clone();
                 let addresses = active_addresses.clone();
-                let previous = Arc::clone(&current.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let previous = latest(&current);
                 let builder = std::thread::Builder::new().name("config-reload".into());
                 reload.spawn(prepare_reload(builder, move || {
                     let (_, mut config) = crate::config::snapshot(&path, Some(&addresses))?;
@@ -484,10 +485,7 @@ pub async fn serve(
                             crate::log!(2, "reload_handshakes", max = new.config.max_handshakes);
                         }
                         // Release the lock before freeing the old generation's user tables.
-                        let _retired = {
-                            let mut live = current.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            std::mem::replace(&mut *live, Arc::new(new))
-                        };
+                        let _retired = std::mem::replace(&mut *write(&current), Arc::new(new));
                         crate::log!(2, "reloaded");
                         outcome
                     }
@@ -710,71 +708,38 @@ async fn spawn_workers(
 /// Accepts one connection directly into a nonblocking `std::net::TcpStream`
 /// without registering/unregistering it on the main runtime's epoll instance.
 pub fn accept_raw(listener_fd: std::os::fd::RawFd) -> std::io::Result<(std::net::TcpStream, SocketAddr)> {
-    // SAFETY: sockaddr_storage is plain data; accept4 fills it and updates `len`.
+    // SAFETY: sockaddr_storage is plain data.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let from: *mut libc::sockaddr = (&raw mut storage).cast();
     #[cfg(target_os = "linux")]
-    // SAFETY: `listener_fd` is a valid open listening socket, and `storage`/`len`
-    // are valid out-parameters for `accept4`.
+    // SAFETY: `from` and `len` are valid out-parameters.
     let fd = unsafe {
         libc::accept4(
             listener_fd,
-            (&raw mut storage).cast::<libc::sockaddr>(),
+            from,
             &raw mut len,
             libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
         )
     };
     #[cfg(not(target_os = "linux"))]
-    // SAFETY: `listener_fd` is a valid open listening socket, and `storage`/`len`
-    // are valid out-parameters for `accept`.
-    let fd = unsafe { libc::accept(listener_fd, (&raw mut storage).cast::<libc::sockaddr>(), &raw mut len) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    // SAFETY: `from` and `len` are valid out-parameters.
+    let fd = unsafe { libc::accept(listener_fd, from, &raw mut len) };
     // SAFETY: `fd` is a fresh open socket descriptor owned exclusively by us.
-    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(checked(fd)?) };
     #[cfg(not(target_os = "linux"))]
     {
-        // SAFETY: fcntl on a descriptor we own via `stream`.
-        if unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        net::close_on_exec(&stream)?;
         stream.set_nonblocking(true)?;
         #[cfg(target_os = "macos")]
-        {
-            let one: libc::c_int = 1;
-            // SAFETY: `one` is a valid c_int and `stream` owns the descriptor.
-            unsafe {
-                let _ = libc::setsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    (&raw const one).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-            }
-        }
+        let _ = net::setsockopt_int(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
     }
-    let peer = match i32::from(storage.ss_family) {
-        libc::AF_INET if (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() => {
-            // SAFETY: family checked and length verified.
-            let sa = unsafe { std::ptr::read_unaligned((&raw const storage).cast::<libc::sockaddr_in>()) };
-            SocketAddr::from((
-                std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)),
-                u16::from_be(sa.sin_port),
-            ))
-        }
-        libc::AF_INET6 if (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>() => {
-            // SAFETY: family checked and length verified.
-            let sa = unsafe { std::ptr::read_unaligned((&raw const storage).cast::<libc::sockaddr_in6>()) };
-            SocketAddr::from((
-                std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr),
-                u16::from_be(sa.sin6_port),
-            ))
-        }
+    // SAFETY: what the system wrote there, or else all-zero, which is no family.
+    let peer = match unsafe { net::read_sockaddr(from) } {
+        Some(peer) => SocketAddr::new(peer.ip(), peer.port()),
         // macOS accepts a connection its peer has already reset, without an
         // address. The accept loops skip this kind and pause for others.
-        _ => stream
+        None => stream
             .peer_addr()
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::ConnectionAborted))?,
     };

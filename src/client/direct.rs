@@ -151,12 +151,10 @@ impl Datagrams {
 
     /// `tasks` has to outlive this.
     pub(super) async fn send(&mut self, dest: Destination, data: socks::Datagrams, tasks: &mut JoinSet<()>) {
-        let ip = match &dest.0 {
-            Address::V4(ip) => (*ip).into(),
-            Address::V6(ip) => (*ip).into(),
-            Address::Domain(_) => return self.send_to_name(dest, data, tasks).await,
-        };
-        self.sockets.send(&data, SocketAddr::new(ip, dest.1)).await;
+        match dest.0.ip() {
+            Some(ip) => self.sockets.send(&data, SocketAddr::new(ip, dest.1)).await,
+            None => self.send_to_name(dest, data, tasks).await,
+        }
     }
 
     async fn send_to_name(&mut self, dest: Destination, data: socks::Datagrams, tasks: &mut JoinSet<()>) {

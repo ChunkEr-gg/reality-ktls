@@ -5,12 +5,14 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::net::lookup_host;
 use tokio::sync::SetOnce;
 use tokio::time::{Instant, timeout_at};
+
+use crate::util::lock;
 
 /// How long an answer is used.
 const TTL: Duration = Duration::from_secs(60);
@@ -133,7 +135,7 @@ impl HostAddrs {
 
 impl Inner {
     fn latest(&self) -> MutexGuard<'_, Option<Arc<Lookup>>> {
-        self.latest.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.latest)
     }
 
     /// A cache hit needs just the address list and one sample of its age.

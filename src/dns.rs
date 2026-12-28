@@ -24,6 +24,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -345,29 +346,24 @@ impl Resolver {
             Some(Family::V6) => return combine(ask(QTYPE_AAAA).await, TypeAnswer::NoData),
             None => {}
         }
+        // How long to wait for the other family after the `first` answer.
+        let until = |first: &TypeAnswer, wait| match first {
+            TypeAnswer::Found(..) => deadline.min(Instant::now() + wait),
+            _ => deadline,
+        };
+        const LATE: TypeAnswer = TypeAnswer::Failed(Failure::Timeout);
         let (q6, q4) = (ask(QTYPE_AAAA), ask(QTYPE_A));
         tokio::pin!(q6, q4);
-        let (v6, v4) = tokio::select! {
-            r6 = &mut q6 => {
-                let d4 = if matches!(r6, TypeAnswer::Found(..)) {
-                    deadline.min(Instant::now() + V4_WAIT)
-                } else {
-                    deadline
-                };
-                let r4 = timeout_at(d4, &mut q4).await.unwrap_or(TypeAnswer::Failed(Failure::Timeout));
-                (r6, r4)
+        tokio::select! {
+            v6 = &mut q6 => {
+                let v4 = timeout_at(until(&v6, V4_WAIT), q4).await.unwrap_or(LATE);
+                combine(v6, v4)
             }
-            r4 = &mut q4 => {
-                let d6 = if matches!(r4, TypeAnswer::Found(..)) {
-                    deadline.min(Instant::now() + V6_WAIT)
-                } else {
-                    deadline
-                };
-                let r6 = timeout_at(d6, &mut q6).await.unwrap_or(TypeAnswer::Failed(Failure::Timeout));
-                (r6, r4)
+            v4 = &mut q4 => {
+                let v6 = timeout_at(until(&v4, V6_WAIT), q6).await.unwrap_or(LATE);
+                combine(v6, v4)
             }
-        };
-        combine(v6, v4)
+        }
     }
 }
 
@@ -430,31 +426,13 @@ fn getaddrinfo(host: &str, only: Option<Family>) -> Result<Vec<IpAddr>, Failure>
     while !p.is_null() {
         // SAFETY: a node of the list getaddrinfo returned, not yet freed.
         let ai = unsafe { &*p };
-        let ip = match ai.ai_family {
-            libc::AF_INET
-                if !ai.ai_addr.is_null() && (ai.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in>() =>
-            {
-                // SAFETY: ai_family and ai_addrlen verify a readable sockaddr_in.
-                let sa = unsafe { std::ptr::read_unaligned(ai.ai_addr.cast::<libc::sockaddr_in>()) };
-                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))))
-            }
-            libc::AF_INET6
-                if !ai.ai_addr.is_null() && (ai.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in6>() =>
-            {
-                // SAFETY: ai_family and ai_addrlen verify a readable sockaddr_in6.
-                let sa = unsafe { std::ptr::read_unaligned(ai.ai_addr.cast::<libc::sockaddr_in6>()) };
-                let v6 = Ipv6Addr::from(sa.sin6_addr.s6_addr);
-                // macOS enables AI_V4MAPPED_CFG by default for AF_INET6 lookups,
-                // synthesizing ::ffff:x.x.x.x from IPv4 literals even when only V6 was requested.
-                if only == Some(Family::V6) && v6.to_ipv4_mapped().is_some() {
-                    None
-                } else {
-                    Some(IpAddr::V6(v6))
-                }
-            }
-            _ => None,
-        };
+        // SAFETY: null, or an address of the kind its family says.
+        let ip = unsafe { crate::net::read_sockaddr(ai.ai_addr) }.map(|addr| addr.ip());
+        // macOS enables AI_V4MAPPED_CFG by default for AF_INET6 lookups,
+        // synthesizing ::ffff:x.x.x.x from IPv4 literals even when only V6 was requested.
+        let made_up = |ip: &IpAddr| only == Some(Family::V6) && ip.to_canonical().is_ipv4();
         if let Some(ip) = ip
+            && !made_up(&ip)
             && !ips.contains(&ip)
         {
             ips.push(ip);
@@ -481,19 +459,12 @@ fn evict(map: &mut HashMap<Question<'static>, Slot>, cap: usize, now: Instant) {
     if map.len() < cap {
         return;
     }
-    let target = cap - cap / 8;
-    let excess = (map.len() + 1).saturating_sub(target);
-    if excess == 0 {
-        return;
-    }
     // Partition in O(N) without cloning all keys, then clone only the excess keys.
     let mut entries: Vec<(Instant, &Question)> = map
         .iter()
         .filter_map(|(k, s)| s.get().map(|c| (c.expires, k)))
         .collect();
-    if entries.is_empty() {
-        return;
-    }
+    let excess = map.len() + 1 - (cap - cap / 8);
     let take = excess.min(entries.len());
     if take < entries.len() {
         entries.select_nth_unstable_by_key(take - 1, |(e, _)| *e);
@@ -562,19 +533,20 @@ fn encode_name(host: &str) -> Option<Vec<u8>> {
 }
 
 fn build_query(id: u16, name: &[u8], qtype: u16) -> Vec<u8> {
-    let mut q = Vec::with_capacity(12 + name.len() + 4 + 11);
-    q.extend_from_slice(&id.to_be_bytes());
-    q.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
-    q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 1]); // QD=1 AN=0 NS=0 AR=1
-    q.extend_from_slice(name);
-    q.extend_from_slice(&qtype.to_be_bytes());
-    q.extend_from_slice(&1u16.to_be_bytes()); // IN
-    // EDNS(0) OPT pseudo-record: root name, type 41, class = UDP size.
-    q.push(0);
-    q.extend_from_slice(&41u16.to_be_bytes());
-    q.extend_from_slice(&EDNS_UDP.to_be_bytes());
-    q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // ext rcode, version, flags, rdlen
-    q
+    [
+        &id.to_be_bytes()[..],
+        &[1, 0],                   // RD
+        &[0, 1, 0, 0, 0, 0, 0, 1], // QD=1 AN=0 NS=0 AR=1
+        name,
+        &qtype.to_be_bytes(),
+        &[0, 1], // IN
+        // EDNS(0) OPT pseudo-record: root name, class = UDP size.
+        &[0],
+        &QTYPE_OPT.to_be_bytes(),
+        &EDNS_UDP.to_be_bytes(),
+        &[0, 0, 0, 0, 0, 0], // ext rcode, version, flags, rdlen
+    ]
+    .concat()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -588,20 +560,17 @@ enum Parsed {
     ServerError,
 }
 
-/// Decodes a possibly compressed wire-format DNS name at `start`, returning
-/// `(uncompressed_wire_name, offset_after_start)`. Rejects compression loops
-/// and forward pointers (`ptr >= cur`).
-fn decode_name(msg: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+/// Decodes a possibly compressed wire-format DNS name at `cur`. Rejects
+/// compression loops and forward pointers (`ptr >= cur`).
+fn decode_name(msg: &[u8], mut cur: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
-    let mut cur = start;
-    let mut next_after = None;
     let mut jumps = 0_usize;
     for _ in 0..128 {
         let len = *msg.get(cur)?;
         match len & 0xc0 {
             0x00 if len == 0 => {
                 out.push(0);
-                return Some((out, next_after.unwrap_or(cur + 1)));
+                return Some(out);
             }
             0x00 => {
                 let n = usize::from(len);
@@ -618,9 +587,6 @@ fn decode_name(msg: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
                 let ptr = (usize::from(len & 0x3f) << 8) | usize::from(lo);
                 if ptr >= cur || jumps >= 16 {
                     return None;
-                }
-                if next_after.is_none() {
-                    next_after = Some(cur + 2);
                 }
                 cur = ptr;
                 jumps += 1;
@@ -653,6 +619,28 @@ fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
 
 fn u16_at(msg: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(msg.get(at..at + 2)?.try_into().ok()?))
+}
+
+/// A resource record without the name it belongs to.
+struct Record {
+    rtype: u16,
+    class: u16,
+    ttl: u32,
+    data: Range<usize>,
+}
+
+impl Record {
+    /// Reads the one whose name ends before `at`.
+    fn read(msg: &[u8], at: usize) -> Option<Self> {
+        let start = at + 10;
+        let end = start + usize::from(u16_at(msg, at + 8)?);
+        (end <= msg.len()).then_some(Record {
+            rtype: u16_at(msg, at)?,
+            class: u16_at(msg, at + 2)?,
+            ttl: u32::from_be_bytes(msg.get(at + 4..at + 8)?.try_into().ok()?),
+            data: start..end,
+        })
+    }
 }
 
 fn parse_reply(msg: &[u8], id: u16, name: &[u8], qtype: u16) -> Parsed {
@@ -697,57 +685,41 @@ fn parse_reply_body(msg: &[u8], flags: u16, mut at: usize, name: &[u8], qtype: u
     let mut cnames: Vec<(Vec<u8>, Vec<u8>, u32)> = Vec::new();
     let mut records: Vec<(Vec<u8>, IpAddr, u32)> = Vec::new();
     for _ in 0..ancount {
-        let (owner, next) = decode_name(msg, at)?;
-        at = next;
-        let rtype = u16_at(msg, at)?;
-        let class = u16_at(msg, at + 2)?;
-        let rttl = u32::from_be_bytes(msg.get(at + 4..at + 8)?.try_into().ok()?);
-        let rdlen = usize::from(u16_at(msg, at + 8)?);
-        let rdata_start = at + 10;
-        let rdata_end = rdata_start.checked_add(rdlen)?;
-        let rdata = msg.get(rdata_start..rdata_end)?;
-        at = rdata_end;
-        if class == 1 && rtype == QTYPE_CNAME {
-            let (target, end) = decode_name(msg, rdata_start)?;
-            if end != rdata_end {
+        let owner = decode_name(msg, at)?;
+        let record = Record::read(msg, skip_name(msg, at)?)?;
+        at = record.data.end;
+        if record.class == 1 && record.rtype == QTYPE_CNAME {
+            let target = decode_name(msg, record.data.start)?;
+            if skip_name(msg, record.data.start)? != at {
                 return None;
             }
-            cnames.push((owner, target, rttl));
+            cnames.push((owner, target, record.ttl));
             continue;
         }
-        if class != 1 || rtype != qtype || records.len() >= MAX_IPS_PER_FAMILY {
+        if record.class != 1 || record.rtype != qtype || records.len() >= MAX_IPS_PER_FAMILY {
             continue;
         }
-        let ip = match (rtype, rdlen) {
-            (QTYPE_A, 4) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(rdata).ok()?)),
-            (QTYPE_AAAA, 16) => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(rdata).ok()?)),
-            _ => continue,
+        let data = &msg[record.data];
+        let ip = match qtype {
+            QTYPE_A => <[u8; 4]>::try_from(data).map(IpAddr::from),
+            _ => <[u8; 16]>::try_from(data).map(IpAddr::from),
         };
-        records.push((owner, ip, rttl));
+        if let Ok(ip) = ip {
+            records.push((owner, ip, record.ttl));
+        }
     }
 
     // Skip Authority RRs and inspect Additional RRs for an EDNS(0) OPT record
     // carrying upper extended-RCODE bits (RFC 6891 §6.1.3).
     for _ in 0..nscount {
-        at = skip_name(msg, at)?;
-        let rdlen = usize::from(u16_at(msg, at + 8)?);
-        at = at.checked_add(10)?.checked_add(rdlen)?;
-        if at > msg.len() {
-            return None;
-        }
+        at = Record::read(msg, skip_name(msg, at)?)?.data.end;
     }
     let mut ext_rcode = u16::from((flags & 0xf) as u8);
     for _ in 0..arcount {
-        at = skip_name(msg, at)?;
-        let rtype = u16_at(msg, at)?;
-        let rttl = u32::from_be_bytes(msg.get(at + 4..at + 8)?.try_into().ok()?);
-        let rdlen = usize::from(u16_at(msg, at + 8)?);
-        at = at.checked_add(10)?.checked_add(rdlen)?;
-        if at > msg.len() {
-            return None;
-        }
-        if rtype == QTYPE_OPT {
-            ext_rcode |= u16::from((rttl >> 24) as u8) << 4;
+        let record = Record::read(msg, skip_name(msg, at)?)?;
+        at = record.data.end;
+        if record.rtype == QTYPE_OPT {
+            ext_rcode |= u16::from((record.ttl >> 24) as u8) << 4;
         }
     }
     match ext_rcode {
@@ -761,18 +733,12 @@ fn parse_reply_body(msg: &[u8], flags: u16, mut at: usize, name: &[u8], qtype: u
     let mut canonical: &[u8] = name;
     let mut alias_ttl = u32::MAX;
     for _ in 0..16 {
-        if let Some((_, target, rttl)) = cnames
-            .iter()
-            .find(|(owner, _, _)| owner.eq_ignore_ascii_case(canonical))
-        {
-            if target.eq_ignore_ascii_case(canonical) {
-                break;
-            }
-            alias_ttl = alias_ttl.min(*rttl);
-            canonical = target.as_slice();
-        } else {
+        let alias = cnames.iter().find(|(owner, ..)| owner.eq_ignore_ascii_case(canonical));
+        let Some((_, target, rttl)) = alias.filter(|(_, target, _)| !target.eq_ignore_ascii_case(canonical)) else {
             break;
-        }
+        };
+        alias_ttl = alias_ttl.min(*rttl);
+        canonical = target;
     }
 
     let mut ips = Vec::new();
@@ -828,13 +794,8 @@ async fn query(
 /// Sends a question from a socket of its own, which gets the answer. If that
 /// fails, the error is always `HostUnreachable`.
 pub async fn send(server: SocketAddr, question: &[u8]) -> io::Result<UdpSocket> {
-    let bind: SocketAddr = if server.is_ipv6() {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    };
     let sent = async {
-        let sock = UdpSocket::bind(bind).await?;
+        let sock = UdpSocket::bind(crate::net::any_port(server)).await?;
         #[cfg(feature = "client")]
         if let Some(around) = crate::client::around::current() {
             around.tie(&sock, server).await?;
@@ -863,20 +824,17 @@ async fn query_one(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAn
             continue;
         };
         let n = received.map_err(|_| Failure::Failed)?;
-        if n == buf.len() {
-            drop(sock);
-            return query_tcp(server, name, qtype).await;
-        }
         match parse_reply(&buf[..n], id, name, qtype) {
+            // It may be longer than that.
+            _ if n == buf.len() => break,
+            Parsed::Truncated => break,
             Parsed::Answer(a) => return Ok(a),
             Parsed::Foreign => continue,
             Parsed::ServerError => return Err(Failure::Failed),
-            Parsed::Truncated => {
-                drop(sock);
-                return query_tcp(server, name, qtype).await;
-            }
         }
     }
+    drop(sock);
+    query_tcp(server, name, qtype).await
 }
 
 async fn query_tcp(server: SocketAddr, name: &[u8], qtype: u16) -> Result<TypeAnswer, Failure> {
@@ -911,19 +869,44 @@ pub mod tests {
         r[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
         r[8..12].copy_from_slice(&[0, 0, 0, 0]);
         for (t, ttl, data) in records {
-            r.extend_from_slice(&[0xc0, 12]);
-            r.extend_from_slice(&t.to_be_bytes());
-            r.extend_from_slice(&1u16.to_be_bytes());
-            r.extend_from_slice(&ttl.to_be_bytes());
-            r.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            r.extend_from_slice(data);
+            push_record(&mut r, &[0xc0, 12], *t, *ttl, data);
         }
         r
+    }
+
+    fn push_record(msg: &mut Vec<u8>, owner: &[u8], rtype: u16, ttl: u32, data: &[u8]) {
+        let (rtype, ttl, len) = (rtype.to_be_bytes(), ttl.to_be_bytes(), data.len() as u16);
+        msg.extend([owner, &rtype, &[0, 1], &ttl, &len.to_be_bytes(), data].concat());
     }
 
     pub(crate) fn qtype_of(query: &[u8]) -> u16 {
         let end = skip_name(query, 12).unwrap();
         u16_at(query, end).unwrap()
+    }
+
+    /// A client of these servers, with the usual settings.
+    pub fn resolver(servers: Vec<SocketAddr>) -> Arc<Resolver> {
+        Arc::new(Resolver::new(DnsConfig {
+            servers,
+            ..DnsConfig::default()
+        }))
+    }
+
+    /// A DNS server on UDP that sends what `answer` makes of each query, if
+    /// that is anything.
+    pub async fn serve(mut answer: impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 2048];
+            loop {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                if let Some(reply) = answer(&buf[..n]) {
+                    let _ = sock.send_to(&reply, from).await;
+                }
+            }
+        });
+        addr
     }
 
     /// The question for both families of `host`.
@@ -977,25 +960,13 @@ pub mod tests {
         let q = build_query(0x1234, &name, QTYPE_A);
         // Real CNAME chain: example.com -> www.example.com -> 1.2.3.4 / 1.2.3.5,
         // plus an unrelated owner evil.example.com that must be ignored.
-        let qd_end = skip_name(&q, 12).unwrap() + 4;
-        let mut r = q[..qd_end].to_vec();
-        r[2] = 0x81;
-        r[3] = 0x80;
+        let mut r = reply(&q, 0, false, &[]);
         r[6..8].copy_from_slice(&4u16.to_be_bytes());
-        r[8..12].copy_from_slice(&[0, 0, 0, 0]);
-        let mut push_rr = |owner: &[u8], rtype: u16, ttl: u32, rdata: &[u8]| {
-            r.extend_from_slice(owner);
-            r.extend_from_slice(&rtype.to_be_bytes());
-            r.extend_from_slice(&1u16.to_be_bytes());
-            r.extend_from_slice(&ttl.to_be_bytes());
-            r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-            r.extend_from_slice(rdata);
-        };
         // The CNAME's 50 s bounds the answer, below either address's TTL.
-        push_rr(&[0xc0, 12], QTYPE_CNAME, 50, b"\x03www\xc0\x0c");
-        push_rr(&www_name, QTYPE_A, 120, &[1, 2, 3, 4]);
-        push_rr(&www_name, QTYPE_A, 60, &[1, 2, 3, 5]);
-        push_rr(&evil_name, QTYPE_A, 60, &[6, 6, 6, 6]);
+        push_record(&mut r, &[0xc0, 12], QTYPE_CNAME, 50, b"\x03www\xc0\x0c");
+        push_record(&mut r, &www_name, QTYPE_A, 120, &[1, 2, 3, 4]);
+        push_record(&mut r, &www_name, QTYPE_A, 60, &[1, 2, 3, 5]);
+        push_record(&mut r, &evil_name, QTYPE_A, 60, &[6, 6, 6, 6]);
         assert_eq!(
             parse_reply(&r, 0x1234, &name, QTYPE_A),
             Parsed::Answer(TypeAnswer::Found(
@@ -1105,10 +1076,7 @@ pub mod tests {
     #[tokio::test]
     async fn concurrent_lookups_share_one_query_and_answers_are_cached() {
         let (server, count) = fake_server(vec![192, 0, 2, 7]).await;
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![server],
-            ..DnsConfig::default()
-        }));
+        let r = resolver(vec![server]);
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let r = Arc::clone(&r);
@@ -1127,10 +1095,7 @@ pub mod tests {
     #[tokio::test]
     async fn a_family_that_is_not_wanted_is_not_asked_for() {
         let (server, count) = fake_server(vec![192, 0, 2, 7]).await;
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![server],
-            ..DnsConfig::default()
-        }));
+        let r = resolver(vec![server]);
         // Neither answer is taken for that of another question.
         for (only, found, queries) in [
             (Some(Family::V4), true, 1),
@@ -1153,22 +1118,10 @@ pub mod tests {
             .into_iter()
             .enumerate()
         {
-            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let server = sock.local_addr().unwrap();
-            tokio::spawn(async move {
-                let mut buf = [0; 2048];
-                loop {
-                    let (n, from) = sock.recv_from(&mut buf).await.unwrap();
-                    if qtype_of(&buf[..n]) == known {
-                        let r = reply(&buf[..n], 0, false, &[(known, 300, data.clone())]);
-                        let _ = sock.send_to(&r, from).await;
-                    }
-                }
-            });
-            let r = Arc::new(Resolver::new(DnsConfig {
-                servers: vec![server],
-                ..DnsConfig::default()
-            }));
+            let answer =
+                move |q: &[u8]| (qtype_of(q) == known).then(|| reply(q, 0, false, &[(known, 300, data.clone())]));
+            let server = serve(answer).await;
+            let r = resolver(vec![server]);
             let start = Instant::now();
             assert_eq!(r.lookup("half.example", None).await.unwrap().len(), 1);
             let took = start.elapsed();
@@ -1197,36 +1150,27 @@ pub mod tests {
     /// A server that ignores the first `lost` queries and then answers A with
     /// 192.0.2.<number of A answers so far> for 100 s. Counts the queries.
     async fn lossy_server(lost: usize) -> (SocketAddr, Arc<AtomicUsize>) {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let queries = Arc::clone(&count);
-        tokio::spawn(async move {
-            let mut buf = [0; 2048];
-            let mut answers = 0;
-            loop {
-                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
-                if queries.fetch_add(1, Ordering::SeqCst) < lost {
-                    continue;
-                }
-                let mut records = Vec::new();
-                if qtype_of(&buf[..n]) == QTYPE_A {
-                    answers += 1;
-                    records.push((QTYPE_A, 100, vec![192, 0, 2, answers]));
-                }
-                let _ = sock.send_to(&reply(&buf[..n], 0, false, &records), from).await;
+        let mut answers = 0;
+        let answer = move |q: &[u8]| {
+            if queries.fetch_add(1, Ordering::SeqCst) < lost {
+                return None;
             }
-        });
-        (addr, count)
+            let mut records = Vec::new();
+            if qtype_of(q) == QTYPE_A {
+                answers += 1;
+                records.push((QTYPE_A, 100, vec![192, 0, 2, answers]));
+            }
+            Some(reply(q, 0, false, &records))
+        };
+        (serve(answer).await, count)
     }
 
     #[tokio::test]
     async fn a_lost_query_is_sent_again_soon() {
         let (server, _) = lossy_server(2).await;
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![server],
-            ..DnsConfig::default()
-        }));
+        let r = resolver(vec![server]);
         let got = timeout(Duration::from_secs(1), r.lookup("a.example", None)).await;
         assert_eq!(got.expect("waited too long").unwrap().len(), 1);
     }
@@ -1235,10 +1179,7 @@ pub mod tests {
     async fn a_silent_server_does_not_hold_up_the_next() {
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (live, _) = lossy_server(0).await;
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![silent.local_addr().unwrap(), live],
-            ..DnsConfig::default()
-        }));
+        let r = resolver(vec![silent.local_addr().unwrap(), live]);
         let got = timeout(Duration::from_millis(1500), r.lookup("a.example", None)).await;
         assert_eq!(got.expect("waited too long").unwrap().len(), 1);
         let before = Instant::now();
@@ -1257,25 +1198,16 @@ pub mod tests {
 
     #[tokio::test]
     async fn half_an_answer_does_not_replace_a_whole_one() {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server = sock.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0; 2048];
-            let mut whole = true;
-            loop {
-                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
-                let r = match qtype_of(&buf[..n]) {
-                    QTYPE_A => reply(&buf[..n], 0, false, &[(QTYPE_A, 100, vec![192, 0, 2, 1])]),
-                    _ if std::mem::take(&mut whole) => reply(&buf[..n], 0, false, &[(QTYPE_AAAA, 100, vec![0x20; 16])]),
-                    _ => reply(&buf[..n], 2, false, &[]), // SERVFAIL
-                };
-                let _ = sock.send_to(&r, from).await;
-            }
-        });
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![server],
-            ..DnsConfig::default()
-        }));
+        let mut whole = true;
+        let answer = move |q: &[u8]| {
+            Some(match qtype_of(q) {
+                QTYPE_A => reply(q, 0, false, &[(QTYPE_A, 100, vec![192, 0, 2, 1])]),
+                _ if std::mem::take(&mut whole) => reply(q, 0, false, &[(QTYPE_AAAA, 100, vec![0x20; 16])]),
+                _ => reply(q, 2, false, &[]), // SERVFAIL
+            })
+        };
+        let server = serve(answer).await;
+        let r = resolver(vec![server]);
         assert_eq!(r.lookup("a.example", None).await.unwrap().len(), 2);
         pass(80).await;
         assert_eq!(r.lookup("a.example", None).await.unwrap().len(), 2);
@@ -1300,10 +1232,7 @@ pub mod tests {
     #[tokio::test]
     async fn a_late_refresh_does_not_replace_a_newer_answer() {
         let (server, _) = lossy_server(0).await;
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![server],
-            ..DnsConfig::default()
-        }));
+        let r = resolver(vec![server]);
         r.lookup("a.example", None).await.unwrap();
         let old = r.slot(&both("a.example"));
         pass(101).await;
@@ -1315,10 +1244,7 @@ pub mod tests {
     #[tokio::test]
     async fn a_name_in_use_is_asked_again_before_it_expires() {
         let (server, queries) = lossy_server(0).await;
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![server],
-            ..DnsConfig::default()
-        }));
+        let r = resolver(vec![server]);
         let last = async || r.lookup("a.example", None).await.unwrap()[0].to_string();
         assert_eq!(last().await, "192.0.2.1");
         pass(70).await;
@@ -1339,21 +1265,13 @@ pub mod tests {
     /// failure TTL, under the default ten-second min_ttl.
     #[tokio::test]
     async fn a_partial_answer_is_not_stretched_by_min_ttl() {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server = sock.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 2048];
-            loop {
-                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
-                let q = &buf[..n];
-                let r = if qtype_of(q) == QTYPE_A {
-                    reply(q, 0, false, &[(QTYPE_A, 300, vec![192, 0, 2, 9])])
-                } else {
-                    reply(q, 2, false, &[]) // SERVFAIL
-                };
-                let _ = sock.send_to(&r, from).await;
-            }
-        });
+        let answer = |q: &[u8]| {
+            Some(match qtype_of(q) {
+                QTYPE_A => reply(q, 0, false, &[(QTYPE_A, 300, vec![192, 0, 2, 9])]),
+                _ => reply(q, 2, false, &[]), // SERVFAIL
+            })
+        };
+        let server = serve(answer).await;
         let r = Arc::new(Resolver::new(DnsConfig {
             servers: vec![server],
             timeout: Duration::from_secs(2),
@@ -1396,10 +1314,7 @@ pub mod tests {
             (vec![nowhere, nowhere], io::ErrorKind::HostUnreachable),
             (vec![nowhere, other], io::ErrorKind::NotFound),
         ] {
-            let r = Arc::new(Resolver::new(DnsConfig {
-                servers,
-                ..DnsConfig::default()
-            }));
+            let r = resolver(servers);
             for only in [None, Some(Family::V4)] {
                 assert_eq!(r.lookup("some.example", only).await.unwrap_err().kind(), kind);
             }
@@ -1411,10 +1326,7 @@ pub mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_failure_is_still_cached() {
         let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let r = Arc::new(Resolver::new(DnsConfig {
-            servers: vec![dead.local_addr().unwrap()],
-            ..DnsConfig::default()
-        }));
+        let r = resolver(vec![dead.local_addr().unwrap()]);
         assert!(r.cfg.timeout > FAILURE_TTL);
         assert!(r.lookup("gone.example", None).await.is_err());
         let before = Instant::now();
@@ -1483,17 +1395,8 @@ pub mod tests {
         let target = encode_name("cdn.example").unwrap();
         let mut r = reply(&q, 0, false, &[]);
         r[6..8].copy_from_slice(&2u16.to_be_bytes());
-        for (owner, rtype, ttl, rdata) in [
-            (name.as_slice(), QTYPE_CNAME, 30u32, target.as_slice()),
-            (target.as_slice(), QTYPE_A, 300u32, &[192, 0, 2, 9][..]),
-        ] {
-            r.extend_from_slice(owner);
-            r.extend_from_slice(&rtype.to_be_bytes());
-            r.extend_from_slice(&1u16.to_be_bytes());
-            r.extend_from_slice(&ttl.to_be_bytes());
-            r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-            r.extend_from_slice(rdata);
-        }
+        push_record(&mut r, &name, QTYPE_CNAME, 30, &target);
+        push_record(&mut r, &target, QTYPE_A, 300, &[192, 0, 2, 9]);
         assert_eq!(
             parse_reply(&r, 7, &name, QTYPE_A),
             Parsed::Answer(TypeAnswer::Found(vec!["192.0.2.9".parse().unwrap()], 30))
