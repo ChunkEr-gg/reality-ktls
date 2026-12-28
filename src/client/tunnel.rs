@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
+use super::around;
 use super::flows::{Open, written};
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
@@ -212,6 +213,11 @@ pub async fn run_xudp(
         r = upload => r,
         r = download => r,
         _ = idle.idle_expired(UDP_IDLE) => Ok(()),
+        // The next datagram opens another one, which the server gives the same port.
+        () = around::left_behind(&sock) => {
+            crate::net::set_linger_zero(&sock);
+            Ok(())
+        }
     };
     if res.is_err() {
         crate::net::set_linger_zero(&sock);
@@ -547,14 +553,19 @@ impl Opened {
         let Job {
             local, initial, flow, ..
         } = job;
+        let unanswered = |until| {
+            if answered.get() {
+                return io::ErrorKind::ConnectionAborted.into();
+            }
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer from {} {until}", written(dest)),
+            )
+        };
         let r = tokio::select! {
             r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, flow, vision, std::mem::take(initial), sent_initial) => r,
-            _ = activity.idle_expired(opts.idle_timeout) => Err(if answered.get() {
-                io::ErrorKind::ConnectionAborted.into()
-            } else {
-                let what = format!("no answer from {} within the idle timeout", written(dest));
-                io::Error::new(io::ErrorKind::TimedOut, what)
-            })
+            () = activity.idle_expired(opts.idle_timeout) => Err(unanswered("within the idle timeout")),
+            () = around::left_behind(&sock) => Err(unanswered("before the network changed")),
         };
         if r.is_err() {
             crate::net::set_linger_zero(&sock);

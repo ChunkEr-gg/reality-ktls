@@ -1,6 +1,8 @@
 use super::*;
+use std::pin::pin;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
+use std::task::{Context, Waker};
 
 const LOOPBACK: &CStr = if cfg!(target_os = "macos") { c"lo0" } else { c"lo" };
 
@@ -58,6 +60,31 @@ async fn a_tied_socket_uses_the_other_network() {
         };
         assert_eq!((result, &name[..3]), (0, &b"lo\0"[..]));
     }
+}
+
+#[tokio::test]
+async fn a_connection_is_lost_once_another_network_has_replaced_its_own() {
+    // From the ranges for documentation, so this machine has none of them.
+    let [old, new, v6] = ["192.0.2.1", "198.51.100.1", "2001:db8::1"].map(|ip| ip.parse::<IpAddr>().unwrap());
+    let around = Around::new(own("198.18.0.1"), Box::new(Network::default));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut lost = pin!(around.lost(old));
+    let mut is_lost = || lost.as_mut().poll(&mut cx).is_ready();
+    assert!(!is_lost());
+    around.moved([None, None]);
+    assert!(!is_lost(), "the same network may come back");
+    around.moved([None, Some(v6)]);
+    assert!(!is_lost(), "one half of it has come back");
+    around.moved([Some(old), Some(v6)]);
+    assert!(!is_lost(), "it is back");
+    around.moved([Some(new), None]);
+    assert!(is_lost());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let is_lost = pin!(around.lost(old)).poll(&mut cx).is_ready();
+    assert!(is_lost, "it began as the network changed");
+    let is_lost = pin!(around.lost("127.0.0.1".parse().unwrap())).poll(&mut cx).is_ready();
+    assert!(!is_lost, "this machine still has that address");
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::watch;
 
 use super::tun::{self, is_placeholder};
 use crate::dns::{DnsConfig, Resolver};
@@ -38,6 +39,9 @@ pub struct Network {
 
 pub type Look = Box<dyn Fn() -> Network + Send + Sync>;
 
+/// The addresses of the client on the ways out, for IPv4 and IPv6.
+pub type Place = [Option<IpAddr>; 2];
+
 /// The network with somebody who can ask its resolvers.
 pub struct Outside {
     pub network: Network,
@@ -52,6 +56,8 @@ pub struct Around {
     latest: Mutex<Latest>,
     /// Held by whoever has the network looked at because of a failure.
     looking: tokio::sync::Mutex<()>,
+    /// Where the client went last, once it has moved.
+    place: watch::Sender<Place>,
     /// Asks [`PUBLIC`].
     public: Arc<Resolver>,
 }
@@ -101,6 +107,15 @@ pub async fn real(host: &str, port: u16, found: Vec<SocketAddr>) -> io::Result<V
     }
 }
 
+/// Waits until the client has moved to another network and `socket` can only
+/// hang, which the system would let it do for up to two minutes.
+pub async fn left_behind(socket: &TcpStream) {
+    match (current(), socket.local_addr()) {
+        (Some(around), Ok(own)) => around.lost(own.ip().to_canonical()).await,
+        _ => std::future::pending().await,
+    }
+}
+
 impl Around {
     /// Looks at the network, as [`Self::refresh`] does.
     pub fn new(own: [IpAddr; 2], look: Look) -> Self {
@@ -115,6 +130,7 @@ impl Around {
                 outside,
             }),
             looking: tokio::sync::Mutex::default(),
+            place: watch::Sender::default(),
             public: resolver(vec![PUBLIC]),
         }
     }
@@ -204,9 +220,27 @@ impl Around {
         })
     }
 
-    /// Where the client is: its address on each way out, for IPv4 and IPv6.
-    /// It changes with the network, even if the interface is the same.
-    pub fn place(&self) -> [Option<IpAddr>; 2] {
+    /// The client is in another place now.
+    pub fn moved(&self, place: Place) {
+        self.forget();
+        self.place.send_replace(place);
+    }
+
+    /// Waits until this address has gone from the machine and another one is
+    /// there instead. Without another one the same network may still come back,
+    /// and its connections go on as if nothing had happened.
+    async fn lost(&self, own: IpAddr) {
+        let is_lost = |place: &Place| {
+            let now = place[usize::from(own.is_ipv6())];
+            now.is_some_and(|now| now != own)
+                && UdpSocket::bind((own, 0)).is_err_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable)
+        };
+        let _ = self.place.subscribe().wait_for(is_lost).await;
+    }
+
+    /// Where the client is. That changes with the network, even if the
+    /// interface is the same.
+    pub fn place(&self) -> Place {
         // Nothing is sent there.
         const FAR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 53);
         [PUBLIC, FAR].map(|to| {

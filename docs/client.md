@@ -199,6 +199,8 @@ Things to know:
   unless you chose it yourself.
 - **Another VPN** that already takes all traffic is left alone, and the client says so.
 - **Changing networks** is noticed within a second or two, on macOS within 15 at most.
+  Connections of the old network end then, so that apps connect again instead of waiting for
+  answers. A short break of the same network ends nothing.
 
 On Linux:
 

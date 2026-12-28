@@ -213,7 +213,7 @@ async fn follow_network(dialer: &Dialer) -> io::Result<()> {
         let place = tokio::task::spawn_blocking(look).await.map_err(io::Error::other)?;
         if last.replace(place).is_some_and(|last| last != place) {
             dialer.start_over();
-            around.forget();
+            around.moved(place);
         }
         tokio::time::sleep(GLANCE).await;
     }

@@ -62,6 +62,17 @@ def ip(*args):
     return run("ip", *args)
 
 
+def arrive(i):
+    """Has the computer use the network of this router."""
+    device = ("eth0", "wlan0")[i]
+    ip("link", "set", device, "up")
+    ip("addr", "replace", f"192.168.{i + 1}.5/24", "dev", device)
+    ip("route", "replace", "default", "via", ROUTERS[i], "dev", device)
+    if i == 0:
+        ip("-6", "addr", "replace", "fd00:1::5/64", "dev", device, "nodad")
+        ip("-6", "route", "replace", "default", "via", "fd00:1::1", "dev", device)
+
+
 def udp(address, port):
     sock = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((address, port))
@@ -251,7 +262,6 @@ def home(work, binary, pin, user):
         ip("link", "set", "lo", "up")
         for i, device in enumerate(("eth0", "wlan0")):
             ip("link", "add", device, "type", "veth", "peer", "name", f"router{i}", "netns", router)
-            ip("addr", "add", f"192.168.{i + 1}.5/24", "dev", device)
             run(*outside, "ip", "addr", "add", f"{ROUTERS[i]}/24", "dev", f"router{i}")
             run(*outside, "ip", "link", "set", f"router{i}", "up")
         for address in (DIRECT, SITE, BLOCKED, OFFICE, PUBLIC):
@@ -267,10 +277,7 @@ def home(work, binary, pin, user):
         run(*there, "ip", "route", "add", "default", "via", "45.0.0.1")
         run(*there, "ip", "-6", "route", "add", "default", "via", "2600:45::1")
         run(*outside, "sh", "-c", "echo 1 > /proc/sys/net/ipv4/ip_forward")
-        ip("-6", "addr", "add", "fd00:1::5/64", "dev", "eth0", "nodad")
-        ip("link", "set", "eth0", "up")
-        ip("route", "add", "default", "via", ROUTERS[0], "dev", "eth0")
-        ip("-6", "route", "add", "default", "via", "fd00:1::1", "dev", "eth0")
+        arrive(0)
         # As some distributions have it.
         Path("/proc/sys/net/ipv4/conf/eth0/rp_filter").write_text("1")
         Path("/proc/sys/net/ipv4/conf/all/rp_filter").write_text("0")
@@ -372,11 +379,38 @@ def home(work, binary, pin, user):
             print(f"64 MiB there and back through {host} in {time.monotonic() - began:.2f} s", flush=True)
         print("PASS many connections, and big ones", flush=True)
 
+        def echoes(sock):
+            sock.sendall(b"hello\n")
+            return b"hello\n" in sock.recv(100)
+
+        open_ones = {host: socket.create_connection((host, ECHO), 10) for host in (SITE, DIRECT)}
+        for sock in open_ones.values():
+            assert sock.recv(100).endswith(b"\n")
+        datagrams = socket.socket(type=socket.SOCK_DGRAM)
+        datagrams.connect((SITE, ECHO))
+        datagrams.settimeout(0.5)
+        eventually(lambda: echoes(datagrams), "no answer to a datagram")
+        # Out of reach of the router for a moment.
+        ip("-4", "addr", "flush", "dev", "eth0")
+        time.sleep(2.5)
+        arrive(0)
+        for host, sock in open_ones.items():
+            assert echoes(sock), f"a short break ended the connection to {host}"
+        eventually(lambda: echoes(datagrams), "a short break ended the datagrams")
+        print("PASS connections outlast a short break", flush=True)
+
         # Off to another network, whose resolver is another one as well.
         ip("link", "set", "eth0", "down")
+        ip("addr", "flush", "dev", "eth0")
         time.sleep(1.5)
-        ip("link", "set", "wlan0", "up")
-        ip("route", "add", "default", "via", ROUTERS[1], "dev", "wlan0")
+        arrive(1)
+        began = time.monotonic()
+        for host, sock in open_ones.items():
+            sock.settimeout(5)
+            with contextlib.suppress(ConnectionResetError):
+                raise AssertionError(f"{sock.recv(1)} from {host}")
+        eventually(lambda: echoes(datagrams), "the datagrams of an app stay behind", 5)
+        print(f"PASS nothing waits for the network that is gone, after {time.monotonic() - began:.1f} s", flush=True)
         took = [eventually(lambda: reach(DIRECT) == "direct", "nothing goes through the new network"),
                 eventually(lambda: reach(SITE) == "server", "no way to the server through the new network", 30)]
         assert ask(DIRECT) == "direct" and ask("site.test") == "server"
@@ -392,10 +426,7 @@ def home(work, binary, pin, user):
         settings.write_text(settings_before)
         ip("link", "set", "wlan0", "down")
         time.sleep(1.5)
-        ip("link", "set", "eth0", "up")
-        ip("-6", "addr", "add", "fd00:1::5/64", "dev", "eth0", "nodad")
-        ip("route", "add", "default", "via", ROUTERS[0], "dev", "eth0")
-        ip("-6", "route", "add", "default", "via", "fd00:1::1", "dev", "eth0")
+        arrive(0)
         took += [eventually(lambda: reach(DIRECT) == "direct", "nothing goes through the old network"),
                  eventually(lambda: reach(SITE) == "server", "no way back", 30)]
         assert max(took) < 5, f"a new network took {took} s"

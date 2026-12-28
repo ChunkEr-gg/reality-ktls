@@ -1,5 +1,6 @@
 //! Connections that go straight to their destination, as if there were no
-//! client. So they have none of its timeouts while both sides are there.
+//! client. So they have none of its timeouts while both sides are there and
+//! the network is the same.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -127,6 +128,7 @@ async fn relay(local: &TcpStream, remote: &TcpStream, flow: &Open, idle: Duratio
     tokio::select! {
         r = async { tokio::try_join!(one_way(local, remote, sent), one_way(remote, local, received)) } => r.map(drop),
         () = too_late => Ok(()),
+        () = around::left_behind(remote) => Err(io::ErrorKind::ConnectionAborted.into()),
     }
 }
 
