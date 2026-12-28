@@ -64,6 +64,8 @@ that are over (the last 500). They stay in memory and are gone when you close it
 
 ### Messages in the log
 
+A failure that comes again within a minute is counted in its line, as in `(12 times)`.
+
 - `no answer from SITE: the server hung up` is about that one site, not about the tunnel. The
   server got no connection to it: the port is closed, the site is down or does not allow the
   server's address, or it has only an IPv6 address and the server has none. The server's own

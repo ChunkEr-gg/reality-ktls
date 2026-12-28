@@ -2,6 +2,8 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Stylize;
@@ -13,12 +15,27 @@ use super::input::{plain, step};
 const MAX: usize = 500;
 /// The columns that the time of day takes.
 const CLOCK: usize = "00:00:00 ".len();
+/// How long a failure that comes again counts as the same one.
+const AGAIN: Duration = Duration::from_secs(60);
+
+struct Entry {
+    /// Begins with the time of day.
+    line: String,
+    failed: Option<Failed>,
+}
+
+/// Without a network every app fails, and tries again at once.
+struct Failed {
+    first: Instant,
+    times: usize,
+    /// The length of the line without the count.
+    len: usize,
+}
 
 /// Its lines are known by numbers that stay the same when old ones go.
 #[derive(Default)]
 pub struct Log {
-    /// Each begins with the time of day.
-    lines: VecDeque<String>,
+    lines: VecDeque<Entry>,
     /// How many are gone, which is also the number of the oldest one here.
     gone: usize,
     /// The last line on the screen. Without it that is the newest.
@@ -32,7 +49,34 @@ pub struct Log {
 impl Log {
     /// Takes a line that begins with the time of day.
     pub fn push(&mut self, line: String) {
-        self.lines.push_back(line);
+        self.add(Entry { line, failed: None });
+    }
+
+    /// Takes the line of a failure, or counts it where the same one is already,
+    /// so that many do not push out all else. Other lines stay between those
+    /// before and after them.
+    pub fn push_failure(&mut self, line: String, now: Instant) {
+        for entry in self.lines.iter_mut().rev() {
+            let Some(failed) = entry.failed.as_mut().filter(|failed| now - failed.first < AGAIN) else {
+                break;
+            };
+            if entry.line[CLOCK..failed.len] == line[CLOCK..] {
+                failed.times += 1;
+                entry.line.truncate(failed.len);
+                let _ = write!(entry.line, " ({} times)", failed.times);
+                return;
+            }
+        }
+        let failed = Some(Failed {
+            first: now,
+            times: 1,
+            len: line.len(),
+        });
+        self.add(Entry { line, failed });
+    }
+
+    fn add(&mut self, entry: Entry) {
+        self.lines.push_back(entry);
         if self.lines.len() > MAX {
             self.lines.pop_front();
             self.gone += 1;
@@ -41,7 +85,7 @@ impl Log {
 
     #[cfg(test)]
     pub fn newest(&self) -> &str {
-        self.lines.back().map_or("", String::as_str)
+        self.lines.back().map_or("", |entry| &entry.line)
     }
 
     /// Shows the newest line, and those to come.
@@ -79,9 +123,9 @@ impl Log {
     pub fn rows(&self, width: usize, height: usize) -> Vec<Line<'_>> {
         let mut first_page = Vec::new();
         let mut top = self.gone;
-        for (number, line) in (self.gone..).zip(&self.lines) {
+        for (number, entry) in (self.gone..).zip(&self.lines) {
             top = number;
-            first_page.extend(wrap(line, width));
+            first_page.extend(wrap(&entry.line, width));
             if first_page.len() >= height {
                 break;
             }
@@ -93,8 +137,8 @@ impl Log {
             return first_page;
         }
         let mut rows = VecDeque::new();
-        for line in self.lines.range(..=self.last() - self.gone).rev() {
-            for row in wrap(line, width).into_iter().rev() {
+        for entry in self.lines.range(..=self.last() - self.gone).rev() {
+            for row in wrap(&entry.line, width).into_iter().rev() {
                 if rows.len() == height {
                     return rows.into();
                 }
@@ -224,6 +268,41 @@ mod tests {
             press(&mut log, code);
             assert_eq!(log.newer(), 0);
         }
+    }
+
+    #[test]
+    fn a_failure_that_comes_again_is_counted_in_its_line() {
+        let mut log = Log::default();
+        let start = Instant::now();
+        let fail = |log: &mut Log, seconds: u64, what: &str| {
+            let line = format!("20:48:{seconds:02} {what}");
+            log.push_failure(line, start + Duration::from_secs(seconds));
+        };
+        log.push("20:48:00 Connected".into());
+        for second in 1..=3 {
+            fail(&mut log, second, "no network");
+            fail(&mut log, second, "no answer from a.test:80");
+        }
+        fail(&mut log, 4, "no answer from a.test:8");
+        let mut all = vec![
+            "20:48:00 Connected",
+            "20:48:01 no network (3 times)",
+            "20:48:01 no answer from a.test:80 (3 times)",
+            "20:48:04 no answer from a.test:8",
+        ];
+        assert_eq!(shown(&log, 60, 9), all);
+        // What happened in between stays in between.
+        log.push("20:48:05 Disconnected".into());
+        fail(&mut log, 6, "no network");
+        // A minute after its first time it has a new line, with the time.
+        fail(&mut log, 65, "no network");
+        fail(&mut log, 66, "no network");
+        all.extend([
+            "20:48:05 Disconnected",
+            "20:48:06 no network (2 times)",
+            "20:48:66 no network",
+        ]);
+        assert_eq!(shown(&log, 60, 9), all);
     }
 
     #[test]

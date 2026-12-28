@@ -999,7 +999,7 @@ impl App {
             finished = running.engine.finished();
         }
         for error in errors {
-            self.record(&error);
+            self.log.push_failure(log_line(&error), now);
         }
         if finished && let Some(running) = self.running.take() {
             news = true;
@@ -1042,9 +1042,13 @@ impl App {
     }
 
     fn record(&mut self, text: &str) {
-        let text = text.replace(char::is_control, " ");
-        self.log.push(format!("{} {text}", clock(Duration::ZERO)));
+        self.log.push(log_line(text));
     }
+}
+
+fn log_line(text: &str) -> String {
+    let text = text.replace(char::is_control, " ");
+    format!("{} {text}", clock(Duration::ZERO))
 }
 
 /// The local time of day so long ago.
