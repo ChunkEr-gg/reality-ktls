@@ -61,8 +61,6 @@ fn invoked_as_client(argv0: Option<&std::ffi::OsStr>) -> bool {
 
 fn dispatch(argv0: Option<&std::ffi::OsStr>, args: &[String]) -> Result<(), String> {
     if invoked_as_client(argv0) {
-        #[cfg(target_os = "macos")]
-        util::raise_open_file_limit();
         if matches!(args, [arg] if arg == "version" || arg == "--version") {
             return real_main(&[String::from("version")]);
         }
@@ -82,6 +80,7 @@ fn dispatch(argv0: Option<&std::ffi::OsStr>, args: &[String]) -> Result<(), Stri
 }
 
 fn main() -> ExitCode {
+    util::raise_open_file_limit();
     let mut raw = std::env::args_os();
     let argv0 = raw.next();
     let args = raw
@@ -223,7 +222,6 @@ fn real_main(args: &[String]) -> Result<(), String> {
         // A Mac is where people use the client, not where the server runs.
         #[cfg(all(target_os = "macos", feature = "client"))]
         if cli::stdin_is_tty() {
-            util::raise_open_file_limit();
             return client::run(args);
         }
         if cli::stdin_is_tty() {
@@ -231,8 +229,6 @@ fn real_main(args: &[String]) -> Result<(), String> {
         }
         return cli::print_line(USAGE);
     };
-    #[cfg(target_os = "macos")]
-    util::raise_open_file_limit();
     if command == "client" {
         #[cfg(feature = "client")]
         return client::run(&args[1..]);

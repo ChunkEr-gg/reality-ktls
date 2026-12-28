@@ -171,7 +171,6 @@ fn dates_convert_both_ways() {
     assert_eq!(rfc3339(t), "2026-11-21T16:32:42.225Z");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn the_open_file_limit_leaves_room_for_the_default_connections() {
     raise_open_file_limit();

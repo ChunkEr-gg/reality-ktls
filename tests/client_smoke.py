@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import resource
 import select
 import signal
 import socket
@@ -135,6 +136,16 @@ def check_tcp(sock, size):
         sender.join(10)
         sock.shutdown(socket.SHUT_WR)
         assert sock.recv(1) == b"", "extra TCP data"
+
+
+def check_many(proxy, port):
+    """Far more at once than fit into the files that a program starts with."""
+    with contextlib.ExitStack() as stack:
+        many = [stack.enter_context(socks(proxy, 1, port)[0]) for _ in range(300)]
+        for i, sock in enumerate(many):
+            sock.sendall(b"%04d" % i)
+        for i, sock in enumerate(many):
+            assert read(sock, 4) == b"%04d" % i
 
 
 def check_udp(proxy, port):
@@ -409,6 +420,10 @@ def check_system_proxy(screen, socks_port, http_port):
 
 def smoke(work, archive):
     binary = unpack(archive, work)
+    # The programs start with as few open files as a Mac gives them. This one needs more.
+    few = ("/bin/sh", "-c", 'ulimit -Sn 256 && exec "$0" "$@"', binary)
+    most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if most == resource.RLIM_INFINITY else min(4096, most), most))
 
     def cli(*args):
         return subprocess.check_output([binary, *args], cwd=work, timeout=30, text=True)
@@ -439,12 +454,12 @@ def smoke(work, archive):
             config.write_text(f'listen = ["127.0.0.1:{port}"]\nallow_private_destinations = true\n'
                               f'{section}\n[[users]]\nname = "test"\nuuid = "{USER}"\n')
             (work / f"{path}.link").write_text(cli("share", "-c", config, "test", "--address", "127.0.0.1"))
-            wait_port(start(stack, binary, "run", "-c", config, cwd=work), port)
+            wait_port(start(stack, *few, "run", "-c", config, cwd=work), port)
 
         @contextlib.contextmanager
         def client(path, *options):
             with contextlib.ExitStack() as running:
-                process = start(running, binary, "client", "--link-file", work / f"{path}.link",
+                process = start(running, *few, "client", "--link-file", work / f"{path}.link",
                                 "--listen", f"127.0.0.1:{socks_port}",
                                 "--http-listen", f"127.0.0.1:{http_port}", *options, cwd=work)
                 wait_port(process, socks_port)
@@ -456,6 +471,7 @@ def smoke(work, archive):
                 check_tcp(socks(socks_port, 1, tcp_port)[0], 4 << 20)
                 check_tcp(http_connect(http_port, tcp_port), 4 << 20)
                 check_udp(socks_port, udp_port)
+                check_many(socks_port, tcp_port)
             print("PASS", path, "SOCKS5 TCP, HTTP CONNECT and UDP", flush=True)
 
         check_screen(work, binary, pin, (socks_port, http_port), tcp_port, udp_port)

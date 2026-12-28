@@ -417,7 +417,8 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   source (metadata len > 4) so the client knows the sender.
 - `KeepAlive`: no-op (drain any data). Unknown session on Keep: send `End` for it.
   Multiple concurrent session ids (0..=65535) must work, up to `MAX_SUBS` (1024) per
-  session and, process-wide, half the `RLIMIT_NOFILE` soft limit. With several users
+  session and, process-wide, half the `RLIMIT_NOFILE` soft limit, which the program
+  raises to 65,536 at its start if it may and it is lower. With several users
   configured, none may hold more of the process-wide ones than are still free
   (`SubLimit`): one gets no more than half, the next one half of the rest, and so on.
   A New past the per-session limit is answered `End|Error`; past the others it is also

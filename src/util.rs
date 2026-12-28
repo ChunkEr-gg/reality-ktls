@@ -229,12 +229,14 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-/// macOS starts programs with room for 256 open files, about 120 proxied
-/// connections. Raises that as far as macOS allows without privileges.
-#[cfg(target_os = "macos")]
+/// Programs start with room for few open files, 256 on macOS and mostly 1024
+/// on Linux, and a proxied connection takes two or more. Raises that as far as
+/// it goes without privileges.
 pub fn raise_open_file_limit() {
-    // The most setrlimit(2) accepts, whatever the hard limit (sys/syslimits.h).
-    const OPEN_MAX: libc::rlim_t = 10_240;
+    // macOS takes no more, whatever the hard limit (sys/syslimits.h). Linux
+    // may allow a billion, and some programs that we start close every number
+    // up to the limit one by one.
+    const MOST: libc::rlim_t = if cfg!(target_os = "macos") { 10_240 } else { 65_536 };
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -243,7 +245,7 @@ pub fn raise_open_file_limit() {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
         return;
     }
-    let most = limit.rlim_max.min(OPEN_MAX);
+    let most = limit.rlim_max.min(MOST);
     if limit.rlim_cur < most {
         limit.rlim_cur = most;
         // SAFETY: setrlimit reads one rlimit. On failure the old limit stays.
