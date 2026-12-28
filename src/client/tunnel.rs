@@ -149,6 +149,10 @@ fn ended(result: io::Result<()>, expected: bool, site: Option<&Destination>) -> 
             });
             Err(io::Error::new(e.kind(), what))
         }
+        // The system gave up on it: what went there was not confirmed.
+        Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {
+            Err(io::Error::new(e.kind(), "the server stopped answering"))
+        }
         result => result,
     }
 }
@@ -327,31 +331,19 @@ pub struct Opened {
     vision: bool,
 }
 
-async fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "timed out connecting to server",
-        ));
-    }
-    if addrs.len() == 1 {
-        let s = by(deadline, crate::net::connect(addrs[0])).await?;
-        crate::net::tune_stream(&s);
-        crate::net::enable_keepalive(&s);
-        Ok(s)
-    } else {
-        crate::net::race_connect(addrs.to_vec(), HE_DELAY, remaining).await
-    }
-}
-
 async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStream, Option<Arc<[SocketAddr]>>)> {
+    let about = |what, e: io::Error| io::Error::new(e.kind(), format!("{what} the server: {e}"));
     let find = async || {
         let found = profile.addrs.get(deadline).await;
-        found.map_err(|e| io::Error::new(e.kind(), format!("no address for the server: {e}")))
+        found.map_err(|e| about("no address for", e))
+    };
+    let connect = async |addrs: &[SocketAddr]| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let connected = crate::net::race_connect(addrs.to_vec(), HE_DELAY, left).await;
+        connected.map_err(|e| about("cannot connect to", e))
     };
     let (addrs, from_cache) = find().await?;
-    match connect_addrs(&addrs, deadline).await {
+    match connect(&addrs).await {
         Ok(sock) => Ok((sock, from_cache.then_some(addrs))),
         Err(error) if from_cache => {
             // A cached IP may have rotated. Retry the TCP connection once,
@@ -361,7 +353,7 @@ async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStr
                 return Err(error);
             }
             let (fresh, _) = find().await?;
-            Ok((connect_addrs(&fresh, deadline).await?, None))
+            Ok((connect(&fresh).await?, None))
         }
         Err(error) => Err(error),
     }
@@ -819,16 +811,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_error_says_that_it_is_about_the_name_of_the_server() {
-        let link = "vless://eeeeeeee-1111-4111-8111-111111111111@server.test:443/?sni=server.test&security=tls";
-        let mut profile = Profile::parse(link, Some(&"cd".repeat(32))).unwrap();
+    async fn an_error_says_that_it_is_about_the_server() {
+        // Without `listen` nobody can connect to it.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        let link =
+            format!("vless://eeeeeeee-1111-4111-8111-111111111111@127.0.0.1:{port}/?sni=server.test&security=tls");
+        let mut profile = Profile::parse(&link, Some(&"cd".repeat(32))).unwrap();
+        let error = async |profile: &Profile| {
+            let opened = open(profile, false, Instant::now() + Duration::from_secs(5)).await;
+            opened.err().unwrap()
+        };
+        let refused = error(&profile).await;
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        let text = refused.to_string();
+        assert!(
+            text.starts_with("cannot connect to the server: Connection refused"),
+            "{text}"
+        );
         // No resolver has to be asked to know that there is none.
         profile.addrs = crate::host::HostAddrs::new("no\0name", 443);
-        let error = open(&profile, false, Instant::now() + Duration::from_secs(5))
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().starts_with("no address for the server: "), "{error}");
+        let unknown = error(&profile).await.to_string();
+        assert!(unknown.starts_with("no address for the server: "), "{unknown}");
+    }
+
+    #[test]
+    fn a_tunnel_that_died_is_not_only_a_number() {
+        let died = || Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        for (answered, site) in [(true, None), (false, Some((Address::Domain("site.test".into()), 443)))] {
+            let error = ended(died(), answered, site.as_ref()).unwrap_err();
+            assert_eq!(error.to_string(), "the server stopped answering");
+        }
+        // This one says already what took too long.
+        let error = ended(
+            Err(io::Error::new(io::ErrorKind::TimedOut, "no answer from a site")),
+            false,
+            None,
+        );
+        assert_eq!(error.unwrap_err().to_string(), "no answer from a site");
     }
 
     #[tokio::test]

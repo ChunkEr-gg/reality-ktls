@@ -71,6 +71,11 @@ A failure that comes again within a minute is counted in its line, as in `(12 ti
   server's address, or it has only an IPv6 address and the server has none. The server's own
   log has the reason, as `error=dial: …`. If it says this about *every* site, the server does
   not accept the user in the link.
+- `cannot connect to the server` is about the way to your server, whatever site the app
+  wanted. With `Connection refused` nothing listens on its port. With `timed out` the server is
+  off, or a firewall on the way drops the connection.
+- `the server stopped answering` means that an open tunnel died: this computer lost its
+  network for half a minute, or the server did.
 - `no address for the server` means that the client [cannot find the server](#the-whole-system-tun)
   itself.
 
