@@ -158,12 +158,8 @@ impl Datagrams {
     }
 
     async fn send_to_name(&mut self, dest: Destination, data: socks::Datagrams, tasks: &mut JoinSet<()>) {
-        let data = match self.names.get(&dest) {
-            Some(tx) => match socks::offer(tx, data).await {
-                Ok(()) => return,
-                Err(data) => data,
-            },
-            None => data,
+        let Err(data) = socks::offer(self.names.get(&dest), data).await else {
+            return;
         };
         self.names.retain(|_, tx| !tx.is_closed());
         if self.names.len() >= MAX_NAMES {

@@ -510,6 +510,11 @@ fn combine(a: TypeAnswer, b: TypeAnswer) -> (Answer, Duration, bool) {
     (answer, NEGATIVE_TTL, false)
 }
 
+/// What a host name consists of between its dots.
+pub fn is_label_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
 /// The name in wire format, or `None` when it is not a valid host name.
 fn encode_name(host: &str) -> Option<Vec<u8>> {
     if host.is_empty() || host.len() > 253 {
@@ -517,12 +522,7 @@ fn encode_name(host: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(host.len() + 2);
     for label in host.split('.') {
-        let ok = !label.is_empty()
-            && label.len() <= 63
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !ok {
+        if label.is_empty() || label.len() > 63 || !label.bytes().all(is_label_byte) {
             return None;
         }
         out.push(label.len() as u8);
