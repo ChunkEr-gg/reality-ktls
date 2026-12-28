@@ -419,10 +419,7 @@ fn is_resolver(site: SocketAddr) -> bool {
 
 /// The resolver for what only the server should ask.
 fn public() -> Destination {
-    match PUBLIC.ip() {
-        IpAddr::V4(ip) => (Address::V4(ip), PUBLIC.port()),
-        IpAddr::V6(ip) => (Address::V6(ip), PUBLIC.port()),
-    }
+    (PUBLIC.ip().into(), PUBLIC.port())
 }
 
 fn answer_app(device: &Device, app: SocketAddr, from: SocketAddr, data: &[u8]) {
@@ -519,15 +516,8 @@ impl Back {
     pub fn send<'a>(&self, answers: impl Iterator<Item = (Destination, &'a [u8])>) {
         self.activity.touch();
         for ((address, port), data) in answers {
-            let from = self.asked.or_else(|| {
-                let ip = match address {
-                    Address::V4(ip) => ip.into(),
-                    Address::V6(ip) => ip.to_canonical(),
-                    Address::Domain(_) => return None,
-                };
-                Some(SocketAddr::new(ip, port))
-            });
-            if let Some(from) = from {
+            let answers = || Some(SocketAddr::new(address.ip()?.to_canonical(), port));
+            if let Some(from) = self.asked.or_else(answers) {
                 answer_app(&self.shared.device, self.app, from, data);
             }
         }
