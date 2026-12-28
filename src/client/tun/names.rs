@@ -164,9 +164,7 @@ impl<'a> Question<'a> {
             }
             let label = message.get(at..at + length)?;
             at += length;
-            plain &= label
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            plain &= label.iter().copied().all(crate::dns::is_label_byte);
             if !name.is_empty() {
                 name.push('.');
             }

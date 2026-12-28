@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::LocalProxy;
+use super::socks::host_name;
 use super::tunnel::{self, TcpReply};
 use crate::config::split_host_port;
 use crate::session::vless::{Address, Destination};
@@ -16,14 +17,12 @@ use crate::session::vless::{Address, Destination};
 const MAX_HEAD: usize = 16 * 1024;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-enum ParsedRequest {
-    Connect { dest: Destination, initial: Vec<u8> },
-    Forward { dest: Destination, rewritten: Vec<u8> },
-}
+/// Where a request goes, what to send there, and how to tell the app.
+type Request = (Destination, Vec<u8>, TcpReply);
 
 pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> io::Result<()> {
-    let parsed = match tokio::time::timeout(NEGOTIATION_TIMEOUT, read_http_request(&mut local)).await {
-        Ok(Ok(Some(req))) => req,
+    let (dest, initial, reply) = match tokio::time::timeout(NEGOTIATION_TIMEOUT, read_http_request(&mut local)).await {
+        Ok(Ok(Some(request))) => request,
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
             let _ = local
@@ -35,12 +34,18 @@ pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &Loca
         Ok(Err(e)) => return Err(e),
         Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP proxy request timed out")),
     };
-    let (dest, initial, reply) = match parsed {
-        ParsedRequest::Connect { dest, initial } => (dest, initial, TcpReply::HttpConnect),
-        ParsedRequest::Forward { dest, rewritten } => (dest, rewritten, TcpReply::HttpForward),
-    };
     proxy.connect(local, peer, initial, reply, dest).await
 }
+
+/// The fields between two hops that are so without being nominated.
+const ALWAYS: [&str; 6] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "te",
+    "upgrade",
+];
 
 /// Most requests have at most a couple of Connection tokens. With many
 /// tokens and fields, sort the borrowed tokens once to avoid a quadratic scan.
@@ -55,22 +60,18 @@ fn hop_by_hop(mut nominated: Vec<&str>, fields: usize) -> impl Fn(&str) -> bool 
     if sorted {
         nominated.sort_unstable_by(|a, b| compare(a, b));
     }
+    let is_in = |list: &[&str], name: &str| list.iter().any(|n| name.eq_ignore_ascii_case(n));
     move |name| {
-        name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("keep-alive")
-            || name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("proxy-authorization")
-            || name.eq_ignore_ascii_case("te")
-            || name.eq_ignore_ascii_case("upgrade")
+        is_in(&ALWAYS, name)
             || if sorted {
                 nominated.binary_search_by(|n| compare(n, name)).is_ok()
             } else {
-                nominated.iter().any(|n| name.eq_ignore_ascii_case(n))
+                is_in(&nominated, name)
             }
     }
 }
 
-async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Option<ParsedRequest>> {
+async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Option<Request>> {
     let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
     let mut buf = Vec::with_capacity(2048);
     let mut scan_from = 0_usize;
@@ -101,10 +102,8 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
         for line in lines {
             crate::http1::header_name(line.as_bytes()).map_err(invalid)?;
         }
-        return Ok(Some(ParsedRequest::Connect {
-            dest: parse_authority(target, None)?,
-            initial: buf[head_end..].to_vec(),
-        }));
+        let dest = parse_authority(target, None)?;
+        return Ok(Some((dest, buf[head_end..].to_vec(), TcpReply::HttpConnect)));
     }
 
     // Connection may nominate a field that appeared earlier in the request.
@@ -141,14 +140,8 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
     }
     let dest = parse_authority(authority, Some(80))?;
 
-    let mut rewritten = Vec::with_capacity(buf.len() + 32);
-    rewritten.extend_from_slice(method.as_bytes());
-    rewritten.push(b' ');
-    rewritten.extend_from_slice(path_prefix.as_bytes());
-    rewritten.extend_from_slice(path_rest.as_bytes());
-    rewritten.push(b' ');
-    rewritten.extend_from_slice(version.as_bytes());
-    rewritten.extend_from_slice(b"\r\n");
+    let mut rewritten = String::with_capacity(buf.len() + 32);
+    rewritten.extend([method, " ", path_prefix, path_rest, " ", version, "\r\n"]);
 
     let mut content_length = None;
     let mut transfer_encoding = false;
@@ -178,18 +171,15 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
         } else if skip || name.eq_ignore_ascii_case("host") {
             continue;
         }
-        rewritten.extend_from_slice(line.as_bytes());
-        rewritten.extend_from_slice(b"\r\n");
+        rewritten.extend([line, "\r\n"]);
     }
     // The absolute URI determines both the tunnel destination and Host.
-    rewritten.extend_from_slice(b"Host: ");
-    rewritten.extend_from_slice(authority.as_bytes());
-    rewritten.extend_from_slice(b"\r\n");
     // Single-request tunnel: instruct the origin to close after the response so
     // the connection does not sit open until idle_timeout.
-    rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
+    rewritten.extend(["Host: ", authority, "\r\nConnection: close\r\n\r\n"]);
+    let mut rewritten = rewritten.into_bytes();
     rewritten.extend_from_slice(&buf[head_end..]);
-    Ok(Some(ParsedRequest::Forward { dest, rewritten }))
+    Ok(Some((dest, rewritten, TcpReply::HttpForward)))
 }
 
 fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<Destination> {
@@ -215,16 +205,8 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<Des
     }
     let addr = match host.parse::<IpAddr>() {
         Ok(ip) => ip.into(),
-        Err(_) => {
-            if host.len() > 255
-                || !host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            {
-                return Err(invalid());
-            }
-            Address::Domain(host.to_owned())
-        }
+        Err(_) if host.len() > 255 => return Err(invalid()),
+        Err(_) => Address::Domain(host_name(host.as_bytes()).ok_or_else(invalid)?.to_owned()),
     };
     Ok((addr, port))
 }
@@ -260,8 +242,27 @@ mod tests {
         assert!(parse_authority("::1", Some(80)).is_err());
     }
 
-    async fn parse_raw(mut raw: &[u8]) -> io::Result<Option<ParsedRequest>> {
+    async fn parse_raw(mut raw: &[u8]) -> io::Result<Option<Request>> {
         read_http_request(&mut raw).await
+    }
+
+    /// Where a plain request goes, and what is left of it.
+    async fn forwarded(raw: &[u8]) -> (Destination, Vec<u8>) {
+        match parse_raw(raw).await.unwrap() {
+            Some((dest, rewritten, TcpReply::HttpForward)) => (dest, rewritten),
+            _ => panic!("expected a request to forward"),
+        }
+    }
+
+    /// Where a CONNECT goes, and what came after it.
+    async fn connected(mut raw: &[u8]) -> (Destination, Vec<u8>) {
+        match read_http_request(&mut raw).await.unwrap() {
+            Some((dest, mut initial, TcpReply::HttpConnect)) => {
+                initial.extend_from_slice(raw);
+                (dest, initial)
+            }
+            _ => panic!("expected CONNECT"),
+        }
     }
 
     #[tokio::test]
@@ -277,9 +278,7 @@ mod tests {
         let req = b"POST http://[::1]:8181/upload HTTP/1.1\r\n\
             Host: stale.example\r\n\
             Content-Length: 4\r\n\r\n\xffxyz";
-        let Some(ParsedRequest::Forward { dest, rewritten }) = parse_raw(req).await.unwrap() else {
-            panic!("expected Forward");
-        };
+        let (dest, rewritten) = forwarded(req).await;
         assert_eq!(dest, (Address::V6(Ipv6Addr::LOCALHOST), 8181));
         assert_eq!(
             rewritten,
@@ -302,9 +301,7 @@ mod tests {
             headers.push_str(&format!("Connection: {}, X-TEST-0\r\n", tokens.join(", ")));
         }
         let req = format!("{headers}Content-Length: 0\r\n\r\n");
-        let Some(ParsedRequest::Forward { rewritten, .. }) = parse_raw(req.as_bytes()).await.unwrap() else {
-            panic!("expected Forward");
-        };
+        let (_, rewritten) = forwarded(req.as_bytes()).await;
         let head = String::from_utf8(rewritten).unwrap();
         for i in 0..80 {
             assert_eq!(head.contains(&format!("X-Test-{i}: value\r\n")), i % 2 != 0);
@@ -332,16 +329,11 @@ mod tests {
             assert!(parse_raw(request(fields).as_bytes()).await.is_err(), "{fields}");
         }
         for fields in ["Content-Length: 0", "Transfer-Encoding: chunked"] {
-            let Some(ParsedRequest::Forward { rewritten, .. }) = parse_raw(request(fields).as_bytes()).await.unwrap()
-            else {
-                panic!("expected Forward");
-            };
+            let (_, rewritten) = forwarded(request(fields).as_bytes()).await;
             assert!(String::from_utf8(rewritten).unwrap().contains(fields));
         }
         let repeated = request("Content-Length: 0\r\ncontent-length: 0");
-        let Some(ParsedRequest::Forward { rewritten, .. }) = parse_raw(repeated.as_bytes()).await.unwrap() else {
-            panic!("expected Forward");
-        };
+        let (_, rewritten) = forwarded(repeated.as_bytes()).await;
         let head = String::from_utf8(rewritten).unwrap().to_ascii_lowercase();
         assert_eq!(head.matches("content-length:").count(), 1);
     }
@@ -351,17 +343,13 @@ mod tests {
         let mut req = b"CONNECT example.org:443 HTTP/1.1\r\nX-Fill: ".to_vec();
         req.resize(MAX_HEAD - 4, b'a');
         req.extend_from_slice(b"\r\n\r\n");
-        let Some(ParsedRequest::Connect { dest, .. }) = parse_raw(&req).await.unwrap() else {
-            panic!("expected CONNECT");
-        };
+        let (dest, _) = connected(&req).await;
         assert_eq!(dest, (Address::Domain("example.org".into()), 443));
         req.insert(MAX_HEAD - 4, b'a');
         assert!(parse_raw(&req).await.is_err());
 
         let req = b"CONNECT example.org:443 HTTP/1.1\r\n\r\n\x16\x03\x01\xff";
-        let Some(ParsedRequest::Connect { initial, .. }) = parse_raw(req).await.unwrap() else {
-            panic!("expected CONNECT");
-        };
+        let (_, initial) = connected(req).await;
         assert_eq!(initial, [0x16, 3, 1, 0xff]);
     }
 
@@ -376,11 +364,7 @@ mod tests {
         head.extend_from_slice(b"\r\n\r\n");
         let body = [0xff; 4096];
         head.extend_from_slice(&body);
-        let mut wire = &head[..];
-        let Some(ParsedRequest::Connect { mut initial, .. }) = read_http_request(&mut wire).await.unwrap() else {
-            panic!("expected CONNECT");
-        };
-        initial.extend_from_slice(wire);
+        let (_, initial) = connected(&head).await;
         assert_eq!(initial, body);
     }
 
@@ -394,9 +378,7 @@ mod tests {
             Proxy-Authorization: Basic Zm9v\r\n\
             Keep-Alive: timeout=5\r\n\
             X-Keep: ok\r\n\r\n";
-        let Some(ParsedRequest::Forward { dest, rewritten }) = parse_raw(req).await.unwrap() else {
-            panic!("expected Forward");
-        };
+        let (dest, rewritten) = forwarded(req).await;
         assert_eq!(dest, (Address::Domain("example.com".into()), 80));
         let text = String::from_utf8(rewritten).unwrap();
         assert!(text.starts_with("GET /?a=1 HTTP/1.1\r\n"), "{text}");

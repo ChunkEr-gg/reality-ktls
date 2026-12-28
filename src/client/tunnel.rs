@@ -16,7 +16,7 @@ use super::flows::Open;
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
-use super::socks::{self, AnswerBatch, Answers, Datagrams, Destination};
+use super::socks::{self, AnswerBatch, Answers, Destination, UdpRequest};
 use super::stats::ClientStats;
 use crate::arrivals::Arrivals;
 use crate::ktls::sol;
@@ -95,7 +95,7 @@ pub(super) enum Job<'a> {
         flow: &'a Open,
     },
     Udp {
-        send: mpsc::Receiver<Datagrams>,
+        send: mpsc::Receiver<UdpRequest>,
         answers: Answers,
     },
 }
@@ -148,16 +148,11 @@ pub async fn run_xudp(
     dialer: &Arc<Dialer>,
     opts: ClientOptions,
     global_id: [u8; 8],
-    mut send: mpsc::Receiver<(Destination, Datagrams)>,
+    mut send: mpsc::Receiver<UdpRequest>,
     answers: Answers,
 ) -> io::Result<()> {
-    let first = loop {
-        let Some(pkt) = send.recv().await else {
-            return Ok(());
-        };
-        if pkt.1.payload_len() <= MAX_XUDP_PAYLOAD {
-            break pkt;
-        }
+    let Some((dest, data)) = send.recv().await else {
+        return Ok(());
     };
     let deadline = Instant::now() + opts.connect_timeout;
     let opened = dialer.open(false, deadline).await?;
@@ -174,65 +169,24 @@ pub async fn run_xudp(
     tx.kernel_now();
 
     // Where the last datagram went: what an answer without a source came from.
-    let (dest, data) = first;
     let last_dest = RefCell::new(dest);
 
     // Coalesce VLESS Mux header + first XUDP NEW frame into one TLS record.
     let req = mux_request(dialer.uuid());
     let first_frame = data.open_xudp(&last_dest.borrow(), &global_id);
     drop(data);
-    timeout_at(deadline, tx.write_prefixed(&req, &first_frame))
-        .await
-        .map_err(timed_out)
-        .and_then(|r| r)?;
+    by(deadline, tx.write_prefixed(&req, &first_frame)).await?;
     dialer.stats.sent(first_frame.len());
     drop(first_frame);
 
     let idle = Activity::new();
 
     let upload = async {
-        let mut pending: Option<(Destination, Datagrams)> = None;
-        let max_batch = tx.max_chunk();
-        loop {
-            let (dest, data) = match pending.take() {
-                Some(pkt) => pkt,
-                None => match send.recv().await {
-                    Some(pkt) => pkt,
-                    None => {
-                        let mut frame = Vec::with_capacity(6);
-                        codec::encode_end(&mut frame, XUDP_ID, 0);
-                        let _ = tx.write_chunk(&frame).await;
-                        return tx.close().await;
-                    }
-                },
-            };
-            if data.payload_len() > MAX_XUDP_PAYLOAD {
-                continue;
-            }
-            let mut frame = data.wire;
-            last_dest.replace(dest);
-            // Coalesce additional already-queued packets into one TLS record.
-            while frame.len() < max_batch {
-                match send.try_recv() {
-                    Ok(next) => {
-                        if next.1.payload_len() > MAX_XUDP_PAYLOAD {
-                            continue;
-                        }
-                        if frame.len() + next.1.wire.len() > max_batch {
-                            pending = Some(next);
-                            break;
-                        }
-                        let (dest, data) = next;
-                        frame.extend_from_slice(&data.wire);
-                        last_dest.replace(dest);
-                    }
-                    Err(_) => break,
-                }
-            }
-            tx.write_chunk(&frame).await?;
-            dialer.stats.sent(frame.len());
-            idle.touch();
-        }
+        send_datagrams(&mut send, &mut tx, &last_dest, &idle, &dialer.stats).await?;
+        let mut end = Vec::with_capacity(6);
+        codec::encode_end(&mut end, XUDP_ID, 0);
+        let _ = tx.write_chunk(&end).await;
+        tx.close().await
     };
 
     let answered = Cell::new(false);
@@ -249,6 +203,43 @@ pub async fn run_xudp(
         crate::net::set_linger_zero(&sock);
     }
     ended(res, answered.get())
+}
+
+/// Sends what the app does until there will be no more, `last` being where the
+/// latest datagram went. What is queued shares a TLS record if it fits.
+async fn send_datagrams(
+    queue: &mut mpsc::Receiver<UdpRequest>,
+    tx: &mut Tx<'_>,
+    last: &RefCell<Destination>,
+    idle: &Activity,
+    stats: &ClientStats,
+) -> io::Result<()> {
+    let room = tx.max_chunk();
+    let mut waiting = None;
+    loop {
+        let next = match waiting.take() {
+            Some(next) => Some(next),
+            None => queue.recv().await,
+        };
+        let Some((dest, data)) = next else {
+            return Ok(());
+        };
+        let mut frames = data.wire;
+        last.replace(dest);
+        while frames.len() < room
+            && let Ok(next) = queue.try_recv()
+        {
+            if frames.len() + next.1.wire.len() > room {
+                waiting = Some(next);
+                break;
+            }
+            frames.extend_from_slice(&next.1.wire);
+            last.replace(next.0);
+        }
+        tx.write_chunk(&frames).await?;
+        stats.sent(frames.len());
+        idle.touch();
+    }
 }
 
 /// Process complete replies directly from the decrypted read. Copy only a
@@ -325,9 +316,7 @@ async fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<Tc
         ));
     }
     if addrs.len() == 1 {
-        let s = timeout_at(deadline, crate::net::connect(addrs[0]))
-            .await
-            .map_err(timed_out)??;
+        let s = by(deadline, crate::net::connect(addrs[0])).await?;
         crate::net::tune_stream(&s);
         crate::net::enable_keepalive(&s);
         Ok(s)
@@ -356,9 +345,11 @@ async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStr
 
 /// Opens a tunnel, giving up at `deadline` wherever it got to.
 pub async fn open_by(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
-    timeout_at(deadline, open(profile, allow_vision, deadline))
-        .await
-        .unwrap_or_else(|elapsed| Err(timed_out(elapsed)))
+    by(deadline, open(profile, allow_vision, deadline)).await
+}
+
+async fn by<T>(deadline: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout_at(deadline, work).await.unwrap_or_else(|e| Err(timed_out(e)))
 }
 
 async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::Result<Opened> {
@@ -442,55 +433,31 @@ impl Opened {
     /// Whether the server still holds its side open. Session tickets may be
     /// waiting to be read, so this asks for the socket's state, not its data.
     pub fn is_live(&self) -> bool {
+        // Linux says when the other side is closed. Elsewhere that looks like
+        // data, so it takes a look at what is there.
         #[cfg(target_os = "linux")]
-        {
-            let mut fd = libc::pollfd {
-                fd: self.sock.as_raw_fd(),
-                events: libc::POLLRDHUP,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd for the duration of a call that does not block.
-            unsafe { libc::poll(&mut fd, 1, 0) == 0 }
-        }
+        const EVENTS: libc::c_short = libc::POLLRDHUP;
         #[cfg(not(target_os = "linux"))]
-        {
-            let mut fd = libc::pollfd {
-                fd: self.sock.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd for the duration of a nonblocking call.
-            let rc = unsafe { libc::poll(&mut fd, 1, 0) };
-            if rc < 0 {
-                return false;
-            }
-            if rc == 0 {
-                return true;
-            }
-            if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                return false;
-            }
-            let mut byte = 0_u8;
-            // SAFETY: 1-byte nonblocking peek does not consume unread session tickets.
-            let n = unsafe {
-                libc::recv(
-                    self.sock.as_raw_fd(),
-                    (&raw mut byte).cast(),
-                    1,
-                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
-                )
-            };
-            if n > 0 {
-                return true;
-            }
-            if n == 0 {
-                return false;
-            }
-            matches!(
-                io::Error::last_os_error().kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            )
+        const EVENTS: libc::c_short = libc::POLLIN;
+        let mut state = libc::pollfd {
+            fd: self.sock.as_raw_fd(),
+            events: EVENTS,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of a call that does not block.
+        let ready = unsafe { libc::poll(&mut state, 1, 0) };
+        if ready <= 0 || cfg!(target_os = "linux") {
+            return ready == 0;
         }
+        if state.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return false;
+        }
+        let mut byte = 0_u8;
+        let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+        // SAFETY: 1-byte nonblocking peek does not consume unread session tickets.
+        let n = unsafe { libc::recv(state.fd, (&raw mut byte).cast(), 1, flags) };
+        let later = [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted];
+        n > 0 || n < 0 && later.contains(&io::Error::last_os_error().kind())
     }
 
     /// Ends a tunnel that was never used: close_notify, then a FIN. Session
@@ -560,10 +527,7 @@ impl Opened {
             _ => &[][..],
         };
         let sent_initial = initial.len();
-        let write_res = timeout_at(deadline, tx.write_prefixed(&request, initial))
-            .await
-            .map_err(timed_out)
-            .and_then(|r| r);
+        let write_res = by(deadline, tx.write_prefixed(&request, initial)).await;
         drop(request);
         job.started(write_res).await?;
         dialer.stats.sent(sent_initial);
@@ -574,32 +538,30 @@ impl Opened {
             tx.set_vision(*uuid);
             tx.release_kernel();
         }
-        match job {
+        let r = match job {
             Job::Tcp {
                 local, initial, flow, ..
             } => {
-                let r = tokio::select! {
+                tokio::select! {
                     r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, flow, vision, std::mem::take(initial), sent_initial) => r,
                     _ = activity.idle_expired(opts.idle_timeout) => Err(if answered.get() {
                         io::ErrorKind::ConnectionAborted.into()
                     } else {
                         io::Error::new(io::ErrorKind::TimedOut, "no answer within the idle timeout")
                     })
-                };
-                if r.is_err() {
-                    crate::net::set_linger_zero(&sock);
-                    crate::net::set_linger_zero(local);
                 }
-                r
             }
             Job::Udp { send, answers } => {
-                let r = relay_udp(&mut rx, &mut tx, send, dest, answers, &dialer.stats, answered).await;
-                if r.is_err() {
-                    crate::net::set_linger_zero(&sock);
-                }
-                r
+                relay_udp(&mut rx, &mut tx, send, dest, answers, &dialer.stats, answered).await
+            }
+        };
+        if r.is_err() {
+            crate::net::set_linger_zero(&sock);
+            if let Job::Tcp { local, .. } = job {
+                crate::net::set_linger_zero(local);
             }
         }
+        r
     }
 }
 
@@ -630,15 +592,13 @@ async fn relay_tcp<'a>(
         flow.received(n);
     };
     let upload = async {
-        if sent_initial < initial.len() {
-            // Respect Vision's chunk limit if initial payload came from HTTP forward.
-            let mut rest = &initial[sent_initial..];
-            while !rest.is_empty() {
-                let n = rest.len().min(tx.max_chunk());
-                tx.write_chunk(&rest[..n]).await?;
-                count(n);
-                rest = &rest[n..];
-            }
+        // Respect Vision's chunk limit if initial payload came from HTTP forward.
+        let mut rest = &initial[sent_initial..];
+        while !rest.is_empty() {
+            let (chunk, later) = rest.split_at(rest.len().min(tx.max_chunk()));
+            tx.write_chunk(chunk).await?;
+            count(chunk.len());
+            rest = later;
         }
         drop(initial);
         if tx.send_from(local, count).await? {
@@ -687,38 +647,15 @@ async fn relay_tcp<'a>(
 async fn relay_udp(
     rx: &mut Rx<'_>,
     tx: &mut Tx<'_>,
-    send: &mut mpsc::Receiver<Datagrams>,
+    send: &mut mpsc::Receiver<UdpRequest>,
     dest: &Destination,
     answers: &Answers,
     stats: &ClientStats,
     answered: &Cell<bool>,
 ) -> io::Result<()> {
     let idle = Activity::new();
-    let upload = async {
-        let mut pending = None;
-        let max_batch = tx.max_chunk();
-        loop {
-            let packets = match pending.take() {
-                Some(p) => p,
-                None => match send.recv().await {
-                    Some(p) => p,
-                    None => return Ok(()),
-                },
-            };
-            let mut frame = packets.wire;
-            while frame.len() < max_batch {
-                let Ok(next) = send.try_recv() else { break };
-                if frame.len() + next.wire.len() > max_batch {
-                    pending = Some(next);
-                    break;
-                }
-                frame.extend_from_slice(&next.wire);
-            }
-            tx.write_chunk(&frame).await?;
-            stats.sent(frame.len());
-            idle.touch();
-        }
-    };
+    let last = RefCell::new(dest.clone());
+    let upload = send_datagrams(send, tx, &last, &idle, stats);
     let download = forward_answers(rx, answers, &idle, stats, answered, |bytes, answers| {
         let mut start = 0;
         while let Some(size) = bytes[start..].first_chunk() {

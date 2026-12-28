@@ -75,8 +75,8 @@ fn is_bittorrent(rule: &str) -> bool {
 }
 
 fn is_name(name: &str) -> bool {
-    let label = |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    name.split('.').all(label)
+    name.split('.')
+        .all(|label| !label.is_empty() && label.bytes().all(crate::dns::is_label_byte))
 }
 
 impl Rules {

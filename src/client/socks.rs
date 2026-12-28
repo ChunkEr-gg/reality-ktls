@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,9 +17,10 @@ use super::route::{Route, Routes};
 use super::stats::ClientStats;
 use super::tunnel::{self, Job, TcpReply};
 use super::{Event, LocalProxy, direct, tun};
+use crate::dns::is_label_byte;
 use crate::net::DualUdp;
 use crate::session::mux::codec;
-use crate::session::vless::Address;
+use crate::session::vless::{Address, destination};
 
 const MAX_UDP_DESTINATIONS: usize = 64;
 pub(super) const UDP_QUEUE: usize = 32;
@@ -81,13 +82,11 @@ async fn negotiate(local: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Res
     // Four header bytes, length, at least one domain byte, and port.
     let mut n = read_prefix(local, &mut buf[..8], 4).await?;
     if buf[0] != 5 || buf[2] != 0 {
-        reply(local, 1, None).await?;
-        return Ok(None);
+        return refuse(local, 1).await;
     }
     let command = buf[1];
     if !matches!(command, 1 | 3) {
-        reply(local, 7, None).await?;
-        return Ok(None);
+        return refuse(local, 7).await;
     }
     let end = match buf[3] {
         1 => 4 + 4 + 2,
@@ -98,76 +97,57 @@ async fn negotiate(local: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Res
                 n += 1;
             }
             if buf[4] == 0 {
-                reply(local, 1, None).await?;
-                return Ok(None);
+                return refuse(local, 1).await;
             }
             5 + usize::from(buf[4]) + 2
         }
-        _ => {
-            reply(local, 8, None).await?;
-            return Ok(None);
-        }
+        _ => return refuse(local, 8).await,
     };
     local.read_exact(&mut buf[n..end]).await?;
-    let Some((dest, _)) = parse_destination(&buf[3..end]) else {
-        reply(local, 1, None).await?;
-        return Ok(None);
-    };
-    if command == 1 && dest.1 == 0 {
-        reply(local, 1, None).await?;
-        return Ok(None);
+    match parse_destination(&buf[3..end]) {
+        Some((dest, _)) if command != 1 || dest.1 != 0 => Ok(Some((command, dest))),
+        _ => refuse(local, 1).await,
     }
-    Ok(Some((command, dest)))
+}
+
+async fn refuse<T>(local: &mut (impl AsyncWrite + Unpin), status: u8) -> io::Result<Option<T>> {
+    reply(local, status, None).await?;
+    Ok(None)
 }
 
 /// Parse a SOCKS5 destination starting at ATYP.
 fn parse_destination(buf: &[u8]) -> Option<(Destination, usize)> {
-    let &atyp = buf.first()?;
-    match atyp {
+    let (atyp, rest) = buf.split_first()?;
+    let (address, rest) = match atyp {
         1 => {
-            let b: &[u8; 6] = buf.get(1..7)?.try_into().ok()?;
-            let ip = Ipv4Addr::from([b[0], b[1], b[2], b[3]]);
-            let port = u16::from_be_bytes([b[4], b[5]]);
-            Some(((Address::V4(ip), port), 7))
+            let (ip, rest) = rest.split_first_chunk::<4>()?;
+            (Address::V4((*ip).into()), rest)
         }
         4 => {
-            let b: &[u8; 18] = buf.get(1..19)?.try_into().ok()?;
-            let ip: [u8; 16] = b[..16].try_into().ok()?;
-            let port = u16::from_be_bytes([b[16], b[17]]);
-            Some(((Address::V6(Ipv6Addr::from(ip)), port), 19))
+            let (ip, rest) = rest.split_first_chunk::<16>()?;
+            (Address::V6((*ip).into()), rest)
         }
         3 => {
-            let len = usize::from(*buf.get(1)?);
-            if len == 0 {
-                return None;
-            }
-            let host = buf.get(2..2 + len)?;
-            if !host
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            {
-                return None;
-            }
-            let port_bytes = buf.get(2 + len..4 + len)?;
-            let name = std::str::from_utf8(host).ok()?.to_owned();
-            let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
-            Some(((Address::Domain(name), port), 4 + len))
+            let (len, rest) = rest.split_first()?;
+            let (host, rest) = rest.split_at_checked(usize::from(*len))?;
+            (Address::Domain(host_name(host)?.to_owned()), rest)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let (port, rest) = rest.split_first_chunk()?;
+    Some(((address, u16::from_be_bytes(*port)), buf.len() - rest.len()))
+}
+
+/// The name of a host as an app wrote it, if it can be one.
+pub(super) fn host_name(host: &[u8]) -> Option<&str> {
+    let valid = !host.is_empty() && host.iter().all(|&b| b == b'.' || is_label_byte(b));
+    std::str::from_utf8(host).ok().filter(|_| valid)
 }
 
 pub async fn reply(sock: &mut (impl AsyncWrite + Unpin), status: u8, bound: Option<SocketAddr>) -> io::Result<()> {
-    let Some(bound) = bound else {
-        return sock.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-    };
-    let mut bytes = Vec::with_capacity(22);
-    bytes.extend_from_slice(&[5, status, 0]);
-    let (address, port) = match bound {
-        SocketAddr::V4(a) => (Address::V4(*a.ip()), a.port()),
-        SocketAddr::V6(a) => (Address::V6(*a.ip()), a.port()),
-    };
-    encode_destination(&mut bytes, &address, port);
+    let bound = bound.unwrap_or((Ipv4Addr::UNSPECIFIED, 0).into());
+    let mut bytes = vec![5, status, 0];
+    encode_destination(&mut bytes, &destination(bound));
     sock.write_all(&bytes).await
 }
 
@@ -175,12 +155,12 @@ pub async fn reply(sock: &mut (impl AsyncWrite + Unpin), status: u8, bound: Opti
 pub(super) fn datagram(dest: &Destination, data: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(3 + 19 + data.len());
     bytes.extend_from_slice(&[0; 3]);
-    encode_destination(&mut bytes, &dest.0, dest.1);
+    encode_destination(&mut bytes, dest);
     bytes.extend_from_slice(data);
     bytes
 }
 
-fn encode_destination(bytes: &mut Vec<u8>, address: &Address, port: u16) {
+fn encode_destination(bytes: &mut Vec<u8>, (address, port): &Destination) {
     match address {
         Address::V4(ip) => {
             bytes.push(1);
@@ -302,7 +282,7 @@ impl AnswerBatch {
     /// Each reply has its own SOCKS5 header naming where it came from.
     pub(super) fn add(&mut self, from: &Destination, data: &[u8]) {
         self.datagrams.extend_from_slice(&[0; 3]);
-        encode_destination(&mut self.datagrams, &from.0, from.1);
+        encode_destination(&mut self.datagrams, from);
         self.datagrams.extend_from_slice(data);
         self.ends.push(self.datagrams.len());
     }
@@ -395,10 +375,6 @@ impl Datagrams {
         (Self { wire, stride, prefix }, count)
     }
 
-    pub(super) fn payload_len(&self) -> usize {
-        self.stride - self.prefix
-    }
-
     /// Rebuild just the first Keep as a New, including the GlobalID.
     pub(super) fn open_xudp(&self, dest: &Destination, global: &[u8; 8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire.len() + global.len());
@@ -414,7 +390,7 @@ impl Datagrams {
     }
 }
 
-type UdpRequest = (Destination, Datagrams);
+pub(super) type UdpRequest = (Destination, Datagrams);
 
 impl App {
     pub(super) fn new(ip: IpAddr, port: u16, xudp: bool, routes: &Arc<Routes>, stats: &Arc<ClientStats>) -> Self {
@@ -491,8 +467,11 @@ impl App {
 }
 
 /// Queues a datagram for a tunnel, or drops it if the tunnel is behind. Gives
-/// it back if the tunnel is gone.
-pub(super) async fn offer<T>(tunnel: &mpsc::Sender<T>, datagram: T) -> Result<(), T> {
+/// it back if there is none, or no more.
+pub(super) async fn offer<T>(tunnel: Option<&mpsc::Sender<T>>, datagram: T) -> Result<(), T> {
+    let Some(tunnel) = tunnel else {
+        return Err(datagram);
+    };
     let datagram = match tunnel.try_send(datagram) {
         // A burst can fill the queue before the tunnel has had a chance to run.
         Err(TrySendError::Full(datagram)) => {
@@ -512,7 +491,7 @@ pub(super) async fn offer<T>(tunnel: &mpsc::Sender<T>, datagram: T) -> Result<()
 /// others here so closing any tunnel returns a slot, even the first one.
 #[derive(Default)]
 struct UdpTargets {
-    senders: HashMap<Destination, mpsc::Sender<Datagrams>>,
+    senders: HashMap<Destination, mpsc::Sender<UdpRequest>>,
     extra: Vec<OwnedSemaphorePermit>,
 }
 
@@ -522,12 +501,7 @@ impl UdpTargets {
         self.extra.truncate(self.senders.len().saturating_sub(1));
     }
 
-    fn open(
-        &mut self,
-        dest: &Destination,
-        first: Datagrams,
-        limit: &Arc<Semaphore>,
-    ) -> Option<mpsc::Receiver<Datagrams>> {
+    fn open(&mut self, first: UdpRequest, limit: &Arc<Semaphore>) -> Option<mpsc::Receiver<UdpRequest>> {
         // A packet can run before the join notification of a closed tunnel.
         self.prune();
         if self.senders.len() >= MAX_UDP_DESTINATIONS {
@@ -536,9 +510,10 @@ impl UdpTargets {
         if !self.senders.is_empty() {
             self.extra.push(Arc::clone(limit).try_acquire_owned().ok()?);
         }
+        let dest = first.0.clone();
         let (sender, receiver) = mpsc::channel(UDP_QUEUE);
         sender.try_send(first).expect("empty UDP queue");
-        self.senders.insert(dest.clone(), sender);
+        self.senders.insert(dest, sender);
         Some(receiver)
     }
 }
@@ -617,47 +592,38 @@ pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &L
             };
             direct.send(dest, data, &mut tasks).await;
         }
-        for (dest, data) in pending.tunnel.drain(..) {
-            if opts.xudp {
-                let request = match &xudp_tx {
-                    Some(tx) => match offer(tx, (dest, data)).await {
-                        Ok(()) => continue,
-                        Err(request) => request,
-                    },
-                    None => (dest, data),
-                };
-                let (tx, rx) = mpsc::channel(XUDP_QUEUE);
-                let _ = tx.try_send(request);
-                xudp_tx = Some(tx);
-                let answers = Answers::new(back, source, &app.flows);
-                let dialer = Arc::clone(&proxy.dialer);
-                let report = Arc::clone(&proxy.report);
-                tasks.spawn_local(async move {
-                    if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
-                        report(Event::SessionError(format!("{label} XUDP tunnel: {e}")));
-                    }
-                });
-                continue;
-            }
-
-            let data = match targets.senders.get(&dest) {
-                Some(tx) => match offer(tx, data).await {
-                    Ok(()) => continue,
-                    Err(data) => data,
-                },
-                None => data,
+        for request in pending.tunnel.drain(..) {
+            let tunnel = match opts.xudp {
+                true => xudp_tx.as_ref(),
+                false => targets.senders.get(&request.0),
             };
-            let Some(send) = targets.open(&dest, data, &proxy.limit) else {
+            let Err(request) = offer(tunnel, request).await else {
                 continue;
             };
             let answers = Answers::new(back, source, &app.flows);
             let dialer = Arc::clone(&proxy.dialer);
             let report = Arc::clone(&proxy.report);
-            tasks.spawn_local(async move {
-                if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, answers }, &dest).await {
-                    report(Event::SessionError(format!("{label} UDP tunnel: {e}")));
-                }
-            });
+            let failed = move |kind, e| report(Event::SessionError(format!("{label} {kind} tunnel: {e}")));
+            if opts.xudp {
+                let (tx, rx) = mpsc::channel(XUDP_QUEUE);
+                let _ = tx.try_send(request);
+                xudp_tx = Some(tx);
+                tasks.spawn_local(async move {
+                    if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
+                        failed("XUDP", e);
+                    }
+                });
+            } else {
+                let dest = request.0.clone();
+                let Some(send) = targets.open(request, &proxy.limit) else {
+                    continue;
+                };
+                tasks.spawn_local(async move {
+                    if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, answers }, &dest).await {
+                        failed("UDP", e);
+                    }
+                });
+            }
         }
     }
 }
@@ -694,6 +660,7 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     #[test]
     fn simultaneous_answers_never_share_an_in_flight_buffer() {
@@ -733,16 +700,14 @@ mod tests {
             (1, Address::Domain("a".repeat(255)), 65535),
         ] {
             let mut wire = vec![5, 2, 2, 0, 5, command, 0];
-            encode_destination(&mut wire, &addr, port);
+            let dest = (addr, port);
+            encode_destination(&mut wire, &dest);
             let end = wire.len();
             wire.extend_from_slice(b"application");
             for split in 0..=end {
                 let input = wire[..split].chain(&wire[split..]);
                 let mut socket = tokio::io::join(input, Vec::new());
-                assert_eq!(
-                    negotiate(&mut socket).await.unwrap(),
-                    Some((command, (addr.clone(), port)))
-                );
+                assert_eq!(negotiate(&mut socket).await.unwrap(), Some((command, dest.clone())));
                 assert_eq!(socket.writer(), &[5, 0]);
                 let mut payload = Vec::new();
                 socket.read_to_end(&mut payload).await.unwrap();
@@ -901,13 +866,13 @@ mod tests {
         ] {
             let dest = (addr, 53);
             let mut head = vec![0; 3];
-            encode_destination(&mut head, &dest.0, 53);
+            encode_destination(&mut head, &dest);
             for n in [0, 2, 1200, tunnel::MAX_XUDP_PAYLOAD] {
                 let packets: Vec<_> = (0..64).map(|i| [&head[..], &vec![i; n]].concat()).collect();
                 let batch: Vec<_> = packets.iter().map(|p| (p.as_slice(), peer)).collect();
                 let (data, count) = Datagrams::take(&batch, head.len(), Some(&dest));
                 assert!(count == 1 || data.wire.len() <= tunnel::MAX_XUDP_PAYLOAD);
-                assert_eq!(data.payload_len(), n);
+                assert_eq!(data.stride - data.prefix, n);
                 let mut expected = Vec::new();
                 let mut opened = Vec::new();
                 for (i, (packet, _)) in batch[..count].iter().enumerate() {
