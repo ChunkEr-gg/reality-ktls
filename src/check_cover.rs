@@ -64,33 +64,17 @@ pub struct Own<'a> {
 
 impl Own<'_> {
     fn is_self(&self, a: SocketAddr) -> bool {
-        let a_ip = a.ip().to_canonical();
-        let target_is_local = match a_ip {
-            // Connecting to 0.0.0.0 / [::] on Linux targets loopback of that family.
-            std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback() || self.addrs.contains(a_ip),
-            std::net::IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback() || self.addrs.contains(a_ip),
-        };
-        self.listen.iter().any(|l| {
-            if l.port() != a.port() {
-                return false;
-            }
-            let l_ip = l.ip().to_canonical();
-            if l_ip == a_ip {
-                return true;
-            }
-            match l_ip {
-                // Dual-stack `[::]` covers both IPv4 and IPv6 local addresses.
-                std::net::IpAddr::V6(v6) if v6.is_unspecified() => target_is_local,
-                // `0.0.0.0` covers IPv4 local addresses only.
-                std::net::IpAddr::V4(v4) if v4.is_unspecified() => a_ip.is_ipv4() && target_is_local,
-                std::net::IpAddr::V4(v4) if v4.is_loopback() => {
-                    matches!(a_ip, std::net::IpAddr::V4(t) if t.is_unspecified())
-                }
-                std::net::IpAddr::V6(v6) if v6.is_loopback() => {
-                    matches!(a_ip, std::net::IpAddr::V6(t) if t.is_unspecified())
-                }
-                _ => false,
-            }
+        let to = a.ip().to_canonical();
+        // Connecting to 0.0.0.0 / [::] on Linux targets loopback of that family.
+        let is_local = to.is_unspecified() || to.is_loopback() || self.addrs.contains(to);
+        self.listen.iter().filter(|l| l.port() == a.port()).any(|l| {
+            let ip = l.ip().to_canonical();
+            let same_family = ip.is_ipv4() == to.is_ipv4();
+            ip == to
+                // Dual-stack `[::]` covers both IPv4 and IPv6 local addresses,
+                // `0.0.0.0` IPv4 ones only.
+                || (ip.is_unspecified() && is_local && (ip.is_ipv6() || same_family))
+                || (ip.is_loopback() && to.is_unspecified() && same_family)
         })
     }
 }
@@ -98,43 +82,33 @@ impl Own<'_> {
 /// Every configured cover with every SNI a client may send to it (`sni`
 /// overrides the names).
 pub fn targets_from_config(r: &crate::config::Reality, sni: Option<&str>) -> Vec<Target> {
-    let names: Vec<String> = match sni {
-        Some(s) => vec![s.to_owned()],
+    let names: Vec<&str> = match sni {
+        Some(s) => vec![s],
         None => r
             .server_names
             .iter()
+            .map(String::as_str)
             .filter(|n| !n.starts_with("*."))
-            .cloned()
             .collect(),
     };
     let mut targets = Vec::new();
     for cover in &r.covers {
-        if names.is_empty() {
-            // Only wildcards: use the cover's own DNS name, or synthesize a
-            // concrete subdomain from the first wildcard when the cover is an IP.
-            let host = crate::config::split_host_port(cover)
-                .map(|(h, _)| h)
-                .unwrap_or_default();
-            let fallback_sni = if host.parse::<std::net::IpAddr>().is_ok() {
-                r.server_names
-                    .iter()
-                    .find_map(|n| n.strip_prefix("*."))
-                    .map(|suffix| format!("www.{suffix}"))
-                    .unwrap_or_else(|| host.to_owned())
-            } else {
-                host.to_owned()
-            };
-            targets.push(Target {
-                addr: cover.clone(),
-                sni: fallback_sni,
-            });
+        let target = |sni: String| Target {
+            addr: cover.clone(),
+            sni,
+        };
+        if !names.is_empty() {
+            targets.extend(names.iter().map(|n| target((*n).to_owned())));
+            continue;
         }
-        for n in &names {
-            targets.push(Target {
-                addr: cover.clone(),
-                sni: n.clone(),
-            });
-        }
+        // Only wildcards: use the cover's own DNS name, or synthesize a
+        // concrete subdomain from the first wildcard when the cover is an IP.
+        let host = crate::config::split_host_port(cover).map_or("", |(h, _)| h);
+        let wildcard = r.server_names.iter().find_map(|n| n.strip_prefix("*."));
+        targets.push(target(match wildcard {
+            Some(suffix) if host.parse::<std::net::IpAddr>().is_ok() => format!("www.{suffix}"),
+            _ => host.to_owned(),
+        }));
     }
     targets
 }
@@ -202,35 +176,43 @@ fn probe(
     provider: &Arc<CryptoProvider>,
 ) -> Vec<Line> {
     let mut out = Vec::new();
+    if let Err(end) = examine(t, own, verifier, provider, &mut out) {
+        out.push(line(Verdict::Fail, end));
+    }
+    out
+}
+
+/// Adds a line for each check. The error is a failure that leaves nothing
+/// more to check.
+fn examine(
+    t: &Target,
+    own: &Own,
+    verifier: Option<&Arc<dyn ServerCertVerifier>>,
+    provider: &Arc<CryptoProvider>,
+    out: &mut Vec<Line>,
+) -> Result<(), String> {
     // The server's cover dial spends one budget on the lookup and the
     // connects together; so does this check.
     let deadline = Instant::now() + crate::reality::cover::CONNECT_TIMEOUT;
-    let addrs: Vec<SocketAddr> = match t.addr.to_socket_addrs() {
-        Ok(a) => a.collect(),
-        Err(e) => {
-            out.push(line(Verdict::Fail, format!("does not resolve: {e}")));
-            return out;
-        }
-    };
+    let addrs: Vec<SocketAddr> = t
+        .addr
+        .to_socket_addrs()
+        .map_err(|e| format!("does not resolve: {e}"))?
+        .collect();
     if addrs.is_empty() {
-        out.push(line(Verdict::Fail, "resolves to no address"));
-        return out;
+        return Err("resolves to no address".into());
     }
     let list = addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", ");
     if addrs.iter().any(|a| own.is_self(*a)) {
-        out.push(line(
-            Verdict::Fail,
-            format!("is this server's own listening address ({list}); the cover would loop back here"),
+        return Err(format!(
+            "is this server's own listening address ({list}); the cover would loop back here"
         ));
-        return out;
     }
     out.push(line(Verdict::Ok, format!("resolves to {list}")));
 
     // The server tries the addresses in order too, so one that fails only
     // costs time; it is worth a warning, not a failure.
-    let Some((first, sock, rtt)) = connect_any(&addrs, deadline, &mut out) else {
-        return out;
-    };
+    let (first, sock, rtt) = connect_any(&addrs, deadline, out)?;
     let ms = rtt.as_millis();
     out.push(if rtt > FAR {
         line(
@@ -244,43 +226,29 @@ fn probe(
         line(Verdict::Ok, format!("connect {ms} ms"))
     });
 
+    let trusting = |sock| handshake(sock, &t.sni, no_verify(provider), provider);
     let conn = match verifier {
+        None => trusting(sock),
         Some(verifier) => match handshake(sock, &t.sni, Arc::clone(verifier), provider) {
-            Ok(c) => {
-                out.push(line(
-                    Verdict::Ok,
-                    format!("certificate is trusted and valid for {}", t.sni),
-                ));
-                c
+            Ok(conn) => {
+                let text = format!("certificate is trusted and valid for {}", t.sni);
+                out.push(line(Verdict::Ok, text));
+                Ok(conn)
             }
-            Err(e) => {
-                let is_cert_err = e
-                    .get_ref()
-                    .and_then(|r| r.downcast_ref::<rustls::Error>())
-                    .is_some_and(|re| matches!(re, rustls::Error::InvalidCertificate(_)));
-                if !is_cert_err {
-                    out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
-                    return out;
-                }
+            Err(e)
+                if matches!(
+                    e.get_ref().and_then(|e| e.downcast_ref()),
+                    Some(rustls::Error::InvalidCertificate(_))
+                ) =>
+            {
                 out.push(line(Verdict::Fail, format!("certificate: {e}")));
                 // Run the remaining checks anyway, without trust.
-                match connect(first, IO_TIMEOUT).and_then(|s| handshake(s, &t.sni, no_verify(provider), provider)) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
-                        return out;
-                    }
-                }
+                connect(first, IO_TIMEOUT).and_then(trusting)
             }
+            Err(e) => Err(e),
         },
-        None => match handshake(sock, &t.sni, no_verify(provider), provider) {
-            Ok(c) => c,
-            Err(e) => {
-                out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
-                return out;
-            }
-        },
-    };
+    }
+    .map_err(|e| format!("TLS handshake: {e}"))?;
 
     out.push(match conn.protocol_version() {
         Some(ProtocolVersion::TLSv1_3) => line(Verdict::Ok, "TLS 1.3"),
@@ -332,19 +300,19 @@ fn probe(
             }
         }
     });
-    out
+    Ok(())
 }
 
 /// Connects to the first address that answers, with the time that took,
 /// trying them in order until `deadline` as the server's cover dial does.
 /// Addresses that fail before it are warned about; if all fail, or the
 /// deadline passes first (a slow lookup, or an address that drops SYNs),
-/// that is the verdict.
+/// that is the error.
 fn connect_any(
     addrs: &[SocketAddr],
     deadline: Instant,
     out: &mut Vec<Line>,
-) -> Option<(SocketAddr, TcpStream, Duration)> {
+) -> Result<(SocketAddr, TcpStream, Duration), String> {
     let mut failed = Vec::new();
     for &addr in addrs {
         let started = Instant::now();
@@ -355,14 +323,10 @@ fn connect_any(
             } else {
                 format!("the lookup and {}", failed.join(", "))
             };
-            out.push(line(
-                Verdict::Fail,
-                format!(
-                    "connect: the server gives a cover {} s to resolve and connect, and {spent} used it up",
-                    crate::reality::cover::CONNECT_TIMEOUT.as_secs()
-                ),
+            return Err(format!(
+                "connect: the server gives a cover {} s to resolve and connect, and {spent} used it up",
+                crate::reality::cover::CONNECT_TIMEOUT.as_secs()
             ));
-            return None;
         }
         match connect(addr, left.min(IO_TIMEOUT)) {
             Ok(s) => {
@@ -376,13 +340,12 @@ fn connect_any(
                         ),
                     ));
                 }
-                return Some((addr, s, rtt));
+                return Ok((addr, s, rtt));
             }
             Err(e) => failed.push(format!("{addr} ({e})")),
         }
     }
-    out.push(line(Verdict::Fail, format!("connect failed: {}", failed.join(", "))));
-    None
+    Err(format!("connect failed: {}", failed.join(", ")))
 }
 
 fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
@@ -766,8 +729,8 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
         assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Warn && l.text.contains(&dead_addr.to_string())));
 
         let mut out = Vec::new();
-        assert!(connect_any(&[dead_addr], Instant::now() + IO_TIMEOUT, &mut out).is_none());
-        assert!(matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail));
+        assert!(connect_any(&[dead_addr], Instant::now() + IO_TIMEOUT, &mut out).is_err());
+        assert!(out.is_empty(), "the failure says it all");
     }
 
     /// An address that drops SYNs uses up the budget the server gives a
@@ -792,13 +755,9 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
             Instant::now() + Duration::from_millis(300),
             &mut out,
         );
-        assert!(got.is_none(), "the live address comes too late");
+        let failure = got.expect_err("the live address comes too late");
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(
-            matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail && l.text.contains("used it up")),
-            "{:?}",
-            out.iter().map(|l| &l.text).collect::<Vec<_>>()
-        );
+        assert!(failure.contains("used it up") && out.is_empty(), "{failure}");
         drop(fillers);
     }
 
@@ -807,9 +766,7 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
     fn a_spent_budget_fails_before_connecting() {
         let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut out = Vec::new();
-        assert!(connect_any(&[live.local_addr().unwrap()], Instant::now(), &mut out).is_none());
-        assert!(
-            matches!(out.as_slice(), [l] if l.verdict == Verdict::Fail && l.text.contains("the lookup used it up"))
-        );
+        let failure = connect_any(&[live.local_addr().unwrap()], Instant::now(), &mut out).unwrap_err();
+        assert!(failure.contains("the lookup used it up") && out.is_empty(), "{failure}");
     }
 }
