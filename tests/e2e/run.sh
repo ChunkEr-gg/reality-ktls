@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# reality-ktls v2 end-to-end checks against the built-in and Xray-core clients.
+# reality-ktls end-to-end checks against the built-in and Xray-core clients.
 # One public port carries REALITY (SNI cover.test), kTLS (SNI test.vless.local)
 # and the cover fallback (anything else).
 #   XRAY    Xray-core binary (default: xray on PATH)

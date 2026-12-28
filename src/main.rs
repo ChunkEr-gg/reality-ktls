@@ -1,4 +1,4 @@
-//! reality-ktls v2: one :443 socket serving VLESS over REALITY + Vision and
+//! reality-ktls: one :443 socket serving VLESS over REALITY + Vision and
 //! over kernel TLS, with every non-client handed to a cover or fallback.
 
 mod arrivals;

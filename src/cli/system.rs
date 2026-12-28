@@ -506,9 +506,9 @@ pub const HOOK_BIN_PATH: &str = "/usr/local/libexec/reality-ktls/reality-ktls";
 /// The binary the certbot hook (run as root) should use. It is always an
 /// executable copy that only root can replace: `BIN_PATH` when it is free in
 /// a root-controlled directory, or already this build and safe; otherwise a
-/// dedicated copy at `HOOK_BIN_PATH`, so another install at `BIN_PATH` (a v1
-/// unit runs it with its own config) is never replaced, and a user's
-/// checkout is never run.
+/// dedicated copy at `HOOK_BIN_PATH`, so another install at `BIN_PATH` (a unit
+/// with its own config may run it) is never replaced, and a user's checkout
+/// is never run.
 pub fn binary_for_hook() -> Res<PathBuf> {
     let me = Path::new(RUNNING_IMAGE);
     match hook_binary(me, Path::new(BIN_PATH), Path::new(HOOK_BIN_PATH), &root_only) {
