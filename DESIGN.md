@@ -540,7 +540,12 @@ stalls or a session ends early.
   failure. The lookup runs on if a dial gives up; after 5 s without an answer,
   new dials start another. A dial that finds the addresses older than 30 s has
   them looked up again in the background, and a failed dial discards only the
-  list it used.
+  list it used. A resolver can fall silent while the host is well, so the last
+  addresses stay in use until a lookup finds others: a lookup that fails has them
+  as its result, and a dial waits 1 s for one that is late, unless a dial to them
+  has failed. With TUN the client looks its server up before the device is switched
+  on. After that the system only has placeholders, and the resolvers nearby may
+  not answer the client itself.
 - Cover-relay limit (`server.rs`): a second resizable `Limiter` of half of
   `max_connections` (at least 1), taken with `try_admit` before a cover is dialled and
   held for the whole splice. With none free the client is reset at once

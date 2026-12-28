@@ -175,6 +175,11 @@ connect to it, the client goes to the *name*, so the rules see it and the server
 Your network's own names are still answered by its resolver, which hears only of names that
 go there directly.
 
+**The server's own name** is looked up before the device is switched on, and again while it is
+used. If your network's DNS stops answering, the client goes on with the last address it
+found. `no address for the server` in the log means that it has never found one: check the
+name in the link, and whether other programs find it without the client.
+
 Things to know:
 
 - **What stays outside:** computers on your own subnet, multicast, and anything that is

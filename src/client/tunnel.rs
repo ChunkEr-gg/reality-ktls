@@ -326,7 +326,11 @@ async fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<Tc
 }
 
 async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStream, Option<Arc<[SocketAddr]>>)> {
-    let (addrs, from_cache) = profile.addrs.get(deadline).await?;
+    let find = async || {
+        let found = profile.addrs.get(deadline).await;
+        found.map_err(|e| io::Error::new(e.kind(), format!("no address for the server: {e}")))
+    };
+    let (addrs, from_cache) = find().await?;
     match connect_addrs(&addrs, deadline).await {
         Ok(sock) => Ok((sock, from_cache.then_some(addrs))),
         Err(error) if from_cache => {
@@ -336,7 +340,7 @@ async fn dial_server(profile: &Profile, deadline: Instant) -> io::Result<(TcpStr
             if Instant::now() >= deadline {
                 return Err(error);
             }
-            let (fresh, _) = profile.addrs.get(deadline).await?;
+            let (fresh, _) = find().await?;
             Ok((connect_addrs(&fresh, deadline).await?, None))
         }
         Err(error) => Err(error),
@@ -840,6 +844,19 @@ mod tests {
             assert_eq!((tunnel.keys.rx.aead, tunnel.keys.tx.aead), (cheapest, cheapest));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn an_error_says_that_it_is_about_the_name_of_the_server() {
+        let link = "vless://eeeeeeee-1111-4111-8111-111111111111@server.test:443/?sni=server.test&security=tls";
+        let mut profile = Profile::parse(link, Some(&"cd".repeat(32))).unwrap();
+        // No resolver has to be asked to know that there is none.
+        profile.addrs = crate::host::HostAddrs::new("no\0name", 443);
+        let error = open(&profile, false, Instant::now() + Duration::from_secs(5))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().starts_with("no address for the server: "), "{error}");
     }
 
     #[tokio::test]

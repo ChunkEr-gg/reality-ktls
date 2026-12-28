@@ -170,6 +170,9 @@ impl Tun {
         let mut stack = Stack::new(self.shared, addresses, proxy, threads);
         let (v4, v6) = (accept(listeners.next()), accept(listeners.next()));
         let switch_on = async {
+            // Later the system asks the device, and the client can only ask the
+            // resolvers it knows of. They may not answer it.
+            proxy.dialer.find_server().await;
             let done = tokio::task::spawn_blocking(self.ready).await;
             done.map_err(io::Error::other)?.map_err(io::Error::other)?;
             check(&self.name).await?;

@@ -38,7 +38,7 @@ ROUTERS = ("192.168.1.1", "192.168.2.1")
 ECHO, BULK = 7, 9
 A, TXT, AAAA = 1, 16, 28
 # The resolver nearby has its own idea of where the site is.
-LIES = {"site.test": "66.6.6.6", "direct.test": DIRECT, "nas.lan": ROUTERS[0]}
+LIES = {"site.test": "66.6.6.6", "direct.test": DIRECT, "nas.lan": ROUTERS[0], "server.test": SERVER}
 TRUTH = {"site.test": SITE, "direct.test": "66.6.6.6", "blocked.test": BLOCKED, "open.test": DIRECT}
 # Wants a password, which the real one here does not.
 SUDO = """#!/bin/sh
@@ -159,9 +159,12 @@ def ask(host, size=100):
 
 
 def tie(sock, device):
-    """Has a socket use this interface, as the client does it on a Mac."""
-    ip_bound_if = 25
-    sock.setsockopt(socket.IPPROTO_IP, ip_bound_if, socket.if_nametoindex(device))
+    """Has a socket use this interface, as the client does it."""
+    if sys.platform == "darwin":
+        ip_bound_if = 25
+        sock.setsockopt(socket.IPPROTO_IP, ip_bound_if, socket.if_nametoindex(device))
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
 
 
 def question(name, kind, server, limit=5, device=None):
@@ -283,8 +286,8 @@ def home(work, binary, pin, user):
         assert reach(SITE) == reach(SITE_V6) == ask("direct.test") == "direct", "this test is broken"
         before = state()
 
-        def client(*options, expect=0):
-            process = start(binary, "client", "--link-file", work / "link", "--tls-pin", pin,
+        def client(*options, link="link", expect=0):
+            process = start(binary, "client", "--link-file", work / link, "--tls-pin", pin,
                             "--listen", "127.0.0.1:1080", "--tun", *options, stderr=subprocess.PIPE, text=True, user=user,
                             env={"PATH": os.environ["PATH"], "HOME": str(work)})
             lines = []
@@ -413,6 +416,20 @@ def home(work, binary, pin, user):
         Path("/proc/sys/net/ipv4/conf/all/rp_filter").write_text(before[2])
         is_undone()
         print("PASS the routes go away without the helper, too", flush=True)
+
+        # The one nearby is all there is to ask for the server, and it falls
+        # silent as soon as the device is there.
+        process = client(link="named")
+        silent = ("INPUT", "-i", "router0", "-p", "udp", "--dport", "53", "-j", "DROP")
+        run(*outside, "iptables", "-A", *silent)
+        with contextlib.suppress(TimeoutError):
+            raise AssertionError(question("server.test", A, ROUTERS[0], 1, "eth0"))
+        assert reach(SITE) == ask(SITE) == reach("site.test") == "server"
+        run(*outside, "iptables", "-D", *silent)
+        process.send_signal(signal.SIGINT)
+        assert process.wait(10) == 0
+        is_undone()
+        print("PASS a silent resolver does not keep the client from its server", flush=True)
 
         ip("link", "add", "vpn0", "type", "dummy")
         ip("link", "set", "vpn0", "up")
@@ -662,7 +679,8 @@ def main():
             f'[[users]]\nname = "test"\nuuid = "{USER}"\n')
         if sys.platform == "darwin":
             return here(work, binary, pin, settings_of_mac)
-        (work / "link").write_text(run(binary, "share", "-c", work / "server.toml", "test", "--address", SERVER))
+        for link, address in (("link", SERVER), ("named", "server.test")):
+            (work / link).write_text(run(binary, "share", "-c", work / "server.toml", "test", "--address", address))
         settings = work / ".config/reality-ktls"
         settings.mkdir(parents=True)
         (settings / "client.toml").write_text("[settings]\ncheck_updates = false\n")

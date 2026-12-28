@@ -36,6 +36,8 @@ const TICK: Duration = Duration::from_millis(500);
 /// before it ages out: one tick to notice, one for the handshake.
 const STALE: Duration = Duration::from_secs(2);
 const _: () = assert!(STALE.as_millis() + 2 * TICK.as_millis() <= LIFE.as_millis());
+/// How long to wait for the address of the server before anybody needs it.
+const FIND: Duration = Duration::from_secs(3);
 /// How long past demand counts.
 const MEMORY: Duration = Duration::from_secs(30);
 /// Pause in opening spares after a tunnel could not be opened.
@@ -272,6 +274,12 @@ impl Dialer {
             }
         };
         opened?.adopt(allow_vision)
+    }
+
+    /// Has the server's name looked up before a tunnel needs it. Waits only a
+    /// moment: without an answer that tunnel tries again.
+    pub async fn find_server(&self) {
+        let _ = self.profile.addrs.get(Instant::now() + FIND).await;
     }
 
     /// Call this when the network is another one.

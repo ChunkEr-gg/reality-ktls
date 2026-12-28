@@ -1,6 +1,9 @@
 //! The addresses of a host that this process itself dials again and again: a
 //! cover, or the server a client uses. They come from the system resolver, so
 //! `/etc/hosts` and search domains apply.
+//!
+//! A resolver can fall silent while the host is as well as ever. So the last
+//! addresses stay in use until there are others (RFC 8767 has the same idea).
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -22,6 +25,8 @@ const REFRESH_AGE: Duration = Duration::from_secs(30);
 /// How long new dials join a lookup that has no answer yet. A call to the
 /// system resolver cannot be stopped, so this also limits how many can hang.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a dial waits for new addresses if there are old ones to try.
+const OLD_DELAY: Duration = Duration::from_secs(1);
 
 /// The list itself also tells which lookup a dial used: a later one can have
 /// the same addresses.
@@ -36,18 +41,34 @@ struct Inner {
     port: u16,
     /// Literal endpoints never expire or need a new address list per dial.
     literal: Option<Addrs>,
-    latest: Mutex<Option<Arc<Lookup>>>,
+    known: Mutex<Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    latest: Option<Arc<Lookup>>,
+    /// What the last lookup that worked has found.
+    last: Option<Addrs>,
+    /// A dial to `last` has failed since.
+    doubted: bool,
 }
 
 /// Runs in a task of its own, whatever happens to the dials that wait for it.
 struct Lookup {
     started: Instant,
+    /// Since when there is no answer. Others may have been asked before.
+    silent_since: Instant,
     answer: SetOnce<Answer>,
 }
 
 enum Join {
     Cached(Addrs),
-    Pending(Arc<Lookup>, bool),
+    Pending {
+        lookup: Arc<Lookup>,
+        shared: bool,
+        /// Addresses to use if the answer takes too long.
+        old: Option<Addrs>,
+    },
 }
 
 struct Answer {
@@ -68,11 +89,33 @@ impl Answer {
 }
 
 impl Lookup {
-    fn new(answer: Option<Answer>) -> Arc<Self> {
+    fn new(answer: Option<Answer>, silent_since: Option<Instant>) -> Arc<Self> {
+        let started = Instant::now();
         Arc::new(Self {
-            started: Instant::now(),
+            started,
+            silent_since: silent_since.unwrap_or(started),
             answer: SetOnce::new_with(answer),
         })
+    }
+}
+
+impl Known {
+    /// What a lookup comes to: if it failed, the last addresses once more.
+    fn learn(&mut self, found: io::Result<Addrs>) -> Answer {
+        let found = match (found, &self.last) {
+            (Err(_), Some(last)) => Ok(Arc::clone(last)),
+            (found, _) => found,
+        };
+        if let Ok(addrs) = &found {
+            self.last = Some(Arc::clone(addrs));
+            self.doubted = false;
+        }
+        Answer::new(found)
+    }
+
+    /// Addresses that are worth a try before there are new ones.
+    fn old(&self) -> Option<Addrs> {
+        self.last.clone().filter(|_| !self.doubted)
     }
 }
 
@@ -86,12 +129,12 @@ impl HostAddrs {
                     .parse::<IpAddr>()
                     .ok()
                     .map(|ip| Arc::from([SocketAddr::new(ip, port)])),
-                latest: Mutex::new(None),
+                known: Mutex::default(),
             }),
         }
     }
 
-    /// The addresses, and whether another dial had them looked up.
+    /// The addresses, and whether they were there before this dial.
     pub async fn get(&self, deadline: Instant) -> io::Result<(Addrs, bool)> {
         self.get_with(deadline, || Arc::clone(&self.inner).look_up()).await
     }
@@ -104,15 +147,21 @@ impl HostAddrs {
         if let Some(literal) = &inner.literal {
             return Ok((Arc::clone(literal), false));
         }
-        let (lookup, shared) = match inner.join(look_up) {
+        let (lookup, shared, old) = match inner.join(look_up) {
             Join::Cached(addrs) => return Ok((addrs, true)),
-            Join::Pending(lookup, shared) => (lookup, shared),
+            Join::Pending { lookup, shared, old } => (lookup, shared, old),
+        };
+        let until = match &old {
+            Some(_) => deadline.min(lookup.silent_since + OLD_DELAY),
+            None => deadline,
         };
         let answer = match lookup.answer.get() {
             Some(answer) => answer,
-            None => timeout_at(deadline, lookup.answer.wait())
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))?,
+            None => match (timeout_at(until, lookup.answer.wait()).await, old) {
+                (Ok(answer), _) => answer,
+                (Err(_), Some(old)) => return Ok((old, true)),
+                (Err(_), None) => return Err(io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out")),
+            },
         };
         let addrs = answer
             .addrs
@@ -121,21 +170,26 @@ impl HostAddrs {
         Ok((addrs, shared))
     }
 
-    /// Drops the addresses `used` by a dial that failed. Newer ones stay.
+    /// Has the addresses `used` by a dial that failed looked up again. Newer
+    /// ones stay.
     pub fn forget(&self, used: &Addrs) {
         if self.inner.literal.is_some() {
             return;
         }
-        self.inner.latest().take_if(|lookup| {
+        let mut known = self.inner.known();
+        known.latest.take_if(|lookup| {
             let addrs = lookup.answer.get().and_then(|answer| answer.addrs.as_ref().ok());
             addrs.is_some_and(|addrs| Arc::ptr_eq(addrs, used))
         });
+        if known.last.as_ref().is_some_and(|last| Arc::ptr_eq(last, used)) {
+            known.doubted = true;
+        }
     }
 }
 
 impl Inner {
-    fn latest(&self) -> MutexGuard<'_, Option<Arc<Lookup>>> {
-        lock(&self.latest)
+    fn known(&self) -> MutexGuard<'_, Known> {
+        lock(&self.known)
     }
 
     /// A cache hit needs just the address list and one sample of its age.
@@ -144,8 +198,9 @@ impl Inner {
     where
         F: Future<Output = io::Result<Addrs>> + Send + 'static,
     {
-        let mut latest = self.latest();
-        if let Some(lookup) = latest.as_ref() {
+        let mut known = self.known();
+        let mut silent_since = None;
+        if let Some(lookup) = &known.latest {
             if let Some(answer) = lookup.answer.get() {
                 let age = answer.at.elapsed();
                 if age < TTL
@@ -154,30 +209,45 @@ impl Inner {
                     let addrs = Arc::clone(addrs);
                     if age >= REFRESH_AGE && !answer.refreshed.swap(true, Ordering::Relaxed) {
                         let old = Arc::clone(lookup);
-                        drop(latest);
+                        drop(known);
                         tokio::spawn(Arc::clone(self).refresh(old));
                     }
                     return Join::Cached(addrs);
                 }
             } else if lookup.started.elapsed() < PATIENCE {
-                return Join::Pending(Arc::clone(lookup), true);
+                return Join::Pending {
+                    lookup: Arc::clone(lookup),
+                    shared: true,
+                    old: known.old(),
+                };
+            } else {
+                silent_since = Some(lookup.silent_since);
             }
         }
-        let lookup = Lookup::new(None);
-        *latest = Some(Arc::clone(&lookup));
-        drop(latest);
-        let (running, answer) = (Arc::clone(&lookup), look_up());
-        tokio::spawn(async move { running.answer.set(Answer::new(answer.await)) });
-        Join::Pending(lookup, false)
+        let lookup = Lookup::new(None, silent_since);
+        known.latest = Some(Arc::clone(&lookup));
+        let old = known.old();
+        drop(known);
+        let (inner, running, answer) = (Arc::clone(self), Arc::clone(&lookup), look_up());
+        tokio::spawn(async move {
+            let found = answer.await;
+            let answer = inner.known().learn(found);
+            running.answer.set(answer)
+        });
+        Join::Pending {
+            lookup,
+            shared: false,
+            old,
+        }
     }
 
-    /// Replaces `old`, unless a dial has done so already. If the lookup fails,
-    /// `old` serves out its time.
+    /// Replaces `old`, unless a dial has done so already.
     async fn refresh(self: Arc<Self>, old: Arc<Lookup>) {
-        let answer = Answer::new(Arc::clone(&self).look_up().await);
-        let mut latest = self.latest();
-        if answer.addrs.is_ok() && latest.as_ref().is_some_and(|lookup| Arc::ptr_eq(lookup, &old)) {
-            *latest = Some(Lookup::new(Some(answer)));
+        let found = Arc::clone(&self).look_up().await;
+        let mut known = self.known();
+        if known.latest.as_ref().is_some_and(|lookup| Arc::ptr_eq(lookup, &old)) {
+            let answer = known.learn(found);
+            known.latest = Some(Lookup::new(Some(answer), None));
         }
     }
 
@@ -203,11 +273,14 @@ mod tests {
         Instant::now() + Duration::from_secs(5)
     }
 
+    fn latest(host: &HostAddrs) -> Arc<Lookup> {
+        host.inner.known().latest.clone().unwrap()
+    }
+
     /// Whether a background lookup replaces `old`.
-    async fn replaced(host: &HostAddrs, old: &Addrs) -> bool {
+    async fn replaced(host: &HostAddrs, old: &Arc<Lookup>) -> bool {
         for _ in 0..200 {
-            let latest = host.inner.latest().clone().unwrap();
-            if !Arc::ptr_eq(latest.answer.get().unwrap().addrs.as_ref().unwrap(), old) {
+            if !Arc::ptr_eq(&latest(host), old) {
                 return true;
             }
             // Real time: the lookup runs on a thread of its own.
@@ -300,35 +373,121 @@ mod tests {
     async fn addresses_in_use_are_looked_up_again_without_a_wait() {
         let host = HostAddrs::new("localhost", 443);
         let (old, _) = host.get(soon()).await.unwrap();
+        let first = latest(&host);
         tokio::time::advance(REFRESH_AGE - Duration::from_secs(1)).await;
         host.get(soon()).await.unwrap();
-        assert!(!replaced(&host, &old).await, "too early");
+        assert!(!replaced(&host, &first).await, "too early");
         tokio::time::advance(Duration::from_secs(1)).await;
         let (same, cached) = host.get(soon()).await.unwrap();
         assert!(cached && Arc::ptr_eq(&same, &old));
-        assert!(replaced(&host, &old).await);
+        assert!(replaced(&host, &first).await);
         // The new ones have a life of their own.
         tokio::time::advance(TTL - Duration::from_secs(1)).await;
         assert!(host.get(soon()).await.unwrap().1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_refresh_that_fails_or_comes_late_changes_nothing() {
+    async fn a_refresh_that_fails_keeps_the_addresses() {
+        let old = addrs("192.0.2.1:443");
         let host = HostAddrs::new("no\0name", 443);
-        let old: Addrs = Arc::from(["192.0.2.1:443".parse::<SocketAddr>().unwrap()]);
-        let answered = Lookup::new(Some(Answer::new(Ok(Arc::clone(&old)))));
-        *host.inner.latest() = Some(Arc::clone(&answered));
+        let found = Arc::clone(&old);
+        host.get_with(soon(), async move || Ok(found)).await.unwrap();
+        let first = latest(&host);
         tokio::time::advance(REFRESH_AGE).await;
-        assert!(Arc::ptr_eq(&host.get(soon()).await.unwrap().0, &old));
-        assert!(!replaced(&host, &old).await);
-        assert!(host.get(soon()).await.unwrap().1, "still served");
-        tokio::time::advance(TTL - REFRESH_AGE).await;
-        assert!(host.get(soon()).await.is_err(), "but not past its time");
+        assert!(host.get(soon()).await.unwrap().1);
+        assert!(replaced(&host, &first).await);
+        // They last as long as new ones, so nobody has to wait next time.
+        tokio::time::advance(TTL - Duration::from_secs(1)).await;
+        let (same, cached) = host.get(soon()).await.unwrap();
+        assert!(cached && Arc::ptr_eq(&same, &old));
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_comes_late_changes_nothing() {
+        let old = Answer::new(Ok(addrs("192.0.2.1:443")));
+        let answered = Lookup::new(Some(old), None);
         let host = HostAddrs::new("localhost", 443);
         let new = host.get(soon()).await.unwrap().0;
         Arc::clone(&host.inner).refresh(answered).await;
         assert!(Arc::ptr_eq(&host.get(soon()).await.unwrap().0, &new));
+    }
+
+    fn addrs(text: &str) -> Addrs {
+        Arc::from([text.parse::<SocketAddr>().unwrap()])
+    }
+
+    /// A host that had these addresses when it was last looked up, a while ago.
+    async fn known(old: &Addrs) -> HostAddrs {
+        let host = HostAddrs::new("a.example", 443);
+        let old = Arc::clone(old);
+        host.get_with(soon(), async move || Ok(old)).await.unwrap();
+        tokio::time::advance(TTL).await;
+        host
+    }
+
+    async fn silence() -> io::Result<Addrs> {
+        tokio::time::sleep(PATIENCE).await;
+        Err(io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_addresses_stay_in_use_if_a_lookup_fails() {
+        let old = addrs("192.0.2.1:443");
+        let host = known(&old).await;
+        let fail = async || Err(io::Error::other("dns failure"));
+        assert!(Arc::ptr_eq(&host.get_with(soon(), fail).await.unwrap().0, &old));
+        let not_again = || -> std::future::Pending<_> { panic!("it was looked up just now") };
+        assert!(Arc::ptr_eq(&host.get_with(soon(), not_again).await.unwrap().0, &old));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dials_do_not_wait_for_a_silent_resolver_if_they_know_addresses() {
+        let old = addrs("192.0.2.1:443");
+        for hangs in [false, true] {
+            let host = known(&old).await;
+            let mut waits = Vec::new();
+            for _ in 0..40 {
+                let start = Instant::now();
+                let (used, cached) = if hangs {
+                    host.get_with(soon(), std::future::pending).await.unwrap()
+                } else {
+                    host.get_with(soon(), silence).await.unwrap()
+                };
+                assert!(cached && Arc::ptr_eq(&used, &old));
+                waits.push(start.elapsed());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            assert!(waits[0] <= Duration::from_millis(1001), "{waits:?}");
+            assert!(waits[1..].iter().all(Duration::is_zero), "{waits:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_comes_late_is_for_the_next_dial() {
+        let (old, new) = (addrs("192.0.2.1:443"), addrs("192.0.2.2:443"));
+        let host = known(&old).await;
+        let slow = || {
+            let new = Arc::clone(&new);
+            async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(new)
+            }
+        };
+        assert!(Arc::ptr_eq(&host.get_with(soon(), slow).await.unwrap().0, &old));
+        // It does not work, so now an answer is worth the wait.
+        host.forget(&old);
+        assert!(Arc::ptr_eq(&host.get_with(soon(), slow).await.unwrap().0, &new));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn addresses_that_failed_are_tried_again_if_there_are_no_others() {
+        let old = addrs("192.0.2.1:443");
+        let host = known(&old).await;
+        host.forget(&old);
+        let deadline = Instant::now() + 2 * PATIENCE;
+        let start = Instant::now();
+        assert!(Arc::ptr_eq(&host.get_with(deadline, silence).await.unwrap().0, &old));
+        assert!(start.elapsed() >= PATIENCE);
     }
 
     #[tokio::test]
@@ -342,7 +501,7 @@ mod tests {
             let (again, cached) = host.get(soon()).await.unwrap();
             assert!(!cached);
             assert!(Arc::ptr_eq(&addrs, &again));
-            assert!(host.inner.latest().is_none());
+            assert!(host.inner.known().latest.is_none());
         }
     }
 }
