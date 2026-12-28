@@ -25,7 +25,7 @@ use crate::ktls::sol::{self, Direction, KernelCaps};
 use crate::tls::record::{
     self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, RecordError, Sealer, Version,
 };
-use crate::util::{spare, turn};
+use crate::util::{checked, spare, turn};
 
 /// Initial receive buffer size: fits VLESS headers and small requests without
 /// zero-filling a full batch on short connections.
@@ -204,12 +204,7 @@ pub fn shutdown_write(sock: &TcpStream) {
 pub(super) fn try_shutdown_write(sock: &TcpStream) -> io::Result<()> {
     // SAFETY: shutdown(2) on a descriptor we borrow; it only changes socket
     // state and never invalidates the fd.
-    let rc = unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_WR) };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    checked(unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_WR) }).map(drop)
 }
 
 enum RxMode {

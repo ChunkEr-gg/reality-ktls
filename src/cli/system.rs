@@ -11,6 +11,7 @@ use super::files;
 use super::term::Res;
 use crate::net::Reload;
 pub use crate::util::is_root;
+use crate::util::lock;
 
 pub const SERVICE: &str = "reality-ktls";
 pub const ACCOUNT: &str = "reality-ktls";
@@ -75,7 +76,7 @@ fn foreground_status(command: &mut Command) -> Res<std::process::ExitStatus> {
     // The signal disposition is shared by every thread. Overlapping calls
     // could otherwise restore SIG_IGN after the last child exits.
     static FOREGROUND: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = FOREGROUND.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock(&FOREGROUND);
     // SAFETY: changing a signal disposition; restored below.
     let old = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     // SAFETY: only async-signal-safe calls between fork and exec. An ignored

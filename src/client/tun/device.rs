@@ -6,6 +6,10 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
+#[cfg(target_os = "macos")]
+use crate::net::close_on_exec;
+use crate::util::checked;
+
 /// What macOS puts before each packet: the family of its addresses.
 const PREFIX: usize = if cfg!(target_os = "macos") { 4 } else { 0 };
 
@@ -16,7 +20,7 @@ impl Device {
     pub fn new(fd: OwnedFd) -> io::Result<Self> {
         // SAFETY: the descriptor is ours, and the call takes no memory.
         let done = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-        check(done).map(|_| Device(fd))
+        checked(done).map(|_| Device(fd))
     }
 
     /// Takes the next packet that the system sends.
@@ -25,10 +29,7 @@ impl Device {
         let mut parts = [IoSliceMut::new(&mut prefix), IoSliceMut::new(packet)];
         // SAFETY: `IoSliceMut` has the layout of `iovec`, and the parts
         // outlive the call.
-        let n = unsafe { libc::readv(self.0.as_raw_fd(), parts.as_mut_ptr().cast(), 2) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let n = checked(unsafe { libc::readv(self.0.as_raw_fd(), parts.as_mut_ptr().cast(), 2) })?;
         Ok((n as usize).saturating_sub(PREFIX))
     }
 
@@ -52,13 +53,6 @@ impl AsFd for Device {
     }
 }
 
-fn check(result: libc::c_int) -> io::Result<libc::c_int> {
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(result)
-}
-
 /// Makes a device with a name of its own. It exists for as long as somebody
 /// has the descriptor. Only the administrator may do this.
 #[cfg(target_os = "linux")]
@@ -73,7 +67,7 @@ pub fn create() -> io::Result<(OwnedFd, String)> {
     }
     request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
     // SAFETY: it reads and writes one `ifreq`.
-    check(unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF as _, &raw mut request) })?;
+    checked(unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF as _, &raw mut request) })?;
     // SAFETY: the system ends the name with a zero.
     let name = unsafe { CStr::from_ptr(request.ifr_name.as_ptr()) };
     Ok((file.into(), name.to_string_lossy().into_owned()))
@@ -82,11 +76,10 @@ pub fn create() -> io::Result<(OwnedFd, String)> {
 #[cfg(target_os = "macos")]
 pub fn create() -> io::Result<(OwnedFd, String)> {
     // SAFETY: the call takes no memory.
-    let fd = check(unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) })?;
+    let fd = checked(unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) })?;
     // SAFETY: it was just opened, and nobody else has it.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: the call takes no memory.
-    check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    close_on_exec(&fd)?;
     let mut info = libc::ctl_info {
         ctl_id: 0,
         ctl_name: [0; 96],
@@ -95,7 +88,7 @@ pub fn create() -> io::Result<(OwnedFd, String)> {
         *to = *from as libc::c_char;
     }
     // SAFETY: it reads and writes one `ctl_info`.
-    check(unsafe { libc::ioctl(fd.as_raw_fd(), libc::CTLIOCGINFO, &raw mut info) })?;
+    checked(unsafe { libc::ioctl(fd.as_raw_fd(), libc::CTLIOCGINFO, &raw mut info) })?;
     let address = libc::sockaddr_ctl {
         sc_len: size_of::<libc::sockaddr_ctl>() as libc::c_uchar,
         sc_family: libc::AF_SYSTEM as libc::c_uchar,
@@ -106,7 +99,7 @@ pub fn create() -> io::Result<(OwnedFd, String)> {
         sc_reserved: [0; 5],
     };
     // SAFETY: a valid address of the stated size.
-    check(unsafe {
+    checked(unsafe {
         libc::connect(
             fd.as_raw_fd(),
             (&raw const address).cast(),
@@ -116,7 +109,7 @@ pub fn create() -> io::Result<(OwnedFd, String)> {
     let mut name = [0_u8; libc::IFNAMSIZ];
     let mut length = name.len() as libc::socklen_t;
     // SAFETY: a buffer and its length for the duration of the call.
-    check(unsafe {
+    checked(unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
             libc::SYSPROTO_CONTROL,

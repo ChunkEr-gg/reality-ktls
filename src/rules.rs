@@ -210,8 +210,7 @@ impl Rules {
                 if self.nets_v4 == Nets::default() {
                     return None;
                 }
-                let embedded = net::embedded_v4s(a);
-                embedded.as_slice().iter().find_map(|&v4| self.ip_v4(v4))
+                net::embedded_v4s(a).find_map(|v4| self.ip_v4(v4))
             }
         }
     }

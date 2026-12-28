@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 
 use crate::net;
-use crate::util::turn;
+use crate::util::{checked, turn};
 
 /// How long a stream rests at most. The timer adds up to 1 ms.
 const REST: Duration = Duration::from_millis(1);
@@ -131,8 +131,8 @@ pub fn try_read(sock: &TcpStream, buf: &mut [u8], look: bool) -> io::Result<usiz
     }
     // macOS holds back less than the low-water mark without MSG_DONTWAIT.
     // SAFETY: recv writes at most `buf.len()` bytes to `buf`.
-    let n = unsafe { libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
-    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+    checked(unsafe { libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) })
+        .map(|n| n as usize)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -22,7 +22,8 @@ use super::takeover::Takeover;
 use super::{Setup, device, network};
 use crate::client::config_dir;
 use crate::client::programs::{self, Runner};
-use crate::util::{SYSTEM_PATH, is_root, private_dir, utility_thread};
+use crate::net::close_on_exec;
+use crate::util::{SYSTEM_PATH, checked, is_root, lock, private_dir, utility_thread};
 
 /// After `client` on the command line. The path of a socket follows.
 pub const COMMAND: &str = "tun-helper";
@@ -77,10 +78,7 @@ fn detach(socket: &str) -> Result<(), String> {
         .stderr(Stdio::null());
     // SAFETY: `setsid` may be called between fork and exec.
     unsafe {
-        helper.pre_exec(|| match libc::setsid() {
-            -1 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
-        });
+        helper.pre_exec(|| checked(libc::setsid()).map(drop));
     }
     helper
         .spawn()
@@ -191,11 +189,10 @@ fn hand_over(to: &UnixStream, device: OwnedFd, words: &str) -> io::Result<()> {
             .write_unaligned(device.as_raw_fd());
         libc::sendmsg(to.as_raw_fd(), &raw const message, 0)
     };
-    match usize::try_from(sent) {
-        Ok(n) if n == words.len() => Ok(()),
-        Ok(_) => Err(io::ErrorKind::WriteZero.into()),
-        Err(_) => Err(io::Error::last_os_error()),
+    if checked(sent)? as usize != words.len() {
+        return Err(io::ErrorKind::WriteZero.into());
     }
+    Ok(())
 }
 
 /// Takes the first line from the other side, with the descriptor if there is
@@ -211,10 +208,7 @@ fn take_over(from: &UnixStream) -> io::Result<(String, Option<OwnedFd>)> {
     // SAFETY: the buffers outlive the call. The descriptor in the header, if
     // there is one, is new and belongs to nobody else.
     let (n, device) = unsafe {
-        let n = libc::recvmsg(from.as_raw_fd(), &raw mut message, 0);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let n = checked(libc::recvmsg(from.as_raw_fd(), &raw mut message, 0))?;
         let head = libc::CMSG_FIRSTHDR(&raw const message);
         let is_ours =
             !head.is_null() && (*head).cmsg_level == libc::SOL_SOCKET && (*head).cmsg_type == libc::SCM_RIGHTS;
@@ -225,8 +219,7 @@ fn take_over(from: &UnixStream) -> io::Result<(String, Option<OwnedFd>)> {
         (n as usize, device)
     };
     if let Some(device) = &device {
-        // SAFETY: the call takes no memory.
-        unsafe { libc::fcntl(device.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let _ = close_on_exec(device);
     }
     let words = String::from_utf8_lossy(&words[..n]);
     Ok((words.trim_end().into(), device))
@@ -253,10 +246,6 @@ struct Helper {
     is_up: bool,
     /// Of what a Mac would keep if the helper failed to clean up.
     record: Option<Record>,
-}
-
-fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
-    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Link {

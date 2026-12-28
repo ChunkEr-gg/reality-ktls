@@ -3,12 +3,34 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Where the programs of the system are, and nothing that a user could have
 /// put in their way. The last place is that of NixOS.
 pub const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
+
+/// What a system call returned, or its error.
+pub fn checked<T: Default + PartialOrd>(result: T) -> std::io::Result<T> {
+    if result < T::default() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+/// A panic elsewhere does not make what is behind a lock useless.
+pub fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn read<T>(what: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    what.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn write<T>(what: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    what.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
@@ -124,7 +146,7 @@ fn open_log(cfg: &LogFile) -> std::io::Result<std::fs::File> {
 /// same path is how a reload picks up a file moved away by logrotate.
 pub fn set_log_file(file: Option<&LogFile>) -> Result<(), String> {
     let sink = file.map(Sink::open).transpose()?;
-    let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = lock(&SINK);
     HAS_LOG_FILE.store(sink.is_some(), Ordering::Release);
     *g = sink;
     Ok(())
@@ -206,7 +228,7 @@ impl Sink {
 /// the line still reaches stderr.
 pub fn emit(line: &str) {
     if HAS_LOG_FILE.load(Ordering::Acquire) {
-        let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = lock(&SINK);
         if let Some(sink) = g.as_mut() {
             let mut stamped = String::with_capacity(26 + line.len());
             write_rfc3339(&mut stamped, std::time::SystemTime::now());

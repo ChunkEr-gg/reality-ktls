@@ -17,7 +17,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
-use crate::util::turn;
+use crate::util::{checked, read, turn, write};
 
 /// Addresses the server itself owns (all interfaces), refreshed periodically,
 /// so authenticated users cannot hairpin into local services.
@@ -33,9 +33,7 @@ impl Default for LocalAddrs {
 
 impl LocalAddrs {
     pub fn new() -> Self {
-        let me = Self {
-            addrs: RwLock::new(Vec::new()),
-        };
+        let me = Self::with_addrs(Vec::new());
         me.refresh();
         me
     }
@@ -51,36 +49,17 @@ impl LocalAddrs {
     /// list is kept.
     pub fn refresh(&self) {
         if let Some(list) = read_interface_addrs() {
-            let mut g = match self.addrs.write() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *g = list;
+            *write(&self.addrs) = list;
         }
     }
 
     /// The current list.
     pub fn addrs(&self) -> Vec<IpAddr> {
-        match self.addrs.read() {
-            Ok(g) => g.clone(),
-            Err(p) => p.into_inner().clone(),
-        }
+        read(&self.addrs).clone()
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let g = match self.addrs.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        g.contains(&ip)
-    }
-
-    fn contains_any(&self, ips: &[IpAddr], allow_private: bool) -> bool {
-        let g = match self.addrs.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        ips.iter().any(|c| !(allow_private && c.is_loopback()) && g.contains(c))
+        read(&self.addrs).contains(&ip)
     }
 }
 
@@ -95,20 +74,8 @@ fn read_interface_addrs() -> Option<Vec<IpAddr>> {
     while !cur.is_null() {
         // SAFETY: `cur` is a node of the list returned by getifaddrs, valid until freeifaddrs.
         let ifa = unsafe { &*cur };
-        let sa = ifa.ifa_addr;
-        if !sa.is_null() {
-            // SAFETY: `sa` is non-null and points at a sockaddr whose family tells its real type.
-            let family = unsafe { (*sa).sa_family } as i32;
-            if family == libc::AF_INET {
-                // SAFETY: AF_INET sockaddrs are at least sizeof(sockaddr_in) long.
-                let s: libc::sockaddr_in = unsafe { std::ptr::read_unaligned(sa.cast()) };
-                out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(s.sin_addr.s_addr))));
-            } else if family == libc::AF_INET6 {
-                // SAFETY: AF_INET6 sockaddrs are at least sizeof(sockaddr_in6) long.
-                let s: libc::sockaddr_in6 = unsafe { std::ptr::read_unaligned(sa.cast()) };
-                out.push(IpAddr::V6(Ipv6Addr::from(s.sin6_addr.s6_addr)));
-            }
-        }
+        // SAFETY: null, or an address of the kind its family says.
+        out.extend(unsafe { read_sockaddr(ifa.ifa_addr) }.map(|addr| addr.ip()));
         cur = ifa.ifa_next;
     }
     // SAFETY: `head` came from a successful getifaddrs and is freed exactly once.
@@ -120,129 +87,97 @@ fn read_interface_addrs() -> Option<Vec<IpAddr>> {
 // Address policy
 // ---------------------------------------------------------------------------
 
-fn v4_from_halves(hi: u16, lo: u16) -> Ipv4Addr {
-    Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
-}
-
-/// Stack-backed list of IPv4 addresses embedded inside one IPv6 address.
-pub struct EmbeddedV4 {
-    addrs: [Ipv4Addr; 4],
-    len: usize,
-}
-
-impl EmbeddedV4 {
-    fn new() -> Self {
-        Self {
-            addrs: [Ipv4Addr::UNSPECIFIED; 4],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, addr: Ipv4Addr) {
-        if self.len < self.addrs.len() {
-            self.addrs[self.len] = addr;
-            self.len += 1;
-        }
-    }
-
-    pub fn as_slice(&self) -> &[Ipv4Addr] {
-        &self.addrs[..self.len]
-    }
-}
-
-/// IPv4 addresses embedded in an IPv6 address by any known transition scheme.
-pub fn embedded_v4s(ip: Ipv6Addr) -> EmbeddedV4 {
+/// The IPv4 addresses in an IPv6 address, by any known transition scheme.
+pub fn embedded_v4s(ip: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
     let s = ip.segments();
-    let mut out = EmbeddedV4::new();
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        out.push(v4);
-        return out;
-    }
-    // ::/96 IPv4-compatible
-    if s[..6] == [0; 6] {
-        out.push(v4_from_halves(s[6], s[7]));
-    }
-    // ::ffff:0:a.b.c.d IPv4-translated (SIIT)
-    if s[..4] == [0; 4] && s[4] == 0xffff && s[5] == 0 {
-        out.push(v4_from_halves(s[6], s[7]));
-    }
-    // 64:ff9b::/96 NAT64
-    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        out.push(v4_from_halves(s[6], s[7]));
-    }
-    // 2002::/16 6to4
-    if s[0] == 0x2002 {
-        out.push(v4_from_halves(s[1], s[2]));
-    }
-    // 2001::/32 Teredo: client IPv4 is the bitwise NOT of the last 32 bits;
-    // the Teredo server IPv4 sits in bits 32..64.
-    if s[0] == 0x2001 && s[1] == 0 {
-        out.push(v4_from_halves(!s[6], !s[7]));
-        out.push(v4_from_halves(s[2], s[3]));
-    }
-    // ISATAP: interface identifier 0000:5efe:a.b.c.d or 0200:5efe:a.b.c.d
-    if (s[4] & !0x0200) == 0 && s[5] == 0x5efe {
-        out.push(v4_from_halves(s[6], s[7]));
-    }
-    out
+    let v4 = |high: u16, low: u16| Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
+    let at_the_end = matches!(
+        s,
+        [0, 0, 0, 0, 0, 0xffff, ..] // ::ffff:0:0/96 IPv4-mapped
+            | [0, 0, 0, 0, 0, 0, ..] // ::/96 IPv4-compatible
+            | [0, 0, 0, 0, 0xffff, 0, ..] // ::ffff:0:a.b.c.d IPv4-translated (SIIT)
+            | [0x64, 0xff9b, 0, 0, 0, 0, ..] // 64:ff9b::/96 NAT64
+            | [.., 0 | 0x0200, 0x5efe, _, _] // ISATAP: interface identifier 0000:5efe or 0200:5efe
+    );
+    // 2002::/16
+    let is_6to4 = s[0] == 0x2002;
+    // 2001::/32: the server is in bits 32..64, the client is the bitwise NOT
+    // of the last 32.
+    let is_teredo = s[0] == 0x2001 && s[1] == 0;
+    [
+        is_6to4.then(|| v4(s[1], s[2])),
+        is_teredo.then(|| v4(!s[6], !s[7])),
+        is_teredo.then(|| v4(s[2], s[3])),
+        at_the_end.then(|| v4(s[6], s[7])),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The address itself and every IPv4 address in it.
+fn forms(ip: IpAddr) -> impl Iterator<Item = IpAddr> {
+    let embedded = match ip {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => Some(embedded_v4s(v6)),
+    };
+    std::iter::once(ip).chain(embedded.into_iter().flatten().map(IpAddr::V4))
 }
 
 fn range_blocked_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 0 // 0.0.0.0/8
-        || o[0] == 10
-        || o[0] == 127
-        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT
-        || (o[0] == 169 && o[1] == 254)
-        || (o[0] == 172 && (o[1] & 0xf0) == 16)
-        || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
-        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 relay anycast
-        || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking
-        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
-        || o[0] >= 224 // multicast, reserved, broadcast
+    matches!(
+        ip.octets(),
+        [0 | 10 | 127, ..]
+            | [100, 64..=127, ..] // CGNAT
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            | [192, 0, 0, _] // 192.0.0.0/24 IETF
+            | [192, 0, 2, _] // TEST-NET-1
+            | [192, 88, 99, _] // 6to4 relay anycast
+            | [198, 18 | 19, ..] // benchmarking
+            | [198, 51, 100, _] // TEST-NET-2
+            | [203, 0, 113, _] // TEST-NET-3
+            | [224..=255, ..] // multicast, reserved, broadcast
+    )
 }
 
 fn range_blocked_v6(ip: Ipv6Addr) -> bool {
-    if embedded_v4s(ip).as_slice().iter().copied().any(range_blocked_v4) {
-        return true;
-    }
-    let s = ip.segments();
-    ip.is_unspecified()
+    embedded_v4s(ip).any(range_blocked_v4)
+        || ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
-        || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) // 64:ff9b:1::/48
-        || (s[0], s[1], s[2], s[3]) == (0x100, 0, 0, 0) // 100::/64 discard-only
-        || (s[0] == 0x2001 && s[1] < 0x200) // 2001::/23 IETF protocol assignments
-        || (s[0] == 0x2001 && s[1] == 0xdb8) // documentation
-        || (s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 documentation
-        || s[0] == 0x5f00 // 5f00::/16 SRv6 SIDs
-        || (s[0] & 0xfe00) == 0xfc00 // ULA
-        || (s[0] & 0xffc0) == 0xfe80 // link-local
-        || (s[0] & 0xffc0) == 0xfec0 // site-local
+        || matches!(
+            ip.segments(),
+            [0x64, 0xff9b, 1, ..] // 64:ff9b:1::/48
+                | [0x100, 0, 0, 0, ..] // 100::/64 discard-only
+                | [0x2001, 0..=0x1ff, ..] // 2001::/23 IETF protocol assignments
+                | [0x2001, 0xdb8, ..] // documentation
+                | [0x3fff, 0..=0xfff, ..] // 3fff::/20 documentation
+                | [0x5f00, ..] // 5f00::/16 SRv6 SIDs
+                | [0xfc00..=0xfdff, ..] // ULA
+                | [0xfe80..=0xfebf, ..] // link-local
+                | [0xfec0..=0xfeff, ..] // site-local
+        )
+}
+
+fn range_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => range_blocked_v4(ip),
+        IpAddr::V6(ip) => range_blocked_v6(ip),
+    }
 }
 
 /// Whether an address is no destination on the internet. A server that keeps
 /// its users out of private networks refuses all of these.
 #[cfg(feature = "client")]
 pub fn is_private(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => range_blocked_v4(ip),
-        IpAddr::V6(ip) => range_blocked_v6(ip),
-    }
+    range_blocked(ip.to_canonical())
 }
 
 /// Linux also routes unspecified addresses to loopback on connect. Check
 /// transition addresses against the same IPv4 destination policy.
 pub fn targets_monitor(target: SocketAddr, monitor: SocketAddr) -> bool {
-    if target.port() != monitor.port() {
-        return false;
-    }
-    let matches = |ip: IpAddr| ip == monitor.ip() || ip.is_unspecified();
-    matches(target.ip())
-        || matches!(target.ip(), IpAddr::V6(v6) if embedded_v4s(v6).as_slice().iter().any(|v4| matches(IpAddr::V4(*v4))))
+    target.port() == monitor.port() && forms(target.ip()).any(|ip| ip == monitor.ip() || ip.is_unspecified())
 }
 
 /// Whether a destination is refused: unless `allow_private`, every
@@ -252,47 +187,24 @@ pub fn targets_monitor(target: SocketAddr, monitor: SocketAddr) -> bool {
 /// these, 6to4/Teredo embedding private IPv4, discard-only 100::/64) and
 /// always the server's own addresses.
 pub fn is_blocked(ip: IpAddr, allow_private: bool, local: &LocalAddrs) -> bool {
-    // The address itself plus every IPv4 address it embeds (stack-allocated).
-    let mut candidates = [ip; 5];
-    let mut len = 1;
-    if let IpAddr::V6(v6) = ip {
-        for &v4 in embedded_v4s(v6).as_slice() {
-            candidates[len] = IpAddr::V4(v4);
-            len += 1;
-        }
-    }
-    let candidates = &candidates[..len];
-    // Loopback is "own" only when private destinations are refused anyway.
-    let own = local.contains_any(candidates, allow_private);
     // Link-local service endpoints, carrier NAT and cloud control planes must
     // stay unreachable even on deployments which opt into LAN access.
-    let infrastructure = candidates.iter().any(|addr| match addr {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_link_local() || (a == 100 && (64..128).contains(&b)) || v4.octets() == [168, 63, 129, 16]
-        }
-        IpAddr::V6(v6) => {
-            v6.is_unicast_link_local()
-                || matches!(
-                    v6.segments(),
-                    [0xfd00, 0x0ec2, ..]
-                        | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x254]
-                        // RFC 8215 Local-Use NAT64 can embed IPv4 at multiple
-                        // prefix lengths (/32../96), so block unconditionally.
-                        | [0x0064, 0xff9b, 1, ..]
-                )
-        }
-    });
-    if own || infrastructure {
-        return true;
-    }
-    if allow_private {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => range_blocked_v4(v4),
-        IpAddr::V6(v6) => range_blocked_v6(v6),
-    }
+    let infrastructure = |addr| match addr {
+        IpAddr::V4(v4) => matches!(v4.octets(), [169, 254, ..] | [100, 64..=127, ..] | [168, 63, 129, 16]),
+        IpAddr::V6(v6) => matches!(
+            v6.segments(),
+            [0xfe80..=0xfebf, ..]
+                | [0xfd00, 0x0ec2, ..]
+                | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x254]
+                // RFC 8215 Local-Use NAT64 can embed IPv4 at multiple
+                // prefix lengths (/32../96), so block unconditionally.
+                | [0x0064, 0xff9b, 1, ..]
+        ),
+    };
+    let own = read(&local.addrs);
+    // Loopback is "own" only when private destinations are refused anyway.
+    let own = |addr: IpAddr| !(allow_private && addr.is_loopback()) && own.contains(&addr);
+    forms(ip).any(|addr| own(addr) || infrastructure(addr)) || (!allow_private && range_blocked(ip))
 }
 
 // ---------------------------------------------------------------------------
@@ -392,11 +304,7 @@ pub fn try_write_more(s: &TcpStream, parts: &[io::IoSlice<'_>]) -> io::Result<us
                 msg.msg_iovlen = parts.len() as _;
                 libc::sendmsg(s.as_raw_fd(), &raw const msg, libc::MSG_MORE | libc::MSG_NOSIGNAL)
             };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
-            }
+            checked(n).map(|n| n as usize)
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -828,11 +736,7 @@ impl DualUdp {
                 libc::CMSG_DATA(head).cast::<u16>().write_unaligned(segment);
                 libc::sendmsg(fd, &raw const msg, 0)
             };
-            if sent < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
+            checked(sent).map(drop)
         };
         self.sock.async_io(Interest::WRITABLE, send).await
     }
@@ -855,6 +759,8 @@ impl DualUdp {
                     if slots.is_empty() {
                         *slots = vec![0; RECV_BATCH * SLOT];
                     }
+                    let mut batch = [(&[][..], SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))); RECV_BATCH];
+                    let mut len = 0;
                     #[cfg(target_os = "linux")]
                     {
                         // SAFETY: the C headers, address, iovec and segment size
@@ -885,9 +791,7 @@ impl DualUdp {
                                 std::ptr::null_mut(),
                             )
                         };
-                        let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-                        let mut batch = [(&[][..], SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))); RECV_BATCH];
-                        let mut len = 0;
+                        let n = checked(n)? as usize;
                         let mut expanded = Vec::new();
                         for (i, msg) in msgs[..n].iter().enumerate() {
                             let data = &slots[i * SLOT..][..(msg.msg_len as usize).min(SLOT)];
@@ -918,10 +822,7 @@ impl DualUdp {
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
-                        let mut lens = [0_usize; RECV_BATCH];
-                        let mut srcs = [SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)); RECV_BATCH];
-                        let mut count = 0;
-                        for (i, slot) in slots.as_chunks_mut::<SLOT>().0.iter_mut().take(RECV_BATCH).enumerate() {
+                        for slot in slots.as_chunks_mut::<SLOT>().0 {
                             // SAFETY: sockaddr_in6 is plain C data; all-zero is valid.
                             let mut name: libc::sockaddr_in6 = unsafe { mem::zeroed() };
                             let mut name_len = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
@@ -936,23 +837,15 @@ impl DualUdp {
                                     &raw mut name_len,
                                 )
                             };
-                            if n < 0 {
-                                let err = io::Error::last_os_error();
-                                if count == 0 {
-                                    return Err(err);
-                                }
-                                break;
+                            match checked(n) {
+                                Ok(n) => batch[len] = (&slot[..(n as usize).min(SLOT)], from_sockaddr(&name)),
+                                Err(e) if len == 0 => return Err(e),
+                                Err(_) => break,
                             }
-                            lens[i] = (n as usize).min(SLOT);
-                            srcs[i] = from_sockaddr(&name);
-                            count += 1;
+                            len += 1;
                         }
-                        let mut batch = [(&[][..], SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))); RECV_BATCH];
-                        for i in 0..count {
-                            batch[i] = (&slots[i * SLOT..][..lens[i]], srcs[i]);
-                        }
-                        turn::spend(count);
-                        Ok(take(&batch[..count]))
+                        turn::spend(len);
+                        Ok(take(&batch[..len]))
                     }
                 })
             });
@@ -973,36 +866,38 @@ pub fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
+/// Any address of the family of `to`, with a port that the system picks.
+pub fn any_port(to: SocketAddr) -> SocketAddr {
+    let any: IpAddr = if to.is_ipv6() {
+        Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        Ipv4Addr::UNSPECIFIED.into()
+    };
+    SocketAddr::new(any, 0)
+}
+
 /// PROXY protocol v2 header (PROXY command, TCP over v4/v6).
 /// Canonicalizes IPv4-mapped IPv6 addresses (from dual-stack `[::]` listeners)
 /// so IPv4 clients emit a 28-byte TCP4 header instead of TCP6 `::ffff:x.x.x.x`.
 pub fn proxy_v2_header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
     let (src, dst) = (canonical(src), canonical(dst));
-    let mut h = Vec::with_capacity(if src.is_ipv4() && dst.is_ipv4() { 28 } else { 52 });
-    h.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
-    h.push(0x21); // version 2, PROXY
-    match (src, dst) {
-        (SocketAddr::V4(s), SocketAddr::V4(d)) => {
-            h.push(0x11);
-            h.extend_from_slice(&12u16.to_be_bytes());
-            h.extend_from_slice(&s.ip().octets());
-            h.extend_from_slice(&d.ip().octets());
-            h.extend_from_slice(&s.port().to_be_bytes());
-            h.extend_from_slice(&d.port().to_be_bytes());
-        }
-        _ => {
-            let v6 = |a: SocketAddr| match a.ip() {
-                IpAddr::V4(v4) => v4.to_ipv6_mapped(),
-                IpAddr::V6(v6) => v6,
+    let (family, ips) = match (src.ip(), dst.ip()) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => (0x11, [src.octets(), dst.octets()].concat()),
+        (src, dst) => {
+            let v6 = |ip| match ip {
+                IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+                IpAddr::V6(v6) => v6.octets(),
             };
-            h.push(0x21);
-            h.extend_from_slice(&36u16.to_be_bytes());
-            h.extend_from_slice(&v6(src).octets());
-            h.extend_from_slice(&v6(dst).octets());
-            h.extend_from_slice(&src.port().to_be_bytes());
-            h.extend_from_slice(&dst.port().to_be_bytes());
+            (0x21, [v6(src), v6(dst)].concat())
         }
-    }
+    };
+    let mut h = Vec::with_capacity(16 + ips.len() + 4);
+    h.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+    h.extend_from_slice(&[0x21, family]); // version 2, PROXY
+    h.extend_from_slice(&(ips.len() as u16 + 4).to_be_bytes());
+    h.extend_from_slice(&ips);
+    h.extend_from_slice(&src.port().to_be_bytes());
+    h.extend_from_slice(&dst.port().to_be_bytes());
     h
 }
 
@@ -1012,73 +907,47 @@ pub fn proxy_v2_header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
 
 /// SO_LINGER {on, 0}: the next close sends RST instead of FIN.
 pub fn set_linger_zero(sock: &TcpStream) {
-    let l = libc::linger {
+    let on = libc::linger {
         l_onoff: 1,
         l_linger: 0,
     };
-    // SAFETY: the fd is valid for the borrow; `l` is a valid linger of the stated size.
-    unsafe {
-        libc::setsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            (&raw const l).cast(),
-            mem::size_of::<libc::linger>() as libc::socklen_t,
-        );
-    }
+    let _ = set_option(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, &on);
 }
 
 fn new_socket(domain: i32, ty: i32) -> io::Result<OwnedFd> {
     #[cfg(target_os = "linux")]
-    {
-        // SAFETY: plain socket(2) call; the result is checked.
-        let fd = unsafe { libc::socket(domain, ty | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is a fresh, valid descriptor we exclusively own.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+    let ty = ty | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: plain socket(2) call; the result is checked.
+    let fd = checked(unsafe { libc::socket(domain, ty, 0) })?;
+    // SAFETY: `fd` is a fresh, valid descriptor we exclusively own.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
     #[cfg(not(target_os = "linux"))]
     {
-        // SAFETY: plain socket(2) call; the result is checked.
-        let fd = unsafe { libc::socket(domain, ty, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is a fresh, valid descriptor we exclusively own.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        // SAFETY: fcntl on a descriptor we own.
-        if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        close_on_exec(&socket)?;
         // SAFETY: fcntl F_GETFL on a descriptor we own.
-        let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let flags = checked(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
         // SAFETY: fcntl F_SETFL on a descriptor we own.
-        if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        checked(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
         #[cfg(target_os = "macos")]
-        let _ = setsockopt_int(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
-        Ok(owned)
+        let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
     }
+    Ok(socket)
 }
 
-fn setsockopt_int(fd: RawFd, level: i32, name: i32, val: i32) -> io::Result<()> {
-    // SAFETY: `val` is a valid c_int for the duration of the call.
-    let r = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            (&raw const val).cast(),
-            mem::size_of::<i32>() as libc::socklen_t,
-        )
-    };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+pub fn close_on_exec(fd: &impl AsRawFd) -> io::Result<()> {
+    // SAFETY: fcntl F_SETFD on a descriptor that is open for the borrow.
+    checked(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }).map(drop)
+}
+
+/// `value` is what the C type of the option has: a number, a struct or bytes.
+pub fn set_option<T: ?Sized>(fd: RawFd, level: i32, name: i32, value: &T) -> io::Result<()> {
+    let len = mem::size_of_val(value) as libc::socklen_t;
+    // SAFETY: the kernel reads `len` bytes of `value`, which outlives the call.
+    checked(unsafe { libc::setsockopt(fd, level, name, (&raw const *value).cast(), len) }).map(drop)
+}
+
+pub fn setsockopt_int(fd: RawFd, level: i32, name: i32, val: i32) -> io::Result<()> {
+    set_option(fd, level, name, &val)
 }
 
 #[cfg(target_os = "linux")]
@@ -1097,12 +966,7 @@ fn to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_in6, libc::socklen_t) {
             // SAFETY: sockaddr_in is smaller than sockaddr_in6, needs no
             // stricter alignment, and any bytes are valid for it.
             let sa = unsafe { &mut *(&raw mut out).cast::<libc::sockaddr_in>() };
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd"
-            ))]
+            #[cfg(not(target_os = "linux"))]
             {
                 sa.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
             }
@@ -1112,12 +976,7 @@ fn to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_in6, libc::socklen_t) {
             mem::size_of::<libc::sockaddr_in>()
         }
         SocketAddr::V6(a) => {
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd"
-            ))]
+            #[cfg(not(target_os = "linux"))]
             {
                 out.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
             }
@@ -1132,27 +991,46 @@ fn to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_in6, libc::socklen_t) {
     (out, len as libc::socklen_t)
 }
 
+/// The address at `sa`, if it is an IP one.
+///
+/// # Safety
+/// `sa` is null, or points to an address of the kind that its family says.
+pub unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> Option<SocketAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: every kind of address begins like this one.
+    match i32::from(unsafe { (*sa).sa_family }) {
+        libc::AF_INET => {
+            // SAFETY: the family says it is one.
+            let sa: libc::sockaddr_in = unsafe { sa.cast::<libc::sockaddr_in>().read_unaligned() };
+            let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+            Some(SocketAddr::new(ip.into(), u16::from_be(sa.sin_port)))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says it is one.
+            let sa: libc::sockaddr_in6 = unsafe { sa.cast::<libc::sockaddr_in6>().read_unaligned() };
+            let (ip, port) = (sa.sin6_addr.s6_addr.into(), u16::from_be(sa.sin6_port));
+            Some(SocketAddrV6::new(ip, port, sa.sin6_flowinfo, sa.sin6_scope_id).into())
+        }
+        _ => None,
+    }
+}
+
 /// The address the kernel wrote for a datagram's source, IPv4 un-mapped.
 fn from_sockaddr(sa: &libc::sockaddr_in6) -> SocketAddr {
-    if i32::from(sa.sin6_family) == libc::AF_INET {
-        // SAFETY: as in `to_sockaddr`; the family says it is one.
-        let sa = unsafe { &*(&raw const *sa).cast::<libc::sockaddr_in>() };
-        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
-        return SocketAddr::new(ip.into(), u16::from_be(sa.sin_port));
-    }
-    let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
-    let port = u16::from_be(sa.sin6_port);
-    match ip.to_ipv4_mapped() {
-        Some(v4) => SocketAddr::new(v4.into(), port),
-        None => SocketAddrV6::new(ip, port, sa.sin6_flowinfo, sa.sin6_scope_id).into(),
+    // SAFETY: there is room for either kind.
+    match unsafe { read_sockaddr((&raw const *sa).cast()) } {
+        Some(SocketAddr::V6(addr)) if addr.ip().to_ipv4_mapped().is_some() => canonical(addr.into()),
+        Some(addr) => addr,
+        None => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
     }
 }
 
 fn bind_fd(fd: &OwnedFd, addr: SocketAddr) -> io::Result<()> {
     let (sa, len) = to_sockaddr(addr);
     // SAFETY: `sa` is a valid socket address of the given length.
-    let r = unsafe { libc::bind(fd.as_raw_fd(), (&raw const sa).cast(), len) };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    checked(unsafe { libc::bind(fd.as_raw_fd(), (&raw const sa).cast(), len) }).map(drop)
 }
 
 fn bind_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
@@ -1169,9 +1047,7 @@ fn bind_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     }
     bind_fd(&fd, addr)?;
     // SAFETY: listen(2) on a bound socket we own.
-    if unsafe { libc::listen(fd.as_raw_fd(), 4096) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    checked(unsafe { libc::listen(fd.as_raw_fd(), 4096) })?;
     Ok(std::net::TcpListener::from(fd))
 }
 
@@ -1179,8 +1055,8 @@ fn getsockopt_i32(fd: RawFd, level: i32, name: i32) -> io::Result<i32> {
     let mut v: i32 = 0;
     let mut len = mem::size_of::<i32>() as libc::socklen_t;
     // SAFETY: `v` and `len` are valid for the call.
-    let r = unsafe { libc::getsockopt(fd, level, name, (&raw mut v).cast(), &raw mut len) };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(v) }
+    checked(unsafe { libc::getsockopt(fd, level, name, (&raw mut v).cast(), &raw mut len) })?;
+    Ok(v)
 }
 
 /// Ignore activation intended for another process. Once the PID matches,
@@ -1207,10 +1083,8 @@ fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
         let fd = 3 + i as RawFd;
         // LISTEN_FDS is a claim, not proof that the descriptor is open.
         // Taking ownership of a closed fd violates OwnedFd's safety contract.
-        let option = |name| {
-            getsockopt_i32(fd, libc::SOL_SOCKET, name)
-                .map_err(|e| io::Error::new(e.kind(), format!("inherited fd {fd}: {e}")))
-        };
+        let unusable = |e: io::Error| io::Error::new(e.kind(), format!("inherited fd {fd}: {e}"));
+        let option = |name| getsockopt_i32(fd, libc::SOL_SOCKET, name).map_err(unusable);
         #[cfg(target_os = "linux")]
         let domain = option(libc::SO_DOMAIN)?;
         #[cfg(not(target_os = "linux"))]
@@ -1219,10 +1093,7 @@ fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
             let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
             let mut len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             // SAFETY: getsockname writes into storage bounded by len.
-            if unsafe { libc::getsockname(fd, (&raw mut storage).cast(), &raw mut len) } < 0 {
-                let e = io::Error::last_os_error();
-                return Err(io::Error::new(e.kind(), format!("inherited fd {fd}: {e}")));
-            }
+            checked(unsafe { libc::getsockname(fd, (&raw mut storage).cast(), &raw mut len) }).map_err(unusable)?;
             i32::from(storage.ss_family)
         };
         if !matches!(domain, libc::AF_INET | libc::AF_INET6)
@@ -1238,10 +1109,7 @@ fn inherit_listeners(n: usize) -> io::Result<Vec<std::net::TcpListener>> {
         // SAFETY: the service manager handed us this open listener. Startup
         // takes each descriptor once, before another thread could close it.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        // SAFETY: fcntl on a descriptor we own.
-        if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        close_on_exec(&owned)?;
         // O_NONBLOCK is shared with the service manager. Only register_listener
         // may set it, after a successful check and only when actually serving.
         out.push(std::net::TcpListener::from(owned));
@@ -1356,12 +1224,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn getsockopt_int(fd: RawFd, level: i32, name: i32) -> i32 {
-        let mut v: i32 = 0;
-        let mut len = mem::size_of::<i32>() as libc::socklen_t;
-        // SAFETY: `v` and `len` are valid for the call.
-        let r = unsafe { libc::getsockopt(fd, level, name, (&raw mut v).cast(), &raw mut len) };
-        assert_eq!(r, 0, "{}", io::Error::last_os_error());
-        v
+        getsockopt_i32(fd, level, name).unwrap()
     }
 
     /// The field at `offset` of `struct tcp_info`: 136 is `tcpi_segs_out`,

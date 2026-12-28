@@ -15,7 +15,7 @@ use std::io::{self, IsTerminal};
 use std::panic;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
@@ -31,6 +31,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use super::programs;
 use super::tun::helper::{self, Link};
 use crate::update;
+use crate::util::lock;
 use app::{App, Clipboard, Notice, OpenTun};
 use store::Store;
 use sysproxy::SystemProxy;
@@ -114,7 +115,7 @@ fn show(app: &mut App, stop: &AtomicBool) -> io::Result<()> {
     };
     let mut terminal = blank()?;
     let mut draw = |app: &App| {
-        let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let _screen = lock(&SCREEN);
         if BLANK.swap(false, Ordering::Relaxed) {
             terminal = blank()?;
         }
@@ -226,7 +227,7 @@ fn lend_terminal<T>(ask: impl FnOnce() -> Result<T, String>) -> Result<T, String
     Screen::close();
     let answer = ask();
     let back = Screen::open();
-    *LENT_GRACE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + LENT_GRACE_WINDOW);
+    *lock(&LENT_GRACE) = Some(Instant::now() + LENT_GRACE_WINDOW);
     LENT.store(false, Ordering::Release);
     BLANK.store(true, Ordering::Relaxed);
     // There is one already, to close it in the end.
@@ -238,10 +239,7 @@ fn interrupt_from_lent_terminal() -> bool {
     if LENT.load(Ordering::Acquire) {
         return true;
     }
-    LENT_GRACE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some_and(|until| Instant::now() < until)
+    lock(&LENT_GRACE).is_some_and(|until| Instant::now() < until)
 }
 
 /// Released builds abort after a panic, without dropping anything.

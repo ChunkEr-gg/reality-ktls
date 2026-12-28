@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 use super::ctx::Ctx;
 use super::io::{PlainRead, PlainWrite};
 use crate::config::User;
+use crate::util::lock;
 
 pub(crate) mod codec;
 mod tcp;
@@ -151,7 +152,7 @@ impl SubLimit {
     }
 
     fn live(&self) -> MutexGuard<'_, Live> {
-        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.live)
     }
 
     fn take(self: &Arc<Self>, users: &[User], user: usize) -> Option<SubPermit> {

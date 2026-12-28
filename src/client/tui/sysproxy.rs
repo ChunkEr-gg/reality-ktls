@@ -6,12 +6,13 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::super::programs::{NETWORKSETUP, ROUTE, Runner, service_of, services};
+use crate::util::lock;
 
 /// The options of networksetup that read, set and switch one kind of proxy.
 const KINDS: [[&str; 3]; 3] = [
@@ -83,7 +84,7 @@ impl SystemProxy {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
     pub fn is_on(&self) -> bool {
