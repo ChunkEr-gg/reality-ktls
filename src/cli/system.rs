@@ -319,34 +319,37 @@ fn cstr(p: &Path) -> Res<CString> {
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| format!("{}: bad path", p.display()))
 }
 
-/// The uid and primary gid of the user `name` (thread-safe via `getpwnam_r`).
+/// Asks one of the `_r` functions of the user database, with more and more
+/// room for its answer.
+fn look_up<T>(mut ask: impl FnMut(&mut [libc::c_char]) -> (libc::c_int, Option<T>)) -> Option<T> {
+    let mut answers = (10..18).map(|bits| ask(&mut vec![0; 1 << bits]));
+    let (rc, found) = answers.find(|(rc, _)| *rc != libc::ERANGE)?;
+    found.filter(|_| rc == 0)
+}
+
+/// The uid and primary gid of the user `name`.
 pub fn user_ids(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
-    let n = CString::new(name).ok()?;
-    let mut size = 1024usize;
-    for _ in 0..8 {
-        let mut buf = vec![0u8; size];
-        // SAFETY: `passwd` is plain C data zero-initialized before `getpwnam_r`.
-        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: `n`, `pwd`, `buf`, and `result` are valid pointers for `getpwnam_r`.
-        let rc = unsafe {
-            libc::getpwnam_r(
-                n.as_ptr(),
-                &mut pwd,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == 0 {
-            return (!result.is_null()).then_some((pwd.pw_uid, pwd.pw_gid));
-        }
-        if rc != libc::ERANGE {
-            return None;
-        }
-        size = size.saturating_mul(2);
-    }
-    None
+    let name = CString::new(name).ok()?;
+    look_up(|buf| {
+        // SAFETY: `passwd` is plain C data, for which all zeros are valid.
+        let mut user: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found = std::ptr::null_mut();
+        // SAFETY: all pointers are valid for the call, and `buf` has the length it says.
+        let rc = unsafe { libc::getpwnam_r(name.as_ptr(), &mut user, buf.as_mut_ptr(), buf.len(), &mut found) };
+        (rc, (!found.is_null()).then_some((user.pw_uid, user.pw_gid)))
+    })
+}
+
+pub fn group_id(name: &str) -> Option<libc::gid_t> {
+    let name = CString::new(name).ok()?;
+    look_up(|buf| {
+        // SAFETY: `group` is plain C data, for which all zeros are valid.
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut found = std::ptr::null_mut();
+        // SAFETY: all pointers are valid for the call, and `buf` has the length it says.
+        let rc = unsafe { libc::getgrnam_r(name.as_ptr(), &mut group, buf.as_mut_ptr(), buf.len(), &mut found) };
+        (rc, (!found.is_null()).then_some(group.gr_gid))
+    })
 }
 
 /// Whether the user `name` can read every one of `files`, as the kernel
@@ -408,56 +411,16 @@ pub fn readable_by(name: &str, files: &[&Path]) -> bool {
 fn group_list(name: &CString, gid: libc::gid_t) -> Option<Vec<libc::gid_t>> {
     let mut n: libc::c_int = 32;
     for _ in 0..8 {
-        #[cfg(target_os = "macos")]
-        let mut v: Vec<libc::c_int> = vec![0; n as usize];
-        #[cfg(not(target_os = "macos"))]
-        let mut v: Vec<libc::gid_t> = vec![0; n as usize];
+        // macOS has another integer for a group here than everywhere else.
+        let mut groups = vec![0; n as usize];
         let mut m = n;
-        #[cfg(target_os = "macos")]
-        // SAFETY: `v` has room for `m` entries; getgrouplist writes at most
+        // SAFETY: there is room for `m` entries; getgrouplist writes at most
         // that many and sets `m` to the count (or the size it needs).
-        let rc = unsafe { libc::getgrouplist(name.as_ptr(), gid as libc::c_int, v.as_mut_ptr(), &mut m) };
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `v` has room for `m` entries; getgrouplist writes at most
-        // that many and sets `m` to the count (or the size it needs).
-        let rc = unsafe { libc::getgrouplist(name.as_ptr(), gid, v.as_mut_ptr(), &mut m) };
-        if rc >= 0 {
-            v.truncate(m as usize);
-            #[cfg(target_os = "macos")]
-            return Some(v.into_iter().map(|g| g as libc::gid_t).collect());
-            #[cfg(not(target_os = "macos"))]
-            return Some(v);
+        if unsafe { libc::getgrouplist(name.as_ptr(), gid as _, groups.as_mut_ptr(), &mut m) } >= 0 {
+            groups.truncate(m as usize);
+            return Some(groups.into_iter().map(|group| group as libc::gid_t).collect());
         }
         n = m.max(n * 2);
-    }
-    None
-}
-
-pub fn group_id(name: &str) -> Option<libc::gid_t> {
-    let n = CString::new(name).ok()?;
-    let mut size = 1024usize;
-    for _ in 0..8 {
-        let mut buf = vec![0u8; size];
-        // SAFETY: `group` is plain C data zero-initialized before `getgrnam_r`.
-        let mut grp: libc::group = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::group = std::ptr::null_mut();
-        // SAFETY: `n`, `grp`, `buf`, and `result` are valid pointers for `getgrnam_r`.
-        let rc = unsafe {
-            libc::getgrnam_r(
-                n.as_ptr(),
-                &mut grp,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == 0 {
-            return (!result.is_null()).then_some(grp.gr_gid);
-        }
-        if rc != libc::ERANGE {
-            return None;
-        }
-        size = size.saturating_mul(2);
     }
     None
 }
