@@ -877,8 +877,15 @@ mod tests {
                 let mut opened = Vec::new();
                 for (i, (packet, _)) in batch[..count].iter().enumerate() {
                     let payload = &packet[head.len()..];
-                    codec::encode_udp(&mut expected, 1, &dest.0, 53, None, payload);
-                    codec::encode_udp(&mut opened, 1, &dest.0, 53, (i == 0).then_some(&[7; 8]), payload);
+                    codec::encode_udp(&mut expected, tunnel::XUDP_ID, &dest.0, 53, None, payload);
+                    codec::encode_udp(
+                        &mut opened,
+                        tunnel::XUDP_ID,
+                        &dest.0,
+                        53,
+                        (i == 0).then_some(&[7; 8]),
+                        payload,
+                    );
                 }
                 assert_eq!(data.wire, expected);
                 assert_eq!(data.open_xudp(&dest, &[7; 8]), opened);

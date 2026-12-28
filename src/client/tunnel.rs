@@ -162,8 +162,9 @@ fn ended(result: io::Result<()>, expected: bool, site: Option<&Destination>) -> 
     }
 }
 
-/// One Mux sub-session per UDP association.
-pub(super) const XUDP_ID: u16 = 1;
+/// One Mux sub-session per UDP association. Xray takes only number 0 for XUDP,
+/// and refuses all other Mux of a user with Vision.
+pub(super) const XUDP_ID: u16 = 0;
 
 /// Multiplexes all UDP destinations of one SOCKS5 UDP ASSOCIATE over a single
 /// VLESS Mux.Cool/XUDP session with a shared 8-byte GlobalID (full-cone NAT).

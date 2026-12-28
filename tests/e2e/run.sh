@@ -310,6 +310,12 @@ for m in chrome:11109 firefox:11110 safari:11112; do n=${m%%:*} p=${m##*:}
     fail "native client as $n with an Xray server, Vision download"
   fi
 done
+# Xray lets a Vision user open UDP and XUDP without the flow, but no other Mux.
+native_client xray-xudp 11113 native-xray-chrome.link --xudp || exit 2
+for m in UDP:11109 XUDP:11113; do n=${m%%:*} p=${m##*:}
+  UDP_SIZES=1,512,1400,7000 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-xray-$n.log" 2>&1 \
+    && pass "native client with an Xray server, $n" || fail "native client with an Xray server, $n: $(tail -1 "native-xray-$n.log")"
+done
 
 # --- 1. small file over IP and domain destinations --------------------------------
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}
