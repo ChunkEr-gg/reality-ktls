@@ -44,12 +44,17 @@ pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &Loca
 /// Read at least the fixed header and up to the shortest valid message.
 /// This saves a read for a coalesced greeting or domain length without
 /// consuming any bytes that belong to the next message or the tunnel.
+/// Returns 0 if the app leaves instead of sending one.
 async fn read_prefix(sock: &mut (impl AsyncRead + Unpin), buf: &mut [u8], header: usize) -> io::Result<usize> {
     let mut n = 0;
     while n < header {
         let read = sock.read(&mut buf[n..]).await?;
         if read == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return if n == 0 {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
         }
         n += read;
     }
@@ -59,12 +64,8 @@ async fn read_prefix(sock: &mut (impl AsyncRead + Unpin), buf: &mut [u8], header
 async fn negotiate(local: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<Option<(u8, Destination)>> {
     // The longest request carries a 255-byte domain name.
     let mut buf = [0; 4 + 1 + 255 + 2];
-    let n = match read_prefix(local, &mut buf[..3], 2).await {
-        Ok(n) => n,
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if buf[0] != 5 {
+    let n = read_prefix(local, &mut buf[..3], 2).await?;
+    if n == 0 || buf[0] != 5 {
         return Ok(None);
     }
     let end = 2 + usize::from(buf[1]);
@@ -79,6 +80,9 @@ async fn negotiate(local: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Res
 
     // Four header bytes, length, at least one domain byte, and port.
     let mut n = read_prefix(local, &mut buf[..8], 4).await?;
+    if n == 0 {
+        return Ok(None);
+    }
     if buf[0] != 5 || buf[2] != 0 {
         return refuse(local, 1).await;
     }

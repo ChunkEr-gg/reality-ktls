@@ -631,6 +631,8 @@ async fn only_failures_are_reported_not_hang_ups() {
     enum End {
         /// The app, before its request is complete.
         AppAsking,
+        /// The app, after the greeting of SOCKS5 and without a reset.
+        AppLeaving,
         /// The app, before the destination said anything.
         AppWaiting,
         /// The destination, before it said anything, but the app was done with
@@ -643,7 +645,7 @@ async fn only_failures_are_reported_not_hang_ups() {
         /// The destination, before it said anything.
         Unanswered,
     }
-    use End::{AppAsking, AppDone, AppReading, AppWaiting, Destination, Nobody, Unanswered};
+    use End::{AppAsking, AppDone, AppLeaving, AppReading, AppWaiting, Destination, Nobody, Unanswered};
 
     with_test_server(async |_, link, pin| {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -685,6 +687,7 @@ async fn only_failures_are_reported_not_hang_ups() {
         for (proxy, request, granted) in [(socks, port, 12), (http, connect, 39)] {
             for end in [
                 AppAsking,
+                AppLeaving,
                 AppWaiting,
                 AppDone,
                 AppReading,
@@ -693,12 +696,18 @@ async fn only_failures_are_reported_not_hang_ups() {
                 Unanswered,
             ] {
                 let mut app = TcpStream::connect(proxy).await.unwrap();
-                if end == AppAsking {
-                    app.write_all(&request[..request.len() - 1]).await.unwrap();
+                if matches!(end, AppAsking | AppLeaving) {
+                    let part = if end == AppAsking { request.len() - 1 } else { 3 };
+                    app.write_all(&request[..part]).await.unwrap();
                     while stats.active_connections.load(Ordering::Relaxed) == 0 {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
-                    crate::net::set_linger_zero(&app);
+                    if end == AppAsking {
+                        crate::net::set_linger_zero(&app);
+                    } else {
+                        app.shutdown().await.unwrap();
+                        app.read_to_end(&mut Vec::new()).await.unwrap();
+                    }
                     drop(app);
                 } else {
                     app.write_all(&request).await.unwrap();
