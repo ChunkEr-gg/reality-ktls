@@ -25,7 +25,7 @@ use crate::ktls::sol;
 use crate::net::DualUdp;
 use crate::session::ctx::Activity;
 use crate::session::stream::{shutdown_write, write_all};
-use crate::session::vless::Address;
+use crate::session::vless::{Address, destination};
 
 pub(super) async fn run(
     mut local: TcpStream,
@@ -191,11 +191,7 @@ impl Datagrams {
         let pack = |batch: &[(&[u8], SocketAddr)]| {
             let mut answers = AnswerBatch::take();
             for &(data, from) in batch {
-                let address = match from.ip() {
-                    IpAddr::V4(ip) => Address::V4(ip),
-                    IpAddr::V6(ip) => Address::V6(ip),
-                };
-                answers.add(&(address, from.port()), data);
+                answers.add(&destination(from), data);
             }
             answers
         };

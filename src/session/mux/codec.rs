@@ -1,7 +1,7 @@
 //! Mux.Cool framing shared by the native client and the server.
 use std::io;
 
-use crate::session::vless::{Address, read_port_addr, write_port_addr};
+use crate::session::vless::{Address, Destination, read_port_addr, write_port_addr};
 
 pub(super) const STATUS_NEW: u8 = 1;
 pub(super) const STATUS_KEEP: u8 = 2;
@@ -25,7 +25,7 @@ pub(crate) struct Frame<D = Vec<u8>> {
     pub(crate) status: u8,
     pub(crate) option: u8,
     pub(super) network: u8,
-    pub(crate) dest: Option<(Address, u16)>,
+    pub(crate) dest: Option<Destination>,
     pub(super) global_id: Option<[u8; 8]>,
     pub(crate) data: D,
 }

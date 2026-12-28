@@ -12,7 +12,7 @@ use super::codec::OPT_ERROR;
 use super::{Msg, PlainWrite, State, Sub, SubKind, Worker, codec, send_end};
 use crate::server::Shared;
 use crate::session::stream;
-use crate::session::vless::Address;
+use crate::session::vless::Destination;
 use crate::util::{spare, turn};
 
 #[cfg(test)]
@@ -50,7 +50,7 @@ const CLOCK_START_MS: u64 = 86_400_000;
 
 /// tokio's clock, which is the system's monotonic clock outside paused tests.
 fn clock_epoch() -> tokio::time::Instant {
-    static EPOCH: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+    static EPOCH: OnceLock<tokio::time::Instant> = OnceLock::new();
     *EPOCH.get_or_init(tokio::time::Instant::now)
 }
 
@@ -374,7 +374,7 @@ pub(super) fn open(
     session: &Arc<SessionBacklog>,
     worker: Worker,
     shared: Arc<Shared>,
-    dest: (Address, u16),
+    dest: Destination,
     payload: Option<&[u8]>,
 ) -> Sub {
     // The channel itself is unbounded. The counters bound queued bytes
@@ -398,7 +398,7 @@ pub(super) fn open(
 async fn tcp_task(
     worker: Worker,
     shared: Arc<Shared>,
-    dest: (Address, u16),
+    dest: Destination,
     mut data_rx: mpsc::UnboundedReceiver<QueuedFrame>,
     counters: Arc<Counters>,
 ) {
@@ -445,10 +445,7 @@ async fn tcp_task(
                     read => read?,
                 };
                 turn::spend(n / turn::BYTES);
-                if n == 0 {
-                    return Ok(());
-                }
-                if worker.send(f).await.is_err() {
+                if n == 0 || worker.send(f).await.is_err() {
                     return Ok(());
                 }
             }

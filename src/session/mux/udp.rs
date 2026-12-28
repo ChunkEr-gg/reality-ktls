@@ -1,7 +1,7 @@
 //! UDP relays and the shared XUDP association cache. UDP queue limits
 //! drop a datagram at admission instead of blocking the Mux uplink.
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ use super::codec::MAX_UDP_PAYLOAD;
 use super::{Ctx, PlainRead, PlainWrite, Sub, SubKind, Worker, codec};
 use crate::net::{DualUdp, GSO_MAX};
 use crate::server::Shared;
-use crate::session::vless::Address;
+use crate::session::vless::{Address, Destination, destination};
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +54,18 @@ struct CacheEntry {
     leases: usize,
     last_used: Instant,
     hub: Arc<UdpHub>,
+}
+
+impl CacheEntry {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.leases == 0 && now.saturating_duration_since(self.last_used) >= XUDP_IDLE_TTL
+    }
+
+    fn lease(&mut self, now: Instant) -> (Arc<DualUdp>, Option<Arc<UdpHub>>) {
+        self.leases += 1;
+        self.last_used = now;
+        (Arc::clone(&self.sock), Some(Arc::clone(&self.hub)))
+    }
 }
 
 /// The one receive loop for a cached socket.
@@ -190,21 +202,19 @@ impl UdpHub {
             return (before, before, false);
         }
         let mut evicted = false;
-        {
-            if r.by_peer.len() >= ROUTE_CAP && !r.by_peer.contains_key(&peer) {
-                // Drop routes whose lease is gone first; only then evict one, so
-                // a busy association keeps the entries that are still live.
-                r.by_peer.retain(|_, (_, t)| !t.is_closed());
-                if r.by_peer.len() >= ROUTE_CAP
-                    && let Some(k) = r.by_peer.keys().next().copied()
-                {
-                    r.by_peer.remove(&k);
-                    evicted = true;
-                }
+        if r.by_peer.len() >= ROUTE_CAP && !r.by_peer.contains_key(&peer) {
+            // Drop routes whose lease is gone first; only then evict one, so
+            // a busy association keeps the entries that are still live.
+            r.by_peer.retain(|_, (_, t)| !t.is_closed());
+            if r.by_peer.len() >= ROUTE_CAP
+                && let Some(k) = r.by_peer.keys().next().copied()
+            {
+                r.by_peer.remove(&k);
+                evicted = true;
             }
-            r.by_peer.insert(peer, (id, tx.clone()));
-            r.default = Some((id, tx));
         }
+        r.by_peer.insert(peer, (id, tx.clone()));
+        r.default = Some((id, tx));
         self.epoch.store(before + 1, Ordering::Release);
         (before, before + 1, evicted)
     }
@@ -257,26 +267,19 @@ impl XudpCache {
     fn acquire_at(&self, key: CacheKey, now: Instant) -> io::Result<(Arc<DualUdp>, Option<Arc<UdpHub>>)> {
         {
             let mut map = self.map.lock().map_err(|_| io::Error::other("xudp cache poisoned"))?;
-            let stale = map
-                .get(&key)
-                .is_some_and(|e| e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL);
-            if stale {
-                // Expired: let the GlobalID get a fresh socket rather than
-                // inheriting datagrams still queued on the retired one.
+            if map.get(&key).is_some_and(|e| e.is_expired(now)) {
+                // Let the GlobalID get a fresh socket rather than inheriting
+                // datagrams still queued on the retired one.
                 map.remove(&key);
             } else if let Some(e) = map.get_mut(&key) {
-                e.leases += 1;
-                e.last_used = now;
-                return Ok((e.sock.clone(), Some(Arc::clone(&e.hub))));
+                return Ok(e.lease(now));
             }
         }
         let sock = Arc::new(DualUdp::bind()?);
         let mut map = self.map.lock().map_err(|_| io::Error::other("xudp cache poisoned"))?;
         if let Some(e) = map.get_mut(&key) {
             // Lost a race with another session for the same key.
-            e.leases += 1;
-            e.last_used = now;
-            return Ok((e.sock.clone(), Some(Arc::clone(&e.hub))));
+            return Ok(e.lease(now));
         }
         // One pass under the lock: purge expired entries, count this user's,
         // and find the least recently used unleased entry, the user's and
@@ -285,7 +288,7 @@ impl XudpCache {
         let mut user_lru: Option<(Instant, CacheKey)> = None;
         let mut any_lru: Option<(Instant, CacheKey)> = None;
         map.retain(|k, e| {
-            if e.leases == 0 && now.saturating_duration_since(e.last_used) >= XUDP_IDLE_TTL {
+            if e.is_expired(now) {
                 return false;
             }
             let mine = k.0 == key.0;
@@ -301,21 +304,13 @@ impl XudpCache {
             }
             true
         });
-        let victim = if user_count >= XUDP_MAX_PER_USER {
+        let user_is_full = user_count >= XUDP_MAX_PER_USER;
+        if user_is_full || map.len() >= XUDP_MAX_TOTAL {
             // Evicting one of the user's also makes room overall.
-            user_lru
-        } else if map.len() >= XUDP_MAX_TOTAL {
-            any_lru
-        } else {
-            None
-        };
-        if user_count >= XUDP_MAX_PER_USER || map.len() >= XUDP_MAX_TOTAL {
-            match victim {
-                Some((_, k)) => {
-                    map.remove(&k);
-                }
-                None => return Ok((sock, None)),
-            }
+            let Some((_, victim)) = (if user_is_full { user_lru } else { any_lru }) else {
+                return Ok((sock, None));
+            };
+            map.remove(&victim);
         }
         let hub = UdpHub::start(Arc::clone(&sock));
         map.insert(
@@ -339,7 +334,7 @@ impl XudpCache {
 
     fn sweep_at(&self, now: Instant) {
         if let Ok(mut map) = self.map.lock() {
-            map.retain(|_, e| e.leases > 0 || now.saturating_duration_since(e.last_used) < XUDP_IDLE_TTL);
+            map.retain(|_, e| !e.is_expired(now));
         }
     }
 
@@ -376,16 +371,8 @@ impl Drop for Lease {
     }
 }
 
-fn socket_address(sa: SocketAddr) -> (Address, u16) {
-    let a = match sa.ip() {
-        IpAddr::V4(v) => Address::V4(v),
-        IpAddr::V6(v) => Address::V6(v),
-    };
-    (a, sa.port())
-}
-
 pub(super) struct UdpSub {
-    dest: (Address, u16),
+    dest: Destination,
     tx: mpsc::Sender<Datagram>,
     budget: Arc<UdpBudget>,
     /// Dropped on End so the worker stops forwarding replies while draining.
@@ -393,7 +380,7 @@ pub(super) struct UdpSub {
 }
 
 impl UdpSub {
-    pub(super) fn enqueue(&self, dest: Option<(Address, u16)>, data: &[u8]) {
+    pub(super) fn enqueue(&self, dest: Option<Destination>, data: &[u8]) {
         if self.room() == 0 || self.fit(dest.as_ref(), data) == 0 {
             return;
         }
@@ -409,7 +396,7 @@ impl UdpSub {
 
     /// Maximum packets of this size we can afford before making a copy.
     /// The final charge uses the actual capacities of both allocations.
-    fn fit(&self, dest: Option<&(Address, u16)>, data: &[u8]) -> usize {
+    fn fit(&self, dest: Option<&Destination>, data: &[u8]) -> usize {
         if data.is_empty() || data.len() > MAX_UDP_PAYLOAD {
             return 0;
         }
@@ -464,7 +451,7 @@ impl UdpSub {
         left != GSO_MAX - 1 && self.room() < 2 * GSO_MAX
     }
 
-    fn send(&self, slot: mpsc::Permit<'_, Datagram>, dest: Option<(Address, u16)>, data: Vec<u8>, count: usize) {
+    fn send(&self, slot: mpsc::Permit<'_, Datagram>, dest: Option<Destination>, data: Vec<u8>, count: usize) {
         let address = &dest.as_ref().unwrap_or(&self.dest).0;
         if let Some(c) = UdpCharge::take(&self.budget, address, &data, count) {
             let (a, p) = dest.unwrap_or_else(|| self.dest.clone());
@@ -535,27 +522,24 @@ impl Drop for UdpCharge {
 
 fn open_udp(ctx: &Ctx, global_id: Option<[u8; 8]>) -> io::Result<Lease> {
     let shared = ctx.shared.clone();
-    match global_id {
-        Some(g) => {
-            let key = (ctx.shared.config.users[ctx.user].uuid, g);
-            let (sock, hub) = shared.xudp.acquire(key)?;
-            let key = hub.as_ref().map(|_| key);
-            Ok(Lease { sock, shared, key, hub })
-        }
-        None => Ok(Lease {
-            sock: Arc::new(DualUdp::bind()?),
-            shared,
-            key: None,
-            hub: None,
-        }),
-    }
+    let key = global_id.map(|g| (shared.config.users[ctx.user].uuid, g));
+    let (sock, hub) = match key {
+        Some(key) => shared.xudp.acquire(key)?,
+        None => (Arc::new(DualUdp::bind()?), None),
+    };
+    Ok(Lease {
+        key: key.filter(|_| hub.is_some()),
+        sock,
+        shared,
+        hub,
+    })
 }
 
 pub(super) fn open(
     ctx: &Ctx,
     queued: &Arc<AtomicUsize>,
     worker: Worker,
-    dest: (Address, u16),
+    dest: Destination,
     global_id: Option<[u8; 8]>,
     payload: Option<&[u8]>,
 ) -> io::Result<Sub> {
@@ -591,7 +575,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
         // Peers this sub-session has routed to itself, valid while the hub's
         // epoch is `seen`: the common case, sending again to the same peer,
         // then costs no lock.
-        let mut routed: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
+        let mut routed: HashSet<SocketAddr> = HashSet::new();
         let mut seen = u64::MAX;
         let mut bt = BtFilter::new(shared.outbound.block_bittorrent());
         // Reuse the last IPv4 literal briefly. Names honor the shared DNS TTL,
@@ -622,7 +606,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                             .outbound
                             .resolve_udp(&addr, port, &shared.local, prefer)
                             .await
-                            .map(|sa| SocketAddr::new(sa.ip().to_canonical(), sa.port()));
+                            .map(crate::net::canonical);
                         if matches!(&addr, Address::V4(_)) {
                             last = r.as_ref().ok().map(|sa| (addr.clone(), port, *sa, now));
                         }
@@ -722,16 +706,16 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
 struct BtFilter {
     on: bool,
     /// Peers already sent to; a uTP SYN only counts as the first packet.
-    seen: std::collections::HashSet<SocketAddr>,
-    blocked: std::collections::HashSet<SocketAddr>,
+    seen: HashSet<SocketAddr>,
+    blocked: HashSet<SocketAddr>,
 }
 
 impl BtFilter {
     fn new(on: bool) -> Self {
         BtFilter {
             on,
-            seen: std::collections::HashSet::new(),
-            blocked: std::collections::HashSet::new(),
+            seen: HashSet::new(),
+            blocked: HashSet::new(),
         }
     }
 
@@ -788,7 +772,7 @@ fn udp_replies(id: u16, batch: &[(&[u8], SocketAddr)]) -> Vec<Vec<u8>> {
 }
 
 fn encode_udp_reply(id: u16, src: SocketAddr, data: &[u8]) -> Vec<u8> {
-    let (a, p) = socket_address(src);
+    let (a, p) = destination(src);
     let mut f = Vec::with_capacity(data.len() + UDP_REPLY_HEAD);
     codec::encode_udp(&mut f, id, &a, p, None, data);
     f
@@ -802,7 +786,7 @@ fn append_udp_reply(message: &mut Vec<u8>, id: u16, src: SocketAddr, data: &[u8]
     }
     // One growth at most, however many follow.
     message.reserve_exact(MAX_UDP_PAYLOAD - message.len());
-    let (a, p) = socket_address(src);
+    let (a, p) = destination(src);
     codec::encode_udp(message, id, &a, p, None, data);
     true
 }
@@ -832,7 +816,7 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     ctx: &Ctx,
     rx: &mut R,
     tx: &mut W,
-    dest: (Address, u16),
+    dest: Destination,
 ) -> io::Result<()> {
     let mut cap = super::write_limit(tx)?;
     let sock = DualUdp::bind()?;

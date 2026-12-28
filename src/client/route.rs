@@ -240,11 +240,9 @@ mod tests {
     }
 
     fn of(routes: &Routes, host: &str, port: u16) -> Route {
-        let address = match host.parse() {
-            Ok(IpAddr::V4(ip)) => Address::V4(ip),
-            Ok(IpAddr::V6(ip)) => Address::V6(ip),
-            Err(_) => Address::Domain(host.into()),
-        };
+        let address = host
+            .parse::<IpAddr>()
+            .map_or_else(|_| Address::Domain(host.into()), Address::from);
         routes.of(&(address, port))
     }
 

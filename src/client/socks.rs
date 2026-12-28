@@ -26,7 +26,7 @@ pub(super) const UDP_QUEUE: usize = 32;
 const XUDP_QUEUE: usize = 64;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(super) type Destination = (Address, u16);
+pub(super) use crate::session::vless::Destination;
 
 pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> io::Result<()> {
     let request = tokio::time::timeout(NEGOTIATION_TIMEOUT, negotiate(&mut local))

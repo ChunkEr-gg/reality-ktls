@@ -1,6 +1,6 @@
 //! VLESS request/response codec.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const RESPONSE_HEADER: [u8; 2] = [0, 0];
 /// Longest possible request header: 1+16+1+255+1+2+1+1+255.
@@ -38,13 +38,29 @@ impl Address {
     }
 }
 
+impl From<IpAddr> for Address {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(ip) => Address::V4(ip),
+            IpAddr::V6(ip) => Address::V6(ip),
+        }
+    }
+}
+
+/// Where a request or a datagram goes, or where an answer came from.
+pub type Destination = (Address, u16);
+
+pub fn destination(at: SocketAddr) -> Destination {
+    (at.ip().into(), at.port())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub uuid: [u8; 16],
     pub flow: Flow,
     pub command: Command,
     /// None for Mux (VLESS sends no address for command 3).
-    pub dest: Option<(Address, u16)>,
+    pub dest: Option<Destination>,
     /// Header length in bytes; payload starts here.
     pub len: usize,
 }
@@ -175,7 +191,7 @@ fn skip(input: &[u8], cur: &mut usize, n: usize) -> Result<(), DecodeError> {
 /// Port (u16 BE) then address (1 = IPv4, 2 = domain with u8 length,
 /// 3 = IPv6) — the layout VLESS and Mux.Cool share. Returns the parsed
 /// destination and bytes consumed.
-pub fn read_port_addr(buf: &[u8]) -> Result<((Address, u16), usize), DecodeError> {
+pub fn read_port_addr(buf: &[u8]) -> Result<(Destination, usize), DecodeError> {
     let port_bytes = buf.get(..2).ok_or(DecodeError::Incomplete)?;
     let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
     let atype = *buf.get(2).ok_or(DecodeError::Incomplete)?;

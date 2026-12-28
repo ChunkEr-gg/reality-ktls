@@ -3,7 +3,7 @@ use super::tcp::STALL_GRACE;
 use super::*;
 use crate::net::LocalAddrs;
 use crate::server::Shared;
-use crate::session::vless::{Address, write_port_addr};
+use crate::session::vless::{Address, Destination, write_port_addr};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -127,7 +127,7 @@ impl Out {
     }
 }
 
-pub(super) fn v4(p: u16) -> (Address, u16) {
+pub(super) fn v4(p: u16) -> Destination {
     (Address::V4("127.0.0.1".parse().unwrap()), p)
 }
 

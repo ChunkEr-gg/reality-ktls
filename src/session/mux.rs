@@ -348,6 +348,13 @@ async fn idle_expired(ctx: &Ctx, st: &State) {
     }
 }
 
+async fn write_down(ctx: &Ctx, tx: &mut impl PlainWrite, data: &[u8]) -> io::Result<()> {
+    tx.write_chunk(data).await?;
+    ctx.count_down(data.len());
+    ctx.activity.touch();
+    Ok(())
+}
+
 async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: mpsc::Receiver<Msg>) -> io::Result<()> {
     // Most bursts need this allocation only until the next write.
     // Keep one empty coalescing buffer per thread, never one per idle
@@ -371,9 +378,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
                 // copying into `batch` when `batch` is empty.
                 if batch.is_empty() {
                     while rest.len() >= cap {
-                        tx.write_chunk(&rest[..cap]).await?;
-                        ctx.count_down(cap);
-                        ctx.activity.touch();
+                        write_down(ctx, tx, &rest[..cap]).await?;
                         rest = &rest[cap..];
                         cap = st.tcp.update_cap(tx)?;
                     }
@@ -383,17 +388,13 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
                             next = Some(more);
                             continue;
                         }
-                        tx.write_chunk(rest).await?;
-                        ctx.count_down(rest.len());
-                        ctx.activity.touch();
+                        write_down(ctx, tx, rest).await?;
                         continue;
                     }
                 } else {
                     while !rest.is_empty() {
                         if batch.len() >= cap {
-                            tx.write_chunk(&batch).await?;
-                            ctx.count_down(batch.len());
-                            ctx.activity.touch();
+                            write_down(ctx, tx, &batch).await?;
                             batch.clear();
                             cap = st.tcp.update_cap(tx)?;
                         }
@@ -408,9 +409,7 @@ async fn downlink<W: PlainWrite>(ctx: &Ctx, tx: &mut W, st: &State, mut dl_rx: m
             }
         }
         if !batch.is_empty() {
-            tx.write_chunk(&batch).await?;
-            ctx.count_down(batch.len());
-            ctx.activity.touch();
+            write_down(ctx, tx, &batch).await?;
             batch.clear();
         }
         if (1..=32 * 1024).contains(&batch.capacity()) {
@@ -511,13 +510,11 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
         STATUS_NEW => {
             st.subs.borrow_mut().remove(&f.id);
             if st.subs.borrow().len() >= MAX_SUBS {
-                send_end(dl_tx, f.id, OPT_ERROR).await;
-                return;
+                return send_end(dl_tx, f.id, OPT_ERROR).await;
             }
             let Some(dest) = f.dest else { return };
             let Some(permit) = ctx.shared.subs.take(&ctx.shared.config.users, ctx.user) else {
-                send_end(dl_tx, f.id, OPT_ERROR).await;
-                return;
+                return send_end(dl_tx, f.id, OPT_ERROR).await;
             };
             let gen_id = st.next_gen.get();
             st.next_gen.set(gen_id + 1);
@@ -533,10 +530,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
             } else {
                 match udp::open(ctx, &st.udp_queued, worker, dest, f.global_id, payload) {
                     Ok(sub) => sub,
-                    Err(_) => {
-                        send_end(dl_tx, f.id, OPT_ERROR).await;
-                        return;
-                    }
+                    Err(_) => return send_end(dl_tx, f.id, OPT_ERROR).await,
                 }
             };
             st.subs.borrow_mut().insert(f.id, sub);
@@ -548,34 +542,26 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
         STATUS_KEEP | STATUS_END => {
             // A final payload has the same queue limits as a Keep. Close
             // the sender before waiting so the worker can drain and exit.
-            let found = {
-                let mut subs = st.subs.borrow_mut();
-                if let Some(sub) = subs.get_mut(&f.id) {
-                    let wait = match (&sub.kind, payload) {
-                        (SubKind::Tcp(t), Some(data)) => t.enqueue(data).then_some(Pressure::Tcp(sub.gen_id)),
-                        (SubKind::Udp(Some(u)), Some(data)) => {
-                            u.enqueue(f.dest, data);
-                            (f.status == STATUS_KEEP && codec::starts_keep(rest, f.id) && u.enqueue_keeps(f.id, rest))
-                                .then_some(Pressure::Udp)
-                        }
-                        _ => None,
-                    };
-                    if f.status == STATUS_END {
-                        sub.kind.finish();
+            let found = st.subs.borrow_mut().get_mut(&f.id).map(|sub| {
+                let wait = match (&sub.kind, payload) {
+                    (SubKind::Tcp(t), Some(data)) => t.enqueue(data).then_some(Pressure::Tcp(sub.gen_id)),
+                    (SubKind::Udp(Some(u)), Some(data)) => {
+                        u.enqueue(f.dest, data);
+                        (f.status == STATUS_KEEP && codec::starts_keep(rest, f.id) && u.enqueue_keeps(f.id, rest))
+                            .then_some(Pressure::Udp)
                     }
-                    let Some(wait) = wait else { return };
-                    Some(wait)
-                } else {
-                    None
+                    _ => None,
+                };
+                if f.status == STATUS_END {
+                    sub.kind.finish();
                 }
-            };
-            let Some(wait) = found else {
-                if f.status == STATUS_KEEP {
-                    send_end(dl_tx, f.id, 0).await;
-                }
-                return;
-            };
-            wait
+                wait
+            });
+            match found {
+                Some(Some(wait)) => wait,
+                None if f.status == STATUS_KEEP => return send_end(dl_tx, f.id, 0).await,
+                _ => return,
+            }
         }
         _ => return, // KeepAlive
     };

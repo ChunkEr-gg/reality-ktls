@@ -461,7 +461,7 @@ fn replies_share_a_message_up_to_the_largest_datagram() {
     assert_eq!(got.len(), batch.len());
     for (f, (d, src)) in got.iter().zip(&batch) {
         assert_eq!((f.id, &f.data[..]), (7, *d));
-        assert_eq!(f.dest, Some(socket_address(*src)));
+        assert_eq!(f.dest, Some(destination(*src)));
     }
 }
 
@@ -626,7 +626,7 @@ async fn a_peer_answering_from_an_unregistered_address_is_delivered() {
     let (frame, _) = parse_frame(&wire).unwrap().unwrap();
     assert_eq!(frame.id, 3);
     assert_eq!(frame.data, b"hello");
-    assert_eq!(frame.dest, Some(socket_address(peer.local_addr().unwrap())));
+    assert_eq!(frame.dest, Some(destination(peer.local_addr().unwrap())));
 }
 
 #[test]

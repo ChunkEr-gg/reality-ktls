@@ -357,8 +357,7 @@ fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
         std::net::IpAddr::V6(ip) => ip.is_unspecified(),
         std::net::IpAddr::V4(ip) => ip.is_unspecified() && o.is_ipv4(),
     };
-    let a = SocketAddr::new(a.ip().to_canonical(), a.port());
-    let b = SocketAddr::new(b.ip().to_canonical(), b.port());
+    let (a, b) = (crate::net::canonical(a), crate::net::canonical(b));
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 

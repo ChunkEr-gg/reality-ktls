@@ -968,12 +968,16 @@ impl DualUdp {
 // PROXY protocol v2
 // ---------------------------------------------------------------------------
 
+/// The address an IPv4-mapped IPv6 one stands for; any other as it is.
+pub fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
 /// PROXY protocol v2 header (PROXY command, TCP over v4/v6).
 /// Canonicalizes IPv4-mapped IPv6 addresses (from dual-stack `[::]` listeners)
 /// so IPv4 clients emit a 28-byte TCP4 header instead of TCP6 `::ffff:x.x.x.x`.
 pub fn proxy_v2_header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
-    let src = SocketAddr::new(src.ip().to_canonical(), src.port());
-    let dst = SocketAddr::new(dst.ip().to_canonical(), dst.port());
+    let (src, dst) = (canonical(src), canonical(dst));
     let mut h = Vec::with_capacity(if src.is_ipv4() && dst.is_ipv4() { 28 } else { 52 });
     h.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
     h.push(0x21); // version 2, PROXY
@@ -1154,7 +1158,7 @@ fn bind_fd(fd: &OwnedFd, addr: SocketAddr) -> io::Result<()> {
 fn bind_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     // Canonicalize IPv4-mapped IPv6 addresses (e.g. [::ffff:127.0.0.1]:443) so
     // IPV6_V6ONLY=1 doesn't fail bind(2) with EINVAL.
-    let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+    let addr = canonical(addr);
     let domain = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
     let fd = new_socket(domain, libc::SOCK_STREAM)?;
     setsockopt_int(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
