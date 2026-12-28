@@ -16,6 +16,7 @@ use std::time::Instant;
 use super::route::Route;
 use super::socks::Destination;
 use super::stats::ClientStats;
+use crate::session::vless::Address;
 
 /// How many of those that have ended a list remembers.
 const RECENT: usize = 500;
@@ -259,10 +260,19 @@ impl Drop for List {
     }
 }
 
+/// How people write a destination. Apps choose the names, so nothing in them
+/// may reach a terminal as a command.
+pub fn written((address, port): &Destination) -> String {
+    match address {
+        Address::Domain(name) => format!("{}:{port}", name.escape_debug()),
+        Address::V4(ip) => format!("{ip}:{port}"),
+        Address::V6(ip) => format!("[{ip}]:{port}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::vless::Address;
 
     fn to(name: &str) -> Destination {
         (Address::Domain(name.into()), 443)
@@ -288,6 +298,19 @@ mod tests {
         let flows = list.flows();
         let flow = flows.iter().find(|flow| flow.dest == to(name)).unwrap();
         [&flow.up, &flow.down].map(|n| n.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn destinations_are_written_for_people() {
+        let named = |name: &str| Address::Domain(name.into());
+        for (address, text) in [
+            (Address::V4([192, 0, 2, 1].into()), "192.0.2.1:443"),
+            (Address::V6([0, 0, 0, 0, 0, 0, 0, 1].into()), "[::1]:443"),
+            (named("b\u{fc}cher.example"), "b\u{fc}cher.example:443"),
+            (named("\x1b[2Jx\n.example"), "\\u{1b}[2Jx\\n.example:443"),
+        ] {
+            assert_eq!(written(&(address, 443)), text);
+        }
     }
 
     #[test]

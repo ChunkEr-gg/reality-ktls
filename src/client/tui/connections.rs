@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::super::ClientStats;
-use super::super::flows::{Flow, List};
+use super::super::flows::{Flow, List, written};
 use super::super::route::{Route, Routes};
 use super::app::clock;
 use super::input::{Filter, plain, step};
-use crate::session::vless::Address;
 
 /// A page is about what the smallest window shows.
 const PAGE: isize = 7;
@@ -69,12 +68,7 @@ impl Row {
     }
 
     pub fn destination(&self) -> String {
-        let (address, port) = &self.flow.dest;
-        match address {
-            Address::Domain(name) => format!("{name}:{port}"),
-            Address::V4(ip) => format!("{ip}:{port}"),
-            Address::V6(ip) => format!("[{ip}]:{port}"),
-        }
+        written(&self.flow.dest)
     }
 
     pub fn route(&self) -> &'static str {
@@ -186,6 +180,7 @@ pub mod tests {
     use super::super::super::route::Routing;
     use super::super::super::socks::Destination;
     use super::*;
+    use crate::session::vless::Address;
     use std::path::Path;
 
     pub fn to(name: &str) -> Destination {

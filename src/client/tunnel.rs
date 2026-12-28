@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
-use super::flows::Open;
+use super::flows::{Open, written};
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
@@ -34,7 +34,6 @@ use crate::tls::conn::{self, invalid};
 pub(super) const HE_DELAY: Duration = Duration::from_millis(250);
 pub(super) const UDP_IDLE: Duration = Duration::from_secs(60);
 const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
-const NO_RESPONSE: &str = "server closed before the VLESS response";
 
 /// How to tell an app what became of its request.
 #[derive(Clone, Copy)]
@@ -114,9 +113,26 @@ pub(super) async fn run(
     };
     let answered = Cell::new(false);
     let result = opened.run(dialer, &opts, &mut job, dest, deadline, &answered).await;
-    // Whoever hung up may have been the app. Then its socket has no peer.
-    let app_left = matches!(&job, Job::Tcp { local, .. } if local.peer_addr().is_err());
-    ended(result, answered.get() || app_left)
+    let (site, app_left) = match &job {
+        Job::Tcp { local, .. } => (Some(dest), has_left(local)),
+        Job::Udp { .. } => (None, false),
+    };
+    ended(result, answered.get() || app_left, site)
+}
+
+/// Whether an app has hung up, or will at least send no more. Many try two
+/// ways at once and drop the slower one, so nobody misses its answer.
+fn has_left(app: &TcpStream) -> bool {
+    app.peer_addr().is_err() || matches!(peek(app), Ok(0))
+}
+
+/// How much a read of one byte would get now, without taking it.
+fn peek(sock: &TcpStream) -> io::Result<usize> {
+    let mut byte = 0_u8;
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    // SAFETY: a valid buffer of one byte for a call that does not block.
+    let n = unsafe { libc::recv(sock.as_raw_fd(), (&raw mut byte).cast(), 1, flags) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 /// Whether the other end is gone, as opposed to anything else that can happen
@@ -130,11 +146,18 @@ pub fn hung_up(e: &io::Error) -> bool {
 }
 
 /// Apps, destinations and the server end connections with a reset as often as
-/// not: that is a failure only if it is not `expected` yet.
-fn ended(result: io::Result<()>, expected: bool) -> io::Result<()> {
+/// not: that is a failure only if it is not `expected` yet. VLESS cannot say
+/// why: a server that gets no connection to the `site` just hangs up.
+fn ended(result: io::Result<()>, expected: bool, site: Option<&Destination>) -> io::Result<()> {
     match result {
         Err(e) if hung_up(&e) && expected => Ok(()),
-        Err(e) if hung_up(&e) => Err(io::Error::new(e.kind(), NO_RESPONSE)),
+        Err(e) if hung_up(&e) => {
+            let what = site.map_or("the server hung up without an answer".into(), |site| {
+                let site = written(site);
+                format!("no answer from {site}: the server hung up, probably because it could not reach that site")
+            });
+            Err(io::Error::new(e.kind(), what))
+        }
         result => result,
     }
 }
@@ -202,7 +225,7 @@ pub async fn run_xudp(
     if res.is_err() {
         crate::net::set_linger_zero(&sock);
     }
-    ended(res, answered.get())
+    ended(res, answered.get(), None)
 }
 
 /// Sends what the app does until there will be no more, `last` being where the
@@ -456,12 +479,8 @@ impl Opened {
         if state.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             return false;
         }
-        let mut byte = 0_u8;
-        let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
-        // SAFETY: 1-byte nonblocking peek does not consume unread session tickets.
-        let n = unsafe { libc::recv(state.fd, (&raw mut byte).cast(), 1, flags) };
         let later = [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted];
-        n > 0 || n < 0 && later.contains(&io::Error::last_os_error().kind())
+        peek(&self.sock).map_or_else(|e| later.contains(&e.kind()), |n| n > 0)
     }
 
     /// Ends a tunnel that was never used: close_notify, then a FIN. Session
@@ -551,7 +570,8 @@ impl Opened {
                     _ = activity.idle_expired(opts.idle_timeout) => Err(if answered.get() {
                         io::ErrorKind::ConnectionAborted.into()
                     } else {
-                        io::Error::new(io::ErrorKind::TimedOut, "no answer within the idle timeout")
+                        let what = format!("no answer from {} within the idle timeout", written(dest));
+                        io::Error::new(io::ErrorKind::TimedOut, what)
                     })
                 }
             }
@@ -737,7 +757,7 @@ async fn read_response_and_forward(
             return Ok(());
         }
     }
-    Err(io::Error::new(io::ErrorKind::UnexpectedEof, NO_RESPONSE))
+    Err(io::ErrorKind::ConnectionAborted.into())
 }
 
 async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
@@ -747,7 +767,7 @@ async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
             return Ok(payload.to_vec());
         }
     }
-    Err(io::Error::new(io::ErrorKind::UnexpectedEof, NO_RESPONSE))
+    Err(io::ErrorKind::ConnectionAborted.into())
 }
 
 pub fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {

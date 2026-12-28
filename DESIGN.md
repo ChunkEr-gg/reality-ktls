@@ -56,10 +56,12 @@ Kernel TLS receive reports whole records and needs no rest. What a stranger can
 time, the cover site and the fallback website, never rests.
 
 Apps, destinations and idle timers end connections with a reset as often as
-not, so the client reports a hang-up only as "server closed before the VLESS
-response": when the server has not answered and the app is still there
-(`tunnel::ended`). Failures to open a tunnel, timeouts and bad data are always
-reported.
+not, so the client reports a hang-up only when the server has not answered and
+the app still waits (`tunnel::ended`). With a TUN device the app was told that it
+is connected before anybody knew, so the report names the site: VLESS has no
+code for "could not connect", and the server just hangs up. An app that closed
+its side waits no more; many try two addresses at once and drop the slower one.
+Failures to open a tunnel, timeouts and bad data are always reported.
 
 Logs use `crate::log!(level, "event", key = value, ...)`. Levels 0 through 3
 are error, warning, info, and debug. Session logs omit client IP addresses.

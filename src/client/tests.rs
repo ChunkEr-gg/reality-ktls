@@ -628,6 +628,9 @@ async fn only_failures_are_reported_not_hang_ups() {
         AppAsking,
         /// The app, before the destination said anything.
         AppWaiting,
+        /// The destination, before it said anything, but the app was done with
+        /// it already.
+        AppDone,
         AppReading,
         Destination,
         /// Neither side does anything any more.
@@ -635,7 +638,7 @@ async fn only_failures_are_reported_not_hang_ups() {
         /// The destination, before it said anything.
         Unanswered,
     }
-    use End::{AppAsking, AppReading, AppWaiting, Destination, Nobody, Unanswered};
+    use End::{AppAsking, AppDone, AppReading, AppWaiting, Destination, Nobody, Unanswered};
 
     with_test_server(async |_, link, pin| {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -675,7 +678,15 @@ async fn only_failures_are_reported_not_hang_ups() {
         let mut port = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
         port.extend_from_slice(&target.port().to_be_bytes());
         for (proxy, request, granted) in [(socks, port, 12), (http, connect, 39)] {
-            for end in [AppAsking, AppWaiting, AppReading, Destination, Nobody, Unanswered] {
+            for end in [
+                AppAsking,
+                AppWaiting,
+                AppDone,
+                AppReading,
+                Destination,
+                Nobody,
+                Unanswered,
+            ] {
                 let mut app = TcpStream::connect(proxy).await.unwrap();
                 if end == AppAsking {
                     app.write_all(&request[..request.len() - 1]).await.unwrap();
@@ -690,16 +701,20 @@ async fn only_failures_are_reported_not_hang_ups() {
                     app.write_all(b"question").await.unwrap();
                     let (mut there, _) = origin.accept().await.unwrap();
                     there.read_exact(&mut [0; 8]).await.unwrap();
-                    if !matches!(end, AppWaiting | Unanswered) {
+                    if end == AppDone {
+                        app.shutdown().await.unwrap();
+                        assert_eq!(there.read(&mut [0]).await.unwrap(), 0);
+                    }
+                    if !matches!(end, AppWaiting | AppDone | Unanswered) {
                         there.write_all(b"answer").await.unwrap();
                         app.read_exact(&mut [0; 6]).await.unwrap();
                     }
                     match end {
-                        Destination | Unanswered => crate::net::set_linger_zero(&there),
+                        AppDone | Destination | Unanswered => crate::net::set_linger_zero(&there),
                         _ => crate::net::set_linger_zero(&app),
                     }
                     match end {
-                        Destination | Unanswered => drop(there),
+                        AppDone | Destination | Unanswered => drop(there),
                         Nobody => assert!(matches!(app.read(&mut [0]).await, Ok(0) | Err(_))),
                         _ => drop(app),
                     }
@@ -710,10 +725,8 @@ async fn only_failures_are_reported_not_hang_ups() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 match rx.try_recv() {
                     Ok(Event::SessionError(error)) => {
-                        assert!(
-                            end == Unanswered && error.ends_with("session: server closed before the VLESS response"),
-                            "{end:?}: {error}"
-                        );
+                        let named = error.contains(&format!("session: no answer from {target}: the server hung up"));
+                        assert!(end == Unanswered && named, "{end:?}: {error}");
                     }
                     _ => assert_ne!(end, Unanswered),
                 }

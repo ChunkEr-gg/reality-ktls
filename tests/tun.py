@@ -35,7 +35,7 @@ from standalone import free_ports
 SERVER, DIRECT, SITE, BLOCKED, OFFICE = "45.0.0.10", "46.0.0.20", "47.0.0.30", "48.0.0.40", "10.9.9.9"
 SERVER_V6, SITE_V6, PUBLIC = "2600:45::10", "2600:1::30", "1.1.1.1"
 ROUTERS = ("192.168.1.1", "192.168.2.1")
-ECHO, BULK = 7, 9
+ECHO, BULK, CLOSED = 7, 9, 81
 A, TXT, AAAA = 1, 16, 28
 # The resolver nearby has its own idea of where the site is.
 LIES = {"site.test": "66.6.6.6", "direct.test": DIRECT, "nas.lan": ROUTERS[0], "server.test": SERVER}
@@ -286,6 +286,8 @@ def home(work, binary, pin, user):
         assert reach(SITE) == reach(SITE_V6) == ask("direct.test") == "direct", "this test is broken"
         before = state()
 
+        said = []
+
         def client(*options, link="link", expect=0):
             process = start(binary, "client", "--link-file", work / link, "--tls-pin", pin,
                             "--listen", "127.0.0.1:1080", "--tun", *options, stderr=subprocess.PIPE, text=True, user=user,
@@ -294,8 +296,7 @@ def home(work, binary, pin, user):
             for line in process.stderr:
                 lines.append(line)
                 if "listening" in line:
-                    threading.Thread(target=lambda: [sys.stderr.write(line) for line in process.stderr],
-                                     daemon=True).start()
+                    spawn(lambda: [(said.append(line), sys.stderr.write(line)) for line in process.stderr])
                     return process
             assert process.wait(5) and expect, lines
             return "".join(lines)
@@ -335,6 +336,14 @@ def home(work, binary, pin, user):
         nearby = {name for address, name in names if address != PUBLIC}
         assert nearby == {"direct.test", "nas.lan"}, f"the router heard of {nearby}"
         print("PASS the resolver nearby hears only of names that go there", flush=True)
+
+        # The device accepts at once, so only the log can say what went wrong.
+        said.clear()
+        with contextlib.suppress(ConnectionResetError), socket.create_connection(("site.test", CLOSED), 5) as sock:
+            raise AssertionError(sock.recv(1))
+        eventually(lambda: said, "a site that cannot be reached is not in the log")
+        assert len(said) == 1 and f"no answer from site.test:{CLOSED}: the server hung up" in said[0], said
+        print("PASS the log names a site that the server cannot reach", flush=True)
 
         # A Mac forbids this to programs that may not use the local network.
         forbidden = ("OUTPUT", "-o", "eth0", "-d", ROUTERS[0], "-j", "DROP")

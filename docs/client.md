@@ -62,6 +62,16 @@ the route and the rule that chose it, bytes up and down, and when it began, ende
 closes it. Only while the list is open does the client note UDP destinations and connections
 that are over (the last 500). They stay in memory and are gone when you close it.
 
+### Messages in the log
+
+- `no answer from SITE: the server hung up` is about that one site, not about the tunnel. The
+  server got no connection to it: the port is closed, the site is down or does not allow the
+  server's address, or it has only an IPv6 address and the server has none. The server's own
+  log has the reason, as `error=dial: …`. If it says this about *every* site, the server does
+  not accept the user in the link.
+- `no address for the server` means that the client [cannot find the server](#the-whole-system-tun)
+  itself.
+
 ## Command line
 
 Save **one** link in a file. It contains the user's credentials, so keep it private:
