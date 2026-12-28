@@ -4,6 +4,8 @@
 
 use std::cell::Cell;
 use std::io;
+use std::pin::pin;
+use std::time::Duration;
 
 use tokio::net::TcpStream;
 
@@ -119,23 +121,34 @@ pub async fn relay(
 }
 
 /// Byte-for-byte splice between two plain TCP connections (cover fallback).
-pub async fn splice_pair(client: &TcpStream, cover: &TcpStream, activity: &Activity) -> io::Result<(u64, u64)> {
+/// Once the cover has hung up, the client has `rest` to do so as well.
+pub async fn splice_pair(client: &TcpStream, cover: &TcpStream, activity: &Activity, rest: Duration) -> io::Result<()> {
     crate::net::restore_default_notsent_lowat(client);
     crate::net::restore_default_notsent_lowat(cover);
     let up = async {
         // A client sees how its receive buffer here grows: like that of any
         // other Linux server.
-        let n = sol::splice(client, cover, activity).await?;
+        sol::splice(client, cover, activity).await?;
         shutdown_write(cover);
-        Ok::<_, io::Error>(n)
+        Ok::<_, io::Error>(())
     };
     let down = async {
         let mut arrivals = Arrivals::prompt().with(Room::new(cover, client));
-        let n = sol::splice_counted(cover, client, activity, &|_| {}, &mut arrivals).await?;
+        sol::splice_counted(cover, client, activity, &|_| {}, &mut arrivals).await?;
         shutdown_write(client);
-        Ok::<_, io::Error>(n)
+        Ok::<_, io::Error>(())
     };
-    tokio::try_join!(up, down)
+    let (mut up, mut down) = (pin!(up), pin!(down));
+    tokio::select! {
+        sent = &mut up => {
+            sent?;
+            down.await
+        }
+        received = &mut down => {
+            received?;
+            tokio::time::timeout(rest, up).await.unwrap_or(Ok(()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,7 +232,7 @@ mod tests {
                         let peer = Peer::User { sniff_bt: false };
                         relay(&client, &mut rx, &mut tx, &dest, &activity, peer, &totals).await
                     }
-                    "cover" => splice_pair(&client, &dest, &activity).await.map(drop),
+                    "cover" => splice_pair(&client, &dest, &activity, Duration::MAX).await,
                     _ => {
                         let mut arrivals = Arrivals::prompt().with(Room::new(&dest, &client));
                         sol::splice_counted(&dest, &client, &activity, &|_| {}, &mut arrivals)

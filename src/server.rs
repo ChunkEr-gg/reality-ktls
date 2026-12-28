@@ -954,14 +954,19 @@ async fn to_cover(
     splice_cover(shared, sock, cover.sock, slot).await;
 }
 
+/// Which silence ends a relay to the cover. That is the cover's business, and
+/// being the first to hang up would tell the two apart: of ten well-known
+/// websites, six waited longer than the 300 seconds of `idle_timeout`, up to
+/// 600. This is only for a cover that never hangs up.
+const COVER_SILENCE: Duration = Duration::from_secs(3600);
+
 /// `_slot`: the cover-relay slot, held until the relay ends.
 async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream, _slot: Admission) {
     net::enable_keepalive(&cover);
     let activity = Activity::new();
-    let idle = shared.config.idle_timeout;
     let r = tokio::select! {
-        r = tcp::splice_pair(&sock, &cover, &activity) => r.map(|_| ()),
-        _ = activity.idle_expired(idle) => Err(std::io::ErrorKind::TimedOut.into()),
+        r = tcp::splice_pair(&sock, &cover, &activity, shared.config.idle_timeout) => r,
+        _ = activity.idle_expired(COVER_SILENCE) => Err(std::io::ErrorKind::TimedOut.into()),
     };
     if r.is_err() {
         net::set_linger_zero(&sock);

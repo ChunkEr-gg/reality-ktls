@@ -173,6 +173,7 @@ search domains and `/etc/hosts` do not apply.
 
 - A user above their handshake limit sees only the cover, like a stranger.
 - Relays to the cover may take up half of `max_connections`. Past that they are reset.
+  How long a silent stranger stays connected is up to the cover, not `idle_timeout_secs`.
 - With several users, one alone cannot take all Mux sub-sessions of the server: some stay
   free for the others.
 

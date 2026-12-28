@@ -580,7 +580,9 @@ stalls or a session ends early.
   `max_connections` (at least 1), taken with `try_admit` before a cover is dialled and
   held for the whole splice. With none free the client is reset at once
   (`cover_slots_exhausted` at debug), so probes and unauthenticated traffic cannot take
-  every connection from real users.
+  every connection from real users. The cover decides how long a silent client may stay:
+  `idle_timeout` counts only from when it has hung up, for a client that does not follow.
+  An hour of silence (`COVER_SILENCE`) ends a relay whose cover never does.
 - System resolver (`dns.rs`): at most 64 `getaddrinfo` calls at once, each holding its
   permit on the blocking pool until it returns (a timed-out lookup still counts until
   the libc call ends). Past that, a lookup fails at once (`dns_resolver_busy`).

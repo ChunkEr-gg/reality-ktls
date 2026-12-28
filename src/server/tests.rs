@@ -155,6 +155,41 @@ async fn a_hello_that_comes_slowly_is_still_understood() {
     }
 }
 
+/// Many websites keep a silent connection for longer than `idle_timeout`, like
+/// Cloudflare for 400 seconds, and none of them ends it with a reset.
+#[tokio::test(start_paused = true)]
+async fn the_cover_decides_how_long_a_stranger_may_be_silent() {
+    use tokio::io::AsyncReadExt;
+
+    let shared = Shared::build(test_config(), true, None).unwrap();
+    let idle = shared.config.idle_timeout;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut app = TcpStream::connect(addr).await.unwrap();
+    let sock = listener.accept().await.unwrap().0;
+    let cover = TcpStream::connect(addr).await.unwrap();
+    let website = listener.accept().await.unwrap().0;
+    let slots = Limiter::new(1);
+    let start = tokio::time::Instant::now();
+    let patience = Duration::from_secs(400);
+    let relay = async {
+        splice_cover(&shared, sock, cover, slots.admit().await).await;
+        start.elapsed()
+    };
+    let stranger = async {
+        let end = app.read(&mut [0; 9]).await;
+        (end.expect("a reset"), start.elapsed())
+    };
+    let hang_up = async {
+        tokio::time::sleep(patience).await;
+        drop(website);
+    };
+    let (gone, (end, seen), ()) = tokio::join!(relay, stranger, hang_up);
+    assert_eq!((end, seen.as_secs()), (0, patience.as_secs()));
+    // A client that has not left by then may never do so.
+    assert_eq!(gone.as_secs(), (patience + idle).as_secs());
+}
+
 #[tokio::test(start_paused = true)]
 async fn handshake_admission_only_waits_under_pressure() {
     let shared = Shared::build(test_config(), true, None).unwrap();
