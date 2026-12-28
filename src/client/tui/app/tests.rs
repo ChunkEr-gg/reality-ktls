@@ -294,7 +294,7 @@ fn a_taken_port_is_a_notice() {
     assert!(f.app.running.is_none());
     assert!(f.app.notice.as_ref().unwrap().error);
     assert!(f.notice().contains("already in use"), "{}", f.notice());
-    assert!(f.app.log.back().unwrap().contains("already in use"));
+    assert!(f.app.log.newest().contains("already in use"));
 }
 
 #[test]
@@ -592,7 +592,8 @@ fn the_self_test_needs_a_connection_and_reports_failures() {
         std::thread::sleep(Duration::from_millis(5));
         f.app.tick(Instant::now());
     }
-    assert!(f.app.log.iter().any(|line| line.contains("SOCKS5 session")));
+    let log = f.app.log.rows(200, 100);
+    assert!(log.iter().any(|row| row.to_string().contains("SOCKS5 session")));
     f.press(KeyCode::Enter);
     assert!(matches!(f.app.test, Test::None), "it was about that connection");
 }
@@ -658,7 +659,7 @@ fn an_update_asks_first_and_leaves_nothing_connected() {
     assert!(f.app.pause(Instant::now()) <= Duration::from_millis(100));
     until(&mut f, |app| app.updater.newer.is_some());
     assert!(f.app.notice.is_none(), "it is in the title");
-    assert!(f.app.log.back().unwrap().contains(releases::NEW));
+    assert!(f.app.log.newest().contains(releases::NEW));
 
     f.press(KeyCode::Char('u'));
     assert!(matches!(f.app.modal, Some(Modal::Update)));
@@ -791,16 +792,17 @@ fn traffic_is_sampled_once_a_second() {
 }
 
 #[test]
-fn the_log_opens_and_stays_bounded() {
-    let mut f = fixture(&[REALITY]);
+fn the_log_has_the_keys_while_it_is_open() {
+    let mut f = fixture(&[REALITY, TLS]);
+    f.app.say("line\u{1b}[2J");
+    assert!(f.app.log.newest().ends_with("line [2J"));
     f.press(KeyCode::Char('L'));
-    assert!(f.app.show_log);
-    for i in 0..2 * MAX_LOG {
-        f.app.say(format!("line {i}\u{1b}[2J"));
-    }
-    assert_eq!(f.app.log.len(), MAX_LOG);
-    let last = f.app.log.back().unwrap();
-    assert!(last.contains("line 999") && !last.contains('\u{1b}'));
+    assert!(matches!(f.app.modal, Some(Modal::Log)));
+    f.press(KeyCode::Down);
+    assert_eq!(f.app.selection(), Some(0), "the profiles are not what scrolls");
     f.press(KeyCode::Char('l'));
-    assert!(!f.app.show_log);
+    assert!(f.app.modal.is_none());
+    f.press(KeyCode::Char('l'));
+    f.press(KeyCode::Esc);
+    assert!(f.app.modal.is_none());
 }

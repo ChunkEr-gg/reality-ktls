@@ -278,7 +278,8 @@ class Screen:
         self._stop.set()
         self._reader.join(2)
         assert self.process.poll() == 0, (self.process.poll(), self.output)
-        assert "\x1b[?1049l" in self.output and "\x1b[?2004l" in self.output, self.output
+        for restored in ("\x1b[?1049l", "\x1b[?2004l", "\x1b[?1007r"):
+            assert restored in self.output, self.output
         assert termios.tcgetattr(self.terminal) == self.before, "the terminal is still in raw mode"
 
 
@@ -331,6 +332,14 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
         check_blocked(socks_port)
         screen.expect("2 direct, 1 blocked")
         print("PASS rules from the screen", flush=True)
+        screen.press("l")
+        screen.expect("The next connection uses the changes.", "End newest")
+        # What the wheel sends, too.
+        screen.press("\x1b[A" * 3)
+        screen.expect("Log")
+        screen.press("\x1b")
+        screen.expect("2 direct, 1 blocked")
+        print("PASS the log has a window", flush=True)
         check_connections(screen, socks_port, tcp_port, udp_port)
         if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS"):
             check_system_proxy(screen, socks_port, http_port)

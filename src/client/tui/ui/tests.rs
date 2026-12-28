@@ -120,7 +120,8 @@ fn a_connection_shows_what_it_does() {
         &["System     on", "Enter disconnect", "The system uses the client now."],
     );
     f.press(KeyCode::Char('l'));
-    shows(&f, &["Log", "Home is ready on", "↓ 2.0 MB/s"]);
+    shows(&f, &["Log", "Home is ready on"]);
+    f.press(KeyCode::Char('l'));
     f.app.test = Test::Done(None);
     f.app.proxy = None;
     shows(&f, &["Self-test  failed", "System     off", "n TUN"]);
@@ -250,6 +251,39 @@ fn a_narrow_window_has_the_keys_that_matter() {
         assert_eq!(keys.contains("/ filter"), filter, "{width}: {keys}");
         assert!(!keys.contains("connections"));
     }
+}
+
+#[test]
+fn the_log_scrolls_in_a_window_of_its_own() {
+    let mut f = fixture(&[REALITY]);
+    f.press(KeyCode::Char('l'));
+    shows(&f, &["Log", "Nothing has happened yet.", "Esc close"]);
+    for i in 100..200 {
+        f.app.say(format!("line {i}."));
+    }
+    for (width, height) in [(60, 16), (80, 24), (130, 40)] {
+        let text = screen(&f.app, width, height);
+        assert!(text.contains("line 199.") && !text.contains("line 100."), "{text}");
+        f.press(KeyCode::Up);
+        let text = screen(&f.app, width, height);
+        assert!(
+            text.contains("End 1 newer below") && text.contains("Esc close"),
+            "{text}"
+        );
+        assert!(text.contains("line 198.") && !text.contains("line 199."), "{text}");
+        f.press(KeyCode::Home);
+        let text = screen(&f.app, width, height);
+        assert!(text.contains("line 100.") && !text.contains("line 198."), "{text}");
+        // A window that grows has room for all of them.
+        let text = screen(&f.app, 200, 200);
+        assert!(text.contains("line 100.") && text.contains("End newest"), "{text}");
+        f.press(KeyCode::End);
+    }
+    // It opens at the end.
+    f.press(KeyCode::Up);
+    f.press(KeyCode::Esc);
+    f.press(KeyCode::Char('l'));
+    shows(&f, &["line 199."]);
 }
 
 #[test]

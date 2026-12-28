@@ -5,6 +5,7 @@ mod app;
 mod connections;
 mod engine;
 mod input;
+mod log;
 mod probe;
 mod store;
 mod sysproxy;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 use crossterm::cursor::Show;
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyModifiers};
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -198,6 +200,12 @@ fn merge(events: &[Event]) -> Vec<Event> {
     merged
 }
 
+/// Has the terminal send the arrow keys for the wheel. To ask for the mouse
+/// itself would take the selection of text away.
+const WHEEL_ON: &str = "\x1b[?1007s\x1b[?1007h";
+/// As it was before.
+const WHEEL_BACK: &str = "\x1b[?1007r";
+
 struct Screen;
 
 impl Screen {
@@ -205,12 +213,23 @@ impl Screen {
         enable_raw_mode()?;
         // From here on dropping it undoes whatever part succeeded.
         let screen = Screen;
-        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            Print(WHEEL_ON)
+        )?;
         Ok(screen)
     }
 
     fn close() {
-        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show);
+        let _ = execute!(
+            io::stdout(),
+            Print(WHEEL_BACK),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
         let _ = disable_raw_mode();
     }
 }

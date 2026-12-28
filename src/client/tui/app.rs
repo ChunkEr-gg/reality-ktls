@@ -16,6 +16,7 @@ use super::super::{ClientOptions, ClientStats, Listen, Profile, parse_listen};
 use super::connections::Connections;
 use super::engine::Engine;
 use super::input::{Filter, Input, plain, step};
+use super::log::Log;
 use super::probe::{self, Report};
 use super::store::{Book, SavedProfile, Settings, Store, find_links, import};
 use super::sysproxy::SystemProxy;
@@ -27,7 +28,6 @@ use crate::update::Staged;
 const TICK: Duration = Duration::from_secs(1);
 /// How long the answer to something that was asked may lie there.
 const ANSWER: Duration = Duration::from_millis(100);
-const MAX_LOG: usize = 500;
 /// More seconds than the widest screen has columns.
 const MAX_RATES: usize = 512;
 
@@ -46,8 +46,7 @@ pub struct App {
     pub filter: Filter,
     pub modal: Option<Modal>,
     pub notice: Option<Notice>,
-    pub log: VecDeque<String>,
-    pub show_log: bool,
+    pub log: Log,
     pub running: Option<Running>,
     pub test: Test,
     /// Who answers the self-test.
@@ -119,6 +118,7 @@ pub enum Modal {
     Delete(usize),
     Update,
     Connections(Connections),
+    Log,
 }
 
 pub struct Form {
@@ -167,7 +167,7 @@ impl Modal {
     fn form(&mut self) -> Option<&mut Form> {
         match self {
             Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form) => Some(form),
-            Modal::Delete(_) | Modal::Update | Modal::Connections(_) => None,
+            Modal::Delete(_) | Modal::Update | Modal::Connections(_) | Modal::Log => None,
         }
     }
 }
@@ -266,8 +266,7 @@ impl App {
             filter: Filter::default(),
             modal: None,
             notice: None,
-            log: VecDeque::new(),
-            show_log: false,
+            log: Log::default(),
             running: None,
             test: Test::None,
             target: (probe::HOST.into(), probe::PORT),
@@ -352,7 +351,10 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete => self.modal = self.selection().map(Modal::Delete),
             KeyCode::Char('s') => self.open_settings(),
             KeyCode::Char('r') => self.open_routing(),
-            KeyCode::Char('l') => self.show_log = !self.show_log,
+            KeyCode::Char('l') => {
+                self.log.follow();
+                self.modal = Some(Modal::Log);
+            }
             KeyCode::Char('t') if connected => self.self_test(),
             KeyCode::Char('p') if self.proxy.is_none() => {
                 self.complain("The system proxy can only be set on macOS. Press n to take all traffic instead.");
@@ -409,6 +411,12 @@ impl App {
                 }
                 return;
             }
+            Modal::Log => {
+                if self.log.key(key) {
+                    self.modal = Some(modal);
+                }
+                return;
+            }
             Modal::Import(form) => {
                 if key.code == KeyCode::Char('v') && form.focus == 0 && form.text(0).is_empty() {
                     self.clipboard_key(form);
@@ -431,7 +439,7 @@ impl App {
             Modal::Edit(form, i) => self.edit(form, *i),
             Modal::Settings(form) => self.change_settings(form),
             Modal::Routing(form) => self.change_routing(form),
-            Modal::Delete(_) | Modal::Update | Modal::Connections(_) => Ok(()),
+            Modal::Delete(_) | Modal::Update | Modal::Connections(_) | Modal::Log => Ok(()),
         };
         if let (Err(error), Some(form)) = (result, modal.form()) {
             form.error = Some(error);
@@ -1043,10 +1051,7 @@ impl App {
 
     fn record(&mut self, text: &str) {
         let text = text.replace(char::is_control, " ");
-        self.log.push_back(format!("{} {text}", clock(Duration::ZERO)));
-        if self.log.len() > MAX_LOG {
-            self.log.pop_front();
-        }
+        self.log.push(format!("{} {text}", clock(Duration::ZERO)));
     }
 }
 

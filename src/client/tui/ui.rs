@@ -15,6 +15,7 @@ use super::super::route::Routing;
 use super::app::{App, Form, Modal, Running, Test, Value};
 use super::connections::{Connections, Row, State};
 use super::input::Filter;
+use super::log::Log;
 
 /// Below this the panels would hide more than they show.
 const SMALLEST: (u16, u16) = (60, 16);
@@ -40,10 +41,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let rows = app.notice.as_ref().map_or(1, |notice| {
         Span::raw(&notice.text).width() * 5 / 4 / usize::from(area.width) + 1
     });
-    let [title, main, log, message, keys] = Layout::vertical([
+    let [title, main, message, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(8),
-        Constraint::Max(if app.show_log { 8 } else { 0 }),
         Constraint::Length(rows.min(4) as u16),
         Constraint::Length(1),
     ])
@@ -53,9 +53,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let [list, panel] = Layout::horizontal([Constraint::Length(list_width), Constraint::Fill(1)]).areas(main);
     draw_list(frame, app, list);
     draw_panel(frame, app, panel);
-    if app.show_log {
-        draw_log(frame, app, log);
-    }
     frame.render_widget(notice.unwrap_or_default(), message);
 
     let running = app.running.as_ref().map(|running| running.index);
@@ -289,17 +286,22 @@ fn draw_traffic(frame: &mut Frame, running: &Running, area: Rect) {
     }
 }
 
-fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Log ");
-    let rows = usize::from(block.inner(area).height);
-    let first = app.log.len().saturating_sub(rows);
-    let lines: Vec<Line> = app
-        .log
-        .iter()
-        .skip(first)
-        .map(|line| Line::raw(line.as_str()))
-        .collect();
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+fn draw_log(frame: &mut Frame, log: &Log) {
+    let height = frame.area().height.saturating_sub(2).max(SMALLEST.1);
+    let inner = popup(frame, "Log", 120, height);
+    let [text, keys] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+    let mut rows = log.rows(text.width.into(), text.height.into());
+    let newer = match log.newer() {
+        0 => "newest".to_owned(),
+        newer => format!("{newer} newer below"),
+    };
+    let mut all = vec![("↑↓", "scroll"), ("Home", "oldest"), ("End", &newer), ("Esc", "close")];
+    if rows.is_empty() {
+        all.drain(..3);
+        rows = vec![Line::raw("Nothing has happened yet.").style(DIM)];
+    }
+    frame.render_widget(Paragraph::new(rows), text);
+    frame.render_widget(key_line(&all), keys);
 }
 
 fn popup(frame: &mut Frame, title: &str, width: u16, height: u16) -> Rect {
@@ -327,6 +329,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         Modal::Settings(form) => draw_form(frame, "Settings", form, None),
         Modal::Routing(form) => draw_form(frame, "Routing", form, None),
         Modal::Connections(connections) => draw_connections(frame, connections),
+        Modal::Log => draw_log(frame, &app.log),
         Modal::Delete(i) => {
             let inner = popup(frame, "Delete", 56, 5);
             let lines = vec![

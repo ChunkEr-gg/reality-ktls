@@ -20,7 +20,7 @@ scripts and services. It is the same program as `reality-ktls client`.
 | `e`, `d` | edit, delete |
 | `r` | [routing rules](#routing-rules) |
 | `s` | settings |
-| `l` | show or hide the log |
+| `l` | open the log. The arrow keys, `PgUp`, `PgDn` and the mouse wheel scroll it, `End` goes back to the newest line, `Esc` closes it |
 | `u` | look for an update, or install it |
 | `q`, `Ctrl-C` | disconnect and quit |
 
