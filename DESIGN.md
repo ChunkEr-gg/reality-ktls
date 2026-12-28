@@ -317,6 +317,10 @@ the maximum the kernel takes over again. "Nothing was waiting" alone is not enou
 downloads still got to 900 KiB each. Without the look at the client's speed, 4 MiB from
 a site 20 ms away took 550 ms instead of 400.
 
+What a cover sends is held the same way: anybody could otherwise have the server hold
+that much, by asking the cover for a large file and not reading it. The client's own
+socket is left to the kernel, for its window is what a probe can see.
+
 ## VLESS and Vision — `src/session/{vless,vision}.rs`
 
 The wire format follows Xray-core. **VLESS request**: version

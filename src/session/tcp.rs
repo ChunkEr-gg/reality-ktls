@@ -119,20 +119,23 @@ pub async fn relay(
 }
 
 /// Byte-for-byte splice between two plain TCP connections (cover fallback).
-pub async fn splice_pair(a: &TcpStream, b: &TcpStream, activity: &Activity) -> io::Result<(u64, u64)> {
-    crate::net::restore_default_notsent_lowat(a);
-    crate::net::restore_default_notsent_lowat(b);
-    let ab = async {
-        let n = sol::splice(a, b, activity).await?;
-        shutdown_write(b);
+pub async fn splice_pair(client: &TcpStream, cover: &TcpStream, activity: &Activity) -> io::Result<(u64, u64)> {
+    crate::net::restore_default_notsent_lowat(client);
+    crate::net::restore_default_notsent_lowat(cover);
+    let up = async {
+        // A client sees how its receive buffer here grows: like that of any
+        // other Linux server.
+        let n = sol::splice(client, cover, activity).await?;
+        shutdown_write(cover);
         Ok::<_, io::Error>(n)
     };
-    let ba = async {
-        let n = sol::splice(b, a, activity).await?;
-        shutdown_write(a);
+    let down = async {
+        let mut arrivals = Arrivals::prompt().with(Room::new(cover, client));
+        let n = sol::splice_counted(cover, client, activity, &|_| {}, &mut arrivals).await?;
+        shutdown_write(client);
         Ok::<_, io::Error>(n)
     };
-    tokio::try_join!(ab, ba)
+    tokio::try_join!(up, down)
 }
 
 #[cfg(test)]
@@ -199,7 +202,7 @@ mod tests {
         use crate::arrivals::tests::fill;
         use crate::net::tests::getsockopt_int;
 
-        for path in ["sealed here", "sealed in the kernel"] {
+        for path in ["sealed here", "sealed in the kernel", "cover"] {
             let small = |s: &TcpSocket| s.set_send_buffer_size(4096).unwrap();
             let (client, mut app) = tuned_pair(small, |s| s.set_recv_buffer_size(4096).unwrap()).await;
             let (dest, site) = pair().await;
@@ -216,6 +219,7 @@ mod tests {
                         let peer = Peer::User { sniff_bt: false };
                         relay(&client, &mut rx, &mut tx, &dest, &activity, peer, &totals).await
                     }
+                    "cover" => splice_pair(&client, &dest, &activity).await.map(drop),
                     _ => {
                         let mut arrivals = Arrivals::prompt().with(Room::new(&dest, &client));
                         sol::splice_counted(&dest, &client, &activity, &|_| {}, &mut arrivals)
@@ -237,6 +241,9 @@ mod tests {
                 _ = async { tokio::join!(fill(&site), slowly) } => {}
             }
             assert_eq!(size(), first, "{path}");
+            // What the client can see stays the kernel's business.
+            let lock = getsockopt_int(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BUF_LOCK);
+            assert_eq!(lock & 2, 0, "{path}");
         }
     }
 
