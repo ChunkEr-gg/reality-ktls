@@ -15,7 +15,7 @@ use super::super::tun::helper::Link;
 use super::super::{ClientOptions, ClientStats, Listen, Profile, parse_listen};
 use super::connections::Connections;
 use super::engine::Engine;
-use super::input::Input;
+use super::input::{Filter, Input, plain, step};
 use super::probe::{self, Report};
 use super::store::{Book, SavedProfile, Settings, Store, find_links, import};
 use super::sysproxy::SystemProxy;
@@ -43,9 +43,7 @@ pub struct App {
     /// Reads the clipboard, where that is possible.
     clipboard: Option<Clipboard>,
     selected: usize,
-    pub filter: Input,
-    /// Whether keys go to the filter.
-    pub filtering: bool,
+    pub filter: Filter,
     pub modal: Option<Modal>,
     pub notice: Option<Notice>,
     pub log: VecDeque<String>,
@@ -165,6 +163,15 @@ impl Traffic {
     }
 }
 
+impl Modal {
+    fn form(&mut self) -> Option<&mut Form> {
+        match self {
+            Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form) => Some(form),
+            Modal::Delete(_) | Modal::Update | Modal::Connections(_) => None,
+        }
+    }
+}
+
 impl Form {
     fn new(fields: Vec<Field>) -> Self {
         Form {
@@ -256,8 +263,7 @@ impl App {
             link: None,
             clipboard,
             selected: 0,
-            filter: Input::default(),
-            filtering: false,
+            filter: Filter::default(),
             modal: None,
             notice: None,
             log: VecDeque::new(),
@@ -280,19 +286,23 @@ impl App {
 
     /// The profiles the filter lets through.
     pub fn shown(&self) -> Vec<usize> {
-        let words = self.filter.text().to_lowercase();
-        let fits = |profile: &SavedProfile| {
-            let details = &profile.details;
-            let text = format!("{} {} {}", profile.label, details.endpoint, details.security).to_lowercase();
-            words.split_whitespace().all(|word| text.contains(word))
+        let text = |SavedProfile { label, details, .. }: &SavedProfile| {
+            format!("{label} {} {}", details.endpoint, details.security)
         };
         let profiles = self.book.profiles.iter().enumerate();
-        profiles.filter(|(_, profile)| fits(profile)).map(|(i, _)| i).collect()
+        profiles
+            .filter(|(_, profile)| self.filter.passes(|| text(profile)))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// The selected profile, if it is shown.
     pub fn selection(&self) -> Option<usize> {
         self.shown().contains(&self.selected).then_some(self.selected)
+    }
+
+    fn runs(&self, profile: usize) -> bool {
+        self.running.as_ref().is_some_and(|running| running.index == profile)
     }
 
     fn select(&mut self, step: isize) {
@@ -315,43 +325,28 @@ impl App {
         if self.modal.is_some() {
             return self.modal_key(key);
         }
-        if self.filtering {
-            match key.code {
-                KeyCode::Enter => return self.filtering = false,
-                KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {}
-                _ => {
-                    self.filter.key(key);
-                    return self.select(0);
-                }
+        if self.filter.typing && self.filter.key(key) {
+            if self.filter.typing {
+                self.select(0);
             }
+            return;
         }
         if modified {
             return;
         }
-        let code = match key.code {
-            KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
-            code => code,
-        };
+        let code = plain(key.code);
+        if let Some(step) = step(code, 8) {
+            return self.select(step);
+        }
         let connected = self.running.is_some();
         match code {
-            KeyCode::Up | KeyCode::Char('k') => self.select(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.select(1),
-            KeyCode::PageUp => self.select(-8),
-            KeyCode::PageDown => self.select(8),
-            KeyCode::Home => self.select(isize::MIN),
-            KeyCode::End => self.select(isize::MAX),
             KeyCode::Enter | KeyCode::Char(' ') => match self.selection() {
-                Some(i) if self.running.as_ref().is_some_and(|running| running.index == i) => {
-                    self.later(Work::Disconnect, "Disconnecting.");
-                }
+                Some(i) if self.runs(i) => self.later(Work::Disconnect, "Disconnecting."),
                 Some(i) => self.later(Work::Connect(i), "Connecting."),
                 None => {}
             },
-            KeyCode::Esc => {
-                self.filtering = false;
-                self.filter = Input::default();
-            }
-            KeyCode::Char('/') => self.filtering = true,
+            KeyCode::Esc => self.filter = Filter::default(),
+            KeyCode::Char('/') => self.filter.typing = true,
             KeyCode::Char('a') => self.open_import(""),
             KeyCode::Char('e') => self.open_edit(),
             KeyCode::Char('d') | KeyCode::Delete => self.modal = self.selection().map(Modal::Delete),
@@ -380,13 +375,14 @@ impl App {
 
     pub fn paste(&mut self, text: &str) {
         match &mut self.modal {
-            Some(Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form)) => {
-                form.insert(text);
-            }
             Some(Modal::Connections(connections)) => connections.paste(text),
-            Some(Modal::Delete(_) | Modal::Update) => {}
-            None if self.filtering => {
-                self.filter.insert(text);
+            Some(modal) => {
+                if let Some(form) = modal.form() {
+                    form.insert(text);
+                }
+            }
+            None if self.filter.typing => {
+                self.filter.input.insert(text);
                 self.select(0);
             }
             None if !find_links(text).is_empty() => self.open_import(text),
@@ -437,9 +433,7 @@ impl App {
             Modal::Routing(form) => self.change_routing(form),
             Modal::Delete(_) | Modal::Update | Modal::Connections(_) => Ok(()),
         };
-        if let (Err(error), Modal::Import(form) | Modal::Edit(form, _) | Modal::Settings(form) | Modal::Routing(form)) =
-            (result, &mut modal)
-        {
+        if let (Err(error), Some(form)) = (result, modal.form()) {
             form.error = Some(error);
             self.modal = Some(modal);
         }
@@ -497,7 +491,7 @@ impl App {
         }
         self.save(book)?;
         self.selected = first;
-        self.filter = Input::default();
+        self.filter = Filter::default();
         let mut text = format!("Added {added} profile{}.", if added == 1 { "" } else { "s" });
         if known > 0 {
             text += &format!(" {known} {} already saved.", if known == 1 { "was" } else { "were" });
@@ -532,7 +526,7 @@ impl App {
         let mut book = self.book.clone();
         book.insert(SavedProfile::new(form.text(0), link, form.text(2))?, Some(i))?;
         self.save(book)?;
-        self.saved(self.running.as_ref().is_some_and(|running| running.index == i));
+        self.saved(self.runs(i));
         Ok(())
     }
 
@@ -821,7 +815,7 @@ impl App {
     }
 
     fn delete(&mut self, i: usize) -> Result<(), String> {
-        if self.running.as_ref().is_some_and(|running| running.index == i) {
+        if self.runs(i) {
             self.disconnect()?;
         }
         let mut book = self.book.clone();
@@ -1310,7 +1304,7 @@ pub mod tests {
         assert_eq!(f.app.shown(), [1]);
         assert_eq!(f.app.selection(), Some(1));
         f.press(KeyCode::Enter);
-        assert!(!f.app.filtering);
+        assert!(!f.app.filter.typing);
         f.press(KeyCode::Up);
         assert_eq!(f.app.selection(), Some(1));
         f.press(KeyCode::Esc);

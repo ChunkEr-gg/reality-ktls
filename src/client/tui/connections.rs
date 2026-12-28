@@ -1,6 +1,5 @@
 //! The list of connections. Nothing is noted for it unless it is open.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -11,7 +10,7 @@ use super::super::ClientStats;
 use super::super::flows::{Flow, List};
 use super::super::route::{Route, Routes};
 use super::app::clock;
-use super::input::Input;
+use super::input::{Filter, plain, step};
 use crate::session::vless::Address;
 
 /// A page is about what the smallest window shows.
@@ -25,9 +24,7 @@ pub struct Connections {
     looked: Instant,
     /// The number of the selected one. Without it the newest is.
     selected: Option<u64>,
-    pub filter: Input,
-    /// Whether keys go to the filter.
-    pub filtering: bool,
+    pub filter: Filter,
     pub paused: bool,
     pub active_only: bool,
 }
@@ -74,9 +71,9 @@ impl Row {
     pub fn destination(&self) -> String {
         let (address, port) = &self.flow.dest;
         match address {
-            Address::V4(ip) => SocketAddr::new((*ip).into(), *port).to_string(),
-            Address::V6(ip) => SocketAddr::new((*ip).into(), *port).to_string(),
             Address::Domain(name) => format!("{name}:{port}"),
+            Address::V4(ip) => format!("{ip}:{port}"),
+            Address::V6(ip) => format!("[{ip}]:{port}"),
         }
     }
 
@@ -97,8 +94,7 @@ impl Connections {
             rows: Vec::new(),
             looked: Instant::now(),
             selected: None,
-            filter: Input::default(),
-            filtering: false,
+            filter: Filter::default(),
             paused: false,
             active_only: false,
         }
@@ -114,19 +110,14 @@ impl Connections {
 
     /// Those that the filter lets through.
     pub fn shown(&self) -> Vec<&Row> {
-        let words = self.filter.text().to_lowercase();
-        let fits = |row: &Row| {
-            if self.active_only && row.state != State::Active {
-                return false;
-            }
-            if words.is_empty() {
-                return true;
-            }
+        let text = |row: &Row| {
             let Flow { app, protocol, .. } = &*row.flow;
-            let text = format!("{} {app} {protocol} {}", row.destination(), row.route()).to_lowercase();
-            words.split_whitespace().all(|word| text.contains(word))
+            format!("{} {app} {protocol} {}", row.destination(), row.route())
         };
-        self.rows.iter().filter(|row| fits(row)).collect()
+        let rows = self.rows.iter();
+        rows.filter(|row| !self.active_only || row.state == State::Active)
+            .filter(|row| self.filter.passes(|| text(row)))
+            .collect()
     }
 
     /// Which of those shown is selected. If it is gone, the next older one is.
@@ -153,42 +144,29 @@ impl Connections {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.filtering {
-            self.filter.insert(text);
+        if self.filter.typing {
+            self.filter.input.insert(text);
         }
     }
 
     /// Returns whether it stays open.
     pub fn key(&mut self, key: KeyEvent) -> bool {
-        if self.filtering {
-            match key.code {
-                KeyCode::Enter => self.filtering = false,
-                KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {}
-                _ => {
-                    self.filter.key(key);
-                }
+        if self.filter.typing {
+            if self.filter.key(key) {
+                return true;
             }
         } else if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return true;
         }
-        let code = match key.code {
-            KeyCode::Char(_) if self.filtering => return true,
-            KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
-            code => code,
-        };
+        let code = plain(key.code);
+        if let Some(step) = step(code, PAGE) {
+            self.select(step);
+            return true;
+        }
         match code {
-            KeyCode::Up | KeyCode::Char('k') => self.select(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.select(1),
-            KeyCode::PageUp => self.select(-PAGE),
-            KeyCode::PageDown => self.select(PAGE),
-            KeyCode::Home if !self.filtering => self.select(isize::MIN),
-            KeyCode::End if !self.filtering => self.select(isize::MAX),
-            KeyCode::Esc if self.filtering || !self.filter.text().is_empty() => {
-                self.filtering = false;
-                self.filter = Input::default();
-            }
+            KeyCode::Esc if self.filter.typing || self.filter.is_set() => self.filter = Filter::default(),
             KeyCode::Esc | KeyCode::Char('c') => return false,
-            KeyCode::Char('/') => self.filtering = true,
+            KeyCode::Char('/') => self.filter.typing = true,
             KeyCode::Char('a') => self.active_only = !self.active_only,
             KeyCode::Char('p' | ' ') => {
                 self.paused = !self.paused;
@@ -202,6 +180,8 @@ impl Connections {
 
 #[cfg(test)]
 pub mod tests {
+    use std::net::SocketAddr;
+
     use super::super::super::flows::Open;
     use super::super::super::route::Routing;
     use super::super::super::socks::Destination;
@@ -314,18 +294,18 @@ pub mod tests {
             // Letters are keys again after Enter.
             list.press(KeyCode::Enter);
             list.press(KeyCode::Down);
-            assert!(!list.filtering && list.filter.text() == filter);
+            assert!(!list.filter.typing && list.filter.input.text() == filter);
             assert!(list.press(KeyCode::Esc), "it clears the filter first");
             assert_eq!(list.names().len(), 4);
         }
         list.press(KeyCode::Char('/'));
         list.write("cap");
         assert_eq!(
-            (list.filter.text(), list.paused, list.active_only),
+            (list.filter.input.text(), list.paused, list.active_only),
             ("cap", false, false)
         );
         assert!(list.press(KeyCode::Esc));
-        assert!(!list.filtering && list.filter.text().is_empty());
+        assert!(!list.filter.typing && !list.filter.is_set());
         assert!(!list.press(KeyCode::Esc));
         assert!(!list.press(KeyCode::Char('c')));
         assert!(!list.press(KeyCode::Char('C')));

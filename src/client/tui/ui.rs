@@ -14,7 +14,7 @@ use ratatui::widgets::{
 use super::super::route::Routing;
 use super::app::{App, Form, Modal, Running, Test, Value};
 use super::connections::{Connections, Row, State};
-use super::input::Input;
+use super::input::Filter;
 
 /// Below this the panels would hide more than they show.
 const SMALLEST: (u16, u16) = (60, 16);
@@ -124,9 +124,9 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
             .title_bottom(key_line(&[("a", "add"), ("e", "edit"), ("d", "delete")]));
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
-    if app.filtering || !app.filter.text().is_empty() {
+    if app.filter.typing || app.filter.is_set() {
         let [line, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
-        draw_filter(frame, &app.filter, app.filtering, line);
+        draw_filter(frame, &app.filter, line);
         inner = rest;
     }
     if shown.is_empty() {
@@ -151,10 +151,10 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, inner, &mut ListState::default().with_selected(selected));
 }
 
-fn draw_filter(frame: &mut Frame, filter: &Input, typing: bool, area: Rect) {
-    let (text, cursor) = filter.view(usize::from(area.width.saturating_sub(1)));
+fn draw_filter(frame: &mut Frame, filter: &Filter, area: Rect) {
+    let (text, cursor) = filter.input.view(usize::from(area.width.saturating_sub(1)));
     frame.render_widget(Line::from(vec![Span::styled("/", KEY), Span::raw(text)]), area);
-    if typing {
+    if filter.typing {
         frame.set_cursor_position((area.x + 1 + cursor as u16, area.y));
     }
 }
@@ -363,18 +363,18 @@ fn draw_connections(frame: &mut Frame, list: &Connections) {
         120,
         frame.area().height.saturating_sub(2).max(SMALLEST.1),
     );
-    let filtered = !list.filter.text().is_empty();
+    let filtered = list.filter.is_set();
     let rows = [
-        Constraint::Length(u16::from(list.filtering || filtered)),
+        Constraint::Length(u16::from(list.filter.typing || filtered)),
         Constraint::Fill(1),
         Constraint::Length(7),
         Constraint::Length(1),
     ];
     let [filter, table, details, keys] = Layout::vertical(rows).areas(inner);
     if !filter.is_empty() {
-        draw_filter(frame, &list.filter, list.filtering, filter);
+        draw_filter(frame, &list.filter, filter);
     }
-    let all = if list.filtering {
+    let all = if list.filter.typing {
         vec![("Enter", "done"), ("Esc", "clear")]
     } else {
         vec![
