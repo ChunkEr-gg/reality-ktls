@@ -21,37 +21,22 @@ struct RawConfig {
     #[serde(default = "default_listen")]
     listen: Vec<String>,
     metrics_listen: Option<SocketAddr>,
-    #[serde(default)]
     log_level: Option<String>,
-    #[serde(default)]
     public_address: Option<String>,
-    #[serde(default)]
     client_hello_timeout_ms: Option<u64>,
-    #[serde(default)]
     idle_timeout_secs: Option<u64>,
     #[serde(default)]
     allow_private_destinations: bool,
-    #[serde(default)]
     max_connections: Option<usize>,
-    #[serde(default)]
     handshake_timeout_ms: Option<u64>,
-    #[serde(default)]
     max_handshakes: Option<usize>,
-    #[serde(default)]
     connect_timeout_ms: Option<u64>,
-    #[serde(default)]
     log_file: Option<PathBuf>,
-    #[serde(default)]
     log_file_max_mb: Option<u64>,
-    #[serde(default)]
     log_file_keep: Option<u16>,
-    #[serde(default)]
     dns: Option<RawDns>,
-    #[serde(default)]
     outbound: Option<RawOutbound>,
-    #[serde(default)]
     reality: Option<RawReality>,
-    #[serde(default)]
     ktls: Option<RawKtls>,
     #[serde(default)]
     users: Vec<RawUser>,
@@ -101,7 +86,6 @@ struct RawReality {
     private_key_file: Option<PathBuf>,
     covers: Vec<String>,
     server_names: Vec<String>,
-    #[serde(default)]
     max_time_diff_ms: Option<u64>,
     handshake_burst: Option<u32>,
     handshake_rate: Option<u32>,
@@ -113,7 +97,6 @@ struct RawKtls {
     domains: Vec<String>,
     cert: PathBuf,
     key: PathBuf,
-    #[serde(default)]
     alpn: Option<Vec<String>>,
     #[serde(default = "yes")]
     kernel: bool,
@@ -139,7 +122,6 @@ struct RawFallback {
 struct RawUser {
     name: String,
     uuid: String,
-    #[serde(default)]
     short_id: Option<String>,
 }
 
@@ -655,14 +637,19 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
     // A zero here silently disables the server: zero permits parks the accept
     // loop on the first connection, and a zero timeout aborts every session on
     // its first poll. Both pass `check` otherwise.
-    if raw.max_connections == Some(0) {
-        return Err("max_connections: must be at least 1".into());
-    }
-    if raw.idle_timeout_secs == Some(0) {
-        return Err("idle_timeout_secs: must be at least 1".into());
-    }
-    if raw.client_hello_timeout_ms == Some(0) {
-        return Err("client_hello_timeout_ms: must be at least 1".into());
+    for (key, value) in [
+        ("max_connections", raw.max_connections.map(|n| n as u64)),
+        ("idle_timeout_secs", raw.idle_timeout_secs),
+        ("client_hello_timeout_ms", raw.client_hello_timeout_ms),
+        ("handshake_timeout_ms", raw.handshake_timeout_ms),
+        ("connect_timeout_ms", raw.connect_timeout_ms),
+        ("max_handshakes", raw.max_handshakes.map(|n| n as u64)),
+        ("log_file_max_mb", raw.log_file_max_mb),
+        ("log_file_keep", raw.log_file_keep.map(u64::from)),
+    ] {
+        if value == Some(0) {
+            return Err(format!("{key}: must be at least 1"));
+        }
     }
     // Far past any sensible value, and far enough below the point where
     // `Instant + Duration` overflows (a panic, which aborts the server).
@@ -677,17 +664,6 @@ fn parse_with_listeners(text: &str, base: &Path, active: Option<&[SocketAddr]>) 
                 "{key}: must be at most {} (7 days)",
                 MAX_DURATION_SECS * per_sec
             ));
-        }
-    }
-    for (key, value) in [
-        ("handshake_timeout_ms", raw.handshake_timeout_ms),
-        ("connect_timeout_ms", raw.connect_timeout_ms),
-        ("max_handshakes", raw.max_handshakes.map(|n| n as u64)),
-        ("log_file_max_mb", raw.log_file_max_mb),
-        ("log_file_keep", raw.log_file_keep.map(u64::from)),
-    ] {
-        if value == Some(0) {
-            return Err(format!("{key}: must be at least 1"));
         }
     }
     let max_bytes = raw
