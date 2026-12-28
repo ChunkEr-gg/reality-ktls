@@ -229,24 +229,34 @@ async fn the_cover_decides_how_long_a_stranger_may_be_silent() {
     let cover = TcpStream::connect(addr).await.unwrap();
     let website = listener.accept().await.unwrap().0;
     let slots = Limiter::new(1);
-    let start = tokio::time::Instant::now();
     let patience = Duration::from_secs(400);
-    let relay = async {
-        splice_cover(&shared, sock, cover, slots.admit().await).await;
-        start.elapsed()
+    let mut buf = [0; 9];
+    let mut relay = std::pin::pin!(splice_cover(&shared, sock, cover, slots.admit().await));
+    tokio::select! {
+        () = &mut relay => panic!("relay ended before the cover did"),
+        _ = app.read(&mut buf) => panic!("stranger saw the end before the cover hung up"),
+        () = tokio::time::sleep(patience) => {}
+    }
+    // Resume real time while the OS loopback delivers the FIN; a paused clock
+    // would otherwise jump ahead whenever kqueue lags behind a poll.
+    tokio::time::resume();
+    let hung_up = tokio::time::Instant::now();
+    drop(website);
+    let end = tokio::select! {
+        () = &mut relay => panic!("relay ended before the stranger's grace window"),
+        end = tokio::time::timeout(Duration::from_secs(5), app.read(&mut buf)) => {
+            end.expect("cover FIN did not reach stranger").expect("a reset")
+        }
     };
-    let stranger = async {
-        let end = app.read(&mut [0; 9]).await;
-        (end.expect("a reset"), start.elapsed())
-    };
-    let hang_up = async {
-        tokio::time::sleep(patience).await;
-        drop(website);
-    };
-    let (gone, (end, seen), ()) = tokio::join!(relay, stranger, hang_up);
-    assert_eq!((end, seen.as_secs()), (0, patience.as_secs()));
+    assert_eq!(end, 0);
     // A client that has not left by then may never do so.
-    assert_eq!(gone.as_secs(), (patience + idle).as_secs());
+    tokio::time::pause();
+    relay.await;
+    let elapsed = hung_up.elapsed();
+    assert!(
+        elapsed >= idle && elapsed < idle + Duration::from_secs(5),
+        "{elapsed:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
