@@ -8,6 +8,9 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
+use super::read::Reader;
+use crate::crypto::{X25519, X25519MLKEM768};
+
 pub const MAX_HELLO_BYTES: usize = 64 * 1024;
 
 /// Largest legal plaintext TLS ClientHello record body (RFC 8446 §5.1).
@@ -15,8 +18,6 @@ const MAX_RECORD_BODY: usize = 16384;
 /// Bound fragmented ClientHello records to prevent tiny-record syscall amplification.
 const MAX_HELLO_RECORDS: usize = 512;
 
-const GROUP_X25519: u16 = 0x001d;
-const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 const MLKEM768_X25519_SHARE_LEN: usize = 1216;
 
 #[derive(Clone, Debug, Default)]
@@ -74,12 +75,12 @@ impl ClientHello {
     /// The X25519 public key REALITY authenticates with: the X25519 share, or
     /// else the last 32 bytes of a 1216-byte X25519MLKEM768 share.
     pub fn reality_x25519(&self) -> Option<[u8; 32]> {
-        if let Some(k) = self.key_share(GROUP_X25519)
+        if let Some(k) = self.key_share(X25519)
             && let Ok(a) = <[u8; 32]>::try_from(k)
         {
             return Some(a);
         }
-        let k = self.key_share(GROUP_X25519_MLKEM768)?;
+        let k = self.key_share(X25519MLKEM768)?;
         if k.len() != MLKEM768_X25519_SHARE_LEN {
             return None;
         }
@@ -89,41 +90,23 @@ impl ClientHello {
     /// unless the session id is exactly 32 bytes.
     #[cfg(test)]
     pub fn reality_aad(&self) -> Option<Vec<u8>> {
-        let mut aad = Vec::new();
+        let mut aad = vec![0; self.raw().len()];
         self.write_reality_aad(&mut aad)?;
         Some(aad)
     }
 
     /// Writes the REALITY AEAD AAD (`raw` with the 32 session-id bytes zeroed)
-    /// into `dst`. Returns `None` unless the session id is exactly 32 bytes.
-    pub fn write_reality_aad(&self, dst: &mut Vec<u8>) -> Option<()> {
+    /// to the front of `dst`. Returns `None` if it does not fit, or unless the
+    /// session id is exactly 32 bytes.
+    pub fn write_reality_aad<'a>(&self, dst: &'a mut [u8]) -> Option<&'a [u8]> {
         if self.session_id.len() != 32 {
             return None;
         }
-        let end = self.session_id_offset.checked_add(32)?;
         let raw = self.raw();
-        if end > raw.len() {
-            return None;
-        }
-        dst.clear();
-        dst.extend_from_slice(raw);
-        dst[self.session_id_offset..end].fill(0);
-        Some(())
-    }
-
-    /// Writes the REALITY AEAD AAD into a stack slice when it fits.
-    pub fn write_reality_aad_slice<'a>(&self, dst: &'a mut [u8]) -> Option<&'a [u8]> {
-        if self.session_id.len() != 32 {
-            return None;
-        }
-        let end = self.session_id_offset.checked_add(32)?;
-        let raw = self.raw();
-        if end > raw.len() || raw.len() > dst.len() {
-            return None;
-        }
-        let out = &mut dst[..raw.len()];
+        let out = dst.get_mut(..raw.len())?;
         out.copy_from_slice(raw);
-        out[self.session_id_offset..end].fill(0);
+        let end = self.session_id_offset.checked_add(32)?;
+        out.get_mut(self.session_id_offset..end)?.fill(0);
         Some(out)
     }
 }
@@ -157,34 +140,29 @@ async fn fill(sock: &mut TcpStream, wire: &mut Vec<u8>, target: usize, deadline:
     }
     wire.resize(target, 0);
     while filled < target {
-        match tokio::time::timeout_at(deadline, sock.read(&mut wire[filled..target])).await {
-            Err(_) => {
-                wire.truncate(filled);
-                return Err(Stop::Not);
+        let stop = match tokio::time::timeout_at(deadline, sock.read(&mut wire[filled..target])).await {
+            Ok(Ok(n @ 1..)) => {
+                filled += n;
+                continue;
             }
-            Ok(Err(e)) => {
-                wire.truncate(filled);
-                // A reset mid-hello is the peer going away, not our failure.
-                return match e.kind() {
+            Err(_) => Stop::Not,
+            // A reset mid-hello is the peer going away, not our failure.
+            Ok(Err(e))
+                if !matches!(
+                    e.kind(),
                     io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof => {
-                        if filled == 0 {
-                            Err(Stop::Closed)
-                        } else {
-                            Err(Stop::Not)
-                        }
-                    }
-                    _ => Err(Stop::Io(e)),
-                };
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Stop::Io(e)
             }
-            Ok(Ok(0)) => {
-                wire.truncate(filled);
-                return if filled == 0 { Err(Stop::Closed) } else { Err(Stop::Not) };
-            }
-            Ok(Ok(n)) => filled += n,
-        }
+            Ok(_) if filled == 0 => Stop::Closed,
+            Ok(_) => Stop::Not,
+        };
+        wire.truncate(filled);
+        return Err(stop);
     }
     Ok(())
 }
@@ -202,12 +180,9 @@ async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant)
         let (ty, major, len) = (
             wire[pos],
             wire[pos + 1],
-            ((wire[pos + 3] as usize) << 8) | wire[pos + 4] as usize,
+            usize::from(u16::from_be_bytes([wire[pos + 3], wire[pos + 4]])),
         );
-        if ty != 0x16 || major != 3 || len == 0 || len > MAX_RECORD_BODY {
-            return Err(Stop::Not);
-        }
-        if wire.len() + len > MAX_HELLO_BYTES {
+        if ty != 0x16 || major != 3 || len == 0 || len > MAX_RECORD_BODY || wire.len() + len > MAX_HELLO_BYTES {
             return Err(Stop::Not);
         }
         fill(sock, wire, pos + 5 + len, deadline).await?;
@@ -223,9 +198,11 @@ async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant)
         if message[0] != 1 {
             return Err(Stop::Not);
         }
-        if message.len() >= 4 {
-            let total = 4 + (((message[1] as usize) << 16) | ((message[2] as usize) << 8) | message[3] as usize);
-            if total > MAX_HELLO_BYTES {
+        if let Some(len) = Reader(&message[1..]).u24() {
+            let total = 4 + len;
+            // Extra handshake bytes after the hello are not something we
+            // handle (and reading further would be over-reading anyway).
+            if total > MAX_HELLO_BYTES || message.len() > total {
                 return Err(Stop::Not);
             }
             if message.len() == total {
@@ -235,11 +212,6 @@ async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant)
                 }
                 hello.wire = std::mem::take(wire);
                 return Ok(hello);
-            }
-            if message.len() > total {
-                // Extra handshake bytes after the hello: not something we
-                // handle (and reading further would be over-reading anyway).
-                return Err(Stop::Not);
             }
         }
         if pos == 0 {
@@ -260,49 +232,6 @@ pub async fn read_client_hello(sock: &mut TcpStream, timeout: Duration) -> io::R
         Err(Stop::Not) => Ok(ReadHello::NotHello(wire)),
         Err(Stop::Closed) => Ok(ReadHello::Closed),
         Err(Stop::Io(e)) => Err(e),
-    }
-}
-
-/// Bounds-checked big-endian cursor.
-struct Rd<'a> {
-    b: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Rd<'a> {
-    fn new(b: &'a [u8]) -> Self {
-        Rd { b, pos: 0 }
-    }
-    fn left(&self) -> usize {
-        self.b.len() - self.pos
-    }
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if n > self.left() {
-            return None;
-        }
-        let s = &self.b[self.pos..self.pos + n];
-        self.pos += n;
-        Some(s)
-    }
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1).map(|s| s[0])
-    }
-    fn u16(&mut self) -> Option<u16> {
-        self.take(2).map(|s| u16::from_be_bytes([s[0], s[1]]))
-    }
-    fn u24(&mut self) -> Option<usize> {
-        self.take(3)
-            .map(|s| ((s[0] as usize) << 16) | ((s[1] as usize) << 8) | s[2] as usize)
-    }
-    /// Reads a u8-length-prefixed vector.
-    fn vec8(&mut self) -> Option<&'a [u8]> {
-        let n = self.u8()? as usize;
-        self.take(n)
-    }
-    /// Reads a u16-length-prefixed vector.
-    fn vec16(&mut self) -> Option<&'a [u8]> {
-        let n = self.u16()? as usize;
-        self.take(n)
     }
 }
 
@@ -351,7 +280,6 @@ impl Seen {
 }
 
 /// Parses a handshake message (header included). Fills every field but `wire`.
-#[cfg(any(feature = "client", test))]
 #[cfg(test)]
 pub fn parse_client_hello(raw: &[u8]) -> Option<ClientHello> {
     let mut hello = parse_hello_fields(raw)?;
@@ -361,12 +289,8 @@ pub fn parse_client_hello(raw: &[u8]) -> Option<ClientHello> {
 
 /// Parses the fields without copying the transcript.
 fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
-    let mut r = Rd::new(raw);
-    if r.u8()? != 1 {
-        return None;
-    }
-    let body_len = r.u24()?;
-    if body_len != r.left() {
+    let mut r = Reader(raw);
+    if r.u8()? != 1 || r.u24()? != r.left() {
         return None;
     }
     let _legacy_version = r.u16()?;
@@ -376,12 +300,12 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
         ..Default::default()
     };
     h.random.copy_from_slice(r.take(32)?);
-    let sid_len = r.u8()? as usize;
-    if sid_len > 32 {
+    let session_id = r.vec8()?;
+    if session_id.len() > 32 {
         return None;
     }
-    h.session_id_offset = r.pos;
-    h.session_id = r.take(sid_len)?.to_vec();
+    h.session_id_offset = raw.len() - r.left() - session_id.len();
+    h.session_id = session_id.to_vec();
     let cs = r.vec16()?;
     if cs.is_empty() {
         return None;
@@ -390,19 +314,15 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
     if r.vec8()?.is_empty() {
         return None;
     }
-    if r.left() == 0 {
+    if r.is_empty() {
         // No extensions block at all (legal for old clients).
         return Some(h);
     }
-    let ext_block = r.vec16()?;
-    if r.left() != 0 {
-        return None;
-    }
-    let mut e = Rd::new(ext_block);
+    let mut e = Reader(r.only_vec16()?);
     let mut seen = Seen::default();
-    while e.left() > 0 {
+    while !e.is_empty() {
         let ty = e.u16()?;
-        let body = e.vec16()?;
+        let mut body = Reader(e.vec16()?);
         if !seen.is_new(ty) {
             return None;
         }
@@ -410,35 +330,22 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
         h.extension_types.push(ty);
         match ty {
             0 => parse_sni(body, &mut h)?,
-            10 => {
-                let mut b = Rd::new(body);
-                let l = b.vec16()?;
-                if b.left() != 0 || !l.len().is_multiple_of(2) {
+            // supported_groups and signature_algorithms.
+            10 | 13 => {
+                let l = body.only_vec16()?;
+                if !l.len().is_multiple_of(2) {
                     return None;
                 }
                 #[cfg(test)]
-                {
+                if ty == 10 {
                     h.supported_groups = u16_list(l)?;
-                }
-            }
-            13 => {
-                let mut b = Rd::new(body);
-                let l = b.vec16()?;
-                if b.left() != 0 || !l.len().is_multiple_of(2) {
-                    return None;
-                }
-                #[cfg(test)]
-                {
+                } else {
                     h.signature_algorithms = u16_list(l)?;
                 }
             }
             16 => {
-                let mut b = Rd::new(body);
-                let mut l = Rd::new(b.vec16()?);
-                if b.left() != 0 {
-                    return None;
-                }
-                while l.left() > 0 {
+                let mut l = Reader(body.only_vec16()?);
+                while !l.is_empty() {
                     let p = l.vec8()?;
                     if p.is_empty() {
                         return None;
@@ -447,21 +354,16 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
                 }
             }
             43 => {
-                let mut b = Rd::new(body);
-                let l = b.vec8()?;
-                if b.left() != 0 || l.is_empty() {
+                let l = body.vec8()?;
+                if !body.is_empty() || l.is_empty() {
                     return None;
                 }
                 h.supported_versions = u16_list(l)?;
             }
             51 => {
-                let mut b = Rd::new(body);
-                let mut l = Rd::new(b.vec16()?);
-                if b.left() != 0 {
-                    return None;
-                }
+                let mut l = Reader(body.only_vec16()?);
                 let mut groups = Seen::default();
-                while l.left() > 0 {
+                while !l.is_empty() {
                     let g = l.u16()?;
                     let k = l.vec16()?;
                     if k.is_empty() || !groups.is_new(g) {
@@ -476,15 +378,13 @@ fn parse_hello_fields(raw: &[u8]) -> Option<ClientHello> {
     Some(h)
 }
 
-fn parse_sni(body: &[u8], h: &mut ClientHello) -> Option<()> {
-    let mut b = Rd::new(body);
-    let list = b.vec16()?;
-    if b.left() != 0 || list.is_empty() {
+fn parse_sni(body: Reader<'_>, h: &mut ClientHello) -> Option<()> {
+    let mut l = Reader(body.only_vec16()?);
+    if l.is_empty() {
         return None;
     }
-    let mut l = Rd::new(list);
     let mut saw_host_name = false;
-    while l.left() > 0 {
+    while !l.is_empty() {
         let nt = l.u8()?;
         let name = l.vec16()?;
         if nt == 0 {

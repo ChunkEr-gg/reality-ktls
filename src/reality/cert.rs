@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
+use super::handshake::handshake_msg;
 use crate::crypto;
 use crate::util::random_bytes;
 
@@ -16,8 +17,6 @@ const SIG_LEN: usize = 64;
 pub struct CertTemplate {
     key: Ed25519KeyPair,
     public: [u8; 32],
-    #[cfg(test)]
-    der: Vec<u8>,
     /// Pre-framed TLS 1.3 Certificate handshake message (`11 || len || 0 || ... || der || 0 0`).
     cert_msg: Vec<u8>,
     /// Byte offset of the 64-byte signature slot inside `cert_msg`.
@@ -38,21 +37,13 @@ impl CertTemplate {
             .map_err(|_| "clock before 1970")?
             .as_secs();
         let der = build_der(&public, now, random_bytes::<16>());
-        let entry_len = 3 + der.len() + 2;
-        let body_len = 4 + entry_len;
-        let mut cert_msg = Vec::with_capacity(4 + body_len);
-        cert_msg.extend_from_slice(&[11, (body_len >> 16) as u8, (body_len >> 8) as u8, body_len as u8]);
-        cert_msg.extend_from_slice(&[0, (entry_len >> 16) as u8, (entry_len >> 8) as u8, entry_len as u8]);
-        cert_msg.extend_from_slice(&[(der.len() >> 16) as u8, (der.len() >> 8) as u8, der.len() as u8]);
-        let der_start = cert_msg.len();
-        cert_msg.extend_from_slice(&der);
-        cert_msg.extend_from_slice(&[0, 0]);
-        let sig_offset = der_start + der.len() - SIG_LEN;
+        let u24 = |n: usize| [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        let entry = [&u24(der.len())[..], &der, &[0, 0]].concat();
+        let cert_msg = handshake_msg(11, &[&[0], &u24(entry.len())[..], &entry].concat());
+        let sig_offset = cert_msg.len() - 2 - SIG_LEN;
         Ok(CertTemplate {
             key,
             public,
-            #[cfg(test)]
-            der,
             cert_msg,
             sig_offset,
         })
@@ -66,11 +57,9 @@ impl CertTemplate {
     /// The certificate DER with the REALITY HMAC in the signature slot.
     #[cfg(test)]
     pub fn der_for(&self, auth_key: &[u8; 32]) -> Vec<u8> {
-        let mut der = self.der.clone();
-        let mac = crypto::hmac_sha512(auth_key, &self.public);
-        let at = der.len() - SIG_LEN;
-        der[at..].copy_from_slice(&mac);
-        der
+        let msg = self.cert_msg_for(auth_key);
+        // The header of the message, the context, two lengths; the extensions.
+        msg[4 + 1 + 3 + 3..msg.len() - 2].to_vec()
     }
 
     /// Complete TLS 1.3 Certificate handshake message with the REALITY HMAC in
@@ -144,52 +133,36 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 fn x509_time(secs: i64) -> Vec<u8> {
     let (y, m, d) = crate::util::civil_from_days(secs.div_euclid(86_400));
     let rem = secs.rem_euclid(86_400);
-    if y >= 2050 {
-        let s = format!(
-            "{y:04}{m:02}{d:02}{:02}{:02}{:02}Z",
-            rem / 3600,
-            rem % 3600 / 60,
-            rem % 60
-        );
-        tlv(0x18, s.as_bytes())
+    let (tag, year) = if y >= 2050 {
+        (0x18, format!("{y:04}"))
     } else {
-        let s = format!(
-            "{:02}{m:02}{d:02}{:02}{:02}{:02}Z",
-            y.rem_euclid(100),
-            rem / 3600,
-            rem % 3600 / 60,
-            rem % 60
-        );
-        tlv(0x17, s.as_bytes())
-    }
+        (0x17, format!("{:02}", y.rem_euclid(100)))
+    };
+    let (hour, minute, second) = (rem / 3600, rem % 3600 / 60, rem % 60);
+    let time = format!("{year}{m:02}{d:02}{hour:02}{minute:02}{second:02}Z");
+    tlv(tag, time.as_bytes())
 }
 
 pub(crate) fn build_der(public: &[u8; 32], now: u64, mut serial: [u8; 16]) -> Vec<u8> {
     // Positive, minimally encoded INTEGER.
     serial[0] = (serial[0] & 0x7f).max(1);
     let now = i64::try_from(now).unwrap_or(0);
-    let sig_alg = tlv(0x30, &OID_ED25519);
-    let mut validity = x509_time(now - 86_400);
-    validity.extend_from_slice(&x509_time(now + 10 * 365 * 86_400));
-    let mut spki_bits = vec![0_u8];
-    spki_bits.extend_from_slice(public);
-    let mut spki = tlv(0x30, &OID_ED25519);
-    spki.extend_from_slice(&tlv(0x03, &spki_bits));
-
-    let mut tbs = tlv(0xa0, &tlv(0x02, &[2]));
-    tbs.extend_from_slice(&tlv(0x02, &serial));
-    tbs.extend_from_slice(&sig_alg);
-    tbs.extend_from_slice(&tlv(0x30, &[])); // issuer
-    tbs.extend_from_slice(&tlv(0x30, &validity));
-    tbs.extend_from_slice(&tlv(0x30, &[])); // subject
-    tbs.extend_from_slice(&tlv(0x30, &spki));
-
-    let mut sig_bits = vec![0_u8];
-    sig_bits.extend_from_slice(&[0; SIG_LEN]);
-    let mut cert = tlv(0x30, &tbs);
-    cert.extend_from_slice(&sig_alg);
-    cert.extend_from_slice(&tlv(0x03, &sig_bits));
-    tlv(0x30, &cert)
+    let algorithm = tlv(0x30, &OID_ED25519);
+    let nobody = tlv(0x30, &[]);
+    let validity = [x509_time(now - 86_400), x509_time(now + 10 * 365 * 86_400)].concat();
+    let spki = [&algorithm[..], &tlv(0x03, &[&[0], &public[..]].concat())].concat();
+    let tbs = [
+        &tlv(0xa0, &tlv(0x02, &[2]))[..],
+        &tlv(0x02, &serial),
+        &algorithm,
+        &nobody, // issuer
+        &tlv(0x30, &validity),
+        &nobody, // subject
+        &tlv(0x30, &spki),
+    ]
+    .concat();
+    let signature = tlv(0x03, &[0; 1 + SIG_LEN]);
+    tlv(0x30, &[tlv(0x30, &tbs), algorithm, signature].concat())
 }
 
 #[cfg(test)]

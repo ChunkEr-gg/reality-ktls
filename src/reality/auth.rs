@@ -118,18 +118,17 @@ impl Authenticator {
         let client_pub = hello.reality_x25519()?;
         let mut sealed: [u8; 32] = hello.session_id.as_slice().try_into().ok()?;
         let shared = self.key.agree(&client_pub)?;
-        // RFC 5869 single-block HKDF-SHA256 for 32-byte key: zero heap allocations.
-        let prk = crypto::hmac_sha256(&hello.random[..20], &[&shared]);
-        let auth_key = crypto::hmac_sha256(&prk, &[b"REALITY", &[1]]);
+        let auth_key = crypto::reality_auth_key(&hello.random, &shared);
         let nonce: [u8; 12] = hello.random[20..32].try_into().ok()?;
         let mut stack_aad = [0_u8; 2048];
         let mut heap_aad = Vec::new();
-        let aad = if let Some(slice) = hello.write_reality_aad_slice(&mut stack_aad) {
-            slice
+        let space = if hello.raw().len() <= stack_aad.len() {
+            &mut stack_aad[..]
         } else {
-            hello.write_reality_aad(&mut heap_aad)?;
-            &heap_aad
+            heap_aad.resize(hello.raw().len(), 0);
+            &mut heap_aad
         };
+        let aad = hello.write_reality_aad(space)?;
         let plain = crypto::aes_256_gcm_open(&auth_key, &nonce, aad, &mut sealed)?;
         if plain[3] != 0 {
             return None;

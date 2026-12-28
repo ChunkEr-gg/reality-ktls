@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::client::danger::ServerCertVerifier;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::handshake::ServerHelloTemplate;
 use crate::config::split_host_port;
 use crate::host::HostAddrs;
+use crate::tls::conn;
 use crate::tls::hello::ClientHello;
 #[cfg(feature = "client")]
 use crate::tls::record::record_len;
@@ -108,52 +110,50 @@ impl RecReader {
     }
 
     pub fn into_remaining(mut self) -> Vec<u8> {
-        let len = self.filled - self.pos;
-        if len == 0 {
+        if self.pos == self.filled {
             return Vec::new();
         }
-        if self.pos > 0 {
-            self.buf.copy_within(self.pos..self.filled, 0);
-        }
-        self.buf.truncate(len);
+        self.compact();
+        self.buf.truncate(self.filled);
         self.buf
+    }
+
+    /// Moves what is not consumed yet to the front of `buf`.
+    fn compact(&mut self) {
+        self.buf.copy_within(self.pos..self.filled, 0);
+        self.filled -= self.pos;
+        self.pos = 0;
+    }
+
+    /// The length of its body that the next record's header gives.
+    fn body_len(&self) -> Option<usize> {
+        let &[_, _, _, hi, lo] = self.remaining().first_chunk()?;
+        Some(u16::from_be_bytes([hi, lo]).into())
     }
 
     /// Consumes the next complete TLS record and returns its range inside `buf`.
     pub fn take_range(&mut self) -> Result<Option<Range<usize>>, ReadErr> {
-        let avail = self.filled - self.pos;
-        if avail < HEADER_LEN {
+        let Some(len) = self.body_len() else {
             return Ok(None);
-        }
-        let len = usize::from(u16::from_be_bytes([self.buf[self.pos + 3], self.buf[self.pos + 4]]));
+        };
         if self.buf[self.pos + 1] != 3 || len == 0 || len > MAX_CIPHERTEXT {
             return Err(ReadErr::Bad);
         }
-        let total = HEADER_LEN + len;
-        if avail < total {
+        let record = self.pos..self.pos + HEADER_LEN + len;
+        if record.end > self.filled {
             return Ok(None);
         }
-        let start = self.pos;
-        self.pos += total;
-        Ok(Some(start..start + total))
+        self.pos = record.end;
+        Ok(Some(record))
     }
 
     fn ensure_read_space(&mut self) {
-        if self.pos == self.filled {
-            self.pos = 0;
-            self.filled = 0;
-        } else if self.pos > 0 && self.filled == self.buf.len() {
-            self.buf.copy_within(self.pos..self.filled, 0);
-            self.filled -= self.pos;
-            self.pos = 0;
+        if self.pos == self.filled || self.filled == self.buf.len() {
+            self.compact();
         }
-        let avail = self.filled - self.pos;
-        let need = if avail >= HEADER_LEN {
-            let len = usize::from(u16::from_be_bytes([self.buf[self.pos + 3], self.buf[self.pos + 4]]));
-            HEADER_LEN + len.min(MAX_CIPHERTEXT)
-        } else {
-            REC_BUF_INIT
-        };
+        let need = self
+            .body_len()
+            .map_or(REC_BUF_INIT, |len| HEADER_LEN + len.min(MAX_CIPHERTEXT));
         let target = (self.pos + need).max(self.filled + REC_BUF_INIT);
         if self.buf.len() < self.pos + need || self.filled == self.buf.len() {
             let new_len = target.min(FILL_NOW_MAX).max(self.pos + need);
@@ -192,14 +192,7 @@ impl RecReader {
     /// `FILL_NOW_MAX` buffered: with large receive buffers a cover that
     /// streams would otherwise be read for as long as it outruns the loop.
     pub fn fill_now(&mut self, sock: &TcpStream) {
-        if self.pos == self.filled {
-            self.pos = 0;
-            self.filled = 0;
-        } else if self.pos > 0 {
-            self.buf.copy_within(self.pos..self.filled, 0);
-            self.filled -= self.pos;
-            self.pos = 0;
-        }
+        self.compact();
         while self.filled < FILL_NOW_MAX {
             if self.filled == self.buf.len() {
                 let next = (self.buf.len().max(REC_BUF_INIT) * 2).min(FILL_NOW_MAX);
@@ -216,46 +209,42 @@ impl RecReader {
 /// Reads the cover's reply to the forwarded ClientHello. Never fails: whatever
 /// could not be learned degrades to defaults (no template and/or no shaping).
 pub async fn read_flight(sock: &mut TcpStream, hello: &ClientHello, budget: Duration) -> CoverFlight {
-    let deadline = Instant::now() + budget;
-    let mut rd = RecReader::default();
     let mut out = CoverFlight::default();
-    let Ok(rec) = rd.next_slice(sock, deadline).await else {
-        return out;
-    };
+    let _ = learn_flight(sock, hello, Instant::now() + budget, &mut out).await;
+    out
+}
+
+/// Puts what it learns into `out`. `None` if it stopped before the end.
+async fn learn_flight(
+    sock: &mut TcpStream,
+    hello: &ClientHello,
+    deadline: Instant,
+    out: &mut CoverFlight,
+) -> Option<()> {
+    let mut rd = RecReader::default();
+    let rec = rd.next_slice(sock, deadline).await.ok()?;
     if rec[0] != CT_HANDSHAKE {
-        return out;
+        return None;
     }
-    let Some(template) = ServerHelloTemplate::parse(&rec[HEADER_LEN..], hello) else {
-        return out;
-    };
-    out.template = Some(template);
+    out.template = Some(ServerHelloTemplate::parse(&rec[HEADER_LEN..], hello)?);
     // Most servers send the compatibility CCS; assume so if we run out of time.
     out.emit_ccs = true;
 
-    let (first_ct, first_len) = {
-        let Ok(rec) = rd.next_slice(sock, deadline).await else {
-            return out;
-        };
-        if rec[0] == CT_CHANGE_CIPHER_SPEC {
-            if rec[HEADER_LEN..] != [1] {
-                return out;
-            }
-            out.emit_ccs = true;
-            let Ok(next) = rd.next_slice(sock, deadline).await else {
-                return out;
-            };
-            (next[0], next.len())
-        } else {
-            out.emit_ccs = false;
-            (rec[0], rec.len())
+    let mut first = rd.next_slice(sock, deadline).await.ok()?;
+    out.emit_ccs = first[0] == CT_CHANGE_CIPHER_SPEC;
+    if out.emit_ccs {
+        if first[HEADER_LEN..] != [1] {
+            return None;
         }
-    };
-    if first_ct != CT_APPLICATION_DATA {
-        return out;
+        first = rd.next_slice(sock, deadline).await.ok()?;
     }
+    if first[0] != CT_APPLICATION_DATA {
+        return None;
+    }
+    let first_len = first.len();
     if first_len >= COALESCED_THRESHOLD {
         out.shape = Shape::Coalesced { wire_len: first_len };
-        return out;
+        return Some(());
     }
     let mut wire_lens = [first_len, 0, 0, 0];
     let mut total_enc = first_len;
@@ -269,25 +258,23 @@ pub async fn read_flight(sock: &mut TcpStream, hello: &ClientHello, budget: Dura
         } else {
             deadline
         };
-        match rd.next_slice(sock, step_deadline).await {
-            Ok(r) if r[0] == CT_APPLICATION_DATA => {
-                *slot = r.len();
-                total_enc += r.len();
-            }
-            _ => return out,
+        let rec = rd.next_slice(sock, step_deadline).await.ok()?;
+        if rec[0] != CT_APPLICATION_DATA {
+            return None;
         }
+        *slot = rec.len();
+        total_enc += rec.len();
     }
     rd.fill_now(sock);
-    let rem = rd.remaining();
-    let pre_cfin_nst = (rem.len() >= HEADER_LEN && rem[0] == CT_APPLICATION_DATA && rem[1] == 3)
-        .then(|| usize::from(u16::from_be_bytes([rem[3], rem[4]])))
-        .filter(|l| (1..=MAX_CIPHERTEXT).contains(l))
+    let pre_cfin_nst = rd
+        .body_len()
+        .filter(|l| rd.remaining().starts_with(&[CT_APPLICATION_DATA, 3]) && (1..=MAX_CIPHERTEXT).contains(l))
         .map(|l| HEADER_LEN + l);
     out.shape = Shape::Positional {
         wire_lens,
         pre_cfin_nst,
     };
-    out
+    Some(())
 }
 
 #[derive(Clone)]
@@ -459,39 +446,9 @@ async fn connect_to(addr: &str) -> Option<TcpStream> {
     Some(s)
 }
 
-#[derive(Debug)]
-pub(crate) struct NoVerify(pub(crate) Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        m: &[u8],
-        c: &rustls::pki_types::CertificateDer<'_>,
-        d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
-    }
-    fn verify_tls13_signature(
-        &self,
-        m: &[u8],
-        c: &rustls::pki_types::CertificateDer<'_>,
-        d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
+/// Accepts whatever certificate a cover has.
+pub(crate) fn no_verify(provider: &rustls::crypto::CryptoProvider) -> Arc<dyn ServerCertVerifier> {
+    conn::verifier(provider.signature_verification_algorithms, |_, _, _, _, _| Ok(()))
 }
 
 /// Completes a TLS 1.3 handshake with cover `i` using Happy Eyeballs and
@@ -527,7 +484,7 @@ async fn probe_stream(mut sock: TcpStream, sni: &str, rtt: Duration) -> Option<T
         .with_protocol_versions(&[&rustls::version::TLS13])
         .ok()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+        .with_custom_certificate_verifier(no_verify(&provider))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let name = rustls::pki_types::ServerName::try_from(sni.to_owned()).ok()?;
@@ -536,26 +493,19 @@ async fn probe_stream(mut sock: TcpStream, sni: &str, rtt: Duration) -> Option<T
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut rd = RecReader::default();
 
-    let flush = |conn: &mut rustls::ClientConnection| {
-        let mut out = Vec::new();
-        while conn.wants_write() {
-            conn.write_tls(&mut out).ok()?;
-        }
-        Some(out)
-    };
+    let mut out = Vec::new();
     while conn.is_handshaking() {
-        let out = flush(&mut conn)?;
-        if !out.is_empty() {
-            sock.write_all(&out).await.ok()?;
+        conn::flush(&mut conn, &mut sock, &mut out).await.ok()?;
+        let mut rec = rd.next_slice(&mut sock, deadline).await.ok()?;
+        while !rec.is_empty() {
+            conn.read_tls(&mut rec).ok()?;
+            conn.process_new_packets().ok()?;
         }
-        let rec = rd.next_slice(&mut sock, deadline).await.ok()?;
-        feed(&mut conn, rec)?;
     }
     // Records already here were sent before the server saw our Finished.
     rd.fill_now(&sock);
     while rd.take_range().ok()?.is_some() {}
-    let out = flush(&mut conn)?;
-    sock.write_all(&out).await.ok()?;
+    conn::flush(&mut conn, &mut sock, &mut out).await.ok()?;
 
     let window = (rtt * 3).max(Duration::from_millis(300)).min(Duration::from_secs(2));
     let end = Instant::now() + window;
@@ -570,18 +520,11 @@ async fn probe_stream(mut sock: TcpStream, sni: &str, rtt: Duration) -> Option<T
     Some(TicketProfile { wire_lens })
 }
 
-fn feed(conn: &mut rustls::ClientConnection, mut rec: &[u8]) -> Option<()> {
-    while !rec.is_empty() {
-        conn.read_tls(&mut rec).ok()?;
-        conn.process_new_packets().ok()?;
-    }
-    Some(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::reality::handshake::tests::{client_hello, server_hello_msg};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     fn rec(ct: u8, len: usize) -> Vec<u8> {
