@@ -1,12 +1,8 @@
 //! Reads one TLS ClientHello from a socket without
 //! over-reading, and parses it.
 
-use std::io;
-use std::time::Duration;
-
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::time::Instant;
 
 use super::read::Reader;
 use crate::crypto::{X25519, X25519MLKEM768};
@@ -111,89 +107,87 @@ impl ClientHello {
     }
 }
 
+/// Why there will be no hello.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // public contract; one value per connection
-pub enum ReadHello {
-    Hello(ClientHello),
-    /// Not a TLS ClientHello, malformed, too big, or the timeout hit. Holds
-    /// every byte read so far so a fallback can replay it.
-    NotHello(Vec<u8>),
-    /// Peer closed or reset the socket before sending a single byte.
-    Closed,
-}
-
-/// Why the incremental reader stopped without a hello.
-enum Stop {
-    /// Protocol violation or timeout (or partial bytes before close).
+pub enum Stop {
+    /// Not a TLS ClientHello, malformed, too big, or cut off.
     Not,
-    /// Clean EOF or connection reset before any byte arrived.
+    /// The client left before any byte arrived.
     Closed,
-    Io(io::Error),
 }
 
-/// Grows `wire` until it holds `target` bytes, reading directly into `wire`
-/// without a stack bounce buffer and never reading past `target`.
-async fn fill(sock: &mut TcpStream, wire: &mut Vec<u8>, target: usize, deadline: Instant) -> Result<(), Stop> {
-    let mut filled = wire.len();
-    if target <= filled {
-        return Ok(());
-    }
-    wire.resize(target, 0);
-    while filled < target {
-        let stop = match tokio::time::timeout_at(deadline, sock.read(&mut wire[filled..target])).await {
-            Ok(Ok(n @ 1..)) => {
-                filled += n;
-                continue;
-            }
-            Err(_) => Stop::Not,
-            // A reset mid-hello is the peer going away, not our failure.
-            Ok(Err(e))
-                if !matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::UnexpectedEof
-                ) =>
-            {
-                Stop::Io(e)
-            }
-            Ok(_) if filled == 0 => Stop::Closed,
-            Ok(_) => Stop::Not,
-        };
-        wire.truncate(filled);
-        return Err(stop);
-    }
-    Ok(())
+/// A ClientHello on its way in. Reads record by record (5-byte header, then
+/// exactly the body) so that nothing after it is consumed from the kernel.
+pub struct Incoming {
+    /// Every byte so far, for a cover to get all of them.
+    wire: Vec<u8>,
+    /// Whole records, and where in `wire` the next one begins.
+    records: usize,
+    start: usize,
+    /// The message so far, if it takes more than one record.
+    message: Vec<u8>,
 }
 
-async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant) -> Result<ClientHello, Stop> {
-    let mut hs: Vec<u8> = Vec::new();
-    let mut records = 0_usize;
-    loop {
-        let pos = wire.len();
-        if records >= MAX_HELLO_RECORDS || pos + 5 > MAX_HELLO_BYTES {
-            return Err(Stop::Not);
+impl Incoming {
+    pub fn new() -> Self {
+        Self {
+            // Modern X25519MLKEM768 ClientHellos are ~1.5-1.8 KiB.
+            wire: Vec::with_capacity(2048),
+            records: 0,
+            start: 0,
+            message: Vec::new(),
         }
-        records += 1;
-        fill(sock, wire, pos + 5, deadline).await?;
-        let (ty, major, len) = (
-            wire[pos],
-            wire[pos + 1],
-            usize::from(u16::from_be_bytes([wire[pos + 3], wire[pos + 4]])),
-        );
-        if ty != 0x16 || major != 3 || len == 0 || len > MAX_RECORD_BODY || wire.len() + len > MAX_HELLO_BYTES {
-            return Err(Stop::Not);
+    }
+
+    pub fn wire(&self) -> &[u8] {
+        &self.wire
+    }
+
+    pub fn into_wire(self) -> Vec<u8> {
+        self.wire
+    }
+
+    /// Reads until the hello is whole. If the future is dropped, what came
+    /// stays, and the next call goes on from there.
+    pub async fn read(&mut self, sock: &mut TcpStream) -> Result<ClientHello, Stop> {
+        loop {
+            if let Some(hello) = self.step(sock).await? {
+                return Ok(hello);
+            }
         }
-        fill(sock, wire, pos + 5 + len, deadline).await?;
-        let record = &wire[pos + 5..pos + 5 + len];
+    }
+
+    /// The same, but returns after each read.
+    pub async fn step(&mut self, sock: &mut TcpStream) -> Result<Option<ClientHello>, Stop> {
+        let body = self.start + 5;
+        if self.wire.len() < body {
+            if self.records >= MAX_HELLO_RECORDS || body > MAX_HELLO_BYTES {
+                return Err(Stop::Not);
+            }
+            self.fill(sock, body).await?;
+            let Some(&[ty, major, _, high, low]) = self.wire.get(self.start..body) else {
+                return Ok(None);
+            };
+            let len = usize::from(u16::from_be_bytes([high, low]));
+            if ty != 0x16 || major != 3 || len == 0 || len > MAX_RECORD_BODY || body + len > MAX_HELLO_BYTES {
+                return Err(Stop::Not);
+            }
+            return Ok(None);
+        }
+        let len = u16::from_be_bytes([self.wire[body - 2], self.wire[body - 1]]);
+        let end = body + usize::from(len);
+        self.fill(sock, end).await?;
+        if self.wire.len() < end {
+            return Ok(None);
+        }
+        let record = &self.wire[body..end];
         // Most hellos fit in one record. Parse that record directly and
         // allocate a reassembly buffer only if more records are needed.
-        let message = if pos == 0 {
+        let message = if self.start == 0 {
             record
         } else {
-            hs.extend_from_slice(record);
-            &hs
+            self.message.extend_from_slice(record);
+            &self.message
         };
         if message[0] != 1 {
             return Err(Stop::Not);
@@ -207,31 +201,31 @@ async fn read_inner(sock: &mut TcpStream, wire: &mut Vec<u8>, deadline: Instant)
             }
             if message.len() == total {
                 let mut hello = parse_hello_fields(message).ok_or(Stop::Not)?;
-                if pos != 0 {
-                    hello.reassembled = Some(hs);
+                if self.start != 0 {
+                    hello.reassembled = Some(std::mem::take(&mut self.message));
                 }
-                hello.wire = std::mem::take(wire);
-                return Ok(hello);
+                hello.wire = std::mem::take(&mut self.wire);
+                return Ok(Some(hello));
             }
         }
-        if pos == 0 {
-            hs.extend_from_slice(record);
+        if self.start == 0 {
+            self.message.extend_from_slice(record);
         }
+        self.records += 1;
+        self.start = end;
+        Ok(None)
     }
-}
 
-/// Reads record by record (5-byte header, then exactly the body) so that
-/// nothing after the ClientHello is consumed from the kernel. Timeouts and
-/// partial/malformed bytes yield `NotHello`; 0-byte EOF or reset yields `Closed`.
-pub async fn read_client_hello(sock: &mut TcpStream, timeout: Duration) -> io::Result<ReadHello> {
-    let deadline = Instant::now() + timeout;
-    // Modern X25519MLKEM768 ClientHellos are ~1.5-1.8 KiB.
-    let mut wire = Vec::with_capacity(2048);
-    match read_inner(sock, &mut wire, deadline).await {
-        Ok(h) => Ok(ReadHello::Hello(h)),
-        Err(Stop::Not) => Ok(ReadHello::NotHello(wire)),
-        Err(Stop::Closed) => Ok(ReadHello::Closed),
-        Err(Stop::Io(e)) => Err(e),
+    /// One read towards `target` bytes in `wire`, never past it.
+    async fn fill(&mut self, sock: &mut TcpStream, target: usize) -> Result<(), Stop> {
+        let missing = target - self.wire.len();
+        self.wire.reserve_exact(missing);
+        match sock.take(missing as u64).read_buf(&mut self.wire).await {
+            Ok(1..) => Ok(()),
+            // The end, or a reset, which is the peer going away as well.
+            _ if self.wire.is_empty() => Err(Stop::Closed),
+            _ => Err(Stop::Not),
+        }
     }
 }
 
@@ -405,4 +399,4 @@ fn parse_sni(body: Reader<'_>, h: &mut ClientHello) -> Option<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1,6 +1,25 @@
 use super::*;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one value per test
+pub enum ReadHello {
+    Hello(ClientHello),
+    NotHello(Vec<u8>),
+    Closed,
+}
+
+/// A hello that has `timeout` to come in whole.
+pub async fn read_client_hello(sock: &mut TcpStream, timeout: Duration) -> ReadHello {
+    let mut hello = Incoming::new();
+    match tokio::time::timeout(timeout, hello.read(sock)).await {
+        Ok(Ok(whole)) => ReadHello::Hello(whole),
+        Ok(Err(Stop::Closed)) => ReadHello::Closed,
+        Ok(Err(Stop::Not)) | Err(_) => ReadHello::NotHello(hello.into_wire()),
+    }
+}
 
 const REAL_HELLO_HEX: &str = concat!(
     "1603010200010001fc0303c2be76f9cbd2e16d1fffbd837e478f633406a83cb7db08f8a693fa847b30c55c204e234c09",
@@ -110,9 +129,9 @@ async fn read_bytes(data: &[u8], close: bool, timeout: Duration) -> ReadHello {
     c.write_all(data).await.unwrap();
     if close {
         drop(c);
-        read_client_hello(&mut s, timeout).await.unwrap()
+        read_client_hello(&mut s, timeout).await
     } else {
-        let r = read_client_hello(&mut s, timeout).await.unwrap();
+        let r = read_client_hello(&mut s, timeout).await;
         drop(c);
         r
     }
@@ -296,7 +315,7 @@ async fn reads_real_hello_from_socket_without_overread() {
     data.extend(b"TRAILING-APPDATA");
     let (mut c, mut s) = pair().await;
     c.write_all(&data).await.unwrap();
-    let r = read_client_hello(&mut s, Duration::from_secs(5)).await.unwrap();
+    let r = read_client_hello(&mut s, Duration::from_secs(5)).await;
     let ReadHello::Hello(h) = r else { panic!("not hello") };
     assert_eq!(h.wire, wire);
     assert_eq!(h.raw(), &wire[5..]);
@@ -335,7 +354,7 @@ async fn fragmented_over_slow_tcp_writes() {
         }
         c
     });
-    let r = read_client_hello(&mut s, Duration::from_secs(10)).await.unwrap();
+    let r = read_client_hello(&mut s, Duration::from_secs(10)).await;
     assert!(matches!(r, ReadHello::Hello(_)));
     let _ = w.await;
 }

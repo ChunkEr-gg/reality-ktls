@@ -50,7 +50,7 @@ NGINX_USER=""; [ "$(id -u)" = 0 ] && NGINX_USER="user root;"
 cat > nginx.conf <<EOF || exit 2
 $NGINX_USER worker_processes 1; pid nginx.pid; error_log nginx-error.log;
 events {}
-http { access_log nginx-access.log;
+http { access_log nginx-access.log; client_header_timeout 3s; # for probes.py
   client_body_temp_path nginx-tmp/body; proxy_temp_path nginx-tmp/proxy; fastcgi_temp_path nginx-tmp/fcgi; uwsgi_temp_path nginx-tmp/uwsgi; scgi_temp_path nginx-tmp/scgi;
   server { listen 127.0.0.1:$COVER_PORT ssl http2; server_name cover.test;
     ssl_certificate cover.pem; ssl_certificate_key cover.key;
@@ -254,6 +254,7 @@ for m in wrong-id:11103 wrong-pin:11104; do n=${m%%:*} p=${m##*:}
     pass "native $n refused"
   fi
 done
+r=$(python3 "$HERE/probes.py" $COVER_PORT $PORT 2>&1) && pass "strangers see the cover: $r" || fail "a stranger can tell the server from the cover: $r"
 if [ "$NATIVE_ONLY" = 1 ]; then
   if [ "$EXPECT_KTLS" = 1 ]; then
     snapshot_kernel

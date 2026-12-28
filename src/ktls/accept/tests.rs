@@ -1,5 +1,5 @@
 use super::*;
-use crate::tls::hello::{ReadHello, read_client_hello};
+use crate::tls::hello::tests::{ReadHello, read_client_hello};
 use crate::tls::record::{CT_APPLICATION_DATA, Opener, Sealer, Version};
 use rustls::NamedGroup;
 use rustls::pki_types::ServerName;
@@ -99,7 +99,7 @@ async fn run_case(cfg: Arc<rustls::ClientConfig>) -> (NamedGroup, rustls::Protoc
     let addr = listener.local_addr().unwrap();
     let client = tokio::spawn(run_client(cfg, addr));
     let (mut sock, _) = listener.accept().await.unwrap();
-    let hello = match read_client_hello(&mut sock, Duration::from_secs(5)).await.unwrap() {
+    let hello = match read_client_hello(&mut sock, Duration::from_secs(5)).await {
         ReadHello::Hello(h) => h,
         ReadHello::NotHello(_) | ReadHello::Closed => panic!("not a hello"),
     };
@@ -184,7 +184,7 @@ async fn garbage_after_hello_is_invalid_data() {
         let _ = s.read(&mut b).await;
     });
     let (mut sock, _) = listener.accept().await.unwrap();
-    let ReadHello::Hello(hello) = read_client_hello(&mut sock, Duration::from_secs(5)).await.unwrap() else {
+    let ReadHello::Hello(hello) = read_client_hello(&mut sock, Duration::from_secs(5)).await else {
         panic!()
     };
     let err = handshake(&st, &mut sock, &hello, Duration::from_secs(5), true)
@@ -214,7 +214,7 @@ async fn handshake_times_out() {
         tokio::time::sleep(Duration::from_millis(600)).await;
     });
     let (mut sock, _) = listener.accept().await.unwrap();
-    let ReadHello::Hello(hello) = read_client_hello(&mut sock, Duration::from_secs(5)).await.unwrap() else {
+    let ReadHello::Hello(hello) = read_client_hello(&mut sock, Duration::from_secs(5)).await else {
         panic!()
     };
     let err = handshake(&st, &mut sock, &hello, Duration::from_millis(200), true)

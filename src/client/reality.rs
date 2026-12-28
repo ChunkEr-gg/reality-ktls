@@ -291,7 +291,7 @@ mod tests {
     use crate::reality::auth::tests::{SERVER_SECRET, SHORT_ID, config};
     use crate::reality::handshake::build_server_hello;
     use crate::reality::{Outcome, RealityState, accept};
-    use crate::tls::hello::{ReadHello, read_client_hello};
+    use crate::tls::hello::tests::{ReadHello, read_client_hello};
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
@@ -308,7 +308,7 @@ mod tests {
     }
 
     async fn hello_from(sock: &mut TcpStream) -> crate::tls::hello::ClientHello {
-        match read_client_hello(sock, TIME).await.unwrap() {
+        match read_client_hello(sock, TIME).await {
             ReadHello::Hello(hello) => hello,
             _ => panic!("not a ClientHello"),
         }

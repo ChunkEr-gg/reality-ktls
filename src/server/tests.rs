@@ -40,6 +40,121 @@ async fn a_relayed_cover_is_watched_for_a_dead_peer() {
     assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT), 30_000);
 }
 
+/// Runs `client` against the server's side of one connection, with `cover`
+/// as the website behind it.
+async fn beside_a_cover(client: impl AsyncFnOnce(TcpStream), cover: impl AsyncFnOnce(tokio::net::TcpListener)) {
+    use crate::reality::auth::tests as auth;
+
+    let website = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut reality, users) = auth::config(90_000);
+    reality.covers = vec![website.local_addr().unwrap().to_string()];
+    let config = Config {
+        reality: Some(reality),
+        users,
+        ..test_config()
+    };
+    let shared = Arc::new(Shared::build(config, true, None).unwrap());
+    let worker = WorkerState {
+        load: Arc::default(),
+        current: Arc::new(RwLock::new(Arc::clone(&shared))),
+        handshakes: Limiter::new(1),
+        covers: Limiter::new(1),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    app.set_nodelay(true).unwrap();
+    let (sock, peer) = listener.accept().await.unwrap();
+    let all = async { tokio::join!(handle(&worker, shared, sock, peer), client(app), cover(website)) };
+    // Well before the ten seconds that a ClientHello may take.
+    tokio::time::timeout(Duration::from_secs(5), all)
+        .await
+        .expect("the cover was asked too late");
+    assert_eq!((worker.handshakes.available(), worker.covers.available()), (1, 1));
+}
+
+/// A website hangs up on a client that says nothing, or not enough, after a
+/// time of its own. It has to run from the start here, too: everybody can
+/// connect, wait and compare.
+#[tokio::test]
+async fn a_client_that_does_not_go_on_gets_the_covers_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hello = slow_hello([9; 8], "www.example.com");
+    for part in [
+        &[][..],
+        &hello[..1],
+        &hello[..5],
+        &hello[..60],
+        &hello[..hello.len() - 1],
+    ] {
+        let client = async |mut app: TcpStream| {
+            app.write_all(part).await.unwrap();
+            assert_eq!(app.read(&mut [0; 9]).await.unwrap(), 0);
+        };
+        beside_a_cover(client, async |website| {
+            let (mut seen, _) = website.accept().await.unwrap();
+            let mut got = vec![0; part.len()];
+            seen.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, part);
+        })
+        .await;
+    }
+}
+
+/// A REALITY ClientHello as it goes over the wire.
+fn slow_hello(short_id: [u8; 8], sni: &'static str) -> Vec<u8> {
+    use crate::reality::auth::tests as auth;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let spec = auth::Spec {
+        ts: u32::try_from(now.as_secs()).unwrap(),
+        short_id,
+        sni,
+        ..auth::Spec::default()
+    };
+    let message = auth::transcript(&spec).0.raw().to_vec();
+    let length = u16::try_from(message.len()).unwrap().to_be_bytes();
+    [&[22, 3, 1][..], &length, &message].concat()
+}
+
+/// The website gets each byte once and in order, whoever the client is, and
+/// only one connection. One of ours is still known by the whole hello.
+#[tokio::test]
+async fn a_hello_that_comes_slowly_is_still_understood() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (short_id, sni, ours) in [
+        ([9; 8], "www.example.com", true),
+        ([7; 8], "www.example.com", false),
+        ([9; 8], "elsewhere.example", false),
+    ] {
+        let hello = slow_hello(short_id, sni);
+        let client = async |mut app: TcpStream| {
+            for part in hello.chunks(hello.len() / 2) {
+                app.write_all(part).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            let mut answer = [0; 6];
+            app.read_exact(&mut answer).await.unwrap();
+            // Our own ServerHello, or what the website says.
+            assert_eq!(&answer == b"answer", !ours);
+        };
+        beside_a_cover(client, async |website| {
+            let (mut seen, _) = website.accept().await.unwrap();
+            let mut got = vec![0; hello.len()];
+            seen.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, hello);
+            seen.write_all(b"answer").await.unwrap();
+            drop(seen);
+            let more = tokio::time::timeout(Duration::from_millis(100), website.accept()).await;
+            assert!(more.is_err(), "the website was asked twice");
+        })
+        .await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn handshake_admission_only_waits_under_pressure() {
     let shared = Shared::build(test_config(), true, None).unwrap();

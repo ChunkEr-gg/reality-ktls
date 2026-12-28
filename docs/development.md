@@ -38,6 +38,7 @@ python3 and flock; with Xray also faketime and bc. It covers:
 - downloads and uploads with checksums, up to Vision's direct splice;
 - the client's HTTP proxy;
 - what strangers see: cover, fallback, wrong keys, short IDs and UUIDs, old timestamps, garbage;
+- `probes.py`: odd openings get the same answer as at the cover, and at the same time;
 - reload, block rules, the SOCKS5 upstream, BitTorrent and `check-cover`.
 
 Set `BIN` to test another server, with `CLIENT_BIN` for a build that has the client.

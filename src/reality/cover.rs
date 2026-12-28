@@ -2,6 +2,7 @@
 //! cover's ServerHello and record shape, and the background prober that learns
 //! its post-Finished NewSessionTicket profile.
 
+use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -15,6 +16,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::handshake::ServerHelloTemplate;
 use crate::config::split_host_port;
 use crate::host::HostAddrs;
+use crate::session::stream::write_all_counted;
 use crate::tls::conn;
 use crate::tls::hello::ClientHello;
 #[cfg(feature = "client")]
@@ -275,6 +277,25 @@ async fn learn_flight(
         pre_cfin_nst,
     };
     Some(())
+}
+
+/// A connection to the cover that is told what the client sends, perhaps
+/// before anybody knows whether the client is one of ours.
+pub struct Listening {
+    pub sock: TcpStream,
+    told: usize,
+}
+
+impl Listening {
+    pub fn new(sock: TcpStream) -> Self {
+        Self { sock, told: 0 }
+    }
+
+    /// Passes on what is new in `wire`, which is all that the client has sent.
+    /// If the future is dropped, the next call goes on from there.
+    pub async fn tell(&mut self, wire: &[u8]) -> io::Result<()> {
+        write_all_counted(&self.sock, &wire[self.told..], |n| self.told += n as usize).await
+    }
 }
 
 #[derive(Clone)]

@@ -9,7 +9,6 @@ pub mod handshake;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
@@ -74,16 +73,18 @@ pub async fn accept(
     hello: &ClientHello,
     timeout: Duration,
 ) -> Outcome {
-    accept_with(state, client, hello, timeout, || true).await
+    accept_with(state, client, hello, None, timeout, || true).await
 }
 
-/// `accept`, where `may_relay` is asked once authentication has failed and
-/// before the cover is dialled: `false` (no cover-relay slot) closes at once,
-/// so a full relay pool costs the cover no connection.
+/// `accept`, where `early` is the cover's connection if there is one already,
+/// and `may_relay` is asked once authentication has failed and before the
+/// cover is dialled: `false` (no cover-relay slot) closes at once, so a full
+/// relay pool costs the cover no connection.
 pub async fn accept_with(
     state: &Arc<RealityState>,
     client: &mut TcpStream,
     hello: &ClientHello,
+    early: Option<cover::Listening>,
     timeout: Duration,
     may_relay: impl FnOnce() -> bool,
 ) -> Outcome {
@@ -97,9 +98,12 @@ pub async fn accept_with(
     // Each cover gets its own connect timeout, so trying several could run
     // well past the handshake deadline; the whole attempt is bounded by it.
     let reach = async {
-        let mut cover = state.covers.connect().await?;
-        cover.write_all(&hello.wire).await.ok()?;
-        Some(cover)
+        let mut cover = match early {
+            Some(cover) => cover,
+            None => cover::Listening::new(state.covers.connect().await?),
+        };
+        cover.tell(&hello.wire).await.ok()?;
+        Some(cover.sock)
     };
     let Ok(Some(mut cover)) = tokio::time::timeout_at(deadline, reach).await else {
         return Outcome::Closed;
@@ -127,7 +131,7 @@ mod tests {
     use crate::crypto::{self, Hash};
     use crate::reality::auth::tests as at;
     use crate::tls::record::{Aead, CT_APPLICATION_DATA, CT_HANDSHAKE, Opener, Sealer};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     async fn pair() -> (TcpStream, TcpStream) {
@@ -269,7 +273,7 @@ mod tests {
             ..at::Spec::default()
         });
         let (_c, mut server_side) = pair().await;
-        let out = accept_with(&state, &mut server_side, &hello, Duration::from_secs(5), || false).await;
+        let out = accept_with(&state, &mut server_side, &hello, None, Duration::from_secs(5), || false).await;
         assert!(matches!(out, Outcome::Closed));
         let dialled = tokio::time::timeout(Duration::from_millis(200), cover_l.accept()).await;
         assert!(dialled.is_err(), "the cover was dialled");

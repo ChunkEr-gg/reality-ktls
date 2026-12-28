@@ -113,16 +113,17 @@ module; short ones end its file.
 
 ## ClientHello parsing — `src/tls/hello.rs`
 
-`read_client_hello` uses one overall deadline. Read the 5-byte
-record header, check type 0x16 and version major 3, read exactly `len` body bytes
-(`1 <= len <= 16384`, `MAX_RECORD_BODY`), and gather handshake bytes across at
+`Incoming` keeps what has come of a hello, so that its caller can stop waiting,
+look, and go on. Read the 5-byte record header, check type 0x16 and version
+major 3, read exactly `len` body bytes (`1 <= len <= 16384`,
+`MAX_RECORD_BODY`), and gather handshake bytes across at
 most `MAX_HELLO_RECORDS` (512) records until the 4-byte handshake header's
 length is satisfied. Single-record hellos are parsed directly from `wire`
 without a separate reassembly copy. The first byte must be 0x16 and the
-handshake type 1. A clean EOF or reset before any byte arrives returns
-`ReadHello::Closed`; any violation, partial bytes before EOF/reset, timeout, or
-a total over `MAX_HELLO_BYTES` (64 KiB) or `MAX_HELLO_RECORDS` returns
-`NotHello(all bytes read so far)`. Only a socket error is `Err`.
+handshake type 1. The end or a reset before any byte arrives is `Stop::Closed`;
+any violation, partial bytes before the end, or a total over `MAX_HELLO_BYTES`
+(64 KiB) or `MAX_HELLO_RECORDS` is `Stop::Not`, and the cover gets all bytes read
+so far.
 `parse_hello_fields` (exposed in tests as `parse_client_hello`) is strict and
 bounds-checked: legacy_version, random, session_id (≤ 32), cipher_suites (even
 length), compression methods, extensions (no duplicate types, tracked inline up
@@ -171,6 +172,13 @@ background `probe_loop` (every 600 s when all covers are healthy, 30 s
 otherwise) drives failover and carries learned ticket profiles across reloads
 (`inherit_profiles`). REALITY checks the ClientHello authentication before
 dialing the cover so the server can enforce its cover-relay admission limit.
+Only a hello that is not whole after 100 ms (`COVER_PATIENCE`) has the cover
+dialled earlier, if there is a relay slot. The cover then gets each part as it
+comes (`Listening`), while the server reads on for up to `client_hello_timeout`:
+a website hangs up on silent clients after a time of its own, and that has to
+run from the start. If the cover says something or leaves, the client is its
+business from then on. If the hello turns out to be one of ours, the same
+connection serves as the template; if it is for kTLS, the connection is dropped.
 When authentication fails and a slot is available, the server forwards the
 original ClientHello and splices to the cover. For authenticated clients it
 reads the cover's handshake within a bounded time and byte budget, then drops

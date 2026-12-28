@@ -20,11 +20,12 @@ use crate::ktls::accept::KtlsState;
 use crate::ktls::sol::KernelCaps;
 use crate::net::{self, LocalAddrs};
 use crate::outbound::Outbound;
+use crate::reality::cover::Listening;
 use crate::reality::{self, Outcome, RealityState};
 use crate::session::ctx::Activity;
 use crate::session::mux::{SubLimit, XudpCache};
-use crate::session::{run, stream, tcp};
-use crate::tls::hello::{self, ClientHello, ReadHello};
+use crate::session::{run, tcp};
+use crate::tls::hello::{ClientHello, Incoming, Stop};
 use crate::util::{checked, lock, read, write};
 use crate::worker::WorkerThreads;
 
@@ -786,6 +787,10 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
     }
 }
 
+/// How long a client may take for its ClientHello before the cover is asked,
+/// too. Nearly all of them send it right behind the handshake of TCP.
+const COVER_PATIENCE: Duration = Duration::from_millis(100);
+
 async fn handle(worker: &WorkerState, shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr) {
     let WorkerState {
         current,
@@ -794,14 +799,25 @@ async fn handle(worker: &WorkerState, shared: Arc<Shared>, mut sock: TcpStream, 
         ..
     } = worker;
     crate::net::tune_stream(&sock);
-    let hello = match hello::read_client_hello(&mut sock, shared.config.client_hello_timeout).await {
-        Ok(ReadHello::Hello(h)) => h,
-        Ok(ReadHello::NotHello(bytes)) => return to_cover(&shared, sock, bytes, covers).await,
-        Ok(ReadHello::Closed) | Err(_) => return,
+    let mut hello = Incoming::new();
+    let mut early = None;
+    let read = match tokio::time::timeout(COVER_PATIENCE, hello.read(&mut sock)).await {
+        Ok(read) => read,
+        Err(_) => {
+            let rest = shared.config.client_hello_timeout.saturating_sub(COVER_PATIENCE);
+            let read = read_beside_cover(&shared, &mut sock, &mut hello, &mut early, covers);
+            tokio::time::timeout(rest, read).await.unwrap_or(Err(Stop::Not))
+        }
+    };
+    let hello = match read {
+        Ok(hello) => hello,
+        Err(Stop::Closed) if early.is_none() => return,
+        Err(_) => return to_cover(&shared, sock, hello.into_wire(), early, covers).await,
     };
     let timeout = shared.config.handshake_timeout;
     match route(&shared, &hello) {
         Route::Ktls => {
+            drop(early);
             let Some(k) = shared.ktls.as_ref() else { return };
             let Some(slot) = handshake_slot(&shared, handshakes).await else {
                 return net::set_linger_zero(&sock);
@@ -826,16 +842,19 @@ async fn handle(worker: &WorkerState, shared: Arc<Shared>, mut sock: TcpStream, 
             };
             // A client that fails authentication takes its relay slot before
             // the cover is dialled, not after.
-            let mut relay = None;
-            let outcome = reality::accept_with(r, &mut sock, &hello, timeout, || {
-                relay = cover_slot(covers);
+            let (early, mut relay) = early.unzip();
+            let outcome = reality::accept_with(r, &mut sock, &hello, early, timeout, || {
+                relay = relay.take().or_else(|| cover_slot(covers));
                 relay.is_some()
             })
             .await;
             drop(slot);
             drop(hello);
             match outcome {
-                Outcome::Established(est) => run::run_reality(shared, current, sock, est).await,
+                Outcome::Established(est) => {
+                    drop(relay);
+                    run::run_reality(shared, current, sock, est).await;
+                }
                 Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
                     Some(slot) => splice_cover(&shared, sock, cover, slot).await,
                     None => {
@@ -847,7 +866,46 @@ async fn handle(worker: &WorkerState, shared: Arc<Shared>, mut sock: TcpStream, 
             }
         }
         // Only the wire bytes go on; the rest of the parse is dropped here.
-        Route::Cover => to_cover(&shared, sock, hello.into_wire(), covers).await,
+        Route::Cover => to_cover(&shared, sock, hello.into_wire(), early, covers).await,
+    }
+}
+
+/// Reads on while the cover is told what comes. A website has a time of its
+/// own for clients that say nothing or stop halfway, and it must not begin
+/// later here than there: connecting, waiting and comparing is all that it
+/// would take to tell the two apart. `early` is the cover's connection.
+async fn read_beside_cover(
+    shared: &Shared,
+    sock: &mut TcpStream,
+    hello: &mut Incoming,
+    early: &mut Option<(Listening, Admission)>,
+    covers: &Arc<Limiter>,
+) -> Result<ClientHello, Stop> {
+    let (Some(r), Some(slot)) = (&shared.reality, cover_slot(covers)) else {
+        return hello.read(sock).await;
+    };
+    let cover = tokio::select! {
+        read = hello.read(sock) => return read,
+        cover = r.covers.connect() => cover,
+    };
+    let Some(cover) = cover else {
+        return hello.read(sock).await;
+    };
+    let (cover, _) = early.insert((Listening::new(cover), slot));
+    let mut byte = [0];
+    loop {
+        if cover.tell(hello.wire()).await.is_err() {
+            return Err(Stop::Not);
+        }
+        tokio::select! {
+            step = hello.step(sock) => {
+                if let Some(hello) = step? {
+                    return Ok(hello);
+                }
+            }
+            // The cover has hung up, or answers already.
+            _ = cover.sock.peek(&mut byte) => return Err(Stop::Not),
+        }
     }
 }
 
@@ -862,31 +920,38 @@ fn cover_slot(covers: &Arc<Limiter>) -> Option<Admission> {
 }
 
 /// Anything that is not ours goes to the REALITY cover byte for byte.
-async fn to_cover(shared: &Shared, sock: TcpStream, already_read: Vec<u8>, covers: &Arc<Limiter>) {
+async fn to_cover(
+    shared: &Shared,
+    sock: TcpStream,
+    already_read: Vec<u8>,
+    early: Option<(Listening, Admission)>,
+    covers: &Arc<Limiter>,
+) {
     let Some(r) = shared.reality.as_ref() else { return };
-    let Some(slot) = cover_slot(covers) else {
-        return net::set_linger_zero(&sock);
-    };
     // Use the failover path: dialling `current()` alone leaves unknown-SNI and
     // non-TLS probes failing for up to a prober round while a healthy cover
     // sits unused, which is its own detection signal.
     // No outer deadline: `Covers::connect` already bounds each attempt, and a
     // total budget lets a slow primary consume it before any backup is tried.
-    let Some(cover) = r.covers.connect().await else {
-        return;
+    let (mut cover, slot) = if let Some(early) = early {
+        early
+    } else {
+        let Some(slot) = cover_slot(covers) else {
+            return net::set_linger_zero(&sock);
+        };
+        let Some(cover) = r.covers.connect().await else {
+            return;
+        };
+        (Listening::new(cover), slot)
     };
     // Bounded: a cover that stops reading would otherwise hold the slot
     // here, before the relay's idle timer exists.
-    let wrote = tokio::time::timeout(
-        crate::reality::cover::CONNECT_TIMEOUT,
-        stream::write_all(&cover, &already_read),
-    )
-    .await;
+    let wrote = tokio::time::timeout(crate::reality::cover::CONNECT_TIMEOUT, cover.tell(&already_read)).await;
     if !matches!(wrote, Ok(Ok(()))) {
         return;
     }
     drop(already_read);
-    splice_cover(shared, sock, cover, slot).await;
+    splice_cover(shared, sock, cover.sock, slot).await;
 }
 
 /// `_slot`: the cover-relay slot, held until the relay ends.
