@@ -108,6 +108,62 @@ impl Input {
     }
 }
 
+/// Words that pick from a list.
+#[derive(Default)]
+pub struct Filter {
+    pub input: Input,
+    /// Whether keys go to it.
+    pub typing: bool,
+}
+
+impl Filter {
+    pub fn is_set(&self) -> bool {
+        !self.input.text().is_empty()
+    }
+
+    /// Whether all words are somewhere in `text`.
+    pub fn passes(&self, text: impl FnOnce() -> String) -> bool {
+        if !self.is_set() {
+            return true;
+        }
+        let (words, text) = (self.input.text().to_lowercase(), text().to_lowercase());
+        words.split_whitespace().all(|word| text.contains(word))
+    }
+
+    /// Takes a key while typing. Returns whether it was not one for the list.
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Enter => self.typing = false,
+            KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => return false,
+            _ => {
+                self.input.key(key);
+            }
+        }
+        true
+    }
+}
+
+/// A key without regard to capital letters.
+pub fn plain(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+        code => code,
+    }
+}
+
+/// How far a key goes in a list that shows a `page` at a time.
+pub fn step(code: KeyCode, page: isize) -> Option<isize> {
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => Some(-1),
+        KeyCode::Down | KeyCode::Char('j') => Some(1),
+        KeyCode::PageUp => Some(-page),
+        KeyCode::PageDown => Some(page),
+        KeyCode::Home => Some(isize::MIN),
+        KeyCode::End => Some(isize::MAX),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
