@@ -74,6 +74,10 @@ A failure that comes again within a minute is counted in its line, as in `(12 ti
 - `cannot connect to the server` is about the way to your server, whatever site the app
   wanted. With `Connection refused` nothing listens on its port. With `timed out` the server is
   off, or a firewall on the way drops the connection.
+- `REALITY server did not authenticate` means that the server took you for a stranger and showed
+  the website behind it. Either this computer's clock is wrong, by more than a minute and a half
+  unless the server allows another difference, or the link is out of date: the user was removed,
+  or the server has new keys. Set the clock first, then ask for a new link.
 - `the server stopped answering` means that an open tunnel died: this computer lost its
   network for half a minute, or the server did.
 - `no address for the server` means that the client [cannot find the server](#the-whole-system-tun)
