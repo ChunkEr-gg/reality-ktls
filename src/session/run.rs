@@ -11,24 +11,18 @@ use tokio::net::TcpStream;
 
 use super::ctx::{Activity, Ctx};
 use super::io::PlainRead;
-use super::stream::{Rx, Tx};
+use super::stream::{self, Rx, Tx};
 use super::vision::TrafficState;
 use super::vless::{self, Command, DecodeError, Flow, Request};
 use super::{mux, tcp};
+use crate::crypto;
 use crate::ktls::accept::KtlsEstablished;
 use crate::net;
 use crate::reality::Established;
 use crate::server::{self, Current, Shared};
 
-/// Constant-time over every configured user.
-pub fn find_user(shared: &Shared, uuid: &[u8; 16]) -> Option<usize> {
-    let mut found = usize::MAX;
-    for (i, u) in shared.config.users.iter().enumerate() {
-        let hit = aws_lc_rs::constant_time::verify_slices_are_equal(&u.uuid, uuid).is_ok();
-        let mask = usize::from(std::hint::black_box(hit)).wrapping_neg();
-        found = (found & !mask) | (i & mask);
-    }
-    (found != usize::MAX).then_some(found)
+fn find_user(shared: &Shared, uuid: &[u8; 16]) -> Option<usize> {
+    crypto::find_secret(&shared.config.users, uuid, |u| &u.uuid)
 }
 
 fn abort(sock: &TcpStream) {
@@ -78,15 +72,8 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: Tcp
     let traffic = RefCell::new(TrafficState::new());
     // Probed once per generation in Shared::build, independent of [ktls], so a
     // REALITY-only deployment still gets kernel offload.
-    let rx_kernel = shared.kernel.supports(est.rx.aead);
-    let tx_kernel = shared.kernel.supports(est.tx.aead);
-    let (mut rx, mut tx) = match (
-        Rx::new(&client, est.rx, est.leftover, rx_kernel, &traffic, &activity),
-        Tx::new(&client, est.tx, tx_kernel, &traffic, &activity),
-    ) {
-        (Ok(rx), Ok(tx)) => (rx, tx),
-        _ => return abort(&client),
-    };
+    let keys = (est.rx, est.tx);
+    let (mut rx, mut tx) = stream::pair(&client, keys, est.leftover, shared.kernel, &traffic, &activity);
     // The flow is only known once the request is parsed: until Vision is
     // configured, the kernel must not take over RX.
     rx.hold_kernel();
@@ -164,15 +151,8 @@ pub async fn run_ktls(
 ) {
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
-    let rx_kernel = shared.kernel.supports(est.rx.aead);
-    let tx_kernel = shared.kernel.supports(est.tx.aead);
-    let (mut rx, mut tx) = match (
-        Rx::new(&client, est.rx, est.leftover, rx_kernel, &traffic, &activity),
-        Tx::new(&client, est.tx, tx_kernel, &traffic, &activity),
-    ) {
-        (Ok(rx), Ok(tx)) => (rx, tx),
-        _ => return abort(&client),
-    };
+    let keys = (est.rx, est.tx);
+    let (mut rx, mut tx) = stream::pair(&client, keys, est.leftover, shared.kernel, &traffic, &activity);
     let first = match tokio::time::timeout(shared.config.client_hello_timeout, rx.read_chunk()).await {
         Ok(Ok(Some(chunk))) => chunk.to_vec(),
         Ok(Ok(None)) => return,
@@ -332,44 +312,35 @@ async fn dispatch(
     let (up, down, spliced) = moved;
     shared.stats.record_session(path, result.is_ok(), up, down);
     // Write straight into the log line, and do no formatting at lower levels.
-    let details = std::fmt::from_fn(|f| {
+    let detail = std::fmt::from_fn(|f| {
+        f.write_str(if result.is_ok() { "ok" } else { "failed" })?;
         if let Some((u, d)) = spliced {
             write!(f, " splice_up={u} splice_down={d}")?;
-        } else if request.command == Command::Tcp {
-            return Ok(()); // Dial failed before the relay started.
         }
-        write!(f, " ktls_rx={} ktls_tx={}", rx.is_kernel(), tx.is_kernel())
+        // Unless the dial failed before the relay started.
+        if spliced.is_some() || request.command != Command::Tcp {
+            write!(f, " ktls_rx={} ktls_tx={}", rx.is_kernel(), tx.is_kernel())?;
+        }
+        // The error last: its text has spaces.
+        if let Err(e) = &result {
+            write!(f, " error={e}")?;
+        }
+        Ok(())
     });
-    match result {
-        Ok(()) => crate::log!(
-            2,
-            "session",
-            path = path,
-            user = name,
-            command = command,
-            vision = vision,
-            secs = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-            up = up,
-            down = down,
-            detail = format_args!("ok{details}")
-        ),
-        Err(e) => {
-            // The error last: its text has spaces.
-            crate::log!(
-                2,
-                "session",
-                path = path,
-                user = name,
-                command = command,
-                vision = vision,
-                secs = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-                up = up,
-                down = down,
-                detail = format_args!("failed{details}"),
-                error = e
-            );
-            abort(client);
-        }
+    crate::log!(
+        2,
+        "session",
+        path = path,
+        user = name,
+        command = command,
+        vision = vision,
+        secs = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+        up = up,
+        down = down,
+        detail = detail
+    );
+    if result.is_err() {
+        abort(client);
     }
 }
 

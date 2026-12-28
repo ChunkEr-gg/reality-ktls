@@ -18,6 +18,12 @@ pub enum VisionError {
     FrameTooLarge,
 }
 
+impl From<VisionError> for std::io::Error {
+    fn from(e: VisionError) -> Self {
+        Self::new(std::io::ErrorKind::InvalidData, format!("vision: {e:?}"))
+    }
+}
+
 /// Maximum wire size of one Vision frame (Xray `buf.Size`).
 const FRAME_MAX: usize = 8192;
 /// Bytes Xray reserves on every padded block: 16-byte UUID plus 5-byte header,
@@ -103,18 +109,6 @@ impl TrafficState {
         }
     }
 
-    pub fn is_tls(&self) -> bool {
-        self.is_tls
-    }
-
-    pub fn enable_xtls(&self) -> bool {
-        self.enable_xtls
-    }
-
-    pub fn tls12_or_above(&self) -> bool {
-        self.tls12_or_above
-    }
-
     /// Records left in the TLS filter's budget.
     pub fn filter_remaining(&self) -> u8 {
         self.filter_remaining
@@ -127,34 +121,14 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 /// Whether `chunk` is a whole number of complete TLS application-data
 /// records (Xray's `IsCompleteRecord`).
-pub fn is_complete_record_set(chunk: &[u8]) -> bool {
-    let mut header_remaining = 5usize;
-    let mut record_len = 0usize;
-    let mut i = 0usize;
-    while i < chunk.len() {
-        if header_remaining > 0 {
-            let b = chunk[i];
-            i += 1;
-            match header_remaining {
-                5 if b != 0x17 => return false,
-                4 | 3 if b != 0x03 => return false,
-                2 => record_len = usize::from(b) << 8,
-                1 => record_len |= usize::from(b),
-                _ => {}
-            }
-            header_remaining -= 1;
-        } else if record_len > 0 {
-            if chunk.len() - i < record_len {
-                return false;
-            }
-            i += record_len;
-            record_len = 0;
-            header_remaining = 5;
-        } else {
-            return false;
+pub fn is_complete_record_set(mut chunk: &[u8]) -> bool {
+    while let Some((&[0x17, 3, 3, hi, lo], rest)) = chunk.split_first_chunk() {
+        match rest.split_at_checked(usize::from(u16::from_be_bytes([hi, lo]))) {
+            Some((body, rest)) if !body.is_empty() => chunk = rest,
+            _ => return false,
         }
     }
-    header_remaining == 5 && record_len == 0
+    chunk.is_empty()
 }
 
 /// Xray's `ReshapeMultiBuffer`: split reads of at least `8192 - 21` bytes at
@@ -168,6 +142,13 @@ pub fn reshape(chunk: &[u8]) -> (&[u8], Option<&[u8]>) {
         _ => FRAME_MAX / 2,
     };
     (&chunk[..split], Some(&chunk[split..]))
+}
+
+/// Up to `n` bytes from the front of `input`.
+fn take<'a>(input: &mut &'a [u8], n: usize) -> &'a [u8] {
+    let (part, rest) = input.split_at(n.min(input.len()));
+    *input = rest;
+    part
 }
 
 /// Uplink unpadding.
@@ -207,60 +188,44 @@ impl VisionDecoder {
         if let Some(e) = self.failed {
             return Err(e);
         }
-        let r = self.decode_inner(input, out);
-        if let Err(e) = r {
-            self.failed = Some(e);
-        }
-        r
+        self.decode_inner(input, out).inspect_err(|&e| self.failed = Some(e))
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    fn decode_inner(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<Mode, VisionError> {
+    fn decode_inner(&mut self, mut input: &[u8], out: &mut Vec<u8>) -> Result<Mode, VisionError> {
         if self.mode != Mode::Framed {
             out.extend_from_slice(input);
             return Ok(self.mode);
         }
-        let mut cur = 0usize;
-        while cur < input.len() {
+        while !input.is_empty() {
             if self.first_frame && self.uuid_read < 16 {
-                let n = (input.len() - cur).min(16 - self.uuid_read);
-                if input[cur..cur + n] != self.uuid[self.uuid_read..self.uuid_read + n] {
+                let part = take(&mut input, 16 - self.uuid_read);
+                if !self.uuid[self.uuid_read..].starts_with(part) {
                     return Err(VisionError::UserMismatch);
                 }
-                self.uuid_read += n;
-                cur += n;
-                continue;
-            }
-            if self.header_read < 5 {
-                let n = (input.len() - cur).min(5 - self.header_read);
-                self.header[self.header_read..self.header_read + n].copy_from_slice(&input[cur..cur + n]);
-                self.header_read += n;
-                cur += n;
+                self.uuid_read += part.len();
+            } else if self.header_read < 5 {
+                let part = take(&mut input, 5 - self.header_read);
+                self.header[self.header_read..][..part.len()].copy_from_slice(part);
+                self.header_read += part.len();
                 if self.header_read == 5 {
                     self.start_frame()?;
                 }
-                continue;
-            }
-            if self.content_remaining > 0 {
-                let n = (input.len() - cur).min(self.content_remaining);
-                out.extend_from_slice(&input[cur..cur + n]);
-                self.content_remaining -= n;
-                cur += n;
-                continue;
-            }
-            if self.padding_remaining > 0 {
-                let n = (input.len() - cur).min(self.padding_remaining);
-                self.padding_remaining -= n;
-                cur += n;
-                continue;
-            }
-            self.finish_frame();
-            if self.mode != Mode::Framed {
-                out.extend_from_slice(&input[cur..]);
-                break;
+            } else if self.content_remaining > 0 {
+                let part = take(&mut input, self.content_remaining);
+                out.extend_from_slice(part);
+                self.content_remaining -= part.len();
+            } else if self.padding_remaining > 0 {
+                self.padding_remaining -= take(&mut input, self.padding_remaining).len();
+            } else {
+                self.finish_frame();
+                if self.mode != Mode::Framed {
+                    out.extend_from_slice(input);
+                    break;
+                }
             }
         }
         if self.header_read == 5 && self.content_remaining == 0 && self.padding_remaining == 0 && self.command.is_some()
@@ -382,26 +347,29 @@ impl VisionEncoder {
     /// Applies Xray's VisionWriter to one destination read and streams each
     /// outer TLS record plaintext directly to `emit` without allocating a
     /// `Vec<Vec<u8>>` per chunk.
-    pub fn encode_chunk_with<E>(
+    pub fn encode_chunk_with<E: From<VisionError>>(
         &mut self,
         chunk: &[u8],
         traffic: &mut TrafficState,
         prefix: Option<&[u8]>,
         mut emit: impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<Result<Mode, E>, VisionError> {
+    ) -> Result<Mode, E> {
         if self.mode != Mode::Framed {
             // Logic error by the caller; degrade to plain records.
-            if let Err(e) = self.emit_raw(chunk, prefix.unwrap_or(&[]), &mut emit) {
-                return Ok(Err(e));
-            }
-            return Ok(Ok(self.mode));
+            self.emit_raw(chunk, prefix.unwrap_or(&[]), &mut emit)?;
+            return Ok(self.mode);
         }
 
         traffic.observe(chunk);
-        let is_tls = traffic.is_tls();
-        let tls12_or_above = traffic.tls12_or_above();
-        let enable_xtls = traffic.enable_xtls();
-        let filter_remaining = traffic.filter_remaining();
+        let &mut TrafficState {
+            is_tls,
+            tls12_or_above,
+            enable_xtls,
+            filter_remaining,
+            ..
+        } = traffic;
+        // What ends the padding.
+        let end = if enable_xtls { CMD_DIRECT } else { CMD_END };
 
         // Completeness is computed before reshaping and holds for every piece.
         let complete = is_complete_record_set(chunk);
@@ -410,7 +378,7 @@ impl VisionEncoder {
         let pieces: [&[u8]; 2] = [first, second.unwrap_or(&[])];
         let piece_count = if second.is_some() { 2 } else { 1 };
         if pieces.iter().any(|p| p.len() > FRAME_MAX - FRAME_OVERHEAD) {
-            return Err(VisionError::FrameTooLarge);
+            return Err(VisionError::FrameTooLarge.into());
         }
 
         let mut prefix = prefix;
@@ -422,17 +390,9 @@ impl VisionEncoder {
             let last = index + 1 == piece_count;
 
             if is_tls && piece.len() >= 6 && piece[..3] == APP_DATA_START && complete {
-                if enable_xtls {
-                    switch_direct = true;
-                }
-                let command = if last {
-                    if enable_xtls { CMD_DIRECT } else { CMD_END }
-                } else {
-                    CMD_CONTINUE
-                };
-                if let Err(e) = self.emit_frame(piece, command, true, prefix.take(), &mut emit) {
-                    return Ok(Err(e));
-                }
+                let command = if last { end } else { CMD_CONTINUE };
+                self.emit_frame(piece, command, true, prefix.take(), &mut emit)?;
+                switch_direct |= enable_xtls;
                 self.padding_active = false;
                 long_padding = false;
                 continue;
@@ -441,14 +401,9 @@ impl VisionEncoder {
             // A full-sized inner record can span several Vision reads. The
             // final frame still carries all bytes consumed in this read.
             if last && tls12_or_above && observed_app_data {
-                let command = if enable_xtls { CMD_DIRECT } else { CMD_END };
-                if let Err(e) = self.emit_frame(piece, command, true, prefix.take(), &mut emit) {
-                    return Ok(Err(e));
-                }
+                self.emit_frame(piece, end, true, prefix.take(), &mut emit)?;
+                switch_direct |= enable_xtls;
                 self.padding_active = false;
-                if enable_xtls {
-                    switch_direct = true;
-                }
                 continue;
             }
 
@@ -456,21 +411,17 @@ impl VisionEncoder {
                 // Xray ends padding one packet early for compatibility with
                 // earlier Vision receivers; the rest goes out unpadded.
                 self.padding_active = false;
-                if let Err(e) = self.emit_frame(piece, CMD_END, long_padding, prefix.take(), &mut emit) {
-                    return Ok(Err(e));
-                }
+                self.emit_frame(piece, CMD_END, long_padding, prefix.take(), &mut emit)?;
                 ended_at = Some(index + 1);
                 break;
             }
 
             let command = if last && !self.padding_active {
-                if enable_xtls { CMD_DIRECT } else { CMD_END }
+                end
             } else {
                 CMD_CONTINUE
             };
-            if let Err(e) = self.emit_frame(piece, command, long_padding, prefix.take(), &mut emit) {
-                return Ok(Err(e));
-            }
+            self.emit_frame(piece, command, long_padding, prefix.take(), &mut emit)?;
         }
 
         if switch_direct {
@@ -479,15 +430,13 @@ impl VisionEncoder {
         } else if !self.padding_active {
             if let Some(ended) = ended_at {
                 for piece in pieces.iter().take(piece_count).skip(ended) {
-                    if let Err(e) = self.emit_raw(piece, &[], &mut emit) {
-                        return Ok(Err(e));
-                    }
+                    self.emit_raw(piece, &[], &mut emit)?;
                 }
             }
             self.mode = Mode::Plain;
             self.scratch = Vec::new();
         }
-        Ok(Ok(self.mode))
+        Ok(self.mode)
     }
 
     #[cfg(test)]
@@ -498,14 +447,10 @@ impl VisionEncoder {
         prefix: Option<&[u8]>,
     ) -> Result<(Vec<Vec<u8>>, Mode), VisionError> {
         let mut records = Vec::new();
-        let mode =
-            match self.encode_chunk_with(chunk, traffic, prefix, |rec| -> Result<(), std::convert::Infallible> {
-                records.push(rec.to_vec());
-                Ok(())
-            })? {
-                Ok(mode) => mode,
-                Err(never) => match never {},
-            };
+        let mode = self.encode_chunk_with(chunk, traffic, prefix, |record| {
+            records.push(record.to_vec());
+            Ok::<_, VisionError>(())
+        })?;
         Ok((records, mode))
     }
 
@@ -569,10 +514,7 @@ impl VisionEncoder {
         self.scratch.extend_from_slice(&(padding as u16).to_be_bytes());
         self.scratch.extend_from_slice(content);
         self.scratch.resize(self.scratch.len() + padding, 0);
-        let buf = std::mem::take(&mut self.scratch);
-        let res = self.emit_split(&buf, emit);
-        self.scratch = buf;
-        res
+        self.emit_scratch(emit)
     }
 
     fn emit_raw<E>(
@@ -582,17 +524,20 @@ impl VisionEncoder {
         emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         if prefix.is_empty() {
-            self.emit_split(content, emit)
-        } else {
-            self.scratch.clear();
-            self.scratch.reserve(prefix.len() + content.len());
-            self.scratch.extend_from_slice(prefix);
-            self.scratch.extend_from_slice(content);
-            let buf = std::mem::take(&mut self.scratch);
-            let res = self.emit_split(&buf, emit);
-            self.scratch = buf;
-            res
+            return self.emit_split(content, emit);
         }
+        self.scratch.clear();
+        self.scratch.reserve(prefix.len() + content.len());
+        self.scratch.extend_from_slice(prefix);
+        self.scratch.extend_from_slice(content);
+        self.emit_scratch(emit)
+    }
+
+    fn emit_scratch<E>(&mut self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        let buf = std::mem::take(&mut self.scratch);
+        let res = self.emit_split(&buf, emit);
+        self.scratch = buf;
+        res
     }
 
     fn emit_split<E>(&mut self, mut data: &[u8], emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
@@ -724,7 +669,7 @@ mod tests {
     #[test]
     fn fresh_state() {
         let t = TrafficState::new();
-        assert!(!t.is_tls() && !t.tls12_or_above() && !t.enable_xtls());
+        assert!(!t.is_tls && !t.tls12_or_above && !t.enable_xtls);
         assert_eq!(t.filter_remaining(), 8);
     }
 
@@ -734,7 +679,7 @@ mod tests {
         let mut h = vec![0x16, 3, 1, 0, 0x10, 1];
         h.extend_from_slice(&[0; 15]);
         t.observe(&h);
-        assert!(t.is_tls() && !t.tls12_or_above() && !t.enable_xtls());
+        assert!(t.is_tls && !t.tls12_or_above && !t.enable_xtls);
         assert_eq!(t.filter_remaining(), 7);
     }
 
@@ -743,13 +688,13 @@ mod tests {
         for suite in [0x1301u16, 0x1302, 0x1303, 0x1304] {
             let mut t = TrafficState::new();
             t.observe(&server_hello(suite, true));
-            assert!(t.is_tls() && t.tls12_or_above() && t.enable_xtls(), "{suite:#x}");
+            assert!(t.is_tls && t.tls12_or_above && t.enable_xtls, "{suite:#x}");
             assert_eq!(t.filter_remaining(), 0);
         }
         for suite in [0x1305u16, 0xc02f, 0] {
             let mut t = TrafficState::new();
             t.observe(&server_hello(suite, true));
-            assert!(t.tls12_or_above() && !t.enable_xtls(), "{suite:#x}");
+            assert!(t.tls12_or_above && !t.enable_xtls, "{suite:#x}");
         }
     }
 
@@ -757,7 +702,7 @@ mod tests {
     fn tls12_server_hello_and_spent_filter() {
         let mut t = TrafficState::new();
         t.observe(&server_hello(0xc02f, false));
-        assert!(t.tls12_or_above() && !t.enable_xtls());
+        assert!(t.tls12_or_above && !t.enable_xtls);
         assert_eq!(t.filter_remaining(), 0);
 
         let mut t = TrafficState::new();
@@ -766,7 +711,7 @@ mod tests {
         }
         assert_eq!(t.filter_remaining(), 0);
         t.observe(&server_hello(0x1301, true));
-        assert!(!t.enable_xtls());
+        assert!(!t.enable_xtls);
     }
 
     #[test]

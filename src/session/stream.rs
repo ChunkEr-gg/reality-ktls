@@ -21,7 +21,7 @@ use super::ctx::Activity;
 use super::io::{PlainRead, PlainWrite};
 use super::vision::{Mode as VisionMode, TrafficState, VisionDecoder, VisionEncoder};
 use crate::arrivals::{self, Arrivals, Wait};
-use crate::ktls::sol::{self, Direction};
+use crate::ktls::sol::{self, Direction, KernelCaps};
 use crate::tls::record::{
     self, CT_ALERT, CT_APPLICATION_DATA, DirectionKeys, MAX_PLAINTEXT, Opener, RecordError, Sealer, Version,
 };
@@ -283,10 +283,10 @@ impl<'a> Rx<'a> {
         kernel_ok: bool,
         traffic: &'a RefCell<TrafficState>,
         activity: &'a Activity,
-    ) -> io::Result<Self> {
+    ) -> Self {
         let kernel_ok = kernel_ok && keys.version == Version::Tls13;
         let end = leftover.len();
-        Ok(Rx {
+        Rx {
             sock,
             mode: RxMode::Pending(keys),
             buf: leftover,
@@ -304,7 +304,7 @@ impl<'a> Rx<'a> {
             allow_server_tickets: false,
             eof: false,
             arrivals: Arrivals::prompt(),
-        })
+        }
     }
 
     fn touch(&self) {
@@ -379,9 +379,7 @@ impl<'a> Rx<'a> {
             Some(v) if v.mode() != VisionMode::Direct || !self.plain.is_empty() || !data.is_empty() => {
                 let was_framed = v.mode() == VisionMode::Framed;
                 if was_framed {
-                    let mode = v
-                        .decode(data, &mut self.plain)
-                        .map_err(|e| invalid(format!("vision: {e:?}")))?;
+                    let mode = v.decode(data, &mut self.plain)?;
                     if mode == VisionMode::Direct {
                         self.mode = RxMode::Raw;
                     } else if mode == VisionMode::Plain {
@@ -734,6 +732,23 @@ impl PlainRead for Rx<'_> {
     }
 }
 
+/// Both directions of a connection, from the keys to receive and to send with.
+/// `leftover` was read past the end of the handshake.
+pub fn pair<'a>(
+    sock: &'a TcpStream,
+    (rx, tx): (DirectionKeys, DirectionKeys),
+    leftover: Vec<u8>,
+    kernel: KernelCaps,
+    traffic: &'a RefCell<TrafficState>,
+    activity: &'a Activity,
+) -> (Rx<'a>, Tx<'a>) {
+    let (rx_kernel, tx_kernel) = (kernel.supports(rx.aead), kernel.supports(tx.aead));
+    (
+        Rx::new(sock, rx, leftover, rx_kernel, traffic, activity),
+        Tx::new(sock, tx, tx_kernel, traffic, activity),
+    )
+}
+
 fn unsealed(e: RecordError) -> io::Error {
     io::Error::other(format!("seal: {e:?}"))
 }
@@ -800,9 +815,9 @@ impl<'a> Tx<'a> {
         kernel_ok: bool,
         traffic: &'a RefCell<TrafficState>,
         activity: &'a Activity,
-    ) -> io::Result<Self> {
+    ) -> Self {
         let kernel_ok = kernel_ok && keys.version == Version::Tls13;
-        Ok(Tx {
+        Tx {
             sock,
             mode: TxMode::Pending(keys),
             out: Vec::new(),
@@ -813,7 +828,7 @@ impl<'a> Tx<'a> {
             kernel_ok,
             kernel_hold: false,
             closed: false,
-        })
+        }
     }
 
     pub fn clear_activity(&mut self) {
@@ -1111,11 +1126,9 @@ impl<'a> Tx<'a> {
             let sealer = self.mode.sealer()?;
             let out = &mut self.out;
             let enc = self.vision.as_mut().expect("checked above");
-            let mode = enc
-                .encode_chunk_with(data, &mut self.traffic.borrow_mut(), prefix, |payload| {
-                    sealer.seal(CT_APPLICATION_DATA, payload, 0, out).map_err(unsealed)
-                })
-                .map_err(|e| invalid(format!("vision: {e:?}")))??;
+            let mode = enc.encode_chunk_with(data, &mut self.traffic.borrow_mut(), prefix, |payload| {
+                sealer.seal(CT_APPLICATION_DATA, payload, 0, out).map_err(unsealed)
+            })?;
             self.flush().await?;
             match mode {
                 VisionMode::Direct => {
@@ -1263,7 +1276,7 @@ mod tests {
     async fn read_batch_opens_every_buffered_record_up_to_the_limit() {
         let (sock, _peer) = socket_pair().await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), records(40, 10), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), records(40, 10), false, &traffic, &activity);
         let mut seen = Vec::new();
         for expected in [16, 16, 8] {
             let batch = rx.read_batch().await.unwrap().unwrap();
@@ -1286,7 +1299,7 @@ mod tests {
             let (out, mut peer) = socket_pair().await;
             out.set_nodelay(true).unwrap();
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut tx = Tx::new(&out, keys(), false, &traffic, &activity).unwrap();
+            let mut tx = Tx::new(&out, keys(), false, &traffic, &activity);
             let before = sent(&out);
             tx.close().await.unwrap();
             let mut wire = Vec::new();
@@ -1313,7 +1326,7 @@ mod tests {
         sealer.seal(CT_ALERT, &[1, 0], 0, &mut wire).unwrap();
         sealer.seal(CT_APPLICATION_DATA, b"ignored", 0, &mut wire).unwrap();
         let tail = wire.split_off(split);
-        let mut rx = Rx::new(&sock, keys(), wire, false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), wire, false, &traffic, &activity);
         let first = rx.read_batch().await.unwrap().unwrap();
         assert_eq!(first.as_slices().len(), 1);
         assert_eq!(&first.as_slices()[0][..], b"first");
@@ -1336,7 +1349,7 @@ mod tests {
             peer
         });
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
         // Reads what `writev` with one entry per record passes on.
         let (out, mut sink) = socket_pair().await;
         let forward = async {
@@ -1384,7 +1397,7 @@ mod tests {
         let ((from, source), (sock, sink)) = (socket_pair().await, socket_pair().await);
         busy_ends(source, vec![7; BUSY], sink);
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
         let sent = Rc::new(Cell::new(0));
         let count = Rc::clone(&sent);
         let work = async { tx.send_from(&from, |n| count.set(count.get() + n)).await.unwrap() };
@@ -1397,8 +1410,8 @@ mod tests {
     async fn only_an_empty_flushed_record_buffer_can_be_reused() {
         let ((sock, _peer), (other, _other_peer)) = (socket_pair().await, socket_pair().await);
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut first = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
-        let mut second = Tx::new(&other, keys(), false, &traffic, &activity).unwrap();
+        let mut first = Tx::new(&sock, keys(), false, &traffic, &activity);
+        let mut second = Tx::new(&other, keys(), false, &traffic, &activity);
         first.seal_records(b"", &[19; 8192]).unwrap();
         let ptr = first.out.as_ptr();
         let original = first.out.clone();
@@ -1423,7 +1436,7 @@ mod tests {
         let total = BUSY / MAX_PLAINTEXT * MAX_PLAINTEXT;
         busy_ends(source, records(BUSY / MAX_PLAINTEXT, MAX_PLAINTEXT), sink);
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
         let sent = Rc::new(Cell::new(0));
         let count = Rc::clone(&sent);
         let work = async {
@@ -1483,7 +1496,7 @@ mod tests {
             let wire = records(64, MAX_PLAINTEXT);
             let (sock, mut peer) = socket_pair().await;
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut rx = Rx::new(&sock, keys(), Vec::new(), kernel_ok, &traffic, &activity).unwrap();
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), kernel_ok, &traffic, &activity);
             rx.hold_kernel();
             let sent = Cell::new(0);
             rx.arrivals = Arrivals::steady(&sent);
@@ -1508,7 +1521,7 @@ mod tests {
         let len = wire.len() / 4;
         let (sock, mut peer) = socket_pair().await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), wire[..len].to_vec(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), wire[..len].to_vec(), false, &traffic, &activity);
         rx.bulk = BulkRead::acquire();
         rx.buf.reserve_exact(SOFT_BUF - rx.buf.len());
         rx.buf.resize(SOFT_BUF, 0);
@@ -1547,7 +1560,7 @@ mod tests {
     async fn bulk_reads_grow_without_reserving_past_the_batch_limit() {
         let (sock, _peer) = socket_pair().await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
         rx.buf.resize(RX_BUF_INIT, 0);
         while rx.buf.len() < SOFT_BUF {
             let remaining = rx.buf.len() - rx.end;
@@ -1564,7 +1577,7 @@ mod tests {
         assert!(BulkRead::acquire().is_none());
         let (sock, mut peer) = socket_pair().await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
         rx.buf = vec![0; MAX_PLAINTEXT];
         let mut sealer = Sealer::new(keys()).unwrap();
         let mut wire = Vec::new();
@@ -1598,7 +1611,7 @@ mod tests {
         let len = record::MAX_CIPHERTEXT + 1;
         let mut header = vec![CT_APPLICATION_DATA, 3, 3];
         header.extend_from_slice(&(len as u16).to_be_bytes());
-        let mut rx = Rx::new(&sock, keys(), header, false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), header, false, &traffic, &activity);
         peer.write_all(&vec![0; len]).await.unwrap();
         assert_eq!(rx.read_chunk().await.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
@@ -1607,7 +1620,7 @@ mod tests {
     async fn large_reads_keep_record_boundaries_with_padding_and_short_tails() {
         let (sock, mut peer) = socket_pair().await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
         let mut sealer = Sealer::new(keys()).unwrap();
         let mut wire = Vec::new();
         let mut expected = Vec::new();
@@ -1644,7 +1657,7 @@ mod tests {
                 let (sock, mut peer) = socket_pair().await;
                 let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
                 let split = first + fragment;
-                let mut rx = Rx::new(&sock, keys(), wire[..split].to_vec(), kernel_ok, &traffic, &activity).unwrap();
+                let mut rx = Rx::new(&sock, keys(), wire[..split].to_vec(), kernel_ok, &traffic, &activity);
                 rx.hold_kernel();
                 rx.buf.resize(RX_BUF, 0);
                 assert_eq!(rx.read_chunk().await.unwrap().unwrap(), vec![0; MAX_PLAINTEXT]);
@@ -1671,7 +1684,7 @@ mod tests {
         for mode in [None, Some(RxMode::Raw), Some(RxMode::Kernel)] {
             let (sock, mut peer) = socket_pair().await;
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
             let (soft, kernel) = (mode.is_none(), matches!(mode, Some(RxMode::Kernel)));
             if let Some(mode) = mode {
                 rx.mode = mode;
@@ -1699,7 +1712,7 @@ mod tests {
         for mode in [None, Some(RxMode::Raw)] {
             let ((a, mut to_a), (b, mut to_b)) = (socket_pair().await, socket_pair().await);
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let new = |sock| Rx::new(sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            let new = |sock| Rx::new(sock, keys(), Vec::new(), false, &traffic, &activity);
             let (mut a, mut b) = (new(&a), new(&b));
             if mode.is_some() {
                 (a.mode, b.mode) = (RxMode::Raw, RxMode::Raw);
@@ -1732,7 +1745,7 @@ mod tests {
         let (first, second) = wire.split_at(wire.len() / 2);
         let (sock, mut peer) = socket_pair().await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), first.to_vec(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), first.to_vec(), false, &traffic, &activity);
         assert_eq!(rx.read_chunk().await.unwrap().unwrap(), [0; 1000]);
         for _ in 0..2 {
             assert!(timeout(Duration::from_millis(20), rx.read_batch()).await.is_err());
@@ -1746,7 +1759,7 @@ mod tests {
         for mode in [None, Some(RxMode::Raw), Some(RxMode::Kernel)] {
             let (sock, mut peer) = socket_pair().await;
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+            let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
             if let Some(mode) = mode {
                 rx.mode = mode;
             }
@@ -1766,7 +1779,7 @@ mod tests {
             peer
         });
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity).unwrap();
+        let mut rx = Rx::new(&sock, keys(), Vec::new(), false, &traffic, &activity);
         for _ in 0..127 {
             rx.read_chunk().await.unwrap().unwrap();
         }
@@ -1812,7 +1825,7 @@ mod tests {
         for prefix in [&[][..], &[0; 2]] {
             let ((from, mut origin), (sock, mut peer)) = (socket_pair().await, socket_pair().await);
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
             if let Ok(prefix) = prefix.try_into() {
                 tx.set_prefix(prefix);
             }
@@ -1877,7 +1890,7 @@ mod tests {
             let (from, _origin) = holding(&vec![1; MAX_PLAINTEXT + queued]).await;
             let (sock, _peer) = socket_pair().await;
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
             let keeps = RefCell::new(Vec::new());
             let sending = tx.send_from(&from, |_| keeps.borrow_mut().push(unsent(&sock) > 0));
             assert!(timeout(Duration::from_millis(50), sending).await.is_err());
@@ -1891,7 +1904,7 @@ mod tests {
         for prefix in [&[][..], &[0; 2]] {
             let ((sock, _peer), (from, _origin)) = (socket_pair().await, holding(&data).await);
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
             if let Ok(prefix) = prefix.try_into() {
                 tx.set_prefix(prefix);
             }
@@ -1910,7 +1923,7 @@ mod tests {
         for large in [false, true] {
             let ((sock, _peer), (from, _origin)) = (socket_pair().await, holding(&data).await);
             let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+            let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
             let prefix = [1, 0];
             tx.set_prefix(prefix);
             let mut buf = spare::take();
@@ -1936,7 +1949,7 @@ mod tests {
         let room = 2 * data.len() as u32;
         let (sock, peer) = tuned_pair(|s| s.set_send_buffer_size(room).unwrap(), |_| {}).await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
         let reads = RefCell::new(Vec::new());
         let mut sending = pin!(tx.send_from(&from, |n| reads.borrow_mut().push(n)));
         let drain = tokio::spawn(async move { tokio::io::copy(&mut { peer }, &mut tokio::io::sink()).await });
@@ -2007,7 +2020,7 @@ mod tests {
         )
         .await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
         tx.set_prefix([0; 2]);
         let sent = Cell::new(0);
         let mut wire = vec![0; 3 * (MAX_PLAINTEXT + 22)];
@@ -2034,7 +2047,7 @@ mod tests {
             ((from_a, origin_a), (sock_a, peer_a)),
             ((from_b, origin_b), (sock_b, peer_b)),
         ] = &mut ends;
-        let [mut a, mut b] = [sock_a, sock_b].map(|s| Tx::new(s, keys(), false, &traffic, &activity).unwrap());
+        let [mut a, mut b] = [sock_a, sock_b].map(|s| Tx::new(s, keys(), false, &traffic, &activity));
         let mut sending = pin!(async { tokio::join!(a.send_from(from_a, |_| {}), b.send_from(from_b, |_| {})) });
         let (mut wire_a, mut wire_b) = (Vec::new(), Vec::new());
         for round in 1..=2_u8 {
@@ -2066,7 +2079,7 @@ mod tests {
         let (from, mut origin) = socket_pair().await;
         let (sock, mut peer) = socket_pair().await;
         let (traffic, activity) = (RefCell::new(TrafficState::new()), Activity::new());
-        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity).unwrap();
+        let mut tx = Tx::new(&sock, keys(), false, &traffic, &activity);
         let drain = tokio::spawn(async move {
             let mut wire = Vec::new();
             tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire)
@@ -2106,7 +2119,7 @@ mod tests {
         let keys = DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[7u8; 32]);
         let traffic = RefCell::new(TrafficState::new());
         let activity = Activity::new();
-        let mut tx = Tx::new(&client, keys, true, &traffic, &activity).unwrap();
+        let mut tx = Tx::new(&client, keys, true, &traffic, &activity);
         tx.hold_kernel();
         tx.write_chunk(b"vless-request-header").await.unwrap();
         // Holding prevents try_kernel() from running (neither installing TLS_TX
