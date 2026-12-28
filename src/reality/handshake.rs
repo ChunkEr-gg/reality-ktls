@@ -8,14 +8,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
+use super::Established;
 use super::auth::Authed;
 use super::cert::CertTemplate;
 use super::cover::{CoverFlight, Covers, RecReader, Shape, TicketProfile};
-use super::{Established, Outcome};
 use crate::crypto::{self, Hash, SecretBuf, TranscriptHash};
 use crate::tls::hello::ClientHello;
+use crate::tls::read::Reader;
 use crate::tls::record::{
-    Aead, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, DirectionKeys, HEADER_LEN, MAX_CIPHERTEXT, MAX_PLAINTEXT, Opener, Sealer,
+    Aead, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, DirectionKeys, HEADER_LEN, MAX_CIPHERTEXT, MAX_PLAINTEXT, Opener,
+    Sealer, TLS13_OVERHEAD,
 };
 use crate::util::random_bytes;
 
@@ -24,7 +26,6 @@ const HRR_RANDOM: [u8; 32] = [
     0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 const CCS_RECORD: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
-const TLS13_OVERHEAD: usize = HEADER_LEN + 16 + 1;
 const NST_FIXED: usize = 25;
 const NST_DEFAULT_TICKET: usize = 192;
 
@@ -34,6 +35,52 @@ pub(crate) fn suite_hash(suite: u16) -> Option<(Aead, Hash)> {
 }
 
 // ---------------------------------------------------------------- ServerHello
+
+/// What a TLS 1.3 ServerHello chose, and where in the message its session ID
+/// and key share are.
+pub(crate) struct ServerHello {
+    pub suite: u16,
+    pub group: u16,
+    sid: Range<usize>,
+    pub key: Range<usize>,
+}
+
+impl ServerHello {
+    /// Validates a ServerHello message (handshake header included) that has
+    /// to echo `session_id`.
+    pub fn parse(msg: &[u8], session_id: &[u8]) -> Option<Self> {
+        let mut r = Reader(msg);
+        if r.u8()? != 2 || r.u24()? != r.left() || r.u16()? != 0x0303 || r.take(32)? == HRR_RANDOM {
+            return None;
+        }
+        let echo = r.vec8()?;
+        let sid = msg.len() - r.left() - echo.len()..msg.len() - r.left();
+        let suite = r.u16()?;
+        if echo.len() > 32 || echo != session_id || !matches!(suite, 0x1301..=0x1303) || r.u8()? != 0 {
+            return None;
+        }
+        let mut exts = Reader(r.only_vec16()?);
+        let (mut version, mut share) = (false, None);
+        while !exts.is_empty() {
+            let (ty, body) = (exts.u16()?, exts.vec16()?);
+            match ty {
+                0x002b if !version && body == [3, 4] => version = true,
+                0x0033 if share.is_none() => {
+                    let mut body = Reader(body);
+                    let group = body.u16()?;
+                    let key = body.only_vec16()?;
+                    let end = msg.len() - exts.left();
+                    share = Some((group, end - key.len()..end));
+                }
+                // Reject pre_shared_key (0x0029) and any unknown extensions so we
+                // never echo cover-specific state into our ServerHello.
+                _ => return None,
+            }
+        }
+        let (group, key) = share.filter(|_| version)?;
+        Some(ServerHello { suite, group, sid, key })
+    }
+}
 
 /// A cover's ServerHello message with the byte ranges we replace.
 #[derive(Clone, Debug)]
@@ -49,67 +96,19 @@ impl ServerHelloTemplate {
     /// Validates a cover ServerHello message (handshake header included)
     /// against the client's offer.
     pub fn parse(msg: &[u8], hello: &ClientHello) -> Option<Self> {
-        if msg.len() < 4 + 2 + 32 + 1 || msg[0] != 2 {
+        let ServerHello { suite, group, sid, key } = ServerHello::parse(msg, &hello.session_id)?;
+        if !hello.cipher_suites.contains(&suite)
+            || crypto::server_share_len(group)? != key.len()
+            || hello.key_share(group).is_none()
+        {
             return None;
         }
-        let declared = usize::from(msg[1]) << 16 | usize::from(msg[2]) << 8 | usize::from(msg[3]);
-        if declared != msg.len() - 4 || msg[4..6] != [3, 3] || msg[6..38] == HRR_RANDOM {
-            return None;
-        }
-        let sid_len = usize::from(msg[38]);
-        let sid = 39..39 + sid_len;
-        if sid_len > 32 || msg.get(sid.clone())? != hello.session_id.as_slice() {
-            return None;
-        }
-        let p = sid.end;
-        let suite = u16::from_be_bytes(msg.get(p..p + 2)?.try_into().ok()?);
-        if !matches!(suite, 0x1301..=0x1303) || !hello.cipher_suites.contains(&suite) || *msg.get(p + 2)? != 0 {
-            return None;
-        }
-        let ext_len = usize::from(u16::from_be_bytes(msg.get(p + 3..p + 5)?.try_into().ok()?));
-        if p + 5 + ext_len != msg.len() {
-            return None;
-        }
-        let (mut at, end) = (p + 5, msg.len());
-        let (mut seen_sv, mut seen_ks, mut key) = (false, false, None);
-        let mut group = 0;
-        while at < end {
-            let t = u16::from_be_bytes(msg.get(at..at + 2)?.try_into().ok()?);
-            let l = usize::from(u16::from_be_bytes(msg.get(at + 2..at + 4)?.try_into().ok()?));
-            let body = at + 4..at + 4 + l;
-            let b = msg.get(body.clone())?;
-            match t {
-                0x002b => {
-                    if seen_sv || b != [3, 4] {
-                        return None;
-                    }
-                    seen_sv = true;
-                }
-                0x0033 => {
-                    if seen_ks {
-                        return None;
-                    }
-                    seen_ks = true;
-                    group = u16::from_be_bytes(b.get(..2)?.try_into().ok()?);
-                    let kl = usize::from(u16::from_be_bytes(b.get(2..4)?.try_into().ok()?));
-                    if kl + 4 != b.len() || crypto::server_share_len(group)? != kl || hello.key_share(group).is_none() {
-                        return None;
-                    }
-                    key = Some(body.start + 4..body.end);
-                }
-                // Reject pre_shared_key (0x0029) and any unknown extensions so we
-                // never echo cover-specific state into our ServerHello.
-                _ => return None,
-            }
-            at = body.end;
-        }
-        seen_sv.then_some(())?;
         Some(ServerHelloTemplate {
             msg: msg.to_vec(),
             suite,
             group,
             sid,
-            key: key?,
+            key,
         })
     }
 
@@ -127,21 +126,24 @@ impl ServerHelloTemplate {
 
 /// Our own ServerHello when the cover gave no usable template.
 pub fn build_server_hello(session_id: &[u8], suite: u16, group: u16, share: &[u8]) -> Vec<u8> {
-    let mut body = vec![3, 3];
-    body.extend_from_slice(&random_bytes::<32>());
-    body.push(session_id.len() as u8);
-    body.extend_from_slice(session_id);
-    body.extend_from_slice(&suite.to_be_bytes());
-    body.push(0);
-    let mut ext = vec![0x00, 0x33];
-    ext.extend_from_slice(&((share.len() + 4) as u16).to_be_bytes());
-    ext.extend_from_slice(&group.to_be_bytes());
-    ext.extend_from_slice(&(share.len() as u16).to_be_bytes());
-    ext.extend_from_slice(share);
-    ext.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
-    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    body.extend_from_slice(&ext);
+    let key_share = [&group.to_be_bytes()[..], &(share.len() as u16).to_be_bytes(), share].concat();
+    let exts = [extension(0x0033, &key_share), extension(0x002b, &[3, 4])].concat();
+    let body = [
+        &[3, 3][..],
+        &random_bytes::<32>(),
+        &[session_id.len() as u8],
+        session_id,
+        &suite.to_be_bytes(),
+        &[0],
+        &(exts.len() as u16).to_be_bytes(),
+        &exts,
+    ]
+    .concat();
     handshake_msg(2, &body)
+}
+
+fn extension(ty: u16, body: &[u8]) -> Vec<u8> {
+    [&ty.to_be_bytes()[..], &(body.len() as u16).to_be_bytes(), body].concat()
 }
 
 pub(crate) fn handshake_msg(ty: u8, body: &[u8]) -> Vec<u8> {
@@ -215,21 +217,11 @@ pub struct ServerFlight {
 }
 
 fn encrypted_extensions(alpn: Option<&[u8]>) -> Vec<u8> {
-    match alpn {
-        None => handshake_msg(8, &[0, 0]),
-        Some(p) => {
-            let mut ext = Vec::with_capacity(7 + p.len());
-            ext.extend_from_slice(&[0x00, 0x10]);
-            ext.extend_from_slice(&((p.len() + 3) as u16).to_be_bytes());
-            ext.extend_from_slice(&((p.len() + 1) as u16).to_be_bytes());
-            ext.push(p.len() as u8);
-            ext.extend_from_slice(p);
-            let mut body = Vec::with_capacity(2 + ext.len());
-            body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-            body.extend_from_slice(&ext);
-            handshake_msg(8, &body)
-        }
-    }
+    let ext = alpn.map_or_else(Vec::new, |p| {
+        let list_len = (p.len() + 1) as u16;
+        extension(0x0010, &[&list_len.to_be_bytes()[..], &[p.len() as u8], p].concat())
+    });
+    handshake_msg(8, &[&(ext.len() as u16).to_be_bytes()[..], &ext].concat())
 }
 
 pub(crate) fn plain_record(ct: u8, body: &[u8]) -> Vec<u8> {
@@ -266,22 +258,11 @@ fn new_session_ticket(wire_len: usize) -> (Vec<u8>, usize) {
 
 /// How many padding bytes each record gets, or None when the messages don't fit.
 fn plan_records(lens: [usize; 4], shape: Shape) -> Option<Vec<(Range<usize>, usize)>> {
+    let pad = |wire_len: usize, len: usize| wire_len.checked_sub(TLS13_OVERHEAD + len);
     // (message index range, padding)
     match shape {
-        Shape::Coalesced { wire_len } => {
-            let total: usize = lens.iter().sum();
-            (total + TLS13_OVERHEAD <= wire_len).then(|| vec![(0..4, wire_len - TLS13_OVERHEAD - total)])
-        }
-        Shape::Positional { wire_lens, .. } => {
-            let mut out = Vec::new();
-            for i in 0..4 {
-                if lens[i] + TLS13_OVERHEAD > wire_lens[i] {
-                    return None;
-                }
-                out.push((i..i + 1, wire_lens[i] - TLS13_OVERHEAD - lens[i]));
-            }
-            Some(out)
-        }
+        Shape::Coalesced { wire_len } => Some(vec![(0..4, pad(wire_len, lens.iter().sum())?)]),
+        Shape::Positional { wire_lens, .. } => (0..4).map(|i| Some((i..i + 1, pad(wire_lens[i], lens[i])?))).collect(),
         Shape::None => None,
     }
 }
@@ -363,8 +344,7 @@ pub fn build_flight(
     let (c_ap, s_ap) = sched.app_secrets(&th_fin);
 
     let msgs: [&[u8]; 4] = [&ee, &cert_msg, &cv, &fin];
-    let lens = [msgs[0].len(), msgs[1].len(), msgs[2].len(), msgs[3].len()];
-    let plan_opt = plan_records(lens, shape);
+    let plan_opt = plan_records(msgs.map(<[u8]>::len), shape);
     let shaped = plan_opt.is_some();
     let plan = plan_opt.unwrap_or_else(|| vec![(0..4, 0)]);
 
@@ -439,15 +419,13 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 async fn read_client_finished(client: &mut TcpStream, flight: &ServerFlight, deadline: Instant) -> Option<Vec<u8>> {
     let mut rd = RecReader::default();
     let mut opener = Opener::new(flight.client_hs)?;
-    let rec = rd.next_mut(client, deadline).await.ok()?;
-    let rec = if rec[0] == CT_CHANGE_CIPHER_SPEC {
+    let mut rec = rd.next_mut(client, deadline).await.ok()?;
+    if rec[0] == CT_CHANGE_CIPHER_SPEC {
         if rec[HEADER_LEN..] != [1] {
             return None;
         }
-        rd.next_mut(client, deadline).await.ok()?
-    } else {
-        rec
-    };
+        rec = rd.next_mut(client, deadline).await.ok()?;
+    }
     let (ct, range) = opener.open(rec).ok()?;
     (ct == CT_HANDSHAKE && ct_eq(&rec[range], &flight.expected_client_finished)).then_some(())?;
     Some(rd.into_remaining())
@@ -461,26 +439,19 @@ pub async fn run(
     authed: &Authed,
     cover: &CoverFlight,
     deadline: Instant,
-) -> Outcome {
-    let Some(mut flight) = build_flight(cert, hello, authed, cover) else {
-        return Outcome::Closed;
-    };
-    match timeout_at(deadline, client.write_all(&flight.wire)).await {
-        Ok(Ok(())) => {}
-        _ => return Outcome::Closed,
-    }
+) -> Option<Established> {
+    let mut flight = build_flight(cert, hello, authed, cover)?;
+    timeout_at(deadline, client.write_all(&flight.wire)).await.ok()?.ok()?;
     let Some(leftover) = read_client_finished(client, &flight, deadline).await else {
         crate::log!(1, "reality_client_finished_failed");
-        return Outcome::Closed;
+        return None;
     };
     let profile = covers.ticket_profile();
-    let Some(tickets) = post_tickets_with(&mut flight.tx, &mut flight.tx_sealer, &profile) else {
-        return Outcome::Closed;
-    };
-    if !tickets.is_empty() && !matches!(timeout_at(deadline, client.write_all(&tickets)).await, Ok(Ok(()))) {
-        return Outcome::Closed;
+    let tickets = post_tickets_with(&mut flight.tx, &mut flight.tx_sealer, &profile)?;
+    if !tickets.is_empty() {
+        timeout_at(deadline, client.write_all(&tickets)).await.ok()?.ok()?;
     }
-    Outcome::Established(Established {
+    Some(Established {
         user: authed.user,
         rx: flight.rx,
         tx: flight.tx,

@@ -20,6 +20,7 @@ use super::socks::{self, AnswerBatch, Answers, Datagrams, Destination};
 use super::stats::ClientStats;
 use crate::arrivals::Arrivals;
 use crate::ktls::sol;
+use crate::reality::cover::RecReader;
 use crate::session::ctx::Activity;
 use crate::session::io::{PlainRead, PlainWrite};
 use crate::session::mux::codec;
@@ -27,7 +28,7 @@ pub(crate) use crate::session::mux::codec::MAX_UDP_PAYLOAD as MAX_XUDP_PAYLOAD;
 use crate::session::stream::{self, Rx, Tx, read_some, shutdown_write, write_all};
 use crate::session::vision::TrafficState;
 use crate::session::vless::{RESPONSE_HEADER, write_port_addr};
-use crate::tls::record::{DirectionKeys, Version};
+use crate::tls::conn::{self, invalid};
 
 /// How long one address may take until the next one is tried too.
 pub(super) const HE_DELAY: Duration = Duration::from_millis(250);
@@ -389,17 +390,6 @@ async fn open(profile: &Profile, allow_vision: bool, deadline: Instant) -> io::R
     })
 }
 
-async fn flush_rustls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
-    out.clear();
-    while conn.wants_write() {
-        conn.write_tls(out)?;
-    }
-    if !out.is_empty() {
-        sock.write_all(out).await?;
-    }
-    Ok(())
-}
-
 /// Drives a rustls TLS 1.3 client handshake using cursor-based `RecReader`
 /// (batching full server flights in 1-2 reads) and extracts traffic secrets so
 /// the data plane uses our zero-lock `Rx`/`Tx` + kTLS + splice path. Any extra
@@ -411,54 +401,29 @@ async fn tls_handshake(
     config: Arc<rustls::ClientConfig>,
     deadline: Instant,
 ) -> io::Result<reality::Keys> {
-    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
     let mut conn = rustls::ClientConnection::new(config, name).map_err(|e| invalid(format!("tls: {e}")))?;
     let mut out = Vec::with_capacity(4096);
-    let mut reader = crate::reality::cover::RecReader::default();
+    let mut reader = RecReader::default();
     loop {
         // One answer to all that has arrived, not one to each record.
         if !conn.is_handshaking() || !reader.has_record() {
-            flush_rustls(&mut conn, sock, &mut out).await?;
+            conn::flush(&mut conn, sock, &mut out).await?;
         }
         if !conn.is_handshaking() {
             break;
         }
-        let record = reader.next_slice(sock, deadline).await.map_err(|e| match e {
-            crate::reality::cover::ReadErr::Timeout => {
-                io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")
-            }
-            crate::reality::cover::ReadErr::Eof => {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "TLS peer closed during handshake")
-            }
-            crate::reality::cover::ReadErr::Io => io::Error::other("could not receive TLS handshake record"),
-            crate::reality::cover::ReadErr::Bad => invalid("tls: bad record header".into()),
-        })?;
-        let mut data = record;
-        while !data.is_empty() {
-            let n = conn.read_tls(&mut data)?;
-            if let Err(e) = conn.process_new_packets() {
-                let _ = flush_rustls(&mut conn, sock, &mut out).await;
-                return Err(invalid(format!("tls: {e}")));
-            }
-            if n == 0 {
-                return Err(invalid("tls: input not consumed".into()));
-            }
-        }
+        let record = reader
+            .next_slice(sock, deadline)
+            .await
+            .map_err(|e| reality::read_err("TLS", "tls: bad record header", e))?;
+        conn::feed(&mut conn, sock, record, &mut out).await?;
     }
-    let buffered = reader.into_remaining();
-    let version = match conn.protocol_version() {
-        Some(rustls::ProtocolVersion::TLSv1_3) => Version::Tls13,
-        Some(rustls::ProtocolVersion::TLSv1_2) => Version::Tls12,
-        _ => return Err(invalid("tls: unexpected protocol version".into())),
-    };
-    let secrets = conn
-        .dangerous_extract_secrets()
-        .map_err(|e| invalid(format!("tls: extract: {e}")))?;
-    let tx = DirectionKeys::from_rustls(version, secrets.tx)
-        .ok_or_else(|| invalid("tls: unsupported cipher suite".into()))?;
-    let rx = DirectionKeys::from_rustls(version, secrets.rx)
-        .ok_or_else(|| invalid("tls: unsupported cipher suite".into()))?;
-    Ok(reality::Keys { rx, tx, buffered })
+    let (rx, tx) = conn::traffic_keys(conn.protocol_version(), conn.dangerous_extract_secrets())?;
+    Ok(reality::Keys {
+        rx,
+        tx,
+        buffered: reader.into_remaining(),
+    })
 }
 
 impl Opened {
@@ -805,6 +770,17 @@ fn mux_request(uuid: &[u8; 16]) -> [u8; 19] {
     header
 }
 
+/// Checks the part of the VLESS response in `chunk`, `at` bytes of it having
+/// come before. Returns the payload that follows once it is complete.
+fn after_response<'a>(at: &mut usize, chunk: &'a [u8]) -> io::Result<Option<&'a [u8]>> {
+    let n = (RESPONSE_HEADER.len() - *at).min(chunk.len());
+    if chunk[..n] != RESPONSE_HEADER[*at..*at + n] {
+        return Err(invalid("invalid VLESS response header"));
+    }
+    *at += n;
+    Ok((*at == RESPONSE_HEADER.len()).then_some(&chunk[n..]))
+}
+
 async fn read_response_and_forward(
     rx: &mut impl PlainRead,
     local: &TcpStream,
@@ -812,18 +788,10 @@ async fn read_response_and_forward(
 ) -> io::Result<()> {
     let mut at = 0;
     while let Some(chunk) = rx.read_chunk().await? {
-        let n = (RESPONSE_HEADER.len() - at).min(chunk.len());
-        if chunk[..n] != RESPONSE_HEADER[at..at + n] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid VLESS response header",
-            ));
-        }
-        at += n;
-        if at == RESPONSE_HEADER.len() {
-            if n < chunk.len() {
-                write_all(local, &chunk[n..]).await?;
-                received(chunk.len() - n);
+        if let Some(payload) = after_response(&mut at, chunk)? {
+            if !payload.is_empty() {
+                write_all(local, payload).await?;
+                received(payload.len());
             }
             return Ok(());
         }
@@ -834,16 +802,8 @@ async fn read_response_and_forward(
 async fn read_response(rx: &mut impl PlainRead) -> io::Result<Vec<u8>> {
     let mut at = 0;
     while let Some(chunk) = rx.read_chunk().await? {
-        let n = (RESPONSE_HEADER.len() - at).min(chunk.len());
-        if chunk[..n] != RESPONSE_HEADER[at..at + n] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid VLESS response header",
-            ));
-        }
-        at += n;
-        if at == RESPONSE_HEADER.len() {
-            return Ok(chunk[n..].to_vec());
+        if let Some(payload) = after_response(&mut at, chunk)? {
+            return Ok(payload.to_vec());
         }
     }
     Err(io::Error::new(io::ErrorKind::UnexpectedEof, NO_RESPONSE))
@@ -858,7 +818,7 @@ mod tests {
     use super::*;
     use crate::crypto::Hash;
     use crate::session::vless::Address;
-    use crate::tls::record::Aead;
+    use crate::tls::record::{Aead, DirectionKeys};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 

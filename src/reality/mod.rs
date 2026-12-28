@@ -116,7 +116,9 @@ pub async fn accept_with(
         template = flight.template.is_some(),
         shaped = !matches!(flight.shape, cover::Shape::None)
     );
-    handshake::run(&state.cert, &state.covers, client, hello, &authed, &flight, deadline).await
+    handshake::run(&state.cert, &state.covers, client, hello, &authed, &flight, deadline)
+        .await
+        .map_or(Outcome::Closed, Outcome::Established)
 }
 
 #[cfg(test)]

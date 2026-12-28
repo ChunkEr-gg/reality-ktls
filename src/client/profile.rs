@@ -6,16 +6,16 @@ use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
 
 use super::hello::Browser;
 use crate::check_cover::not_after;
 use crate::config::split_host_port;
 use crate::host::HostAddrs;
 use crate::ktls::sol::KernelCaps;
+use crate::tls::conn;
 use crate::util;
 
 #[derive(Clone, Copy, Debug)]
@@ -281,10 +281,13 @@ fn tls_config(alpn: Vec<String>, pin: Option<[u8; 32]>) -> Result<Arc<rustls::Cl
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| e.to_string())?;
-    let builder = if let Some(sha256) = pin {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedCert { sha256, algorithms }))
+    let verifier = if let Some(sha256) = pin {
+        conn::verifier(algorithms, move |leaf, _, _, _, _| {
+            if digest(&SHA256, leaf.as_ref()).as_ref() != sha256 {
+                return Err(rustls::Error::General("server certificate pin mismatch".into()));
+            }
+            Ok(())
+        })
     } else {
         let native = rustls_native_certs::load_native_certs();
         let mut store = rustls::RootCertStore::empty();
@@ -295,59 +298,19 @@ fn tls_config(alpn: Vec<String>, pin: Option<[u8; 32]>) -> Result<Arc<rustls::Cl
         let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(store), provider)
             .build()
             .map_err(|e| e.to_string())?;
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(KnownChain::new(verifier)))
+        let known = KnownChain::new(verifier);
+        conn::verifier(algorithms, move |leaf, intermediates, name, ocsp, now| {
+            known.verify(leaf, intermediates, name, ocsp, now)
+        })
     };
-    let mut config = builder.with_no_client_auth();
+    let mut config = builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     config.enable_secret_extraction = true;
     config.resumption = rustls::client::Resumption::disabled();
     config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
     Ok(Arc::new(config))
-}
-
-#[derive(Debug)]
-struct PinnedCert {
-    sha256: [u8; 32],
-    algorithms: WebPkiSupportedAlgorithms,
-}
-
-impl ServerCertVerifier for PinnedCert {
-    fn verify_server_cert(
-        &self,
-        leaf: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if digest(&SHA256, leaf.as_ref()).as_ref() != self.sha256 {
-            return Err(rustls::Error::General("server certificate pin mismatch".into()));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        sig: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, sig, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        sig: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, sig, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
-    }
 }
 
 /// Keeps the last certificate chain a verifier accepted and does not have it
@@ -355,13 +318,11 @@ impl ServerCertVerifier for PinnedCert {
 /// much as all the rest of a connection. The verifier's roots never change, so
 /// the answer could only change by a certificate running out. That the server
 /// holds the certificate's key is still checked for each connection.
-#[derive(Debug)]
 struct KnownChain {
     verifier: Arc<dyn ServerCertVerifier>,
     accepted: Mutex<Option<Accepted>>,
 }
 
-#[derive(Debug)]
 struct Accepted {
     leaf: CertificateDer<'static>,
     intermediates: Vec<CertificateDer<'static>>,
@@ -381,17 +342,15 @@ impl KnownChain {
     fn accepted(&self) -> MutexGuard<'_, Option<Accepted>> {
         self.accepted.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-impl ServerCertVerifier for KnownChain {
-    fn verify_server_cert(
+    fn verify(
         &self,
         leaf: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         name: &ServerName<'_>,
         ocsp: &[u8],
         now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
+    ) -> Result<(), rustls::Error> {
         let known = self.accepted().as_ref().is_some_and(|known| {
             known.valid.contains(&now.as_secs())
                 && known.name == *name
@@ -399,9 +358,9 @@ impl ServerCertVerifier for KnownChain {
                 && known.intermediates == intermediates
         });
         if known {
-            return Ok(ServerCertVerified::assertion());
+            return Ok(());
         }
-        let verified = self.verifier.verify_server_cert(leaf, intermediates, name, ocsp, now)?;
+        self.verifier.verify_server_cert(leaf, intermediates, name, ocsp, now)?;
         // `None` is the least: with one unreadable date nothing is kept.
         let end = std::iter::once(leaf)
             .chain(intermediates)
@@ -416,29 +375,7 @@ impl ServerCertVerifier for KnownChain {
                 valid: now.as_secs()..=end,
             });
         }
-        Ok(verified)
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        sig: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.verifier.verify_tls12_signature(message, cert, sig)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        sig: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.verifier.verify_tls13_signature(message, cert, sig)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.verifier.supported_verify_schemes()
+        Ok(())
     }
 }
 
@@ -633,67 +570,30 @@ S+9eAiEAm+ytz0Au8uh2kcxJ6XedqTGbzf7rroi2edbGWr20sn0=
     const LEAF_ENDS: u64 = 1_803_246_340;
     const ISSUER_ENDS: u64 = 1_805_838_340;
 
-    /// Verifies like the client does without a pin, and counts how often.
-    #[derive(Debug)]
-    struct Counted(Arc<WebPkiServerVerifier>, AtomicUsize);
-
-    impl ServerCertVerifier for Counted {
-        fn verify_server_cert(
-            &self,
-            leaf: &CertificateDer<'_>,
-            intermediates: &[CertificateDer<'_>],
-            name: &ServerName<'_>,
-            ocsp: &[u8],
-            now: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            self.1.fetch_add(1, Ordering::Relaxed);
-            self.0.verify_server_cert(leaf, intermediates, name, ocsp, now)
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            sig: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            self.0.verify_tls12_signature(message, cert, sig)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            sig: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            self.0.verify_tls13_signature(message, cert, sig)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.0.supported_verify_schemes()
-        }
-    }
-
     /// Asks a `KnownChain` about chains; tells whether each was accepted and
-    /// whether it had to be verified for that.
+    /// whether it had to be verified, like the client does without a pin, for that.
     fn chain_check() -> impl Fn(&[&str], &str, u64) -> (bool, bool) {
         let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der(ROOT)).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let algorithms = provider.signature_verification_algorithms;
         let real = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .unwrap();
-        let counted = Arc::new(Counted(real, AtomicUsize::new(0)));
-        let known = KnownChain::new(Arc::clone(&counted) as Arc<dyn ServerCertVerifier>);
+        let verified = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&verified);
+        let known = KnownChain::new(conn::verifier(algorithms, move |leaf, rest, name, ocsp, now| {
+            count.fetch_add(1, Ordering::Relaxed);
+            real.verify_server_cert(leaf, rest, name, ocsp, now).map(|_| ())
+        }));
         move |chain, name, now| {
             let chain: Vec<_> = chain.iter().map(|pem| der(pem)).collect();
             let name = ServerName::try_from(name).unwrap();
             let now = UnixTime::since_unix_epoch(Duration::from_secs(now));
-            let before = counted.1.load(Ordering::Relaxed);
-            let accepted = known
-                .verify_server_cert(&chain[0], &chain[1..], &name, &[], now)
-                .is_ok();
-            (accepted, counted.1.load(Ordering::Relaxed) > before)
+            let before = verified.load(Ordering::Relaxed);
+            let accepted = known.verify(&chain[0], &chain[1..], &name, &[], now).is_ok();
+            (accepted, verified.load(Ordering::Relaxed) > before)
         }
     }
 

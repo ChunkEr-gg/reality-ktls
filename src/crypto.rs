@@ -159,12 +159,18 @@ pub fn hmac_buf(hash: Hash, key: &[u8], parts: &[&[u8]]) -> SecretBuf {
 }
 
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let mut ctx = hmac::Context::with_key(&key);
-    for p in parts {
-        ctx.update(p);
-    }
-    ctx.sign().as_ref().try_into().unwrap_or([0; 32])
+    hmac_buf(Hash::Sha256, key, parts)
+        .as_slice()
+        .try_into()
+        .unwrap_or([0; 32])
+}
+
+/// The key that the client's session ID is sealed with, and that the server's
+/// certificate is bound to: HKDF-SHA256 with the first 20 bytes of the
+/// ClientHello's random as salt, for which one block is enough.
+pub fn reality_auth_key(random: &[u8; 32], shared: &[u8; 32]) -> [u8; 32] {
+    let prk = hmac_sha256(&random[..20], &[shared]);
+    hmac_sha256(&prk, &[b"REALITY", &[1]])
 }
 
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
@@ -178,73 +184,49 @@ pub fn hkdf_extract_buf(hash: Hash, salt: &[u8], ikm: &[u8]) -> SecretBuf {
     hmac_buf(hash, salt, &[ikm])
 }
 
-#[cfg(any(feature = "client", test))]
+#[cfg(test)]
 pub fn hkdf_extract(hash: Hash, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
-    hkdf_extract_buf(hash, salt, ikm).as_slice().to_vec()
+    hkdf_extract_buf(hash, salt, ikm).to_vec()
 }
 
-pub fn hkdf_expand_with_key_into(key: &hmac::Key, info: &[u8], out: &mut [u8]) {
-    let mut filled = 0_usize;
-    let mut prev = [0_u8; 48];
-    let mut prev_len = 0_usize;
-    let mut counter = 1_u8;
-    while filled < out.len() {
+/// HKDF-Expand, with the info in `parts`.
+fn hkdf_expand_into(key: &hmac::Key, info: &[&[u8]], out: &mut [u8]) {
+    let mut last: Option<hmac::Tag> = None;
+    for (i, block) in out
+        .chunks_mut(key.algorithm().digest_algorithm().output_len())
+        .enumerate()
+    {
+        let counter = u8::try_from(i + 1).expect("HKDF output length exceeds 255 * HashLen");
         let mut ctx = hmac::Context::with_key(key);
-        if prev_len > 0 {
-            ctx.update(&prev[..prev_len]);
+        if let Some(last) = &last {
+            ctx.update(last.as_ref());
         }
-        ctx.update(info);
+        for part in info {
+            ctx.update(part);
+        }
         ctx.update(&[counter]);
         let tag = ctx.sign();
-        let bytes = tag.as_ref();
-        prev_len = bytes.len();
-        prev[..prev_len].copy_from_slice(bytes);
-        let take = (out.len() - filled).min(prev_len);
-        out[filled..filled + take].copy_from_slice(&bytes[..take]);
-        filled += take;
-        if filled == out.len() {
-            break;
-        }
-        counter = counter
-            .checked_add(1)
-            .expect("HKDF output length exceeds 255 * HashLen");
+        block.copy_from_slice(&tag.as_ref()[..block.len()]);
+        last = Some(tag);
     }
 }
 
-#[cfg(any(feature = "client", test))]
 #[cfg(test)]
 pub fn hkdf_expand(hash: Hash, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     assert!(len <= 255 * hash.len(), "HKDF output length exceeds 255 * HashLen");
     let key = hmac::Key::new(hash.hmac(), prk);
     let mut out = vec![0_u8; len];
-    hkdf_expand_with_key_into(&key, info, &mut out);
+    hkdf_expand_into(&key, &[info], &mut out);
     out
 }
 
 /// RFC 8446 section 7.1 HKDF-Expand-Label into a caller-supplied buffer,
 /// reusing a pre-built `hmac::Key`.
 pub fn hkdf_expand_label_with_key_into(key: &hmac::Key, label: &[u8], context: &[u8], out: &mut [u8]) {
-    let total = 4 + 6 + label.len() + context.len();
-    if total <= 256 {
-        let mut info = [0_u8; 256];
-        info[..2].copy_from_slice(&(out.len() as u16).to_be_bytes());
-        info[2] = (6 + label.len()) as u8;
-        info[3..9].copy_from_slice(b"tls13 ");
-        let label_end = 9 + label.len();
-        info[9..label_end].copy_from_slice(label);
-        info[label_end] = context.len() as u8;
-        info[label_end + 1..total].copy_from_slice(context);
-        hkdf_expand_with_key_into(key, &info[..total], out);
-        return;
-    }
-    let mut info = Vec::with_capacity(total);
-    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
-    info.push((6 + label.len()) as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label);
-    info.push(context.len() as u8);
-    info.extend_from_slice(context);
-    hkdf_expand_with_key_into(key, &info, out);
+    const PREFIX: &[u8] = b"tls13 ";
+    let [hi, lo] = (out.len() as u16).to_be_bytes();
+    let head = [hi, lo, (PREFIX.len() + label.len()) as u8];
+    hkdf_expand_into(key, &[&head, PREFIX, label, &[context.len() as u8], context], out);
 }
 
 /// RFC 8446 section 7.1 HKDF-Expand-Label producing a stack-backed `SecretBuf`.
@@ -311,14 +293,6 @@ pub fn generate_x25519() -> ([u8; 32], [u8; 32]) {
 /// Server side of a TLS 1.3 key exchange for one of the three groups clients
 /// actually send. Returns `(server_key_share, shared_secret)`.
 pub fn key_exchange(group: u16, client_share: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let ecdh_x25519 = |peer: &[u8]| -> Option<([u8; 32], [u8; 32])> {
-        let rng = aws_lc_rs::rand::SystemRandom::new();
-        let private = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng).ok()?;
-        let public: [u8; 32] = private.compute_public_key().ok()?.as_ref().try_into().ok()?;
-        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer);
-        let shared: [u8; 32] = agreement::agree_ephemeral(private, peer, (), |k| k.try_into().map_err(|_| ())).ok()?;
-        (shared != [0; 32]).then_some((public, shared))
-    };
     let ecdh = |alg: &'static agreement::Algorithm, peer: &[u8]| -> Option<(Vec<u8>, Vec<u8>)> {
         let rng = aws_lc_rs::rand::SystemRandom::new();
         let private = agreement::EphemeralPrivateKey::generate(alg, &rng).ok()?;
@@ -328,23 +302,17 @@ pub fn key_exchange(group: u16, client_share: &[u8]) -> Option<(Vec<u8>, Vec<u8>
         (shared.iter().any(|b| *b != 0)).then_some((public, shared))
     };
     match group {
-        X25519 if client_share.len() == 32 => {
-            let (public, shared) = ecdh_x25519(client_share)?;
-            Some((public.to_vec(), shared.to_vec()))
-        }
+        X25519 if client_share.len() == 32 => ecdh(&agreement::X25519, client_share),
         SECP256R1 if client_share.len() == 65 => ecdh(&agreement::ECDH_P256, client_share),
         X25519MLKEM768 if client_share.len() == MLKEM768_ENCAP_LEN + 32 => {
             let (encap, x) = client_share.split_at(MLKEM768_ENCAP_LEN);
             let key = kem::EncapsulationKey::new(&kem::ML_KEM_768, encap).ok()?;
             let (ciphertext, mlkem_secret) = key.encapsulate().ok()?;
-            let (x_public, x_secret) = ecdh_x25519(x)?;
-            let mut share = Vec::with_capacity(ciphertext.as_ref().len() + x_public.len());
-            share.extend_from_slice(ciphertext.as_ref());
-            share.extend_from_slice(&x_public);
-            let mut secret = Vec::with_capacity(mlkem_secret.as_ref().len() + x_secret.len());
-            secret.extend_from_slice(mlkem_secret.as_ref());
-            secret.extend_from_slice(&x_secret);
-            Some((share, secret))
+            let (x_public, x_secret) = ecdh(&agreement::X25519, x)?;
+            Some((
+                [ciphertext.as_ref(), &x_public].concat(),
+                [mlkem_secret.as_ref(), &x_secret].concat(),
+            ))
         }
         _ => None,
     }

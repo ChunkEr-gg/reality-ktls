@@ -9,16 +9,12 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use super::hello::{self, Browser, RANDOM_AT, SESSION_ID_AT};
-use crate::crypto::{self, Hash, StaticX25519, TranscriptHash};
+use crate::crypto::{self, StaticX25519, TranscriptHash};
 use crate::reality::cert::certificate_verify_input;
 use crate::reality::cover::{ReadErr, RecReader};
-use crate::reality::handshake::{Schedule, handshake_msg, plain_record, suite_hash};
+use crate::reality::handshake::{Schedule, ServerHello, handshake_msg, plain_record, suite_hash};
+use crate::tls::read::Reader;
 use crate::tls::record::{CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, DirectionKeys, HEADER_LEN, Opener, Sealer};
-
-const HRR_RANDOM: [u8; 32] = [
-    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11,
-    0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
-];
 
 pub struct Keys {
     pub rx: DirectionKeys,
@@ -38,20 +34,22 @@ pub async fn connect(
     let (session_id, auth_key) = authenticate(&mut ch_wire, &offer.x25519, public_key, short_id)?;
     sock.write_all(&ch_wire).await?;
 
+    let bad_read = |e| read_err("REALITY", "invalid REALITY TLS record", e);
     let mut reader = RecReader::default();
     let (aead, hash, mut transcript, schedule) = {
-        let sh_record = next_record_slice(&mut reader, sock, deadline).await?;
-        let (suite, group, server_share) = (sh_record[0] == CT_HANDSHAKE)
-            .then(|| parse_server_hello(&sh_record[HEADER_LEN..], &session_id))
+        let record = reader.next_slice(sock, deadline).await.map_err(bad_read)?;
+        let (header, msg) = record.split_at(HEADER_LEN);
+        let chosen = (header[0] == CT_HANDSHAKE)
+            .then(|| ServerHello::parse(msg, &session_id))
             .flatten()
             .ok_or_else(|| invalid("incompatible REALITY ServerHello"))?;
         let shared = offer
-            .agree(group, server_share)
+            .agree(chosen.group, &msg[chosen.key])
             .ok_or_else(|| invalid("REALITY TLS key agreement failed"))?;
-        let (aead, hash) = suite_hash(suite).ok_or_else(|| invalid("invalid REALITY cipher suite"))?;
+        let (aead, hash) = suite_hash(chosen.suite).ok_or_else(|| invalid("invalid REALITY cipher suite"))?;
         let mut transcript = TranscriptHash::new(hash);
         transcript.update(&ch_wire[HEADER_LEN..]);
-        transcript.update(&sh_record[HEADER_LEN..]);
+        transcript.update(msg);
         let schedule = Schedule::new(hash, &shared, &transcript.current());
         (aead, hash, transcript, schedule)
     };
@@ -66,7 +64,7 @@ pub async fn connect(
     let mut allow_ccs = true;
 
     while let Some(&kind) = expected.peek() {
-        let record = next_record_mut(&mut reader, sock, deadline).await?;
+        let record = reader.next_mut(sock, deadline).await.map_err(bad_read)?;
         if allow_ccs && record[0] == CT_CHANGE_CIPHER_SPEC && record[HEADER_LEN..] == [1] {
             allow_ccs = false;
             continue;
@@ -152,9 +150,7 @@ fn authenticate(
         .agree(public_key)
         .ok_or_else(|| invalid("invalid REALITY public key"))?;
     let random: [u8; 32] = wire[RANDOM_AT..RANDOM_AT + 32].try_into().expect("32 bytes");
-    let prk = crypto::hkdf_extract(Hash::Sha256, &random[..20], &shared);
-    let mut auth_key = [0u8; 32];
-    crypto::hkdf_expand_with_key_into(&hmac::Key::new(hmac::HMAC_SHA256, &prk), b"REALITY", &mut auth_key);
+    let auth_key = crypto::reality_auth_key(&random, &shared);
 
     let mut session = [0_u8; 16];
     let timestamp = SystemTime::now()
@@ -172,88 +168,21 @@ fn authenticate(
     Ok((sealed, auth_key))
 }
 
-/// Validates a TLS 1.3 ServerHello, borrowing the server's key share directly from `msg` with zero allocations.
-fn parse_server_hello<'a>(msg: &'a [u8], expected_session_id: &[u8; 32]) -> Option<(u16, u16, &'a [u8])> {
-    if msg.len() < 4 || msg[0] != 2 {
-        return None;
-    }
-    let body_len = u24(&msg[1..4])?;
-    let body = msg.get(4..)?;
-    if body.len() != body_len || body.len() < 2 + 32 + 1 + 32 + 2 + 1 + 2 {
-        return None;
-    }
-    if &body[..2] != b"\x03\x03" || body[2..34] == HRR_RANDOM {
-        return None;
-    }
-    if body[34] != 32 || &body[35..67] != expected_session_id {
-        return None;
-    }
-    let suite = u16::from_be_bytes([body[67], body[68]]);
-    if !matches!(suite, 0x1301..=0x1303) || body[69] != 0 {
-        return None;
-    }
-    let ext_len = usize::from(u16::from_be_bytes([body[70], body[71]]));
-    let mut exts = body.get(72..)?;
-    if exts.len() != ext_len {
-        return None;
-    }
-    let mut got_version = false;
-    let mut key_share: Option<(u16, &'a [u8])> = None;
-    while !exts.is_empty() {
-        let (kind, data) = extension(&mut exts)?;
-        match kind {
-            0x002b => {
-                if got_version || data != [3, 4] {
-                    return None;
-                }
-                got_version = true;
-            }
-            0x0033 => {
-                if key_share.is_some() || data.len() < 4 {
-                    return None;
-                }
-                let group = u16::from_be_bytes([data[0], data[1]]);
-                let klen = usize::from(u16::from_be_bytes([data[2], data[3]]));
-                if data.len() != 4 + klen {
-                    return None;
-                }
-                key_share = Some((group, &data[4..]));
-            }
-            _ => return None,
-        }
-    }
-    let (group, share) = key_share?;
-    got_version.then_some((suite, group, share))
-}
-
-fn map_read_err(e: ReadErr) -> io::Error {
-    match e {
-        ReadErr::Timeout => io::Error::new(io::ErrorKind::TimedOut, "REALITY handshake timed out"),
-        ReadErr::Eof => io::Error::new(io::ErrorKind::UnexpectedEof, "REALITY peer closed during handshake"),
-        ReadErr::Io => io::Error::other("could not receive REALITY handshake record"),
-        ReadErr::Bad => invalid("invalid REALITY TLS record"),
-    }
-}
-
-async fn next_record_slice<'a>(
-    reader: &'a mut RecReader,
-    sock: &mut TcpStream,
-    deadline: Instant,
-) -> io::Result<&'a [u8]> {
-    reader.next_slice(sock, deadline).await.map_err(map_read_err)
-}
-
-async fn next_record_mut<'a>(
-    reader: &'a mut RecReader,
-    sock: &mut TcpStream,
-    deadline: Instant,
-) -> io::Result<&'a mut [u8]> {
-    reader.next_mut(sock, deadline).await.map_err(map_read_err)
-}
-
-fn u24(bytes: &[u8]) -> Option<usize> {
-    let [hi, mid, lo] = *bytes.first_chunk()?;
-    Some(u32::from_be_bytes([0, hi, mid, lo]) as usize)
+/// What a failed read means for a handshake of `protocol`.
+pub(super) fn read_err(protocol: &str, bad_record: &str, e: ReadErr) -> io::Error {
+    let (kind, text) = match e {
+        ReadErr::Timeout => (io::ErrorKind::TimedOut, format!("{protocol} handshake timed out")),
+        ReadErr::Eof => (
+            io::ErrorKind::UnexpectedEof,
+            format!("{protocol} peer closed during handshake"),
+        ),
+        ReadErr::Io => (
+            io::ErrorKind::Other,
+            format!("could not receive {protocol} handshake record"),
+        ),
+        ReadErr::Bad => (io::ErrorKind::InvalidData, bad_record.to_owned()),
+    };
+    io::Error::new(kind, text)
 }
 
 fn handshake_message(buf: &[u8], kind: u8) -> io::Result<Option<&[u8]>> {
@@ -267,7 +196,7 @@ fn handshake_message(buf: &[u8], kind: u8) -> io::Result<Option<&[u8]>> {
             _ => invalid("unexpected REALITY handshake message"),
         });
     }
-    let Some(len) = u24(&buf[1..]) else {
+    let Some(len) = Reader(&buf[1..]).u24() else {
         return Ok(None);
     };
     if len > 64 * 1024 {
@@ -276,21 +205,11 @@ fn handshake_message(buf: &[u8], kind: u8) -> io::Result<Option<&[u8]>> {
     Ok(buf.get(..4 + len))
 }
 
-fn extension<'a>(input: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
-    let (&[k0, k1, l0, l1], rest) = input.split_first_chunk()?;
-    let (data, rest) = rest.split_at_checked(u16::from_be_bytes([l0, l1]).into())?;
-    *input = rest;
-    Some((u16::from_be_bytes([k0, k1]), data))
-}
-
 fn check_extensions(body: &[u8]) -> io::Result<()> {
     let harmless = || {
-        let (len, mut exts) = body.split_first_chunk()?;
-        if usize::from(u16::from_be_bytes(*len)) != exts.len() {
-            return None;
-        }
+        let mut exts = Reader(Reader(body).only_vec16()?);
         while !exts.is_empty() {
-            match extension(&mut exts)? {
+            match (exts.u16()?, exts.vec16()?) {
                 // The name was used, the groups that the server prefers, one ALPN.
                 (0x0000, b"") | (0x000a, _) | (0x0010, b"\x00\x03\x02h2" | b"\x00\x09\x08http/1.1") => {}
                 _ => return None,
@@ -309,12 +228,13 @@ fn verify_certificate(body: &[u8], auth_key: &[u8; 32]) -> io::Result<[u8; 32]> 
 
 fn certificate_fields(body: &[u8]) -> Option<([u8; 32], &[u8])> {
     // TLS 1.3: empty request context, then one DER certificate with empty extensions.
-    let list = body.strip_prefix(&[0])?;
-    let list_len = u24(list)?;
-    let entry = list.get(3..)?;
-    let cert_len = u24(entry)?;
-    let (mut encoded, extensions) = entry.get(3..)?.split_at_checked(cert_len)?;
-    if list_len != entry.len() || extensions != [0, 0] {
+    let mut body = Reader(body);
+    if body.u8()? != 0 || body.u24()? != body.left() {
+        return None;
+    }
+    let len = body.u24()?;
+    let mut encoded = body.take(len)?;
+    if body.0 != [0, 0] {
         return None;
     }
     const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];

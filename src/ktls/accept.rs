@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::config;
 use crate::reality::cover::{ReadErr, RecReader};
+use crate::tls::conn::{self, invalid};
 use crate::tls::hello::ClientHello;
-use crate::tls::record::{DirectionKeys, Version, record_len};
+use crate::tls::record::{DirectionKeys, HEADER_LEN, record_len};
 
 /// Certificate + rustls config, rebuilt on reload.
 pub struct KtlsState {
@@ -158,43 +159,6 @@ pub struct KtlsEstablished {
     pub leftover: Vec<u8>,
 }
 
-fn invalid(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
-}
-
-/// Writes everything rustls has queued using a reusable buffer.
-async fn flush(conn: &mut rustls::ServerConnection, client: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
-    out.clear();
-    while conn.wants_write() {
-        conn.write_tls(out)?;
-    }
-    if !out.is_empty() {
-        client.write_all(out).await?;
-    }
-    Ok(())
-}
-
-/// Feeds `data` (whole records) to rustls and processes it. On a protocol
-/// error the alert rustls queued is sent (best effort) before returning.
-async fn feed(
-    conn: &mut rustls::ServerConnection,
-    client: &mut TcpStream,
-    mut data: &[u8],
-    out: &mut Vec<u8>,
-) -> io::Result<()> {
-    while !data.is_empty() {
-        let n = conn.read_tls(&mut data)?;
-        if let Err(e) = conn.process_new_packets() {
-            let _ = flush(conn, client, out).await;
-            return Err(invalid(format!("tls: {e}")));
-        }
-        if n == 0 {
-            return Err(invalid("tls: input not consumed"));
-        }
-    }
-    Ok(())
-}
-
 /// Completes the handshake. `hello.wire` holds the ClientHello records
 /// already read from `client`. When `exact_boundary` is true (kTLS RX active
 /// on TLS 1.3), reads one record at a time so the socket's receive queue ends
@@ -208,15 +172,27 @@ pub async fn handshake(
     exact_boundary: bool,
 ) -> io::Result<KtlsEstablished> {
     let deadline = Instant::now() + timeout;
-    match tokio::time::timeout_at(
-        deadline,
-        handshake_inner(state, client, hello, deadline, exact_boundary),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "tls handshake timed out")),
-    }
+    let done = handshake_inner(state, client, hello, deadline, exact_boundary);
+    tokio::time::timeout_at(deadline, done)
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "tls handshake timed out")
+}
+
+/// Reads one record and nothing after it: its header, then its body.
+async fn read_exact_record<'a>(client: &mut TcpStream, record: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
+    record.clear();
+    record.resize(HEADER_LEN, 0);
+    client.read_exact(record).await?;
+    let Ok(Some(total)) = record_len(record) else {
+        return Err(invalid("tls: bad record header"));
+    };
+    record.resize(total, 0);
+    client.read_exact(&mut record[HEADER_LEN..]).await?;
+    Ok(record)
 }
 
 async fn handshake_inner(
@@ -229,57 +205,34 @@ async fn handshake_inner(
     let mut conn =
         rustls::ServerConnection::new(state.server_config.clone()).map_err(|e| invalid(format!("tls: {e}")))?;
     let mut out = Vec::with_capacity(4096);
-    feed(&mut conn, client, &hello.wire, &mut out).await?;
+    conn::feed(&mut conn, client, &hello.wire, &mut out).await?;
     let use_exact = exact_boundary && conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
-    let mut leftover = Vec::new();
-    if use_exact {
-        let mut record = Vec::with_capacity(512);
-        loop {
-            flush(&mut conn, client, &mut out).await?;
-            if !conn.is_handshaking() {
-                break;
-            }
-            // Exactly one record: header, then body.
-            record.clear();
-            record.resize(5, 0);
-            client.read_exact(&mut record).await?;
-            let total = match record_len(&record) {
-                Ok(Some(t)) => t,
-                _ => return Err(invalid("tls: bad record header")),
-            };
-            record.resize(total, 0);
-            client.read_exact(&mut record[5..]).await?;
-            feed(&mut conn, client, &record, &mut out).await?;
+    let (mut record, mut rd) = (Vec::new(), RecReader::default());
+    loop {
+        conn::flush(&mut conn, client, &mut out).await?;
+        if !conn.is_handshaking() {
+            break;
         }
-    } else {
-        let mut rd = RecReader::default();
-        loop {
-            flush(&mut conn, client, &mut out).await?;
-            if !conn.is_handshaking() {
-                break;
-            }
-            let rec = rd.next_slice(client, deadline).await.map_err(|e| match e {
-                ReadErr::Timeout => io::Error::new(io::ErrorKind::TimedOut, "tls handshake timed out"),
+        let rec = if use_exact {
+            read_exact_record(client, &mut record).await?
+        } else {
+            rd.next_slice(client, deadline).await.map_err(|e| match e {
+                ReadErr::Timeout => timed_out(),
                 ReadErr::Eof => io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed during tls handshake"),
                 ReadErr::Io => io::Error::other("tls handshake read error"),
                 ReadErr::Bad => invalid("tls: bad record header"),
-            })?;
-            feed(&mut conn, client, rec, &mut out).await?;
-        }
-        leftover = rd.into_remaining();
+            })?
+        };
+        conn::feed(&mut conn, client, rec, &mut out).await?;
     }
-    let version = match conn.protocol_version() {
-        Some(rustls::ProtocolVersion::TLSv1_3) => Version::Tls13,
-        Some(rustls::ProtocolVersion::TLSv1_2) => Version::Tls12,
-        _ => return Err(invalid("tls: unexpected protocol version")),
-    };
     let alpn = conn.alpn_protocol().map(<[u8]>::to_vec);
-    let secrets = conn
-        .dangerous_extract_secrets()
-        .map_err(|e| invalid(format!("tls: extract: {e}")))?;
-    let tx = DirectionKeys::from_rustls(version, secrets.tx).ok_or_else(|| invalid("tls: unsupported cipher suite"))?;
-    let rx = DirectionKeys::from_rustls(version, secrets.rx).ok_or_else(|| invalid("tls: unsupported cipher suite"))?;
-    Ok(KtlsEstablished { rx, tx, alpn, leftover })
+    let (rx, tx) = conn::traffic_keys(conn.protocol_version(), conn.dangerous_extract_secrets())?;
+    Ok(KtlsEstablished {
+        rx,
+        tx,
+        alpn,
+        leftover: rd.into_remaining(),
+    })
 }
 
 #[cfg(test)]
@@ -299,50 +252,14 @@ pub(crate) mod fixture {
 mod tests {
     use super::*;
     use crate::tls::hello::{ReadHello, read_client_hello};
-    use crate::tls::record::{CT_APPLICATION_DATA, Opener, Sealer};
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::pki_types::{ServerName, UnixTime};
-    use rustls::{DigitallySignedStruct, NamedGroup, SignatureScheme};
+    use crate::tls::record::{CT_APPLICATION_DATA, Opener, Sealer, Version};
+    use rustls::NamedGroup;
+    use rustls::pki_types::ServerName;
     use std::io::{Read, Write};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     use super::fixture::{CERT, write_pair};
-
-    #[derive(Debug)]
-    struct NoVerify;
-    impl ServerCertVerifier for NoVerify {
-        fn verify_server_cert(
-            &self,
-            _: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::aws_lc_rs::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
 
     fn client_config(
         versions: &[&'static rustls::SupportedProtocolVersion],
@@ -352,11 +269,12 @@ mod tests {
         if let Some(g) = groups {
             provider.kx_groups = g;
         }
+        let verifier = crate::reality::cover::no_verify(&provider);
         let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(versions)
             .unwrap()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         cfg.alpn_protocols = vec![b"h2".to_vec()];
         Arc::new(cfg)

@@ -16,7 +16,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, NamedGroup, ProtocolVersion, RootCertStore};
 
 use crate::net::LocalAddrs;
-use crate::reality::cover::NoVerify;
+use crate::reality::cover::no_verify;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A whole handshake, not each read: a cover that trickles a byte every few
@@ -244,7 +244,6 @@ fn probe(
         line(Verdict::Ok, format!("connect {ms} ms"))
     });
 
-    let no_verify: Arc<dyn ServerCertVerifier> = Arc::new(NoVerify(Arc::clone(provider)));
     let conn = match verifier {
         Some(verifier) => match handshake(sock, &t.sni, Arc::clone(verifier), provider) {
             Ok(c) => {
@@ -265,7 +264,7 @@ fn probe(
                 }
                 out.push(line(Verdict::Fail, format!("certificate: {e}")));
                 // Run the remaining checks anyway, without trust.
-                match connect(first, IO_TIMEOUT).and_then(|s| handshake(s, &t.sni, no_verify, provider)) {
+                match connect(first, IO_TIMEOUT).and_then(|s| handshake(s, &t.sni, no_verify(provider), provider)) {
                     Ok(c) => c,
                     Err(e) => {
                         out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
@@ -274,7 +273,7 @@ fn probe(
                 }
             }
         },
-        None => match handshake(sock, &t.sni, no_verify, provider) {
+        None => match handshake(sock, &t.sni, no_verify(provider), provider) {
             Ok(c) => c,
             Err(e) => {
                 out.push(line(Verdict::Fail, format!("TLS handshake: {e}")));
@@ -666,9 +665,9 @@ sveHTqOPy4B1bbBQ6rrcnAtAznaAYfdH7/OCG76qRWs02OR6/xzxmGTe
             }
         });
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(NoVerify(Arc::clone(&provider)));
         let started = Instant::now();
-        let e = handshake(connect(addr, IO_TIMEOUT).unwrap(), "cover.test", verifier, &provider).unwrap_err();
+        let sock = connect(addr, IO_TIMEOUT).unwrap();
+        let e = handshake(sock, "cover.test", no_verify(&provider), &provider).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
         assert!(started.elapsed() < HANDSHAKE_DEADLINE + Duration::from_secs(1));
     }
