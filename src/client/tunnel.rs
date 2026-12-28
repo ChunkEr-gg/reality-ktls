@@ -86,17 +86,12 @@ impl TcpReply {
     }
 }
 
-pub(super) enum Job<'a> {
-    Tcp {
-        local: TcpStream,
-        initial: Vec<u8>,
-        reply: TcpReply,
-        flow: &'a Open,
-    },
-    Udp {
-        send: mpsc::Receiver<UdpRequest>,
-        answers: Answers,
-    },
+/// What an app wants from its connection.
+pub(super) struct Job<'a> {
+    pub local: TcpStream,
+    pub initial: Vec<u8>,
+    pub reply: TcpReply,
+    pub flow: &'a Open,
 }
 
 pub(super) async fn run(
@@ -106,18 +101,13 @@ pub(super) async fn run(
     dest: &Destination,
 ) -> io::Result<()> {
     let deadline = Instant::now() + opts.connect_timeout;
-    let allow_vision = matches!(job, Job::Tcp { .. });
-    let opened = match dialer.open(allow_vision, deadline).await {
+    let opened = match dialer.open(true, deadline).await {
         Ok(opened) => opened,
         Err(e) => return job.started(Err(e)).await,
     };
     let answered = Cell::new(false);
     let result = opened.run(dialer, &opts, &mut job, dest, deadline, &answered).await;
-    let (site, app_left) = match &job {
-        Job::Tcp { local, .. } => (Some(dest), has_left(local)),
-        Job::Udp { .. } => (None, false),
-    };
-    ended(result, answered.get() || app_left, site)
+    ended(result, answered.get() || has_left(&job.local), Some(dest))
 }
 
 /// Whether an app has hung up, or will at least send no more. Many try two
@@ -166,8 +156,8 @@ fn ended(result: io::Result<()>, expected: bool, site: Option<&Destination>) -> 
 /// and refuses all other Mux of a user with Vision.
 pub(super) const XUDP_ID: u16 = 0;
 
-/// Multiplexes all UDP destinations of one SOCKS5 UDP ASSOCIATE over a single
-/// VLESS Mux.Cool/XUDP session with a shared 8-byte GlobalID (full-cone NAT).
+/// Carries all datagrams of one app in a single VLESS Mux.Cool/XUDP session with
+/// a shared 8-byte GlobalID, so every destination sees the same port (full cone).
 pub async fn run_xudp(
     dialer: &Arc<Dialer>,
     opts: ClientOptions,
@@ -520,18 +510,13 @@ impl Opened {
         let uuid = dialer.uuid();
         let vision = self.vision;
         let sock = self.sock;
-        let is_udp = matches!(job, Job::Udp { .. });
-        let request = request(uuid, dest, is_udp, vision);
+        let request = request(uuid, dest, vision);
         let activity = Activity::new();
         let traffic = RefCell::new(TrafficState::new());
         let sent = Cell::new(0);
         let reality::Keys { rx, tx, buffered } = self.keys;
         let (mut rx, mut tx) = stream::pair(&sock, (rx, tx), buffered, opts.kernel_tls, &traffic, &activity);
         rx.allow_server_tickets();
-        if is_udp {
-            rx.clear_activity();
-            tx.clear_activity();
-        }
         if vision {
             // Keep RX and TX in userspace until the VLESS headers are exchanged
             // and Vision framing is attached.
@@ -543,48 +528,37 @@ impl Opened {
         }
         // HTTP can have bytes ready to ride with the request. Vision starts
         // only after that header, so its payload goes through the relay.
-        let initial = match job {
-            Job::Tcp { initial, .. } if !vision => {
-                let room = tx.max_chunk().saturating_sub(request.len());
-                &initial[..initial.len().min(room)]
-            }
-            _ => &[][..],
+        let initial = if vision {
+            &[][..]
+        } else {
+            let room = tx.max_chunk().saturating_sub(request.len());
+            &job.initial[..job.initial.len().min(room)]
         };
         let sent_initial = initial.len();
         let write_res = by(deadline, tx.write_prefixed(&request, initial)).await;
         drop(request);
         job.started(write_res).await?;
         dialer.stats.sent(sent_initial);
-        if let Job::Tcp { flow, .. } = job {
-            flow.sent(sent_initial);
-        }
+        job.flow.sent(sent_initial);
         if vision {
             tx.set_vision(*uuid);
             tx.release_kernel();
         }
-        let r = match job {
-            Job::Tcp {
-                local, initial, flow, ..
-            } => {
-                tokio::select! {
-                    r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, flow, vision, std::mem::take(initial), sent_initial) => r,
-                    _ = activity.idle_expired(opts.idle_timeout) => Err(if answered.get() {
-                        io::ErrorKind::ConnectionAborted.into()
-                    } else {
-                        let what = format!("no answer from {} within the idle timeout", written(dest));
-                        io::Error::new(io::ErrorKind::TimedOut, what)
-                    })
-                }
-            }
-            Job::Udp { send, answers } => {
-                relay_udp(&mut rx, &mut tx, send, dest, answers, &dialer.stats, answered).await
-            }
+        let Job {
+            local, initial, flow, ..
+        } = job;
+        let r = tokio::select! {
+            r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, flow, vision, std::mem::take(initial), sent_initial) => r,
+            _ = activity.idle_expired(opts.idle_timeout) => Err(if answered.get() {
+                io::ErrorKind::ConnectionAborted.into()
+            } else {
+                let what = format!("no answer from {} within the idle timeout", written(dest));
+                io::Error::new(io::ErrorKind::TimedOut, what)
+            })
         };
         if r.is_err() {
             crate::net::set_linger_zero(&sock);
-            if let Job::Tcp { local, .. } = job {
-                crate::net::set_linger_zero(local);
-            }
+            crate::net::set_linger_zero(local);
         }
         r
     }
@@ -669,58 +643,24 @@ async fn relay_tcp<'a>(
     Ok(())
 }
 
-async fn relay_udp(
-    rx: &mut Rx<'_>,
-    tx: &mut Tx<'_>,
-    send: &mut mpsc::Receiver<UdpRequest>,
-    dest: &Destination,
-    answers: &Answers,
-    stats: &ClientStats,
-    answered: &Cell<bool>,
-) -> io::Result<()> {
-    let idle = Activity::new();
-    let last = RefCell::new(dest.clone());
-    let upload = send_datagrams(send, tx, &last, &idle, stats);
-    let download = forward_answers(rx, answers, &idle, stats, answered, |bytes, answers| {
-        let mut start = 0;
-        while let Some(size) = bytes[start..].first_chunk() {
-            let size = usize::from(u16::from_be_bytes(*size));
-            let end = start + 2 + size;
-            let Some(packet) = bytes.get(start + 2..end) else {
-                break;
-            };
-            answers.add(dest, packet);
-            start = end;
-        }
-        (start, None)
-    });
-    tokio::select! {
-        r = upload => r,
-        r = download => r,
-        _ = idle.idle_expired(UDP_IDLE) => Ok(()),
-    }
-}
-
 impl Job<'_> {
     async fn started(&mut self, result: io::Result<()>) -> io::Result<()> {
-        if let Self::Tcp { local, reply, .. } = self {
-            match result {
-                Ok(()) => reply.grant(local).await?,
-                Err(_) => reply.refuse(local, Status::Failed).await,
-            }
+        match result {
+            Ok(()) => self.reply.grant(&mut self.local).await?,
+            Err(_) => self.reply.refuse(&mut self.local, Status::Failed).await,
         }
         result
     }
 }
 
-fn request(uuid: &[u8; 16], (addr, port): &Destination, udp: bool, vision: bool) -> Vec<u8> {
+fn request(uuid: &[u8; 16], (addr, port): &Destination, vision: bool) -> Vec<u8> {
     let addon = if vision { VISION_ADDON } else { &[] };
     let mut header = Vec::with_capacity(19 + addon.len() + 32);
     header.push(0);
     header.extend_from_slice(uuid);
     header.push(addon.len() as u8);
     header.extend_from_slice(addon);
-    header.push(if udp { 2 } else { 1 });
+    header.push(1); // TCP
     write_port_addr(&mut header, addr, *port);
     header
 }

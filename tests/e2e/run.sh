@@ -218,7 +218,6 @@ native_client tls 11101 native-tls.link --tls-pin "$PIN" || exit 2
 native_client no-vision 11102 native-no-vision.link || exit 2
 native_client wrong-id 11103 native-wrong-id.link || exit 2
 native_client wrong-pin 11104 native-tls.link --tls-pin "$(printf '%064d' 0)" || exit 2
-native_client xudp 11106 native-reality.link --xudp || exit 2
 as_browser() { sed "s/fp=[a-z]*/fp=$1/" native-reality.link; }
 grep -q 'fp=chrome' native-reality.link || { echo "share does not name a browser" >&2; exit 2; }
 as_browser firefox > native-firefox.link && as_browser safari > native-safari.link || exit 2
@@ -229,15 +228,13 @@ for m in reality:11100 tls:11101 no-vision:11102 firefox:11107 safari:11108; do 
     && pass "native $n domain TCP" || fail "native $n domain TCP"
   python3 -I "$HERE/tcp_echo.py" check "$p" 18081 70000 \
     && pass "native $n large TCP first write" || fail "native $n large TCP first write"
-  UDP_SIZES=0,1400,16384,33001 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
-    && pass "native $n plain UDP" || fail "native $n plain UDP: $(tail -2 "native-udp-$n.log")"
+  UDP_SIZES=1,512,1400,8000 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-udp-$n.log" 2>&1 \
+    && pass "native $n UDP" || fail "native $n UDP: $(tail -2 "native-udp-$n.log")"
 done
 expect_small curl --disable -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt \
   && pass "native HTTP proxy forward" || fail "native HTTP proxy forward"
 expect_small curl --disable -sS -k --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 https://127.0.0.1:18446/small.txt \
   && pass "native HTTP proxy CONNECT" || fail "native HTTP proxy CONNECT"
-UDP_SIZES=1,512,1400,7000 python3 -I "$HERE/udp.py" client 11106 15353 > native-xudp.log 2>&1 \
-  && pass "native REALITY XUDP" || fail "native REALITY XUDP: $(tail -2 native-xudp.log)"
 want=$(cat www/big.sha256) || exit 2
 if got=$(C 11100 -k https://127.0.0.1:18446/big.bin | sha256sum | cut -d' ' -f1) && [ "$got" = "$want" ]; then
   pass "native Vision HTTPS download integrity"
@@ -308,12 +305,9 @@ for m in chrome:11109 firefox:11110 safari:11112; do n=${m%%:*} p=${m##*:}
     fail "native client as $n with an Xray server, Vision download"
   fi
 done
-# Xray lets a Vision user open UDP and XUDP without the flow, but no other Mux.
-native_client xray-xudp 11113 native-xray-chrome.link --xudp || exit 2
-for m in UDP:11109 XUDP:11113; do n=${m%%:*} p=${m##*:}
-  UDP_SIZES=1,512,1400,7000 python3 -I "$HERE/udp.py" client "$p" 15353 > "native-xray-$n.log" 2>&1 \
-    && pass "native client with an Xray server, $n" || fail "native client with an Xray server, $n: $(tail -1 "native-xray-$n.log")"
-done
+# Xray lets a Vision user open XUDP without the flow, but no other Mux.
+UDP_SIZES=1,512,1400,7000 python3 -I "$HERE/udp.py" client 11109 15353 > native-xray-udp.log 2>&1 \
+  && pass "native client with an Xray server, UDP" || fail "native client with an Xray server, UDP: $(tail -1 native-xray-udp.log)"
 
 # --- 1. small file over IP and domain destinations --------------------------------
 for m in reality:11080 ktls:11081 reality-novision:11091; do n=${m%%:*} p=${m##*:}

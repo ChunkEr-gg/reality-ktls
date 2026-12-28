@@ -223,7 +223,6 @@ pub mod tests {
             let test = move || {
                 let opts = ClientOptions {
                     kernel_tls: crate::ktls::sol::probe(),
-                    xudp: true,
                     ..ClientOptions::default()
                 };
                 let profile = Profile::parse(&link, Some(&pin)).unwrap();

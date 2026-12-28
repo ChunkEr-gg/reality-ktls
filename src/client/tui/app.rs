@@ -542,7 +542,6 @@ impl App {
         let Settings {
             http,
             http_listen,
-            xudp,
             spare_tunnels,
             max_connections,
             check_updates,
@@ -559,11 +558,6 @@ impl App {
             ),
             switch("HTTP proxy", http, "Space switches the HTTP proxy on or off."),
             text("HTTP address", shown(&http_listen), "Where apps reach the HTTP proxy."),
-            switch(
-                "Full-cone UDP",
-                xudp,
-                "Carries UDP over XUDP, which games and calls need. Space switches it.",
-            ),
             text(
                 "Spare tunnels",
                 shown(&spare_tunnels),
@@ -602,13 +596,12 @@ impl App {
         let settings = Settings {
             http: form.switch(1),
             http_listen: parse_listen("The HTTP address", form.text(2))?,
-            xudp: form.switch(3),
-            spare_tunnels: number(4),
-            max_connections: number(5),
-            check_updates: form.switch(6),
-            tun: form.switch(7),
+            spare_tunnels: number(3),
+            max_connections: number(4),
+            check_updates: form.switch(5),
+            tun: form.switch(6),
             system_proxy: match self.proxy {
-                Some(_) => form.switch(8),
+                Some(_) => form.switch(7),
                 None => self.book.settings.system_proxy,
             },
             routing: self.book.settings.routing.clone(),
@@ -731,7 +724,6 @@ impl App {
         let opts = ClientOptions {
             kernel_tls: crate::ktls::sol::probe(),
             max_connections: settings.max_connections,
-            xudp: settings.xudp,
             spare_tunnels: settings.spare_tunnels,
             ..ClientOptions::default()
         };

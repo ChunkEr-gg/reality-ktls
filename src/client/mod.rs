@@ -61,7 +61,6 @@ OPTIONS:\n\
   --tun                        take the traffic of the whole system, not only of\n\
                                apps that use the proxy (needs sudo)\n\
   --no-kernel-tls              keep TLS in userspace even when SOL_TLS is available\n\
-  --xudp                       multiplex SOCKS5 UDP over full-cone XUDP (<= 8192 B/pkt)\n\
   --spare-tunnels N            most tunnels to open ahead of use, 0 = none (default 16)\n\
   --max-connections N          concurrent local connections (default 1024)\n\
   --connect-timeout SECS       server connect + handshake timeout (default 15)\n\
@@ -105,7 +104,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--routes" => routes = Some(Routes::read(value()?.as_ref())?),
             "--tun" if inline.is_none() => tun = true,
             "--no-kernel-tls" if inline.is_none() => no_kernel = true,
-            "--xudp" if inline.is_none() => opts.xudp = true,
+            // All UDP goes this way now. Scripts can still ask for it.
+            "--xudp" if inline.is_none() => {}
             "--max-connections" => {
                 let n: usize = value()?
                     .parse()
@@ -350,7 +350,7 @@ impl LocalProxy {
         let flow = &flows::Open::new(stats, app, reply.protocol(), dest, route);
         match route {
             Route::Proxy => {
-                let job = Job::Tcp {
+                let job = Job {
                     local,
                     initial,
                     reply,

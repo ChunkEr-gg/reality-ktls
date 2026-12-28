@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
@@ -8,21 +7,20 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use super::flows::Association;
 use super::route::{Route, Routes};
 use super::stats::ClientStats;
-use super::tunnel::{self, Job, TcpReply};
+use super::tunnel::{self, TcpReply};
 use super::{Event, LocalProxy, direct, tun};
 use crate::dns::is_label_byte;
 use crate::net::DualUdp;
 use crate::session::mux::codec;
 use crate::session::vless::{Address, destination};
 
-const MAX_UDP_DESTINATIONS: usize = 64;
 pub(super) const UDP_QUEUE: usize = 32;
 const XUDP_QUEUE: usize = 64;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -315,7 +313,6 @@ pub(super) struct App {
     port: u16,
     /// Where its first valid request came from; all others have to as well.
     source: Option<SocketAddr>,
-    xudp: bool,
     routes: Arc<Routes>,
     /// Whether the rules did not allow one of its datagrams.
     blocked: bool,
@@ -329,9 +326,9 @@ struct Pending {
     direct: Vec<UdpRequest>,
 }
 
-/// Adjacent same-size requests for one destination, already framed as
-/// plain VLESS datagrams or XUDP Keeps. Only the first request on a new
-/// XUDP tunnel needs a different header.
+/// Adjacent same-size requests for one destination: already framed as XUDP
+/// Keeps for the tunnel, or each after its length for the direct way. Only the
+/// first request on a new tunnel needs a different header.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Datagrams {
     pub(super) wire: Vec<u8>,
@@ -346,7 +343,7 @@ impl Datagrams {
         let payload = &first[header..];
         // XUDP and SOCKS encode an address + port in the same number of
         // bytes. Replace RSV/FRAG (3) with Mux header + network (7) and
-        // payload length (2). Plain VLESS has just the length.
+        // payload length (2).
         let prefix = if xudp.is_some() { header + 6 } else { 2 };
         let stride = prefix + payload.len();
         let limit = (tunnel::MAX_XUDP_PAYLOAD / stride).clamp(1, 64);
@@ -384,7 +381,7 @@ impl Datagrams {
         out
     }
 
-    /// Only for plain VLESS datagrams, whose rest is the payload.
+    /// Only the data of each, as it goes to a socket.
     pub(super) fn packets(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.wire.chunks_exact(self.stride).map(|p| &p[self.prefix..])
     }
@@ -393,25 +390,24 @@ impl Datagrams {
 pub(super) type UdpRequest = (Destination, Datagrams);
 
 impl App {
-    pub(super) fn new(ip: IpAddr, port: u16, xudp: bool, routes: &Arc<Routes>, stats: &Arc<ClientStats>) -> Self {
+    pub(super) fn new(ip: IpAddr, port: u16, routes: &Arc<Routes>, stats: &Arc<ClientStats>) -> Self {
         App {
             ip,
             port,
             source: None,
-            xudp,
             routes: Arc::clone(routes),
             blocked: false,
             flows: Rc::new(Association::new(stats)),
         }
     }
 
-    /// An established XUDP tunnel with room takes an entire receive burst
+    /// An established tunnel with room takes an entire receive burst
     /// with one reservation. Otherwise leave the burst in order for the
     /// normal offer, retry and tunnel creation path.
     fn receive(
         &mut self,
         batch: &[(&[u8], SocketAddr)],
-        xudp: Option<&mpsc::Sender<UdpRequest>>,
+        tunnel: Option<&mpsc::Sender<UdpRequest>>,
         pending: &mut Pending,
     ) {
         debug_assert!(pending.tunnel.is_empty());
@@ -437,9 +433,9 @@ impl App {
             }
             let route = self.routes.of(&dest);
             let (queue, xudp) = match route {
-                Route::Proxy if self.xudp && data.len() > tunnel::MAX_XUDP_PAYLOAD => continue,
-                Route::Proxy => (&mut pending.tunnel, self.xudp),
-                Route::Direct => (&mut pending.direct, false),
+                Route::Proxy if data.len() > tunnel::MAX_XUDP_PAYLOAD => continue,
+                Route::Proxy => (&mut pending.tunnel, Some(&dest)),
+                Route::Direct => (&mut pending.direct, None),
                 Route::Block => {
                     self.source.get_or_insert(source);
                     self.blocked = true;
@@ -448,15 +444,14 @@ impl App {
                 }
             };
             self.source.get_or_insert(source);
-            let (packets, count) = Datagrams::take(&batch[i - 1..], 3 + consumed, xudp.then_some(&dest));
+            let (packets, count) = Datagrams::take(&batch[i - 1..], 3 + consumed, xudp);
             i += count - 1;
-            let protocol = if xudp { "XUDP" } else { "UDP" };
-            self.flows.sent(source, protocol, &dest, route, count * data.len());
+            self.flows.sent(source, "UDP", &dest, route, count * data.len());
             queue.push((dest, packets));
         }
         let pending = &mut pending.tunnel;
         if !pending.is_empty()
-            && let Some(tx) = xudp
+            && let Some(tx) = tunnel
             && let Ok(room) = tx.try_reserve_many(pending.len())
         {
             for (slot, request) in room.zip(pending.drain(..)) {
@@ -487,39 +482,7 @@ pub(super) async fn offer<T>(tunnel: Option<&mpsc::Sender<T>>, datagram: T) -> R
     }
 }
 
-/// One live destination shares the SOCKS association's permit. Hold the
-/// others here so closing any tunnel returns a slot, even the first one.
-#[derive(Default)]
-struct UdpTargets {
-    senders: HashMap<Destination, mpsc::Sender<UdpRequest>>,
-    extra: Vec<OwnedSemaphorePermit>,
-}
-
-impl UdpTargets {
-    fn prune(&mut self) {
-        self.senders.retain(|_, tx| !tx.is_closed());
-        self.extra.truncate(self.senders.len().saturating_sub(1));
-    }
-
-    fn open(&mut self, first: UdpRequest, limit: &Arc<Semaphore>) -> Option<mpsc::Receiver<UdpRequest>> {
-        // A packet can run before the join notification of a closed tunnel.
-        self.prune();
-        if self.senders.len() >= MAX_UDP_DESTINATIONS {
-            return None;
-        }
-        if !self.senders.is_empty() {
-            self.extra.push(Arc::clone(limit).try_acquire_owned().ok()?);
-        }
-        let dest = first.0.clone();
-        let (sender, receiver) = mpsc::channel(UDP_QUEUE);
-        sender.try_send(first).expect("empty UDP queue");
-        self.senders.insert(dest, sender);
-        Some(receiver)
-    }
-}
-
 async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &LocalProxy) -> io::Result<()> {
-    let opts = proxy.opts;
     let socket = match DualUdp::on(control.local_addr()?.ip()) {
         Ok(sock) => Rc::new(sock),
         Err(e) => {
@@ -529,7 +492,7 @@ async fn associate(mut control: TcpStream, peer: SocketAddr, port: u16, proxy: &
     };
     socket.expect_bursts();
     reply(&mut control, 0, Some(socket.sock.local_addr()?)).await?;
-    let app = App::new(peer.ip(), port, opts.xudp, &proxy.routes, &proxy.dialer.stats);
+    let app = App::new(peer.ip(), port, &proxy.routes, &proxy.dialer.stats);
     let (from, back) = (Source::Socks(Rc::clone(&socket)), Sink::Socks(socket));
     let mut control_byte = [0];
     tokio::select! {
@@ -543,8 +506,7 @@ pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &L
     let opts = proxy.opts;
     let label = back.label();
     let mut tasks = JoinSet::new();
-    let mut targets = UdpTargets::default();
-    let mut xudp_tx: Option<mpsc::Sender<UdpRequest>> = None;
+    let mut tunnel: Option<mpsc::Sender<UdpRequest>> = None;
     let mut pending = Pending::default();
     let mut direct: Option<direct::Datagrams> = None;
     let mut counted_blocked = false;
@@ -555,9 +517,8 @@ pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &L
     loop {
         tokio::select! {
             _ = tasks.join_next(), if !tasks.is_empty() => {
-                targets.prune();
-                if xudp_tx.as_ref().is_some_and(mpsc::Sender::is_closed) {
-                    xudp_tx = None;
+                if tunnel.as_ref().is_some_and(mpsc::Sender::is_closed) {
+                    tunnel = None;
                 }
                 continue;
             }
@@ -569,7 +530,7 @@ pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &L
                 answers.give();
                 continue;
             }
-            more = from.receive(|batch| app.receive(batch, xudp_tx.as_ref(), &mut pending)) => {
+            more = from.receive(|batch| app.receive(batch, tunnel.as_ref(), &mut pending)) => {
                 if !more? {
                     return Ok(());
                 }
@@ -593,37 +554,20 @@ pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &L
             direct.send(dest, data, &mut tasks).await;
         }
         for request in pending.tunnel.drain(..) {
-            let tunnel = match opts.xudp {
-                true => xudp_tx.as_ref(),
-                false => targets.senders.get(&request.0),
-            };
-            let Err(request) = offer(tunnel, request).await else {
+            let Err(request) = offer(tunnel.as_ref(), request).await else {
                 continue;
             };
             let answers = Answers::new(back, source, &app.flows);
             let dialer = Arc::clone(&proxy.dialer);
             let report = Arc::clone(&proxy.report);
-            let failed = move |kind, e| report(Event::SessionError(format!("{label} {kind} tunnel: {e}")));
-            if opts.xudp {
-                let (tx, rx) = mpsc::channel(XUDP_QUEUE);
-                let _ = tx.try_send(request);
-                xudp_tx = Some(tx);
-                tasks.spawn_local(async move {
-                    if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
-                        failed("XUDP", e);
-                    }
-                });
-            } else {
-                let dest = request.0.clone();
-                let Some(send) = targets.open(request, &proxy.limit) else {
-                    continue;
-                };
-                tasks.spawn_local(async move {
-                    if let Err(e) = tunnel::run(&dialer, opts, Job::Udp { send, answers }, &dest).await {
-                        failed("UDP", e);
-                    }
-                });
-            }
+            let (tx, rx) = mpsc::channel(XUDP_QUEUE);
+            let _ = tx.try_send(request);
+            tunnel = Some(tx);
+            tasks.spawn_local(async move {
+                if let Err(e) = tunnel::run_xudp(&dialer, opts, global_id, rx, answers).await {
+                    report(Event::SessionError(format!("{label} UDP tunnel: {e}")));
+                }
+            });
         }
     }
 }
@@ -637,7 +581,7 @@ async fn direct_answers(direct: Option<&direct::Datagrams>) -> io::Result<Answer
 
 #[cfg(test)]
 impl Datagrams {
-    /// One plain VLESS datagram.
+    /// One datagram for the direct way.
     pub(super) fn for_test(wire: Vec<u8>) -> Self {
         let stride = wire.len();
         Self {
@@ -762,7 +706,7 @@ mod tests {
             (&request(54, &[0; tunnel::MAX_XUDP_PAYLOAD + 1]), source(1, 5000)),
             (&request(55, b""), source(1, 5000)),
         ];
-        let app = |port| App::new(Ipv4Addr::LOCALHOST.into(), port, true, &Arc::default(), &Arc::default());
+        let app = |port| App::new(Ipv4Addr::LOCALHOST.into(), port, &Arc::default(), &Arc::default());
         let to = |port| (Address::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
 
         let mut any = app(0);
@@ -788,7 +732,7 @@ mod tests {
         let sender = DualUdp::on(ip).unwrap();
         let other = DualUdp::on(ip).unwrap();
         let target = relay.sock.local_addr().unwrap();
-        let mut app = App::new(ip, 0, false, &Arc::default(), &Arc::default());
+        let mut app = App::new(ip, 0, &Arc::default(), &Arc::default());
         let mut sent: Vec<_> = (1..=64_u8).map(|i| vec![0, 0, 0, 1, 192, 0, 2, 1, 0, i, i]).collect();
         sent[2][2] = 1; // A fragmented request in an otherwise good batch.
         sent[63].pop(); // A shorter final segment with an empty payload.
@@ -840,15 +784,15 @@ mod tests {
             (&a[..10], peer),
             (&b, peer),
         ];
-        let mut app = App::new(peer.ip(), 0, false, &Arc::default(), &Arc::default());
+        let mut app = App::new(peer.ip(), 0, &Arc::default(), &Arc::default());
         let mut pending = Pending::default();
         app.receive(input, None, &mut pending);
+        let packets = |i: usize| pending.tunnel[i].1.packets().collect::<Vec<_>>();
         assert_eq!(pending.tunnel.len(), 4);
-        assert_eq!(pending.tunnel[0].1.wire, [0, 1, 1, 0, 1, 2]);
-        assert_eq!(pending.tunnel[1].0.1, 54);
-        assert_eq!(pending.tunnel[2].1.wire, [0; 4]);
-        assert_eq!(pending.tunnel[2].1.packets().len(), 2);
-        assert_eq!(pending.tunnel[3].1.wire, [0, 1, 2]);
+        assert_eq!(packets(0), [[1], [2]]);
+        assert_eq!((pending.tunnel[1].0.1, packets(1)), (54, vec![&[2][..]]));
+        assert_eq!(packets(2), [[]; 2]);
+        assert_eq!(packets(3), [[2]]);
         let empty = [(&a[..10], peer); 128];
         assert_eq!(Datagrams::take(&empty, 10, None).1, 64);
         let large = [0; 4106];
@@ -896,7 +840,7 @@ mod tests {
     #[test]
     fn xudp_reserves_whole_bursts_and_returns_unused_slots() {
         let source = SocketAddr::from(([127, 0, 0, 1], 5000));
-        let mut app = App::new(source.ip(), 0, true, &Arc::default(), &Arc::default());
+        let mut app = App::new(source.ip(), 0, &Arc::default(), &Arc::default());
         let packet = |n| [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, n];
         let batch = [(&packet(1)[..], source), (&[][..], source), (&packet(2)[..], source)];
         let (tx, mut rx) = mpsc::channel(3);

@@ -160,7 +160,6 @@ fn forms_show_their_fields_the_help_and_the_error() {
             "127.0.0.1:0",
             "HTTP proxy",
             "[x]",
-            "Full-cone UDP",
             "Spare tunnels",
             "Connections",
             "1024",

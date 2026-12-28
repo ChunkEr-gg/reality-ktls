@@ -5,7 +5,7 @@
 The binary from the release archive runs as the client and as two servers on
 loopback: one with a TLS certificate, and one with REALITY that has the first
 as its cover. TCP goes through the SOCKS5 and the HTTP proxy, UDP through
-SOCKS5 with and without XUDP, first with options and then with profiles added
+SOCKS5, first with options and then with profiles added
 on the client's screen. Rules send some of it around the server, and the list
 of connections tells what went where. On a Mac of GitHub Actions the screen
 also switches the system proxy. Needs Python 3.9 or newer and openssl.
@@ -142,7 +142,7 @@ def check_udp(proxy, port):
     with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(10)
         header = b"\x00\x00\x00\x01" + LOOPBACK + struct.pack("!H", port)
-        # macOS sends no datagram above 9216 bytes, XUDP none above 8192.
+        # macOS sends no datagram above 9216 bytes, the tunnel none above 8192.
         for size in (1, 1200, 8192):
             payload = os.urandom(size)
             sock.sendto(header + payload, relay)
@@ -452,12 +452,11 @@ def smoke(work, archive):
                 yield
 
         for path, trust in (("tls", ["--tls-pin", pin]), ("reality", [])):
-            for mode in ([], ["--xudp"]):
-                with client(path, *trust, *mode):
-                    check_tcp(socks(socks_port, 1, tcp_port)[0], 4 << 20)
-                    check_tcp(http_connect(http_port, tcp_port), 4 << 20)
-                    check_udp(socks_port, udp_port)
-                print("PASS", path, *mode, "SOCKS5 TCP, HTTP CONNECT and UDP", flush=True)
+            with client(path, *trust):
+                check_tcp(socks(socks_port, 1, tcp_port)[0], 4 << 20)
+                check_tcp(http_connect(http_port, tcp_port), 4 << 20)
+                check_udp(socks_port, udp_port)
+            print("PASS", path, "SOCKS5 TCP, HTTP CONNECT and UDP", flush=True)
 
         check_screen(work, binary, pin, (socks_port, http_port), tcp_port, udp_port)
 

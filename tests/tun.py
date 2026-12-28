@@ -625,7 +625,7 @@ def here(work, binary, pin, borrowed):
         start("run", "-c", work / "server.toml")
 
         def tun():
-            return start("client", "--link-file", work / "link", "--tls-pin", pin, "--tun", "--xudp",
+            return start("client", "--link-file", work / "link", "--tls-pin", pin, "--tun",
                          "--listen", f"127.0.0.1:{listen}", "--routes", work / "routes.toml",
                          env={"PATH": os.environ["PATH"], "HOME": str(work)})
 

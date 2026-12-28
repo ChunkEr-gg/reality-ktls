@@ -36,15 +36,14 @@ impl<D> Default for Book<D> {
     }
 }
 
-/// Files of the former desktop client have other settings here, and test
-/// results in their profiles. Those are ignored.
+/// Older files have other settings here, and test results in their profiles.
+/// Those are ignored.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     /// Whether to offer an HTTP proxy next to the SOCKS5 one.
     pub http: bool,
     pub http_listen: SocketAddr,
-    pub xudp: bool,
     pub spare_tunnels: usize,
     pub max_connections: usize,
     /// Whether to ask GitHub for a newer version at each start.
@@ -63,7 +62,6 @@ impl Default for Settings {
         Self {
             http: true,
             http_listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
-            xudp: true,
             spare_tunnels: 16,
             max_connections: 1024,
             check_updates: true,

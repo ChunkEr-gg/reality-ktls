@@ -39,7 +39,6 @@ fn saved_settings_obey_the_same_rules_as_the_form() {
     assert_eq!(
         book.settings,
         Settings {
-            xudp: false,
             spare_tunnels: 0,
             ..Settings::default()
         }

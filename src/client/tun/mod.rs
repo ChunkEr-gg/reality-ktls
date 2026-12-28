@@ -548,7 +548,7 @@ pub async fn associate(new: Datagrams, proxy: &LocalProxy) -> io::Result<()> {
     });
     let routes = routes.as_ref().unwrap_or(&proxy.routes);
     let stats = &proxy.dialer.stats;
-    let state = App::new(app.ip(), app.port(), proxy.opts.xudp, routes, stats);
+    let state = App::new(app.ip(), app.port(), routes, stats);
     let from = Source::Tun(Rc::clone(&back), datagrams);
     let sink = Sink::Tun(Rc::clone(&back));
     tokio::select! {
@@ -776,15 +776,11 @@ mod tests {
     #[tokio::test]
     async fn datagrams_go_where_the_rules_say() {
         with_test_server(async |_, link, pin| {
-            for (xudp, direct) in [(false, false), (true, false), (false, true)] {
+            for direct in [false, true] {
                 let (system, shared) = device();
-                let opts = ClientOptions {
-                    xudp,
-                    ..ClientOptions::default()
-                };
                 let profile = Profile::parse(&link, Some(&pin)).unwrap();
                 let routes = rules(&["port:9"], if direct { &["127.0.0.1", "localhost"] } else { &[] });
-                let mut proxy = proxy(profile, opts, routes, &shared);
+                let mut proxy = proxy(profile, ClientOptions::default(), routes, &shared);
                 if !direct {
                     // Without a word about the local network.
                     proxy.routes = Arc::default();
@@ -807,7 +803,7 @@ mod tests {
                     for site in [site, named, site] {
                         system.send_udp(at(APP), site, b"hello");
                         let (head, packet) = system.receive().await;
-                        assert_eq!((head.from, head.to), (site, at(APP)), "{xudp} {direct}");
+                        assert_eq!((head.from, head.to), (site, at(APP)), "{direct}");
                         assert_eq!(head.data(&packet), b"hello");
                     }
                     // Neither for the neighbours nor for port 0.

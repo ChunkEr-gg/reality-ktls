@@ -356,7 +356,7 @@ async fn assert_carries_traffic(tunnel: Opened, dialer: &Dialer) {
     let SocketAddr::V4(dest) = dest else { unreachable!() };
     let dest = (crate::session::vless::Address::V4(*dest.ip()), dest.port());
     let from = app.local_addr().unwrap();
-    let mut job = tunnel::Job::Tcp {
+    let mut job = tunnel::Job {
         local: accepted,
         initial: b"ping".to_vec(),
         reply: tunnel::TcpReply::HttpForward,

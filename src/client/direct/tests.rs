@@ -321,71 +321,68 @@ async fn datagrams_follow_the_rules_too() {
     let named = UdpSocket::bind(first).await.unwrap();
     let name_port = named.local_addr().unwrap().port();
     let [at_one, at_two, at_ads] = [&one, &two, &ads].map(|sock| sock.local_addr().unwrap());
-    for xudp in [false, true] {
-        let routing = Routing {
-            block: vec![format!("port:{}", at_ads.port())],
-            ..direct(&["127.0.0.0/8".into(), "localhost".into(), "port:53".into()])
-        };
-        let (mut proxy, mut events) = proxy(routing, LONG);
-        proxy.opts.xudp = xudp;
-        let list = List::open(&proxy.dialer.stats);
-        let test = async |socks, _| {
-            let (control, relay) = udp_associate(socks).await;
-            let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut seen_as = None;
-            // More than the server would take in one datagram.
-            let long = vec![7; 9000];
-            for data in [&b"question"[..], &long, b""] {
-                app.send_to(&socks_datagram(at_ads, data), relay).await.unwrap();
-                for (site, at) in [(&one, at_one), (&two, at_two)] {
-                    app.send_to(&socks_datagram(at, data), relay).await.unwrap();
-                    let mut buf = vec![0; 10_000];
-                    let (n, from) = site.recv_from(&mut buf).await.unwrap();
-                    assert!(buf[..n] == *data);
-                    assert_eq!(*seen_as.get_or_insert(from), from, "every site sees the same port");
-                    site.send_to(b"answer", from).await.unwrap();
-                    assert_eq!(next_datagram(&app).await.unwrap().0, socks_datagram(at, b"answer"));
-                }
+    let routing = Routing {
+        block: vec![format!("port:{}", at_ads.port())],
+        ..direct(&["127.0.0.0/8".into(), "localhost".into(), "port:53".into()])
+    };
+    let (proxy, mut events) = proxy(routing, LONG);
+    let list = List::open(&proxy.dialer.stats);
+    let test = async |socks, _| {
+        let (control, relay) = udp_associate(socks).await;
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut seen_as = None;
+        // More than the server would take in one datagram.
+        let long = vec![7; 9000];
+        for data in [&b"question"[..], &long, b""] {
+            app.send_to(&socks_datagram(at_ads, data), relay).await.unwrap();
+            for (site, at) in [(&one, at_one), (&two, at_two)] {
+                app.send_to(&socks_datagram(at, data), relay).await.unwrap();
+                let mut buf = vec![0; 10_000];
+                let (n, from) = site.recv_from(&mut buf).await.unwrap();
+                assert!(buf[..n] == *data);
+                assert_eq!(*seen_as.get_or_insert(from), from, "every site sees the same port");
+                site.send_to(b"answer", from).await.unwrap();
+                assert_eq!(next_datagram(&app).await.unwrap().0, socks_datagram(at, b"answer"));
             }
-            // The first of these waits for the address, and the rest for it.
-            for i in 0..5 {
-                app.send_to(&to_name("localhost", name_port, &[i]), relay)
-                    .await
-                    .unwrap();
-            }
-            for i in 0..5 {
-                let (data, from) = next_datagram(&named).await.unwrap();
-                assert_eq!((data, from.port()), (vec![i], seen_as.unwrap().port()));
-            }
-            // Lost, like any datagram to a place that does not exist.
-            app.send_to(&to_name(&"a".repeat(64), 53, b"?"), relay).await.unwrap();
-            until("it was read", || list.flows().len() == 5).await;
-            drop(control);
-            while proxy.dialer.stats.active_connections.load(Ordering::Relaxed) > 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        proxy.during(test).await;
-        assert!(ads.try_recv(&mut [0]).is_err(), "blocked");
-        assert!(events.try_recv().is_err(), "nothing went to the server");
-        let stats = &proxy.dialer.stats;
-        assert_eq!(stats.direct.load(Ordering::Relaxed), 1, "one association");
-        assert_eq!(stats.blocked.load(Ordering::Relaxed), 1);
-        let flows = list.flows();
-        let listed: Vec<_> = flows
-            .iter()
-            .map(|flow| (flow.dest.1, flow.protocol, flow.route, bytes(flow)))
-            .collect();
-        let expected = [
-            (53, "UDP", Route::Direct, [1, 0]),
-            (name_port, "UDP", Route::Direct, [5, 0]),
-            (at_two.port(), "UDP", Route::Direct, [9008, 18]),
-            (at_one.port(), "UDP", Route::Direct, [9008, 18]),
-            (at_ads.port(), "UDP", Route::Block, [9008, 0]),
-        ];
-        assert_eq!(listed, expected);
-        assert!(flows.iter().all(|flow| flow.ended.get().is_some()));
-    }
+        }
+        // The first of these waits for the address, and the rest for it.
+        for i in 0..5 {
+            app.send_to(&to_name("localhost", name_port, &[i]), relay)
+                .await
+                .unwrap();
+        }
+        for i in 0..5 {
+            let (data, from) = next_datagram(&named).await.unwrap();
+            assert_eq!((data, from.port()), (vec![i], seen_as.unwrap().port()));
+        }
+        // Lost, like any datagram to a place that does not exist.
+        app.send_to(&to_name(&"a".repeat(64), 53, b"?"), relay).await.unwrap();
+        until("it was read", || list.flows().len() == 5).await;
+        drop(control);
+        while proxy.dialer.stats.active_connections.load(Ordering::Relaxed) > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    proxy.during(test).await;
+    assert!(ads.try_recv(&mut [0]).is_err(), "blocked");
+    assert!(events.try_recv().is_err(), "nothing went to the server");
+    let stats = &proxy.dialer.stats;
+    assert_eq!(stats.direct.load(Ordering::Relaxed), 1, "one association");
+    assert_eq!(stats.blocked.load(Ordering::Relaxed), 1);
+    let flows = list.flows();
+    let listed: Vec<_> = flows
+        .iter()
+        .map(|flow| (flow.dest.1, flow.protocol, flow.route, bytes(flow)))
+        .collect();
+    let expected = [
+        (53, "UDP", Route::Direct, [1, 0]),
+        (name_port, "UDP", Route::Direct, [5, 0]),
+        (at_two.port(), "UDP", Route::Direct, [9008, 18]),
+        (at_one.port(), "UDP", Route::Direct, [9008, 18]),
+        (at_ads.port(), "UDP", Route::Block, [9008, 0]),
+    ];
+    assert_eq!(listed, expected);
+    assert!(flows.iter().all(|flow| flow.ended.get().is_some()));
 }
 
 #[tokio::test]

@@ -458,7 +458,7 @@ fn settings_are_checked_and_saved() {
     drop(f.app);
     let saved = Store::open_at(book).unwrap().1;
     assert_eq!(saved.listen.port(), 1081);
-    assert!(!saved.settings.http && saved.settings.system_proxy && saved.settings.xudp);
+    assert!(!saved.settings.http && saved.settings.system_proxy);
     assert!(!saved.settings.check_updates && Settings::default().check_updates);
     assert!(saved.settings.tun && !Settings::default().tun);
     assert_eq!(saved.settings.spare_tunnels, 3);

@@ -34,7 +34,7 @@ XRAY=/usr/local/bin/xray tests/e2e/run.sh    # and with Xray-core
 Everything runs on loopback, with nginx as the cover. The suite needs nginx, curl, openssl,
 python3 and flock; with Xray also faketime and bc. It covers:
 
-- REALITY with and without Vision, and kTLS; plain UDP and XUDP;
+- REALITY with and without Vision, and kTLS; UDP over XUDP and, for other clients, plain;
 - downloads and uploads with checksums, up to Vision's direct splice;
 - the client's HTTP proxy;
 - what strangers see: cover, fallback, wrong keys, short IDs and UUIDs, old timestamps, garbage;

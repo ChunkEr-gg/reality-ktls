@@ -298,7 +298,7 @@ async fn sessions_spread_over_the_threads_and_shutdown_ends_them_all() {
 }
 
 #[tokio::test]
-async fn a_udp_association_reuses_the_first_slot_whichever_tunnel_ends() {
+async fn a_udp_association_has_one_tunnel_at_a_time_for_all_destinations() {
     // The remote listener holds each handshake open until we close that
     // tunnel. No application data or destination lookup is needed.
     let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -326,24 +326,34 @@ async fn a_udp_association_reuses_the_first_slot_whichever_tunnel_ends() {
             u16::from_be_bytes([reply[10], reply[11]]),
         );
         let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let open = async |port| {
-            app.send_to(&[0, 0, 0, 1, 127, 0, 0, 1, 0, port, 42], relay)
-                .await
-                .unwrap();
-            remote.accept().await.unwrap().0
+        let send = async |port| {
+            let sent = app.send_to(&[0, 0, 0, 1, 127, 0, 0, 1, 0, port, 42], relay).await;
+            sent.unwrap();
         };
-        let first = open(41).await;
-        let second = open(42).await;
-        assert_eq!(proxy.limit.available_permits(), 0);
+        let tunnel = async || tokio::time::timeout(Duration::from_secs(5), remote.accept()).await;
+        send(41).await;
+        let first = tunnel().await.unwrap().unwrap();
+        send(42).await;
+        let second = tokio::time::timeout(Duration::from_millis(100), remote.accept()).await;
+        assert!(second.is_err(), "another destination, another tunnel");
+        assert_eq!(
+            proxy.limit.available_permits(),
+            1,
+            "the association counts, not its tunnel"
+        );
+        // The client may notice only after the next datagram.
         drop(first);
-        let free = tokio::time::timeout(Duration::from_secs(2), proxy.limit.acquire()).await;
-        drop(free.expect("the second tunnel still occupies both slots").unwrap());
-        let third = open(43).await;
-        assert_eq!(proxy.limit.available_permits(), 0);
-        drop(third);
-        let free = tokio::time::timeout(Duration::from_secs(2), proxy.limit.acquire()).await;
-        drop(free.expect("the surviving tunnel should use the shared slot").unwrap());
-        drop((control, second));
+        let again = async {
+            loop {
+                send(43).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            next = tunnel() => drop(next.expect("no new tunnel").unwrap()),
+            () = again => {}
+        }
+        drop(control);
         let _all = proxy.limit.acquire_many(2).await.unwrap();
     };
     proxy.during(test).await;
@@ -461,50 +471,44 @@ async fn a_burst_from_the_app_and_its_answers_arrive_whole() {
         got
     }
     with_test_server(async |_, link, pin| {
-        for xudp in [false, true] {
-            let opts = ClientOptions {
-                xudp,
-                ..ClientOptions::default()
-            };
-            let proxy = LocalProxy::for_test(Profile::parse(&link, Some(&pin)).unwrap(), opts);
-            let list = flows::List::open(&proxy.dialer.stats);
-            let test = async |socks, _| {
-                let (_control, relay) = udp_associate(socks).await;
-                let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let remote_addr = remote.local_addr().unwrap();
-                let numbered = |i: u8| vec![i; 1 + usize::from(i % 7)];
+        let proxy = LocalProxy::for_test(Profile::parse(&link, Some(&pin)).unwrap(), ClientOptions::default());
+        let list = flows::List::open(&proxy.dialer.stats);
+        let test = async |socks, _| {
+            let (_control, relay) = udp_associate(socks).await;
+            let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let remote_addr = remote.local_addr().unwrap();
+            let numbered = |i: u8| vec![i; 1 + usize::from(i % 7)];
 
-                // The first one opens the tunnel.
-                app.send_to(&socks_datagram(remote_addr, b"open"), relay).await.unwrap();
-                let (opening, server) = next_datagram(&remote).await.unwrap();
-                assert_eq!(opening, b"open");
+            // The first one opens the tunnel.
+            app.send_to(&socks_datagram(remote_addr, b"open"), relay).await.unwrap();
+            let (opening, server) = next_datagram(&remote).await.unwrap();
+            assert_eq!(opening, b"open");
 
-                for i in 0..BURST {
-                    app.try_send_to(&socks_datagram(remote_addr, &numbered(i)), relay)
-                        .unwrap();
-                }
-                let want = (0..BURST).map(|i| (numbered(i), server)).collect::<Vec<_>>();
-                assert_eq!(burst(&remote).await, want, "datagrams, xudp {xudp}");
+            for i in 0..BURST {
+                app.try_send_to(&socks_datagram(remote_addr, &numbered(i)), relay)
+                    .unwrap();
+            }
+            let want = (0..BURST).map(|i| (numbered(i), server)).collect::<Vec<_>>();
+            assert_eq!(burst(&remote).await, want, "datagrams");
 
-                for i in 0..BURST {
-                    remote.try_send_to(&numbered(i), server).unwrap();
-                }
-                let answer = |i| (socks_datagram(remote_addr, &numbered(i)), relay);
-                let want = (0..BURST).map(answer).collect::<Vec<_>>();
-                assert_eq!(burst(&app).await, want, "answers, xudp {xudp}");
+            for i in 0..BURST {
+                remote.try_send_to(&numbered(i), server).unwrap();
+            }
+            let answer = |i| (socks_datagram(remote_addr, &numbered(i)), relay);
+            let want = (0..BURST).map(answer).collect::<Vec<_>>();
+            assert_eq!(burst(&app).await, want, "answers");
 
-                let flows = list.flows();
-                let [flow] = &flows[..] else { panic!("{}", flows.len()) };
-                assert_eq!(flow.app, app.local_addr().unwrap());
-                assert_eq!(flow.protocol, if xudp { "XUDP" } else { "UDP" });
-                assert_eq!((&flow.dest, flow.route), (&destination(remote_addr), Route::Proxy));
-                let sum = (0..BURST).map(|i| numbered(i).len() as u64).sum::<u64>();
-                assert_eq!(bytes(flow), [4 + sum, sum]);
-                assert!(flow.ended.get().is_none());
-            };
-            proxy.during(test).await;
-        }
+            let flows = list.flows();
+            let [flow] = &flows[..] else { panic!("{}", flows.len()) };
+            assert_eq!(flow.app, app.local_addr().unwrap());
+            assert_eq!(flow.protocol, "UDP");
+            assert_eq!((&flow.dest, flow.route), (&destination(remote_addr), Route::Proxy));
+            let sum = (0..BURST).map(|i| numbered(i).len() as u64).sum::<u64>();
+            assert_eq!(bytes(flow), [4 + sum, sum]);
+            assert!(flow.ended.get().is_none());
+        };
+        proxy.during(test).await;
     })
     .await;
 }
@@ -608,9 +612,10 @@ async fn stats_follow_the_traffic_the_sessions_and_the_spares() {
         let (_, server) = next_datagram(&remote).await.unwrap();
         remote.send_to(&[2; 900], server).await.unwrap();
         next_datagram(&udp).await.unwrap();
-        // Each datagram has two more bytes for its length.
-        assert_eq!(count(&stats.tx_bytes), SIZE as u64 + 1002);
-        assert_eq!(count(&stats.rx_bytes), SIZE as u64 + 902);
+        // Each datagram has 16 more bytes for its address and length, and the
+        // first another 8 for the ID of the session.
+        assert_eq!(count(&stats.tx_bytes), SIZE as u64 + 1024);
+        assert_eq!(count(&stats.rx_bytes), SIZE as u64 + 916);
         assert_eq!(stats.active_connections.load(Ordering::Relaxed), 1);
 
         stop.send(()).unwrap();
@@ -800,12 +805,9 @@ async fn exercise_proxies(_: SocketAddr, link: String, pin: String) {
         });
     }
 
-    // Start client thread with both SOCKS5 (--xudp) and HTTP proxy listeners.
+    // Start client thread with both SOCKS5 and HTTP proxy listeners.
     let profile = Profile::parse(&link, Some(&pin)).unwrap();
-    let opts = ClientOptions {
-        xudp: true,
-        ..ClientOptions::default()
-    };
+    let opts = ClientOptions::default();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let client_thread = std::thread::spawn(move || {

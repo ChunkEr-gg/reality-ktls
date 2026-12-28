@@ -94,7 +94,6 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | `--routes FILE` | | [routing rules](#routing-rules) |
 | `--tun` | off | [the whole system](#the-whole-system-tun) |
 | `--tls-pin SHA256` | | fingerprint of the server's certificate, for TLS links |
-| `--xudp` | off | carry all SOCKS5 UDP in one tunnel (full cone, up to 8192 bytes per datagram) |
 | `--spare-tunnels N` | 16 | most tunnels to open ahead of use, 0 to 256 |
 | `--max-connections N` | 1024 | connections from apps at a time, 1 to 65536 |
 | `--connect-timeout SECS` | 15 | reaching the server, handshake included |
@@ -103,8 +102,8 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 
 - **Let the proxy resolve names** (`--socks5-hostname` in curl). Otherwise your own network
   sees which names you look up.
-- **UDP without `--xudp`** opens a tunnel for each destination. Each one after the first
-  counts as a connection.
+- **UDP** of one app goes through one tunnel (XUDP). Every destination sees the same port
+  (full cone), which games and calls need. A datagram can have 1 to 8192 bytes.
 - **Spare tunnels** save new connections the handshakes with the server. The client opens as
   many as its busiest second of the last half minute needed, and none while idle. They are
   extra handshakes that the server and the cover see; 0 turns them off.

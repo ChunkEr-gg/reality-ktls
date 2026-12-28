@@ -24,7 +24,6 @@ pub struct ClientOptions {
     pub connect_timeout: Duration,
     pub idle_timeout: Duration,
     pub max_connections: usize,
-    pub xudp: bool,
     /// Most tunnels to keep open ahead of use; 0 turns that off.
     pub spare_tunnels: usize,
 }
@@ -36,7 +35,6 @@ impl Default for ClientOptions {
             connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(300),
             max_connections: 1024,
-            xudp: false,
             spare_tunnels: 16,
         }
     }
