@@ -30,7 +30,7 @@ def make_archive(members: dict[str, bytes]) -> bytes:
 
 class MockGitHub:
     def __init__(self, archive_name: str, archive_bytes: bytes, *,
-                 tag: str = "v2.0.0-alpha.6", tamper_sha: bool = False):
+                 tag: str = "v2.0.0-alpha.6", others: tuple[str, ...] = (), tamper_sha: bool = False):
         digest = hashlib.sha256(archive_bytes).hexdigest()
         if tamper_sha:
             digest = "0" * 64
@@ -53,10 +53,12 @@ class MockGitHub:
         }
         releases_list = [
             {"tag_name": "v9.9.9-draft", "draft": True, "assets": []},
+            *({"tag_name": other, "draft": False, "assets": []} for other in others[:-1]),
             release_obj,
+            *({"tag_name": other, "draft": False, "assets": []} for other in others[-1:]),
         ]
         routes = {
-            "/repos/ChunkEr-gg/reality-ktls/releases?per_page=10": json.dumps(releases_list).encode(),
+            "/repos/ChunkEr-gg/reality-ktls/releases?per_page=30": json.dumps(releases_list).encode(),
             f"/repos/ChunkEr-gg/reality-ktls/releases/tags/{tag}": json.dumps(release_obj).encode(),
             f"/repos/ChunkEr-gg/reality-ktls/commits/{tag}": json.dumps({"sha": COMMIT}).encode(),
             f"/ChunkEr-gg/reality-ktls/releases/download/{tag}/{archive_name}": archive_bytes,
@@ -159,6 +161,24 @@ class InstallScriptTests(unittest.TestCase):
             # Idempotent upgrade in place.
             subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
                            env=env, capture_output=True, text=True, check=True)
+
+    def test_takes_the_newest_version_wherever_github_lists_it(self):
+        # GitHub sorts the releases of one day by name: the first case is what it answered.
+        archive = make_archive({"reality-ktls": FAKE_BIN})
+        for tag, others in [
+            ("v2.0.0-alpha.10", ("v2.0.0-alpha.9", "v2.0.0-alpha.8", "v2.0.0-alpha.7")),
+            ("v2.0.0-beta.1", ("v2.0.0-alpha.11", "v2.0.0-alpha.2")),
+            ("v2.0.0", ("v2.0.0-rc.1", "v1.9.9", "nightly", "v2.0.0-alpha.10")),
+            ("v2.10.0", ("v2.9.1", "v2.10.0-rc.1", "v2.2.0")),
+        ]:
+            with (self.subTest(tag=tag), tempfile.TemporaryDirectory() as tmp,
+                  MockGitHub("reality-ktls-client-linux-x86_64.tar.gz", archive, tag=tag, others=others) as gh_api):
+                work = Path(tmp)
+                env = build_env(work, gh_api.base, fake_os="Linux", fake_arch="x86_64")
+                res = subprocess.run(["sh", str(SCRIPT), "--dir", str(work / "bin")],
+                                     env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(f"({tag})", res.stdout)
 
     def test_macos_arm64_and_intel_rejection(self):
         archive = make_archive({"reality-ktls": FAKE_BIN})

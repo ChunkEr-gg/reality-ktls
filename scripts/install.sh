@@ -136,8 +136,27 @@ api_get() {
   die "could not reach GitHub API for $REPO (if the repo is private, set GITHUB_TOKEN or sign in with gh auth login)"
 }
 
-parse_latest_tag() {
+# The newest published version. GitHub sorts the releases of one day by name,
+# which puts alpha.10 after alpha.9, so the versions themselves decide.
+parse_newest_tag() {
   tr '\n\r' '  ' | awk '
+    function is_number(word) { return word ~ /^[0-9]+$/ }
+
+    # As SemVer says: numbers count as numbers and are less than words, and a
+    # version comes after everything that led to it.
+    function is_newer(a, b,    x, y, n, m, i) {
+      n = split(substr(a, 2), x, /[.-]/)
+      m = split(substr(b, 2), y, /[.-]/)
+      for (i = 1; i <= n && i <= m; i++) {
+        if (x[i] "" == y[i] "") continue
+        if (is_number(x[i]) && is_number(y[i])) return x[i] + 0 > y[i] + 0
+        if (is_number(x[i]) || is_number(y[i])) return is_number(y[i])
+        return x[i] "" > y[i] ""
+      }
+      if (n == 3 || m == 3) return n < m
+      return n > m
+    }
+
     {
       s = $0
       while (match(s, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
@@ -147,13 +166,15 @@ parse_latest_tag() {
         sub(/"$/, "", tag)
         next_pos = index(rest, "\"tag_name\"")
         chunk = (next_pos > 0) ? substr(rest, 1, next_pos - 1) : rest
-        if (chunk !~ /"draft"[[:space:]]*:[[:space:]]*true/) {
-          print tag
-          exit
+        if (tag ~ /^v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.]+)?$/ &&
+            chunk !~ /"draft"[[:space:]]*:[[:space:]]*true/ &&
+            (newest == "" || is_newer(tag, newest))) {
+          newest = tag
         }
         s = rest
       }
     }
+    END { if (newest != "") print newest }
   '
 }
 
@@ -218,8 +239,8 @@ sha256_file() {
 }
 
 if [ -z "$TAG" ]; then
-  RELEASES_JSON=$(api_get "repos/$REPO/releases?per_page=10")
-  TAG=$(printf '%s' "$RELEASES_JSON" | parse_latest_tag)
+  RELEASES_JSON=$(api_get "repos/$REPO/releases?per_page=30")
+  TAG=$(printf '%s' "$RELEASES_JSON" | parse_newest_tag)
   [ -n "$TAG" ] || die "could not find a published release in $REPO"
 fi
 
