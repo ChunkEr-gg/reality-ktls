@@ -170,40 +170,20 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-#[derive(Default)]
-struct AllowedFlags {
-    config: bool,
-    no_kernel: bool,
-    ignore_bind_overlap: bool,
-    address: bool,
-    sni: bool,
-    port: bool,
-    format: bool,
-}
-
-fn check_allowed(cmd: &str, o: &Opts, allowed: AllowedFlags) -> Result<(), String> {
-    if o.config_explicit && !allowed.config {
-        return Err(format!("{cmd}: -c/--config is not used by `{cmd}`"));
+fn check_allowed(cmd: &str, o: &Opts, allowed: &[&str]) -> Result<(), String> {
+    let given = [
+        ("-c/--config", o.config_explicit),
+        ("--no-kernel-tls", o.no_kernel),
+        ("--ignore-bind-overlap", o.ignore_bind_overlap),
+        ("--address", o.address.is_some()),
+        ("--sni", o.sni.is_some()),
+        ("--port", o.port.is_some()),
+        ("--format", o.format_explicit),
+    ];
+    match given.iter().find(|(flag, given)| *given && !allowed.contains(flag)) {
+        Some((flag, _)) => Err(format!("{cmd}: {flag} is not used by `{cmd}`")),
+        None => Ok(()),
     }
-    if o.no_kernel && !allowed.no_kernel {
-        return Err(format!("{cmd}: --no-kernel-tls is not used by `{cmd}`"));
-    }
-    if o.ignore_bind_overlap && !allowed.ignore_bind_overlap {
-        return Err(format!("{cmd}: --ignore-bind-overlap is not used by `{cmd}`"));
-    }
-    if o.address.is_some() && !allowed.address {
-        return Err(format!("{cmd}: --address is not used by `{cmd}`"));
-    }
-    if o.sni.is_some() && !allowed.sni {
-        return Err(format!("{cmd}: --sni is not used by `{cmd}`"));
-    }
-    if o.port.is_some() && !allowed.port {
-        return Err(format!("{cmd}: --port is not used by `{cmd}`"));
-    }
-    if o.format_explicit && !allowed.format {
-        return Err(format!("{cmd}: --format is not used by `{cmd}`"));
-    }
-    Ok(())
 }
 
 fn reject_positional(cmd: &str, o: &Opts, hint: Option<&str>) -> Result<(), String> {
@@ -217,16 +197,11 @@ fn reject_positional(cmd: &str, o: &Opts, hint: Option<&str>) -> Result<(), Stri
 }
 
 fn check_server_options(command: &str, opts: &Opts) -> Result<(), String> {
-    check_allowed(
-        command,
-        opts,
-        AllowedFlags {
-            config: true,
-            no_kernel: command == "run",
-            ignore_bind_overlap: command == "check",
-            ..Default::default()
-        },
-    )?;
+    let own = match command {
+        "run" => "--no-kernel-tls",
+        _ => "--ignore-bind-overlap",
+    };
+    check_allowed(command, opts, &["-c/--config", own])?;
     reject_positional(command, opts, Some("pass the config path with -c <path>"))
 }
 
@@ -305,40 +280,22 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 net::sd_notify,
             ))
         }
-        "setup" | "menu" | "reload" | "user" | "users" => {
-            let cmd = match command.as_str() {
-                "users" => "user",
-                other => other,
+        "user" | "users" => {
+            check_allowed("user", &opts, &["-c/--config"])?;
+            cli::user(&opts.config, &opts.positional)
+        }
+        "setup" | "menu" | "reload" => {
+            check_allowed(command, &opts, &["-c/--config"])?;
+            reject_positional(command, &opts, Some("pass the config path with -c <path>"))?;
+            let run = match command.as_str() {
+                "setup" => cli::setup,
+                "menu" => cli::menu,
+                _ => cli::reload,
             };
-            check_allowed(
-                cmd,
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    ..Default::default()
-                },
-            )?;
-            if cmd == "user" {
-                return cli::user(&opts.config, &opts.positional);
-            }
-            reject_positional(cmd, &opts, Some("pass the config path with -c <path>"))?;
-            match cmd {
-                "setup" => cli::setup(&opts.config),
-                "menu" => cli::menu(&opts.config),
-                "reload" => cli::reload(&opts.config),
-                _ => unreachable!(),
-            }
+            run(&opts.config)
         }
         "check-cover" => {
-            check_allowed(
-                "check-cover",
-                &opts,
-                AllowedFlags {
-                    config: true,
-                    sni: true,
-                    ..Default::default()
-                },
-            )?;
+            check_allowed("check-cover", &opts, &["-c/--config", "--sni"])?;
             let (targets, listen) = if !opts.positional.is_empty() {
                 let targets = cover_targets_positional(&opts)?;
                 let default_listen = vec![std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 443))];
@@ -378,14 +335,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
             check_allowed(
                 "share",
                 &opts,
-                AllowedFlags {
-                    config: true,
-                    address: true,
-                    sni: true,
-                    port: true,
-                    format: true,
-                    ..Default::default()
-                },
+                &["-c/--config", "--address", "--sni", "--port", "--format"],
             )?;
             let name = opts.positional.first().ok_or("share: which user?")?;
             if let Some(extra) = opts.positional.get(1) {
@@ -411,14 +361,14 @@ fn real_main(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "generate" => {
-            check_allowed("generate", &opts, AllowedFlags::default())?;
+            check_allowed("generate", &opts, &[])?;
             if let Some(extra) = opts.positional.get(1) {
                 return Err(format!("generate: unexpected argument `{extra}`"));
             }
             generate(opts.positional.first().map(String::as_str))
         }
         "version" | "--version" | "-V" => {
-            check_allowed("version", &opts, AllowedFlags::default())?;
+            check_allowed("version", &opts, &[])?;
             reject_positional("version", &opts, None)?;
             cli::print_line(concat!("reality-ktls ", env!("CARGO_PKG_VERSION")))
         }
