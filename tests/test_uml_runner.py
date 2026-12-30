@@ -17,7 +17,7 @@ class UmlRunner(unittest.TestCase):
         work = TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.directory = Path(work.name)
-        self.kernel = self.directory / "linux-6.8.12/linux"
+        self.kernel = self.directory / "linux-6.18.71/linux"
         self.kernel.parent.mkdir(mode=0o700)
         self.kernel.write_text("""#!/bin/sh
 for arg do
@@ -29,7 +29,7 @@ exit "$STATUS"
         self.kernel.chmod(0o700)
 
     def boot(self, output="PASS fixture\nRESULT: 0 failure(s)\nEXIT=0", status=0, **options):
-        env = dict(os.environ, UML_DIR=str(self.directory), KVER="6.8.12",
+        env = dict(os.environ, UML_DIR=str(self.directory), KVER="6.18.71",
                    NATIVE_ONLY="1", KERNEL="1", OUTPUT=output, STATUS=str(status))
         env.update(options)
         return subprocess.run([RUNNER], env=env, timeout=10, capture_output=True, text=True)

@@ -129,8 +129,8 @@ jobs:
         run: tests/e2e/run.sh
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/uml/linux-6.8.12/linux
-          key: uml-linux-6.8.12-${{ hashFiles('tests/uml/build.sh') }}
+          path: ${{ runner.temp }}/uml/linux-6.18.71/linux
+          key: uml-linux-6.18.71-${{ hashFiles('tests/uml/build.sh') }}
       - name: Verify real kernel TLS and splice under User-Mode Linux
         env:
           XRAY: ${{ runner.temp }}/xray
@@ -138,12 +138,12 @@ jobs:
           TMPDIR: ${{ runner.temp }}
           BIG_MB: '4'
         run: |
-          if [ ! -f "$UML_DIR/linux-6.8.12/linux" ]; then
+          if [ ! -f "$UML_DIR/linux-6.18.71/linux" ]; then
             sudo apt-get install -y bison flex libelf-dev libssl-dev iproute2
             tests/uml/build.sh
           else
             sudo apt-get install -y iproute2
-            chmod 700 "$UML_DIR" "$UML_DIR/linux-6.8.12" "$UML_DIR/linux-6.8.12/linux"
+            chmod 700 "$UML_DIR" "$UML_DIR/linux-6.18.71" "$UML_DIR/linux-6.18.71/linux"
           fi
           tests/uml/run.sh
   provenance:

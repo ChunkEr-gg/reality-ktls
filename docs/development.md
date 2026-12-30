@@ -65,7 +65,7 @@ tests/uml/build.sh    # once, about 10 minutes
 tests/uml/run.sh      # KERNEL=0 for the same without kernel TLS
 ```
 
-This also needs gcc, make, bc, flex and bison. The build takes kernel 6.8.12 and checks its
+This also needs gcc, make, bc, flex and bison. The build takes kernel 6.18.71 and checks its
 SHA-256; for another one, set `KVER` and `KERNEL_SHA256`. The suite reads
 `/proc/net/tls_stat` to make sure that the kernel did the work. The guest has one CPU, so
 its timings say nothing about real speed.

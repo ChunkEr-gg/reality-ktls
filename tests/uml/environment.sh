@@ -2,7 +2,7 @@
 # shellcheck shell=bash
 umask 077
 UML_DIR=${UML_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/reality-ktls/uml}
-KVER=${KVER:-6.8.12}
+KVER=${KVER:-6.18.71}
 case "$UML_DIR" in /*) ;; *) UML_DIR="$PWD/$UML_DIR" ;; esac
 [[ "$KVER" =~ ^[0-9]+(\.[0-9]+)+[a-zA-Z0-9_.+-]*$ ]] || { echo "invalid KVER" >&2; exit 2; }
 
