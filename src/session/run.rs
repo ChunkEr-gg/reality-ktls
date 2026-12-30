@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 use super::ctx::{Activity, Ctx};
 use super::io::PlainRead;
@@ -19,6 +20,7 @@ use crate::crypto;
 use crate::ktls::accept::KtlsEstablished;
 use crate::net;
 use crate::reality::Established;
+use crate::server::limiter::{Login, Slot};
 use crate::server::{self, Current, Shared};
 
 fn find_user(shared: &Shared, uuid: &[u8; 16]) -> Option<usize> {
@@ -66,7 +68,14 @@ async fn read_request<R: PlainRead>(
 
 /// REALITY: the client already proved the shared secret, so a request that
 /// takes several records is fine; a bad UUID just closes.
-pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: &TcpStream, est: Established) {
+pub async fn run_reality(
+    mut shared: Arc<Shared>,
+    current: &Current,
+    client: &TcpStream,
+    est: Established,
+    slot: &Slot,
+) {
+    slot.logged_in();
     let short_id = shared.config.users[est.user].short_id;
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
@@ -98,6 +107,10 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: &Tc
             return abort(client);
         }
     };
+    let removed = slot.until_removed(Login {
+        uuid: request.uuid,
+        short_id: Some(short_id),
+    });
     // Clients open tunnels ahead of use: a reload since the handshake counts.
     shared = server::latest(current);
     if shared.reality.is_none() {
@@ -136,7 +149,10 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: &Tc
     drop(head);
     rx.release_kernel();
     net::enable_keepalive(client);
-    dispatch(&shared, user, client, &mut rx, &mut tx, request, &activity, "reality").await;
+    dispatch(
+        &shared, user, client, &mut rx, &mut tx, request, &activity, "reality", removed,
+    )
+    .await;
 }
 
 /// kTLS domains: exactly one application-data record decides, so every
@@ -148,7 +164,7 @@ pub async fn run_ktls(
     est: KtlsEstablished,
     peer: SocketAddr,
     local: SocketAddr,
-    logged_in: impl FnOnce(),
+    slot: &Slot,
 ) {
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
@@ -173,12 +189,16 @@ pub async fn run_ktls(
             return;
         }
     };
+    let request = vless::decode_request(&first).map(|r| {
+        let (uuid, short_id) = (r.uuid, None);
+        (r, slot.until_removed(Login { uuid, short_id }))
+    });
     // As above: a reload since the handshake counts.
     let now = server::latest(current);
-    let decision = match vless::decode_request(&first) {
+    let decision = match request {
         Ok(_) if now.ktls.is_none() => Err("path_removed"),
-        Ok(r) => match (find_user(&now, &r.uuid), r.flow) {
-            (Some(user), Flow::None) => Ok((user, r)),
+        Ok((r, removed)) => match (find_user(&now, &r.uuid), r.flow) {
+            (Some(user), Flow::None) => Ok((user, r, removed)),
             (Some(_), Flow::Vision) => Err("vision_on_ktls"),
             (None, _) => Err("unknown_user"),
         },
@@ -186,16 +206,19 @@ pub async fn run_ktls(
         Err(DecodeError::Invalid) => Err("not_vless"),
     };
     match decision {
-        Ok((user, request)) => {
+        Ok((user, request, removed)) => {
             if let Err(e) = rx.unread(&first[request.len..]) {
                 crate::log!(3, "unread_failed", error = e);
                 return abort(client);
             }
-            logged_in();
+            slot.logged_in();
             drop(first);
             net::enable_keepalive(client);
             drop(shared);
-            dispatch(&now, user, client, &mut rx, &mut tx, request, &activity, "ktls").await;
+            dispatch(
+                &now, user, client, &mut rx, &mut tx, request, &activity, "ktls", removed,
+            )
+            .await;
         }
         Err(reason) => {
             crate::log!(3, "ktls_fallback", reason = reason);
@@ -215,6 +238,10 @@ pub async fn run_ktls(
     }
 }
 
+/// Why a session ended, for the log.
+const USER_REMOVED: &str = "user removed";
+
+/// `removed`: resolves when a reload takes the user's login away.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     shared: &Arc<Shared>,
@@ -225,6 +252,7 @@ async fn dispatch(
     request: Request,
     activity: &Activity,
     path: &'static str,
+    mut removed: oneshot::Receiver<()>,
 ) {
     tx.set_prefix(vless::RESPONSE_HEADER);
     let started = tokio::time::Instant::now();
@@ -262,6 +290,7 @@ async fn dispatch(
                     let r = tokio::select! {
                         r = tcp::relay(client, rx, tx, &dest, activity, peer, &totals) => r,
                         _ = activity.idle_expired(idle) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
+                        Ok(()) = &mut removed => Err(io::Error::other(USER_REMOVED)),
                     };
                     if r.is_err() {
                         abort(&dest);
@@ -298,7 +327,10 @@ async fn dispatch(
             // No transport idle timer here: both handlers enforce idleness
             // themselves, and only they can see an upload still draining into
             // a destination while nothing crosses the client stream.
-            let mut r = r.await;
+            let mut r = tokio::select! {
+                r = r => r,
+                Ok(()) = &mut removed => Err(io::Error::other(USER_REMOVED)),
+            };
             if r.is_ok()
                 && !matches!(
                     tokio::time::timeout(Duration::from_secs(5), super::io::PlainWrite::close(tx)).await,
@@ -350,6 +382,7 @@ async fn dispatch(
 mod tests {
     use super::*;
     use crate::crypto::Hash;
+    use crate::server::limiter::Limiter;
     use crate::tls::record::{Aead, CT_APPLICATION_DATA, DirectionKeys, Sealer};
     use std::sync::RwLock;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -396,7 +429,6 @@ mod tests {
     /// Accepts a tunnel under `before`, reloads to `after`, and only then sends
     /// the request, for a loopback destination. Whether that was reached.
     async fn reached(path: &str, before: Arc<Shared>, after: Arc<Shared>) -> bool {
-        let keys = |secret| DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[secret; 32]);
         let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -414,26 +446,9 @@ mod tests {
 
         let current: Current = Arc::new(RwLock::new(Arc::clone(&before)));
         let (old, reloaded) = (Arc::downgrade(&before), !Arc::ptr_eq(&before, &after));
-        let session = async {
-            let (rx, tx, leftover) = (keys(1), keys(2), Vec::new());
-            if path == "reality" {
-                let est = Established {
-                    user: 0,
-                    rx,
-                    tx,
-                    leftover,
-                };
-                run_reality(before, &current, &server, est).await;
-            } else {
-                let est = KtlsEstablished {
-                    rx,
-                    tx,
-                    alpn: None,
-                    leftover,
-                };
-                run_ktls(before, &current, &server, est, peer, addr, || {}).await;
-            }
-        };
+        let limiter = Limiter::new(1, 1);
+        let slot = limiter.admit().await.slot;
+        let session = serve(path, before, &current, &server, (peer, addr), &slot);
         let arrival = async {
             tokio::time::sleep(Duration::from_millis(10)).await;
             *current.write().unwrap() = after;
@@ -452,6 +467,108 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(5), race).await.unwrap()
+    }
+
+    fn keys(secret: u8) -> DirectionKeys {
+        DirectionKeys::tls13(Aead::Aes128Gcm, Hash::Sha256, &[secret; 32])
+    }
+
+    async fn serve(
+        path: &str,
+        shared: Arc<Shared>,
+        current: &Current,
+        server: &TcpStream,
+        (peer, addr): (SocketAddr, SocketAddr),
+        slot: &Slot,
+    ) {
+        let (rx, tx, leftover) = (keys(1), keys(2), Vec::new());
+        if path == "reality" {
+            let est = Established {
+                user: 0,
+                rx,
+                tx,
+                leftover,
+            };
+            run_reality(shared, current, server, est, slot).await;
+        } else {
+            let est = KtlsEstablished {
+                rx,
+                tx,
+                alpn: None,
+                leftover,
+            };
+            run_ktls(shared, current, server, est, peer, addr, slot).await;
+        }
+    }
+
+    /// Opens a connection of `command` with `before`, and once it carries data,
+    /// reloads to `after`. Whether it goes on.
+    async fn survives(path: &str, command: Command, before: Arc<Shared>, after: Arc<Shared>) -> bool {
+        let dest = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut client, (server, peer)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let udp = command == Command::Udp;
+        let site = if udp { dest.local_addr() } else { tcp.local_addr() }.unwrap();
+        let mut request = vec![0];
+        request.extend_from_slice(&before.config.users[0].uuid);
+        request.extend_from_slice(&[0, if udp { 2 } else { 1 }]);
+        request.extend_from_slice(&site.port().to_be_bytes());
+        request.extend_from_slice(&[1, 127, 0, 0, 1]);
+        request.extend_from_slice(if udp { b"\0\x04ping" } else { b"ping" });
+        let mut wire = Vec::new();
+        let mut sealer = Sealer::new(keys(1)).unwrap();
+        sealer.seal(CT_APPLICATION_DATA, &request, 0, &mut wire).unwrap();
+        client.write_all(&wire).await.unwrap();
+
+        let current: Current = Arc::new(RwLock::new(Arc::clone(&before)));
+        let limiter = Limiter::new(1, 1);
+        let slot = limiter.admit().await.slot;
+        let mut session = Box::pin(serve(path, before, &current, &server, (peer, addr), &slot));
+        let mut got = [0; 4];
+        let arrival = async {
+            if udp {
+                dest.set_nonblocking(true).unwrap();
+                let dest = tokio::net::UdpSocket::from_std(dest.try_clone().unwrap()).unwrap();
+                dest.recv(&mut got).await.unwrap();
+                return None;
+            }
+            let mut site = tcp.accept().await.unwrap().0;
+            site.read_exact(&mut got).await.unwrap();
+            Some(site)
+        };
+        let _site = tokio::select! {
+            () = &mut session => panic!("{path}: the session ended early"),
+            site = arrival => site,
+        };
+        assert_eq!((&got, limiter.slots().strangers()), (b"ping", 0));
+        limiter.keep_only(&after.config.users);
+        let goes_on = tokio::time::timeout(Duration::from_millis(100), &mut session)
+            .await
+            .is_err();
+        drop(session);
+        drop(server);
+        if !goes_on {
+            let end = client.read_to_end(&mut Vec::new()).await.unwrap_err();
+            assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
+        }
+        goes_on
+    }
+
+    /// Removing a user locks them out, also of what they have open.
+    #[tokio::test]
+    async fn a_reload_ends_the_connections_of_removed_users_only() {
+        for path in ["reality", "ktls"] {
+            for command in [Command::Tcp, Command::Udp] {
+                let before = || only(path, ALICE, "0a", true);
+                assert!(survives(path, command, before(), only(path, ALICE, "0a", false)).await);
+                assert!(!survives(path, command, before(), only(path, BOB, "0a", true)).await);
+                // A short id is part of the login on one path only.
+                let renewed = survives(path, command, before(), only(path, ALICE, "0b", true)).await;
+                assert_eq!(renewed, path == "ktls");
+            }
+        }
     }
 
     /// Clients open tunnels ahead of use, so a reload can fall between the

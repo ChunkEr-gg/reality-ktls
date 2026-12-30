@@ -85,7 +85,7 @@ reality-ktls share alice --format xray                      # an outbound for Xr
 - **REALITY** accepts a UUID only together with its own short ID. By default that is derived
   from the server's key and the UUID. **kTLS** has no short ID: the UUID is enough.
 - A new short ID therefore ends a user's REALITY access, but not their kTLS access. To
-  lock somebody out, remove the user.
+  lock somebody out, remove the user and reload. That also ends their open connections.
 - `--address` is needed unless `public_address` is set. `--port` is for clients that dial
   another port than the first one the server listens on, and `--sni` chooses among several names.
 - A link for a self-signed certificate does not include its pin (`pinnedPeerCertSha256`).
@@ -190,8 +190,10 @@ sudo systemctl reload reality-ktls
 sudo reality-ktls reload -c /etc/reality-ktls/config.toml   # the same, and reports the result
 ```
 
-A reload keeps connections. Everything takes effect except `listen` and `metrics_listen`,
-which need a restart. If the new configuration is not valid, the old one stays.
+A reload keeps connections, except those of users who are gone or have a new UUID or, with
+REALITY, a new short ID. An open connection goes on with the other settings it started with.
+Everything takes effect except `listen` and `metrics_listen`, which need a restart. If the
+new configuration is not valid, the old one stays.
 
 `reload` finds the service that runs with that configuration file and leaves all others
 alone. If the result cannot be confirmed, look for `reloaded` or `reload_failed` in the log.

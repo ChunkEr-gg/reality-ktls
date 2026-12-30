@@ -267,10 +267,24 @@ uuid = "{uuid}"
         reload("rejected")
         # A rejected reload must leave the old generation serving.
         assert subprocess.check_output(request) == b"standalone round trip"
+        # What is open stays open over a reload, as long as its user does.
+        held = stack.enter_context(socket.create_connection(("127.0.0.1", socks), timeout=5))
+        held.sendall(b"\5\1\0\5\1\0\1\x7f\0\0\1" + origin.server_port.to_bytes(2, "big") + b"GET / HTTP/1.1\r\n")
+        with held.makefile("rb", buffering=0) as answer:
+            assert answer.read(2) == b"\5\0" and answer.read(10)[:2] == b"\5\0"
+        write_config(user, "allow_private_destinations = true\nidle_timeout_secs = 299")
+        reload("applied")
+        held.sendall(b"X-Still: here\r\n")
+        held.settimeout(0.5)
+        with contextlib.suppress(TimeoutError):
+            raise AssertionError(f"the reload ended the connection: {held.recv(1)}")
+        held.settimeout(5)
         # A deferred monitoring change must still install the credential revocation.
         write_config("22222222-2222-4222-8222-222222222222",
                      f'allow_private_destinations = true\nmetrics_listen = "127.0.0.1:{monitor}"')
         reload("applied")
+        with contextlib.suppress(ConnectionResetError):
+            assert held.recv(1) == b"", "a removed user is still connected"
         assert subprocess.run(request, capture_output=True).returncode != 0
         fresh_link = work / "replacement-profile"
         fresh_link.write_bytes(cli("share", "-c", config, "test", "--address", "127.0.0.1"))

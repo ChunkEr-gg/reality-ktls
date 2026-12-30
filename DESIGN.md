@@ -587,6 +587,10 @@ stalls or a session ends early.
   users waiting. There is no limit per address. The cover decides how long a silent client
   may stay otherwise: `idle_timeout` counts only from when it has hung up, for a client that
   does not follow. An hour of silence (`COVER_SILENCE`) ends a relay whose cover never does.
+- Removed users: the limiter also knows the login of each connection (UUID, and the
+  short id with REALITY). Once a reload has published the new settings, `keep_only` ends
+  the sessions whose login no longer exists. A session tells its login before it looks
+  the user up, so a reload in between either refuses the request or ends the session.
 - System resolver (`dns.rs`): at most 64 `getaddrinfo` calls at once, each holding its
   permit on the blocking pool until it returns (a timed-out lookup still counts until
   the libc call ends). Past that, a lookup fails at once (`dns_resolver_busy`).

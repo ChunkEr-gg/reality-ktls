@@ -1,6 +1,6 @@
 //! Listener, ClientHello router, shared state, reload.
 
-mod limiter;
+pub mod limiter;
 mod monitor;
 
 use std::net::SocketAddr;
@@ -358,7 +358,13 @@ pub async fn serve(
                             crate::log!(2, "reload_handshakes", max = max);
                         }
                         // Release the lock before freeing the old generation's user tables.
-                        let _retired = std::mem::replace(&mut *write(&current), Arc::new(new));
+                        let new = Arc::new(new);
+                        let _retired = std::mem::replace(&mut *write(&current), Arc::clone(&new));
+                        // After that: who logs in from now on is judged by the new settings.
+                        let ended = limiter.keep_only(&new.config.users);
+                        if ended > 0 {
+                            crate::log!(2, "reload_users_removed", connections = ended);
+                        }
                         crate::log!(2, "reloaded");
                         net::Reload::Applied
                     }
@@ -751,7 +757,7 @@ async fn handle(worker: &WorkerState, shared: Arc<Shared>, sock: &mut TcpStream,
             match result {
                 Ok(est) => {
                     let local = sock.local_addr().unwrap_or(peer);
-                    run::run_ktls(shared, current, sock, est, peer, local, || slot.logged_in()).await;
+                    run::run_ktls(shared, current, sock, est, peer, local, slot).await;
                 }
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
             }
@@ -764,10 +770,7 @@ async fn handle(worker: &WorkerState, shared: Arc<Shared>, sock: &mut TcpStream,
             };
             drop(hello);
             match outcome {
-                Outcome::Established(est) => {
-                    slot.logged_in();
-                    run::run_reality(shared, current, sock, est).await;
-                }
+                Outcome::Established(est) => run::run_reality(shared, current, sock, est, slot).await,
                 Outcome::Fallback(cover) => splice_cover(&shared, sock, cover).await,
                 Outcome::Closed => net::set_linger_zero(sock),
             }

@@ -1,18 +1,19 @@
 //! How many connections and handshakes there may be at once, and who makes way
 //! when that is not enough.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
+use crate::config::User;
 use crate::util::lock;
 
 /// How long a stranger may keep its slot when others wait for one. A login takes
 /// two or three round trips, and this leaves time to send a lost packet again.
-pub(super) const TIME_TO_LOG_IN: Duration = Duration::from_secs(2);
+pub const TIME_TO_LOG_IN: Duration = Duration::from_secs(2);
 
 /// Admission control: one limit for the life of the process, resized in place
 /// on reload.
@@ -27,20 +28,22 @@ pub(super) const TIME_TO_LOG_IN: Duration = Duration::from_secs(2);
 /// strangers have a share of the slots, and when there is no slot for the next,
 /// the one that has been here longest makes way. A flood of them then costs a
 /// user a short wait, and whoever has logged in stays.
-pub(super) struct Limiter {
+pub struct Limiter {
     state: std::sync::Mutex<Slots>,
     /// Those who wait, first come, first served. Only the first looks at `freed`.
     line: tokio::sync::Mutex<()>,
     freed: Notify,
 }
 
-pub(super) struct Slots {
-    pub(super) max: usize,
-    pub(super) used: usize,
+pub struct Slots {
+    pub max: usize,
+    pub used: usize,
     /// How many slots strangers may have.
     share: usize,
     /// Those who have not logged in, by number: the one here longest is first.
     strangers: BTreeMap<u64, Stranger>,
+    /// Those who have said who they are.
+    logins: HashMap<u64, (Login, oneshot::Sender<()>)>,
     next: u64,
 }
 
@@ -50,26 +53,34 @@ struct Stranger {
     leave: Option<oneshot::Sender<()>>,
 }
 
+/// What a connection was let in with.
+pub struct Login {
+    pub uuid: [u8; 16],
+    /// `None` on a kTLS domain, where the UUID is enough.
+    pub short_id: Option<[u8; 8]>,
+}
+
 impl Slots {
-    pub(super) fn strangers(&self) -> usize {
+    pub fn strangers(&self) -> usize {
         self.strangers.len()
     }
 
     /// Whether the next connection gets a slot, if need be from a stranger.
-    pub(super) fn has_room(&self) -> bool {
+    pub fn has_room(&self) -> bool {
         self.used - self.strangers.len() < self.max
     }
 }
 
 impl Limiter {
     /// `share`: how many of the `max` slots strangers may have.
-    pub(super) fn new(max: usize, share: usize) -> Arc<Self> {
+    pub fn new(max: usize, share: usize) -> Arc<Self> {
         Arc::new(Limiter {
             state: std::sync::Mutex::new(Slots {
                 max,
                 used: 0,
                 share,
                 strangers: BTreeMap::new(),
+                logins: HashMap::new(),
                 next: 0,
             }),
             line: tokio::sync::Mutex::new(()),
@@ -77,13 +88,13 @@ impl Limiter {
         })
     }
 
-    pub(super) fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+    pub fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
         lock(&self.state)
     }
 
     /// Changes the limits; true if the first changed. Connections over a lowered
     /// limit keep running; none is admitted until the count is under it.
-    pub(super) fn resize(&self, max: usize, share: usize) -> bool {
+    pub fn resize(&self, max: usize, share: usize) -> bool {
         let old = {
             let mut s = self.slots();
             s.share = share;
@@ -94,7 +105,7 @@ impl Limiter {
     }
 
     /// Waits until a slot is available. Only the caller can cancel this wait.
-    pub(super) async fn admit(self: &Arc<Self>) -> Admission {
+    pub async fn admit(self: &Arc<Self>) -> Admission {
         let _turn = self.line.lock().await;
         loop {
             // Register before checking to avoid missing a release.
@@ -112,7 +123,7 @@ impl Limiter {
     }
 
     /// A slot if one is free now, without waiting.
-    pub(super) fn try_admit(self: &Arc<Self>) -> Option<Admission> {
+    pub fn try_admit(self: &Arc<Self>) -> Option<Admission> {
         let _turn = self.line.try_lock().ok()?;
         self.take()
     }
@@ -157,29 +168,49 @@ impl Limiter {
         None
     }
 
+    /// Ends the connections whose login is not good for any of `users`. How many.
+    pub fn keep_only(&self, users: &[User]) -> usize {
+        let users: HashMap<_, _> = users.iter().map(|u| (u.uuid, u.short_id)).collect();
+        let is_good = |login: &Login| {
+            let short_id = users.get(&login.uuid);
+            short_id.is_some_and(|now| login.short_id.is_none_or(|then| then == *now))
+        };
+        let mut slots = self.slots();
+        let gone = slots.logins.extract_if(|_, (login, _)| !is_good(login));
+        gone.filter_map(|(_, (_, end))| end.send(()).ok()).count()
+    }
+
     #[cfg(test)]
-    pub(super) fn available(&self) -> usize {
+    pub fn available(&self) -> usize {
         let s = self.slots();
         s.max.saturating_sub(s.used)
     }
 }
 
 /// A slot, and the word that somebody else needs it.
-pub(super) struct Admission {
-    pub(super) slot: Slot,
+pub struct Admission {
+    pub slot: Slot,
     /// `Ok` when this stranger has to make way, `Err` once it has logged in.
-    pub(super) asked: oneshot::Receiver<()>,
+    pub asked: oneshot::Receiver<()>,
 }
 
 /// One admitted connection's place under the limit.
-pub(super) struct Slot {
+pub struct Slot {
     limiter: Arc<Limiter>,
     id: u64,
 }
 
 impl Slot {
+    /// Resolves to `Ok` when a reload takes this login away. Ask before looking
+    /// the user up in the settings in force: then no reload falls in between.
+    pub fn until_removed(&self, login: Login) -> oneshot::Receiver<()> {
+        let (end, removed) = oneshot::channel();
+        self.limiter.slots().logins.insert(self.id, (login, end));
+        removed
+    }
+
     /// Its owner has logged in: it leaves the strangers' share and stays.
-    pub(super) fn logged_in(&self) {
+    pub fn logged_in(&self) {
         self.limiter.slots().strangers.remove(&self.id);
         self.limiter.freed.notify_waiters();
     }
@@ -191,6 +222,7 @@ impl Drop for Slot {
             let mut s = self.limiter.slots();
             s.used -= 1;
             s.strangers.remove(&self.id);
+            s.logins.remove(&self.id);
         }
         self.limiter.freed.notify_waiters();
     }
