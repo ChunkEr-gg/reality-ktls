@@ -522,6 +522,10 @@ def check_screen(stack, work, binary, pin, user):
             asked = len(screen.output)
             screen.press("n")
             eventually(lambda: "Password: " in screen.output[asked:], "nobody asks for the password")
+            # Any program of the user could take a path to the client or the helper for itself.
+            listening = [line for line in Path("/proc/net/unix").read_text().splitlines()[1:]
+                         if int(line.split()[3], 16) & 0x10000]
+            assert not listening, listening
             screen.press(text)
         else:
             screen.press("n")

@@ -225,6 +225,8 @@ Things to know:
 On Linux:
 
 - It needs `/dev/net/tun`, `ip` and `sudo`.
+- If your `sudo` has the option `log_input`, the client cannot talk to its helper. Make an
+  exception for the client in `sudoers`: `Defaults!/path/to/northstar-client !log_input`.
 - **Firewalls:** if one drops what comes from the device, the client says so and stops. With
   `ufw`, run `sudo ufw allow in on northstar0`.
 - With a caching resolver on your own machine other than systemd-resolved, names that go

@@ -4,15 +4,19 @@
 //! The helper makes the device and hands it over. Then it has the system use
 //! the device or not, as the client says. It undoes everything once the
 //! client is gone, however that came about.
+//!
+//! Its standard input is the connection to the client. A socket with a path
+//! would be open to every program of the user, and one of them could take the
+//! place of the client while the user types the password.
 
 use std::io::{self, BufRead as _, BufReader, Write as _};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::signal::unix::{SignalKind, signal};
@@ -23,33 +27,38 @@ use super::{Setup, device, network};
 use crate::client::config_dir;
 use crate::client::programs::{self, Runner};
 use crate::net::close_on_exec;
-use crate::util::{SYSTEM_PATH, checked, is_root, lock, private_dir, utility_thread};
+use crate::util::{SYSTEM_PATH, checked, is_root, lock, utility_thread};
 
-/// After `client` on the command line. The path of a socket follows.
+/// After `client` on the command line.
 pub const COMMAND: &str = "tun-helper";
 /// After that, if it is the helper itself and not what `sudo` waits for.
 const STAY: &str = "stay";
-
-/// The name of the socket in its directory.
-const SOCKET: &str = "helper";
 
 const MAC: bool = cfg!(target_os = "macos");
 const PROMPT: &str = "The TUN device needs the rights of an administrator.\nPassword of %p: ";
 /// How long the helper may take to come, and then for each request. A Mac
 /// runs a program or two for each of its network services.
-const ARRIVAL: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(60);
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let start: fn(&str) -> _ = match args {
-        [_] => detach,
-        [_, stay] if stay == STAY => serve,
+    let start: fn(UnixStream) -> _ = match args {
+        [] => detach,
+        [stay] if stay == STAY => serve,
         _ => return Err("only the client itself starts its helper".into()),
     };
     if !is_root() {
         return Err("this needs the rights of an administrator".into());
     }
-    start(&args[0])
+    start(client_at(io::stdin())?)
+}
+
+/// What the client gave to the helper as its standard input.
+fn client_at(stdin: impl AsFd) -> Result<UnixStream, String> {
+    let client = stdin.as_fd().try_clone_to_owned().map(UnixStream::from);
+    // `sudo` puts a pipe in between if it is to write down what goes through.
+    client
+        .and_then(|client| client.peer_addr().map(|_| client))
+        .map_err(|_| "The helper has no connection to the client. Does sudo have the option log_input?".into())
 }
 
 /// Undoes what a client left behind on a Mac that lost its power, or whose
@@ -66,14 +75,14 @@ pub fn recover() -> Result<bool, String> {
 
 /// Starts the helper apart from the terminal, whose end or Ctrl+C must not
 /// keep it from cleaning up. `sudo` need not wait for it.
-fn detach(socket: &str) -> Result<(), String> {
+fn detach(client: UnixStream) -> Result<(), String> {
     let mut helper = Command::new(crate::update::running_program()?);
     helper
-        .args(["client", COMMAND, socket, STAY])
+        .args(["client", COMMAND, STAY])
         .current_dir("/")
         .env_clear()
         .env("PATH", SYSTEM_PATH)
-        .stdin(Stdio::null())
+        .stdin(OwnedFd::from(client))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: `setsid` may be called between fork and exec.
@@ -86,9 +95,8 @@ fn detach(socket: &str) -> Result<(), String> {
         .map_err(|e| format!("could not start the helper: {e}"))
 }
 
-fn serve(socket: &str) -> Result<(), String> {
+fn serve(mut client: UnixStream) -> Result<(), String> {
     utility_thread();
-    let mut client = UnixStream::connect(socket).map_err(|e| format!("{socket}: {e}"))?;
     let make = || {
         let (device, name) = device::create().map_err(|e| format!("The system gives no TUN device: {e}"))?;
         let takeover = Takeover::new(programs::system(), name.clone(), MAC, Path::new("/"))?;
@@ -252,14 +260,11 @@ impl Link {
     /// Starts the helper. If that takes a password, `sudo` asks for it on
     /// the terminal, or this fails if it `may_ask` nothing.
     pub fn open(may_ask: bool) -> Result<Self, String> {
-        let failed = |e: io::Error| format!("Could not wait for the helper: {e}");
-        let (dir, listener) = meeting_place().map_err(failed)?;
-        start(&dir.path().join(SOCKET), may_ask)?;
-        let stream = accept(&listener).map_err(|e| match e.kind() {
-            io::ErrorKind::TimedOut => "The helper of the client did not come.".into(),
-            _ => failed(e),
-        })?;
-        let (words, device) = take_over(&stream).map_err(failed)?;
+        let failed = |e: io::Error| format!("Could not start the helper: {e}");
+        let (stream, its) = UnixStream::pair().map_err(failed)?;
+        stream.set_read_timeout(Some(PATIENCE)).map_err(failed)?;
+        start(its, may_ask)?;
+        let (words, device) = take_over(&stream).map_err(silent)?;
         match device {
             Some(device) => Ok(Self::new(stream, device, words, MAC, programs::system(), config_dir())),
             None => Err(match words.strip_prefix(ERROR) {
@@ -368,16 +373,19 @@ impl Link {
 
 const GONE: &str = "The helper of the client is gone.";
 
+fn silent(e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "The helper of the client does not answer.".into(),
+        _ => GONE.into(),
+    }
+}
+
 impl Helper {
     fn ask(&mut self, request: &str) -> Result<(), String> {
-        let failed = |e: io::Error| match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "The helper of the client does not answer.".into(),
-            _ => GONE.to_string(),
-        };
         let request = format!("{request}\n");
-        self.stream.get_mut().write_all(request.as_bytes()).map_err(failed)?;
+        self.stream.get_mut().write_all(request.as_bytes()).map_err(silent)?;
         let mut answer = String::new();
-        self.stream.read_line(&mut answer).map_err(failed)?;
+        self.stream.read_line(&mut answer).map_err(silent)?;
         match answer.trim_end() {
             "ok" => Ok(()),
             answer => Err(answer.strip_prefix(ERROR).unwrap_or(GONE).into()),
@@ -385,7 +393,8 @@ impl Helper {
     }
 }
 
-fn start(socket: &Path, may_ask: bool) -> Result<(), String> {
+/// Returns once the helper runs, and has `client`, on its own.
+fn start(client: UnixStream, may_ask: bool) -> Result<(), String> {
     let program = crate::update::running_program()?;
     let mut command = if is_root() {
         Command::new(program)
@@ -399,7 +408,8 @@ fn start(socket: &Path, may_ask: bool) -> Result<(), String> {
         sudo.arg("--").arg(program);
         sudo
     };
-    command.args(["client", COMMAND]).arg(socket);
+    // `sudo` reads the password from the terminal, not from here.
+    command.args(["client", COMMAND]).stdin(OwnedFd::from(client));
     let failed = |e| format!("Could not start the helper with sudo: {e}");
     if may_ask && !is_root() {
         // What went wrong is on the terminal already.
@@ -408,37 +418,11 @@ fn start(socket: &Path, may_ask: bool) -> Result<(), String> {
             false => Err("The TUN device needs the rights of an administrator.".into()),
         };
     }
-    let output = command.stdin(Stdio::null()).output().map_err(failed)?;
+    let output = command.output().map_err(failed)?;
     let error = String::from_utf8_lossy(&output.stderr);
     match output.status.success() {
         true => Ok(()),
         false => Err(error.lines().last().unwrap_or(GONE).trim().into()),
-    }
-}
-
-/// Where the helper comes to, in a directory that goes away with the first of
-/// these. Nobody else can enter it.
-fn meeting_place() -> io::Result<(tempfile::TempDir, UnixListener)> {
-    let dir = private_dir(&std::env::temp_dir(), "northstar-")?;
-    let listener = UnixListener::bind(dir.path().join(SOCKET))?;
-    Ok((dir, listener))
-}
-
-fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
-    listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + ARRIVAL;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                // A Mac passes that on.
-                stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(PATIENCE))?;
-                return Ok(stream);
-            }
-            Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
-            Err(_) if Instant::now() > deadline => return Err(io::ErrorKind::TimedOut.into()),
-            Err(_) => std::thread::sleep(Duration::from_millis(5)),
-        }
     }
 }
 
@@ -449,7 +433,6 @@ pub mod tests {
     use crate::client::programs::NETWORKSETUP;
     use std::fs::File;
     use std::io::Read as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::mpsc;
 
     fn link(stream: UnixStream, device: UnixStream) -> Link {
@@ -495,12 +478,19 @@ pub mod tests {
         while !commands.recv_timeout(wait).expect(what).contains(what) {}
     }
 
-    /// Whoever comes first hands over the device.
     #[test]
-    fn only_the_helper_can_come_to_the_meeting_place() {
-        let (dir, _listener) = meeting_place().unwrap();
-        let mode = dir.path().metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
+    fn the_helper_finds_the_client_at_its_standard_input() {
+        let (ours, its) = UnixStream::pair().unwrap();
+        client_at(its).unwrap().write_all(b"hello").unwrap();
+        let mut text = String::new();
+        (&ours).read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hello");
+
+        // As with `log_input`, and as without a client.
+        let (pipe, _end) = io::pipe().unwrap();
+        for other in [OwnedFd::from(pipe), File::open("/dev/null").unwrap().into()] {
+            assert!(client_at(other).unwrap_err().contains("log_input"));
+        }
     }
 
     #[test]
@@ -624,10 +614,10 @@ pub mod tests {
 
     #[test]
     fn nobody_else_starts_it() {
-        assert!(run(&[]).is_err());
-        assert!(run(&["a".into(), "b".into()]).is_err());
+        assert!(run(&["a".into()]).is_err());
+        assert!(run(&[STAY.into(), "b".into()]).is_err());
         if !is_root() {
-            for args in [&["/nonexistent".into()][..], &["/nonexistent".into(), STAY.into()]] {
+            for args in [&[][..], &[STAY.into()]] {
                 assert!(run(args).unwrap_err().contains("administrator"));
             }
         }
