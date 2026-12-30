@@ -32,7 +32,7 @@ use device::Device;
 use names::{Names, Reply};
 use nat::{Ends, Nat};
 use packet::{Head, Kind};
-use resolver::{DNS, MAX_QUESTIONS, PATIENCE, ask_network, is_resolver, public};
+use resolver::{DNS, MAX_QUESTIONS, PATIENCE, ask_network, by_datagram, is_resolver, public};
 
 mod device;
 pub mod helper;
@@ -354,10 +354,7 @@ impl<'a> Stack<'a> {
     }
 
     fn take_question(&mut self, app: SocketAddr, site: SocketAddr, question: &[u8]) {
-        let network = around::current().map(|around| around.outside());
-        let domains = network.as_ref().map_or(&[][..], |outside| &outside.network.domains);
-        let reply = names::reply(question, &mut self.shared.names(), &self.proxy.routes, domains);
-        match reply {
+        match resolver::reply(question, &self.shared, &self.proxy.routes) {
             Some(Reply::Message(answer)) => answer_app(&self.shared.device, app, site, &answer),
             Some(reply @ (Reply::Network | Reply::Direct)) => {
                 let Ok(permit) = Arc::clone(&self.questions).try_acquire_owned() else {
@@ -366,7 +363,7 @@ impl<'a> Stack<'a> {
                 let (shared, question) = (Arc::clone(&self.shared), question.to_vec());
                 tokio::task::spawn_local(async move {
                     let _permit: OwnedSemaphorePermit = permit;
-                    if let Ok(answer) = ask_network(question, reply == Reply::Direct).await {
+                    if let Ok(answer) = ask_network(question, reply == Reply::Direct, by_datagram).await {
                         answer_app(&shared.device, app, site, &answer);
                     }
                 });
@@ -440,11 +437,7 @@ pub async fn session(sock: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> i
     };
     let _port = Port(shared, peer);
     if is_resolver(ends.site) {
-        let proxy = LocalProxy {
-            routes: Arc::default(),
-            ..proxy.clone()
-        };
-        return proxy.connect(sock, ends.app, Vec::new(), TcpReply::Tun, public()).await;
+        return resolver::serve(sock, ends.app, shared, proxy).await;
     }
     let Some(dest) = shared.destination(ends.site) else {
         crate::net::set_linger_zero(&sock);
@@ -727,6 +720,55 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn who_asks_over_a_connection_gets_the_same_answers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_system, shared) = device();
+        let routes = rules(&["blocked.test"], &[]);
+        let proxy = proxy(loopback_profile(), ClientOptions::default(), routes, &shared);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = TcpStream::connect(listener.local_addr().unwrap());
+        let (app, accepted) = tokio::join!(connect, listener.accept());
+        let mut app = app.unwrap();
+        let ends = Ends {
+            app: at(APP),
+            site: at("198.18.0.2:53"),
+        };
+        let port = shared
+            .nat(SocketAddr::new(PEERS[0], 0))
+            .port(ends, true, Instant::now())
+            .unwrap();
+        let ask = async {
+            let mut questions = Vec::new();
+            for (name, kind) in [("Example.com", 1), ("blocked.test", 16)] {
+                let question = names::tests::question(name, kind);
+                questions.extend_from_slice(&(question.len() as u16).to_be_bytes());
+                questions.extend_from_slice(&question);
+            }
+            // As they come, not one by one.
+            let (first, rest) = questions.split_at(1);
+            app.write_all(first).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            app.write_all(rest).await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                let mut answer = vec![0; app.read_u16().await.unwrap().into()];
+                app.read_exact(&mut answer).await.unwrap();
+                answers.push(answer);
+            }
+            assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+            answers
+        };
+        let session = session(accepted.unwrap().0, SocketAddr::new(PEERS[0], port), &proxy);
+        let (ended, answers) = tokio::join!(session, ask);
+        ended.unwrap();
+        // Before the 11 bytes of the OPT record.
+        let ip = *answers[0][..answers[0].len() - 11].last_chunk::<4>().unwrap();
+        assert_eq!(shared.names().name(ip.into()), Some("example.com"));
+        assert_eq!(answers[1][3] & 15, 3, "no such name");
     }
 
     #[tokio::test]

@@ -215,8 +215,8 @@ Things to know:
   neither TCP nor UDP. `ping` gets no answer.
 - **Open connections** break when you switch it on or off. Apps connect again.
 - **Rules for names** cannot apply to apps that look names up themselves, by encrypted DNS or
-  by DNS over TCP. The client sees only an address then. Firefox is told not to do that,
-  unless you chose it yourself.
+  over TCP at a resolver that is not the one of your system. The client sees only an address
+  then. Firefox is told not to do that, unless you chose it yourself.
 - **Another VPN** that already takes all traffic is left alone, and the client says so.
 - **Changing networks** is noticed within a second or two, on macOS within 15 at most.
   Connections of the old network end then, so that apps connect again instead of waiting for

@@ -90,6 +90,19 @@ def serve(sock, answer):
             sock.sendto(answer(data, peer), peer)
 
 
+def serve_over_tcp(listener, answer):
+    """Answers who asks over a connection."""
+    def talk(conn, peer):
+        with conn, contextlib.suppress(OSError, struct.error), conn.makefile("rb") as file:
+            while True:
+                size, = struct.unpack("!H", file.read(2))
+                reply = answer(file.read(size), peer)
+                conn.sendall(struct.pack("!H", len(reply)) + reply)
+
+    while True:
+        spawn(talk, *listener.accept())
+
+
 def resolver(address, names, asked):
     """Answers with these addresses, and says who it is if asked for a text."""
     def answer(question, _):
@@ -126,9 +139,9 @@ def world(asked):
             while data := conn.recv(65536):
                 conn.sendall(data)
 
-    for router in ROUTERS:
-        spawn(serve, udp(router, 53), resolver(router, LIES, asked))
-    spawn(serve, udp(PUBLIC, 53), resolver(PUBLIC, TRUTH, asked))
+    for address, names in [(router, LIES) for router in ROUTERS] + [(PUBLIC, TRUTH)]:
+        spawn(serve, udp(address, 53), resolver(address, names, asked))
+        spawn(serve_over_tcp, socket.create_server((address, 53)), resolver(address, names, asked))
     for address in (DIRECT, SITE, BLOCKED, OFFICE, SITE_V6, ROUTERS[0]):
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
         spawn(greet, socket.create_server((address, ECHO), family=family))
@@ -178,11 +191,23 @@ def tie(sock, device):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
 
 
-def question(name, kind, server, limit=5, device=None):
-    """Asks a resolver itself, as `dig` does."""
+def packed(name, kind):
     packet = struct.pack("!6H", 77, 0x100, 1, 0, 0, 0)
     packet += b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
-    packet += b"\0" + struct.pack("!HH", kind, 1)
+    return packet + b"\0" + struct.pack("!HH", kind, 1)
+
+
+def questions_over_tcp(server, *questions):
+    """Asks all of this at once over one connection, as `getaddrinfo` can."""
+    packets = [packed(name, kind) for name, kind in questions]
+    with socket.create_connection((server, 53), 5) as sock, sock.makefile("rb") as file:
+        sock.sendall(b"".join(struct.pack("!H", len(packet)) + packet for packet in packets))
+        return [file.read(*struct.unpack("!H", file.read(2))) for _ in packets]
+
+
+def question(name, kind, server, limit=5, device=None):
+    """Asks a resolver itself, as `dig` does."""
+    packet = packed(name, kind)
     with udp("0.0.0.0", 0) as sock:
         if device:
             tie(sock, device)
@@ -338,6 +363,12 @@ def home(work, binary, pin, user):
         assert PUBLIC.encode() in question("site.test", TXT, "9.9.9.9")
         assert ROUTERS[0].encode() in question("direct.test", TXT, ROUTERS[0])
         assert question("site.test", AAAA, ROUTERS[0])[6:8] == b"\0\0", "there are no placeholders for IPv6"
+        for asks in (ROUTERS[0], "198.18.0.2"):
+            site, text, blocked, direct = questions_over_tcp(
+                asks, ("site.test", A), ("site.test", TXT), ("blocked.test", TXT), ("direct.test", TXT))
+            assert site[-4:-2] in (b"\xc6\x12", b"\xc6\x13"), f"no placeholder but {site[-4:]}"
+            assert PUBLIC.encode() in text and ROUTERS[0].encode() in direct, (text, direct)
+            assert blocked[3] & 15 == 3, "there is no such name"
         names = {tuple(line.split()[:2]) for line in asked.read_text().splitlines()}
         assert (PUBLIC, "site.test") in names and (ROUTERS[0], "direct.test") in names, names
         nearby = {name for address, name in names if address != PUBLIC}
