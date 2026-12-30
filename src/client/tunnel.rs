@@ -14,12 +14,14 @@ use tokio::time::{Instant, timeout_at};
 
 use super::around;
 use super::flows::{Open, written};
+use super::forward;
 use super::pool::Dialer;
 use super::profile::{ClientOptions, Profile, Transport};
 use super::reality;
 use super::socks::{self, AnswerBatch, Answers, Destination, UdpRequest};
 use super::stats::ClientStats;
 use crate::arrivals::{Arrivals, Room};
+use crate::http1::Body;
 use crate::ktls::sol;
 use crate::reality::cover::RecReader;
 use crate::session::ctx::Activity;
@@ -41,7 +43,8 @@ const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
 pub enum TcpReply {
     Socks5,
     HttpConnect,
-    HttpForward,
+    /// With what is still to come of the request.
+    HttpForward(Body),
     /// The app is connected already, as far as it knows.
     Tun,
 }
@@ -60,7 +63,7 @@ impl TcpReply {
     pub(super) fn protocol(self) -> &'static str {
         match self {
             TcpReply::Socks5 => "SOCKS5",
-            TcpReply::HttpConnect | TcpReply::HttpForward => "HTTP",
+            TcpReply::HttpConnect | TcpReply::HttpForward(_) => "HTTP",
             TcpReply::Tun => "TUN",
         }
     }
@@ -69,7 +72,7 @@ impl TcpReply {
         match self {
             TcpReply::Socks5 => socks::reply(local, 0, None).await,
             TcpReply::HttpConnect => local.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await,
-            TcpReply::HttpForward | TcpReply::Tun => Ok(()),
+            TcpReply::HttpForward(_) | TcpReply::Tun => Ok(()),
         }
     }
 
@@ -543,7 +546,10 @@ impl Opened {
             tx.release_kernel();
         }
         let Job {
-            local, initial, flow, ..
+            local,
+            initial,
+            reply,
+            flow,
         } = job;
         let unanswered = |until| {
             if answered.get() {
@@ -555,7 +561,7 @@ impl Opened {
             )
         };
         let r = tokio::select! {
-            r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, flow, vision, std::mem::take(initial), sent_initial) => r,
+            r = relay_tcp(&sock, local, &mut rx, &mut tx, &sent, answered, &activity, dialer, flow, vision, *reply, std::mem::take(initial), sent_initial) => r,
             () = activity.idle_expired(opts.idle_timeout) => Err(unanswered("within the idle timeout")),
             () = around::left_behind(&sock) => Err(unanswered("before the network changed")),
         };
@@ -579,6 +585,7 @@ async fn relay_tcp<'a>(
     dialer: &Dialer,
     flow: &Open,
     vision: bool,
+    reply: TcpReply,
     initial: Vec<u8>,
     sent_initial: usize,
 ) -> io::Result<()> {
@@ -594,15 +601,22 @@ async fn relay_tcp<'a>(
         flow.received(n);
     };
     let upload = async {
-        // Respect Vision's chunk limit if initial payload came from HTTP forward.
-        let mut rest = &initial[sent_initial..];
-        while !rest.is_empty() {
-            let (chunk, later) = rest.split_at(rest.len().min(tx.max_chunk()));
-            tx.write_chunk(chunk).await?;
-            count(chunk.len());
-            rest = later;
-        }
+        let mut send = async |mut rest: &[u8]| {
+            // Respect Vision's chunk limit.
+            while !rest.is_empty() {
+                let (chunk, later) = rest.split_at(rest.len().min(tx.max_chunk()));
+                tx.write_chunk(chunk).await?;
+                count(chunk.len());
+                rest = later;
+            }
+            Ok(())
+        };
+        send(&initial[sent_initial..]).await?;
         drop(initial);
+        if let TcpReply::HttpForward(body) = reply {
+            forward::rest(local, body, send).await?;
+            return tx.close().await;
+        }
         if tx.send_from(local, &mut Room::default(), count).await? {
             return Ok(());
         }
@@ -613,17 +627,25 @@ async fn relay_tcp<'a>(
     };
 
     let download = async {
+        let forwards = matches!(reply, TcpReply::HttpForward(_));
+        let mut first = Vec::new();
         if vision {
-            let first = read_response(rx).await?;
+            let padded = read_response(rx).await?;
             rx.set_vision(*dialer.uuid());
-            rx.unread(&first)?;
+            rx.unread(&padded)?;
             rx.release_kernel();
-            drop(first);
+        } else if forwards {
+            first = read_response(rx).await?;
         } else {
             // Avoid copying the first payload chunk when not wrapping in Vision.
             read_response_and_forward(rx, local, received).await?;
         }
         answered.set(true);
+        if forwards && !forward::head(rx, &first, local, received).await? {
+            shutdown_write(local);
+            return Ok(());
+        }
+        drop(first);
         loop {
             if rx.raw_drained() {
                 rx.release_splice_buffers();

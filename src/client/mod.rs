@@ -3,6 +3,7 @@
 pub mod around;
 mod direct;
 mod flows;
+mod forward;
 mod hello;
 mod http;
 mod pool;

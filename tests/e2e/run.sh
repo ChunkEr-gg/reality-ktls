@@ -233,6 +233,8 @@ for m in reality:11100 tls:11101 no-vision:11102 firefox:11107 safari:11108; do 
 done
 expect_small curl --disable -sS --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 http://localhost:18080/small.txt \
   && pass "native HTTP proxy forward" || fail "native HTTP proxy forward"
+r=$(python3 -I "$HERE/http_reuse.py" 11105 2>&1) && pass "native HTTP proxy keeps sites apart" \
+  || fail "native HTTP proxy keeps sites apart: $(tail -1 <<< "$r")"
 expect_small curl --disable -sS -k --max-time 30 --noproxy '' --proxy http://127.0.0.1:11105 https://127.0.0.1:18446/small.txt \
   && pass "native HTTP proxy CONNECT" || fail "native HTTP proxy CONNECT"
 want=$(cat www/big.sha256) || exit 2

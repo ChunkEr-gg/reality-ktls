@@ -12,12 +12,13 @@ use super::LocalProxy;
 use super::socks::host_name;
 use super::tunnel::{self, TcpReply};
 use crate::config::split_host_port;
+use crate::http1::{Body, Chunked};
 use crate::session::vless::{Address, Destination};
 
 const MAX_HEAD: usize = 16 * 1024;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Where a request goes, what to send there, and how to tell the app.
+/// Where a request goes, what to send there first, and how to tell the app.
 type Request = (Destination, Vec<u8>, TcpReply);
 
 pub(super) async fn session(mut local: TcpStream, peer: SocketAddr, proxy: &LocalProxy) -> io::Result<()> {
@@ -167,6 +168,11 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
             if skip || content_length.is_some() {
                 return Err(invalid("ambiguous Transfer-Encoding"));
             }
+            // Without this at the end, nobody could tell where the body ends.
+            let last = line[name.len() + 1..].rsplit(',').next().unwrap_or_default();
+            if !last.trim().eq_ignore_ascii_case("chunked") {
+                return Err(invalid("unsupported Transfer-Encoding"));
+            }
             transfer_encoding = true;
         } else if skip || name.eq_ignore_ascii_case("host") {
             continue;
@@ -178,8 +184,28 @@ async fn read_http_request(local: &mut (impl tokio::io::AsyncRead + Unpin)) -> i
     // the connection does not sit open until idle_timeout.
     rewritten.extend(["Host: ", authority, "\r\nConnection: close\r\n\r\n"]);
     let mut rewritten = rewritten.into_bytes();
-    rewritten.extend_from_slice(&buf[head_end..]);
-    Ok(Some((dest, rewritten, TcpReply::HttpForward)))
+    let mut body = if transfer_encoding {
+        Body::Chunked(Chunked::up_to(u64::MAX))
+    } else {
+        Body::Fixed(content_length.unwrap_or(0))
+    };
+    // What came along is part of the body, or of another request.
+    let mut buf = buf[head_end..].to_vec();
+    loop {
+        let malformed = |()| invalid("malformed request body");
+        let (taken, ended) = body.take(&buf).map_err(malformed)?;
+        rewritten.extend(buf.drain(..taken));
+        if ended {
+            body = Body::Fixed(0);
+        }
+        if ended || buf.is_empty() {
+            return Ok(Some((dest, rewritten, TcpReply::HttpForward(body))));
+        }
+        // The rest of a line of a chunked body, which the app is writing.
+        if local.read_buf(&mut buf).await? == 0 {
+            return Ok(None);
+        }
+    }
 }
 
 fn parse_authority(authority: &str, default_port: Option<u16>) -> io::Result<Destination> {
@@ -249,7 +275,7 @@ mod tests {
     /// Where a plain request goes, and what is left of it.
     async fn forwarded(raw: &[u8]) -> (Destination, Vec<u8>) {
         match parse_raw(raw).await.unwrap() {
-            Some((dest, rewritten, TcpReply::HttpForward)) => (dest, rewritten),
+            Some((dest, rewritten, TcpReply::HttpForward(_))) => (dest, rewritten),
             _ => panic!("expected a request to forward"),
         }
     }
@@ -284,6 +310,22 @@ mod tests {
             rewritten,
             b"POST /upload HTTP/1.1\r\nContent-Length: 4\r\nHost: [::1]:8181\r\nConnection: close\r\n\r\n\xffxyz"
         );
+    }
+
+    #[tokio::test]
+    async fn what_comes_after_the_request_is_not_forwarded() {
+        let next = "GET http://other.test/ HTTP/1.1\r\nCookie: secret\r\n\r\n";
+        for (field, body) in [
+            ("X: y", ""),
+            ("Content-Length: 0", ""),
+            ("Content-Length: 4", "body"),
+            ("Transfer-Encoding: chunked", "4\r\nbody\r\n0\r\n\r\n"),
+        ] {
+            let request = format!("POST http://example.org/ HTTP/1.1\r\n{field}\r\n\r\n{body}{next}");
+            let (_, rewritten) = forwarded(request.as_bytes()).await;
+            let end = format!("\r\nConnection: close\r\n\r\n{body}");
+            assert!(rewritten.ends_with(end.as_bytes()), "{field}");
+        }
     }
 
     #[tokio::test]
@@ -325,6 +367,9 @@ mod tests {
             "Content-Length: 2\r\nTransfer-Encoding: chunked",
             "Connection: content-length\r\nContent-Length: 4",
             "Connection: transfer-encoding\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip",
+            "Transfer-Encoding: chunked, gzip",
+            "Transfer-Encoding: chunked\r\n\r\nno size",
         ] {
             assert!(parse_raw(request(fields).as_bytes()).await.is_err(), "{fields}");
         }

@@ -121,6 +121,7 @@ async fn it_needs_no_server() {
                     web.accept().await.unwrap().0
                 });
                 assert_eq!(granted, 0, "{ask:?}");
+                let mut data: Vec<u8> = (0..300 * 1024_u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
                 if let Ask::Forward = ask {
                     let mut head = Vec::new();
                     while !head.ends_with(b"\r\n\r\n") {
@@ -128,8 +129,9 @@ async fn it_needs_no_server() {
                     }
                     let expected = format!("GET / HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
                     assert_eq!(String::from_utf8(head).unwrap(), expected);
+                    // That was all of the request.
+                    data.clear();
                 }
-                let data: Vec<u8> = (0..300 * 1024_u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
                 let (mut up, mut down) = (Vec::new(), Vec::new());
                 // The end of one direction leaves the other one open.
                 tokio::join!(

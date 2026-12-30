@@ -359,7 +359,7 @@ async fn assert_carries_traffic(tunnel: Opened, dialer: &Dialer) {
     let mut job = tunnel::Job {
         local: accepted,
         initial: b"ping".to_vec(),
-        reply: tunnel::TcpReply::HttpForward,
+        reply: tunnel::TcpReply::Tun,
         flow: &Open::new(&dialer.stats, from, "HTTP", dest.clone(), Route::Proxy),
     };
     let mut got = [0; 4];

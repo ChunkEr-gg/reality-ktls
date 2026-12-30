@@ -18,6 +18,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::around::{self, Around};
 use super::flows::Open;
+use super::forward;
 use super::profile::ClientOptions;
 use super::socks::{self, AnswerBatch, Destination};
 use super::tunnel::{self, HE_DELAY, Status, TcpReply};
@@ -25,7 +26,8 @@ use crate::arrivals::Arrivals;
 use crate::ktls::sol;
 use crate::net::DualUdp;
 use crate::session::ctx::Activity;
-use crate::session::stream::{shutdown_write, write_all};
+use crate::session::io::PlainRead;
+use crate::session::stream::{read_some, shutdown_write, write_all};
 use crate::session::vless::{Address, destination};
 
 pub(super) async fn run(
@@ -49,7 +51,7 @@ pub(super) async fn run(
         write_all(&remote, &initial).await?;
         flow.sent(initial.len());
         drop(initial);
-        relay(&local, &remote, flow, opts.idle_timeout).await
+        relay(&local, &remote, reply, flow, opts.idle_timeout).await
     };
     let Err(e) = carried.await else {
         return Ok(());
@@ -109,26 +111,76 @@ async fn lookup(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 
 /// Lasts until both sides are done, or one of them is and nothing comes from
 /// the other one for `idle`.
-async fn relay(local: &TcpStream, remote: &TcpStream, flow: &Open, idle: Duration) -> io::Result<()> {
+async fn relay(local: &TcpStream, remote: &TcpStream, reply: TcpReply, flow: &Open, idle: Duration) -> io::Result<()> {
     let activity = Activity::new();
     let half_closed = Notify::new();
-    let one_way = async |from: &TcpStream, to: &TcpStream, count: &dyn Fn(usize)| {
+    let splice = async |from: &TcpStream, to: &TcpStream, count: &dyn Fn(usize)| {
         crate::net::restore_default_notsent_lowat(to);
-        sol::splice_counted(from, to, &activity, count, &mut Arrivals::prompt()).await?;
+        sol::splice_counted(from, to, &activity, count, &mut Arrivals::prompt()).await
+    };
+    let ended = |to: &TcpStream| {
         shutdown_write(to);
         half_closed.notify_one();
         io::Result::Ok(())
     };
     let (sent, received) = (&|n| flow.sent(n), &|n| flow.received(n));
+    let up = async {
+        if let TcpReply::HttpForward(body) = reply {
+            let send = async |data: &[u8]| {
+                write_all(remote, data).await?;
+                activity.touch();
+                sent(data.len());
+                Ok(())
+            };
+            forward::rest(local, body, send).await?;
+        } else {
+            splice(local, remote, sent).await?;
+        }
+        ended(remote)
+    };
+    let down = async {
+        if let TcpReply::HttpForward(_) = reply {
+            let count = |n| {
+                activity.touch();
+                received(n);
+            };
+            // At its end, there is nothing left to splice either.
+            forward::head(&mut Plain::new(remote), &[], local, count).await?;
+        }
+        splice(remote, local, received).await?;
+        ended(local)
+    };
     let too_late = async {
         half_closed.notified().await;
         activity.touch();
         activity.idle_expired(idle).await;
     };
     tokio::select! {
-        r = async { tokio::try_join!(one_way(local, remote, sent), one_way(remote, local, received)) } => r.map(drop),
+        r = async { tokio::try_join!(up, down) } => r.map(drop),
         () = too_late => Ok(()),
         () = around::left_behind(remote) => Err(io::ErrorKind::ConnectionAborted.into()),
+    }
+}
+
+/// What a site sends, read into a buffer.
+struct Plain<'a> {
+    sock: &'a TcpStream,
+    buf: Vec<u8>,
+}
+
+impl<'a> Plain<'a> {
+    fn new(sock: &'a TcpStream) -> Self {
+        Plain {
+            sock,
+            buf: vec![0; 16 * 1024],
+        }
+    }
+}
+
+impl PlainRead for Plain<'_> {
+    async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
+        let n = read_some(self.sock, &mut self.buf).await?;
+        Ok((n > 0).then_some(&self.buf[..n]))
     }
 }
 
