@@ -180,8 +180,8 @@ search domains and `/etc/hosts` do not apply.
 - A handshake that stands still gives up its slot in the same way.
 - How long a silent stranger stays connected is otherwise up to the cover, not
   `idle_timeout_secs`.
-- With several users, one alone cannot take all Mux sub-sessions of the server: some stay
-  free for the others.
+- With several users, one alone cannot take all Mux sub-sessions of the server, nor all
+  lookups by the system's resolver: some stay free for the others.
 
 ## Reload and restart
 

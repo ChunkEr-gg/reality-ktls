@@ -142,7 +142,7 @@ impl Drop for Sub {
 /// Identity and completion channel held by a running sub-session. Its
 /// share covers the entire worker lifetime, including dial and teardown.
 struct Worker {
-    _share: Share,
+    share: Share,
     id: u16,
     gen_id: u64,
     dl_tx: mpsc::Sender<Msg>,
@@ -454,7 +454,7 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
             let gen_id = st.next_gen.get();
             st.next_gen.set(gen_id + 1);
             let worker = Worker {
-                _share: share,
+                share,
                 id: f.id,
                 gen_id,
                 dl_tx: dl_tx.clone(),

@@ -40,7 +40,7 @@ impl Live {
 /// One of them, given back when this is dropped.
 pub struct Share {
     shares: Arc<Shares>,
-    holder: Holder,
+    pub holder: Holder,
 }
 
 pub struct Refused {

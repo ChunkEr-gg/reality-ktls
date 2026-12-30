@@ -55,7 +55,7 @@ async fn blocked_destinations_are_refused_before_any_connection() {
         ("127.0.0.2", 80),
         ("127.0.0.1", 25),
     ] {
-        let e = o.dial_tcp(host, port, &local).await.unwrap_err();
+        let e = o.dial_tcp(None, host, port, &local).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{host}:{port}");
         assert!(e.to_string().contains("rule"), "{host}:{port}: {e}");
     }
@@ -64,7 +64,7 @@ async fn blocked_destinations_are_refused_before_any_connection() {
         allow_private: true,
         ..OutboundConfig::default()
     });
-    let e = o.dial_tcp("127.0.0.1", 80, &local).await.unwrap_err();
+    let e = o.dial_tcp(None, "127.0.0.1", 80, &local).await.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "the only family is disabled");
 }
 
@@ -175,7 +175,10 @@ async fn a_late_answer_of_the_only_family_allowed_is_waited_for() {
         ..OutboundConfig::default()
     };
     let out = Outbound::new(cfg, crate::dns::tests::resolver(servers));
-    let addrs = out.resolve("a.example", 443, &LocalAddrs::new(), None).await.unwrap();
+    let addrs = out
+        .resolve(None, "a.example", 443, &LocalAddrs::new(), None)
+        .await
+        .unwrap();
     assert_eq!(
         addrs,
         ["[2020:2020:2020:2020:2020:2020:2020:2020]:443".parse().unwrap()]
@@ -196,17 +199,17 @@ async fn matching_destinations_go_through_the_proxy() {
             via_proxy: rules(&["192.0.2.0/24"]),
             ..OutboundConfig::default()
         });
-        let mut s = o.dial_tcp("192.0.2.44", 8443, &local).await.unwrap();
+        let mut s = o.dial_tcp(None, "192.0.2.44", 8443, &local).await.unwrap();
         s.write_all(b"hello").await.unwrap();
         let mut back = [0u8; 5];
         s.read_exact(&mut back).await.unwrap();
         assert_eq!(&back, b"hello");
         assert_eq!(server.await.unwrap(), sa("192.0.2.44:8443"));
         let literal = Address::V4("192.0.2.44".parse().unwrap());
-        let e = o.resolve_udp(&literal, 53, &local, None).await.unwrap_err();
+        let e = o.resolve_udp(None, &literal, 53, &local, None).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "no UDP through the proxy");
         assert!(
-            o.resolve_udp(&Address::V4("198.51.100.1".parse().unwrap()), 53, &local, None)
+            o.resolve_udp(None, &Address::V4("198.51.100.1".parse().unwrap()), 53, &local, None)
                 .await
                 .is_ok(),
             "unmatched: direct"
@@ -446,11 +449,11 @@ async fn active_monitor_is_reserved_even_with_private_egress() {
     let local = LocalAddrs::new();
     for host in ["127.0.0.1", "::ffff:127.0.0.1", "0.0.0.0", "localhost"] {
         // localhost may also resolve to ::1, which is a different endpoint.
-        if let Ok(addrs) = o.resolve(host, 9108, &local, o.cfg.monitor).await {
+        if let Ok(addrs) = o.resolve(None, host, 9108, &local, o.cfg.monitor).await {
             assert!(addrs.iter().all(|a| a.ip() == std::net::Ipv6Addr::LOCALHOST));
         }
     }
-    assert!(o.resolve("127.0.0.1", 9109, &local, o.cfg.monitor).await.is_ok());
+    assert!(o.resolve(None, "127.0.0.1", 9109, &local, o.cfg.monitor).await.is_ok());
 }
 
 #[tokio::test]
@@ -463,7 +466,13 @@ async fn udp_service_can_share_tcp_monitor_port() {
         ..Default::default()
     });
     let result = o
-        .resolve_udp(&Address::Domain("localhost".into()), 9108, &LocalAddrs::new(), None)
+        .resolve_udp(
+            None,
+            &Address::Domain("localhost".into()),
+            9108,
+            &LocalAddrs::new(),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(result, monitor);
@@ -475,7 +484,7 @@ async fn dial_loopback_allowed() {
     let port = lis.local_addr().unwrap().port();
     let accept = tokio::spawn(async move { lis.accept().await.map(|_| ()) });
     let s = allow_private(true)
-        .dial_tcp("127.0.0.1", port, &LocalAddrs::new())
+        .dial_tcp(None, "127.0.0.1", port, &LocalAddrs::new())
         .await
         .unwrap();
     assert!(s.nodelay().unwrap());
@@ -488,7 +497,7 @@ async fn dial_loopback_refused_without_allow_private() {
     let port = lis.local_addr().unwrap().port();
     let o = allow_private(false);
     for host in ["127.0.0.1", "::ffff:127.0.0.1", "[::1]"] {
-        let e = o.dial_tcp(host, port, &LocalAddrs::new()).await.unwrap_err();
+        let e = o.dial_tcp(None, host, port, &LocalAddrs::new()).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{host}");
     }
 }
@@ -496,7 +505,10 @@ async fn dial_loopback_refused_without_allow_private() {
 #[tokio::test]
 async fn dial_own_address_refused_even_if_private_allowed() {
     let local = LocalAddrs::with_addrs(vec!["10.0.0.5".parse().unwrap()]);
-    let e = allow_private(true).dial_tcp("10.0.0.5", 80, &local).await.unwrap_err();
+    let e = allow_private(true)
+        .dial_tcp(None, "10.0.0.5", 80, &local)
+        .await
+        .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
 }
 
@@ -505,12 +517,18 @@ async fn resolve_udp_prefers_family() {
     let l = LocalAddrs::with_addrs(vec![]);
     let o = allow_private(false);
     let a = o
-        .resolve_udp(&Address::V4("1.1.1.1".parse().unwrap()), 53, &l, Some(sa("[::1]:1")))
+        .resolve_udp(
+            None,
+            &Address::V4("1.1.1.1".parse().unwrap()),
+            53,
+            &l,
+            Some(sa("[::1]:1")),
+        )
         .await
         .unwrap();
     assert_eq!(a, sa("1.1.1.1:53"));
     let e = o
-        .resolve_udp(&Address::V4("10.0.0.1".parse().unwrap()), 53, &l, None)
+        .resolve_udp(None, &Address::V4("10.0.0.1".parse().unwrap()), 53, &l, None)
         .await
         .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
@@ -537,9 +555,9 @@ async fn udp_literals_match_the_full_outbound_planner() {
             });
             for address in &addresses {
                 for port in [53, 123] {
-                    let actual = o.resolve_udp(address, port, &local, None).await;
+                    let actual = o.resolve_udp(None, address, port, &local, None).await;
                     let textual = Address::Domain(address.host());
-                    let expected = o.resolve_udp(&textual, port, &local, None).await;
+                    let expected = o.resolve_udp(None, &textual, port, &local, None).await;
                     let result = |r: io::Result<_>| r.map_err(|e| (e.kind(), e.to_string()));
                     assert_eq!(result(actual), result(expected), "{address:?} port {port}");
                 }

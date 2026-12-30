@@ -551,8 +551,8 @@ stalls or a session ends early.
   and `*.localhost` (RFC 6761) resolve directly to loopback on both backends. With no
   servers, the system resolver is used with `system_ttl`, on the absolute name (`host.`).
   It repeats a lost query only after 5 s, so a second lookup
-  starts beside one that has no answer after 1 s, unless half of the 64 lookups allowed
-  at once are taken. The stub resolver uses a random ID and a fresh socket per
+  starts beside one that has no answer after 1 s, unless the user already has half of the
+  lookups they may have at once. The stub resolver uses a random ID and a fresh socket per
   query, checks the question, sends EDNS(0) at 1232 and falls back to TCP on TC. It sends
   an unanswered query again after 400 ms (doubling), and asks the next server as well
   after 1 s of silence, or at once on a failure; the server that answered is asked first
@@ -591,9 +591,12 @@ stalls or a session ends early.
   short id with REALITY). Once a reload has published the new settings, `keep_only` ends
   the sessions whose login no longer exists. A session tells its login before it looks
   the user up, so a reload in between either refuses the request or ends the session.
-- System resolver (`dns.rs`): at most 64 `getaddrinfo` calls at once, each holding its
-  permit on the blocking pool until it returns (a timed-out lookup still counts until
-  the libc call ends). Past that, a lookup fails at once (`dns_resolver_busy`).
+- System resolver (`dns.rs`): at most 128 `getaddrinfo` calls at once, each counted until
+  it returns, even if nobody waits any more. They are shared like the Mux sub-sessions
+  (`shares.rs`): one user gets no more than 64, the next one half of the rest. The
+  client has no users and gets 64. Past that, a lookup fails at once
+  (`dns_resolver_busy`). This is not remembered as an answer, or the user who has too
+  many could keep any name from the others for as long.
   `EAI_NONAME`/`EAI_NODATA`/`EAI_FAMILY`/`EAI_ADDRFAMILY` are negative answers; anything else is a failure.
 - Handshake limit (`server.rs`): a resizable `Limiter` of `max_handshakes`. A slot
   is held from the parsed ClientHello to the end of the REALITY/kTLS handshake (never

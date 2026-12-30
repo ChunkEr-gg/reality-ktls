@@ -404,7 +404,10 @@ async fn tcp_task(
 ) {
     let id = worker.id;
     let result: io::Result<()> = async {
-        let stream = shared.outbound.dial_tcp(&dest.0.host(), dest.1, &shared.local).await?;
+        let stream = shared
+            .outbound
+            .dial_tcp(worker.share.holder, &dest.0.host(), dest.1, &shared.local)
+            .await?;
         let sock = Arc::new(stream);
         let up = async {
             let mut sniff = crate::outbound::BtTcpSniff::new(shared.outbound.block_bittorrent());

@@ -579,7 +579,7 @@ async fn an_idle_udp_sub_session_holds_no_budget() {
     let lease = open_udp(&ctx, None).unwrap();
     let (_end, closed) = oneshot::channel();
     let worker = Worker {
-        _share: take_share(&ctx).unwrap(),
+        share: take_share(&ctx).unwrap(),
         id: 1,
         gen_id: 1,
         dl_tx,

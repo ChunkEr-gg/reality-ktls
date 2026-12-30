@@ -34,6 +34,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::shares::{Holder, Refused, Shares};
+
 /// How long a name that does not exist (or has no addresses) is remembered.
 const NEGATIVE_TTL: Duration = Duration::from_secs(10);
 /// How long a timeout or server failure is remembered.
@@ -41,9 +43,9 @@ const FAILURE_TTL: Duration = Duration::from_secs(2);
 /// `getaddrinfo` calls running at once, process-wide. One cannot be
 /// cancelled: a lookup that times out keeps its blocking thread until the
 /// system resolver gives up, and every worker runtime's blocking pool is
-/// shared with other work. Past this, a lookup fails at once ("resolver
-/// busy") instead of piling more threads behind hung ones.
-const MAX_SYSTEM_LOOKUPS: usize = 64;
+/// shared with other work. Past this, a lookup fails at once instead of
+/// piling more threads behind hung ones. One user gets half of them at most.
+const MAX_SYSTEM_LOOKUPS: usize = 128;
 /// Advertised EDNS(0) UDP payload size (the DNS flag day 2020 value).
 const EDNS_UDP: u16 = 1232;
 const QTYPE_A: u16 = 1;
@@ -117,6 +119,17 @@ impl From<Failure> for io::Error {
 
 type Answer = Result<Arc<[IpAddr]>, Failure>;
 
+/// The one who asks has too many lookups running. That says nothing about the
+/// name, so it is no answer, and nobody else hears of it.
+#[derive(Debug)]
+struct TooMany;
+
+impl From<TooMany> for io::Error {
+    fn from(_: TooMany) -> Self {
+        io::Error::other("too many dns lookups")
+    }
+}
+
 /// One cache entry: filled once, by whichever caller got there first.
 type Slot = Arc<OnceCell<Cached>>;
 
@@ -175,12 +188,19 @@ pub struct Resolver {
     /// Index of the most recently healthy server in `cfg.servers`, so a dead
     /// primary server doesn't stall every subsequent cache miss.
     preferred: AtomicUsize,
+    /// The lookups by the system's resolver.
+    lookups: Arc<Shares>,
 }
 
 impl Resolver {
     pub fn new(cfg: DnsConfig) -> Self {
+        Self::with_lookups(cfg, Arc::clone(system_lookups()))
+    }
+
+    fn with_lookups(cfg: DnsConfig, lookups: Arc<Shares>) -> Self {
         Resolver {
             cfg,
+            lookups,
             cache: RwLock::new(HashMap::new()),
             preferred: AtomicUsize::new(0),
         }
@@ -195,6 +215,16 @@ impl Resolver {
     /// is asked again meanwhile, so that nobody waits when it expires. With
     /// `only`, the other family is neither asked for nor waited for.
     pub async fn lookup(self: &Arc<Self>, host: &str, only: Option<Family>) -> io::Result<Arc<[IpAddr]>> {
+        self.lookup_for(None, host, only).await
+    }
+
+    /// The same for `user`, who gets a share of the lookups.
+    pub async fn lookup_for(
+        self: &Arc<Self>,
+        user: Holder,
+        host: &str,
+        only: Option<Family>,
+    ) -> io::Result<Arc<[IpAddr]>> {
         let host = host.trim_end_matches('.');
         if host.is_empty() {
             return Err(io::Error::from(Failure::NotFound));
@@ -225,18 +255,23 @@ impl Resolver {
         let cached = slot
             // Boxed: its state takes 10 KiB, which every session that looks up
             // a name would keep for as long as it lasts.
-            .get_or_init(|| Box::pin(self.resolve(&key)))
-            .await;
+            .get_or_try_init(|| Box::pin(self.resolve(user, &key)))
+            .await?;
         if cached.claim_refresh() {
-            tokio::spawn(Arc::clone(self).refresh(key.owned(), Arc::clone(&slot)));
+            tokio::spawn(Arc::clone(self).refresh(user, key.owned(), Arc::clone(&slot)));
         }
         cached.answer.clone().map_err(io::Error::from)
     }
 
     /// Replaces the cached answer `old`, unless a newer one has already. If the
     /// new one is missing or only half of one, the old one serves out its TTL.
-    async fn refresh(self: Arc<Self>, key: Question<'static>, old: Slot) {
-        let cached = self.resolve(&key).await;
+    async fn refresh(self: Arc<Self>, user: Holder, key: Question<'static>, old: Slot) {
+        let Ok(cached) = self.resolve(user, &key).await else {
+            if let Some(old) = old.get() {
+                old.refreshing.store(false, Ordering::Relaxed);
+            }
+            return;
+        };
         if cached.answer.is_ok()
             && !cached.partial
             && let Ok(mut map) = self.cache.write()
@@ -270,7 +305,7 @@ impl Resolver {
         s
     }
 
-    async fn resolve(&self, question: &Question<'_>) -> Cached {
+    async fn resolve(&self, user: Holder, question: &Question<'_>) -> Result<Cached, TooMany> {
         let host = question.host.as_ref();
         // RFC 6761: `localhost` and `*.localhost` always resolve to loopback
         // directly, for both system and custom DNS server backends.
@@ -282,11 +317,10 @@ impl Resolver {
                 Some(Family::V4) => &lo[1..],
             };
             let ttl = self.cfg.system_ttl.clamp(self.cfg.min_ttl, self.cfg.max_ttl);
-            return Cached::new(Ok(lo.into()), ttl, false);
+            return Ok(Cached::new(Ok(lo.into()), ttl, false));
         }
         let (answer, ttl, partial) = if self.cfg.servers.is_empty() {
-            let (answer, ttl) = self.resolve_system(question).await;
-            (answer, ttl, false)
+            (self.resolve_system(user, question).await?, self.cfg.system_ttl, false)
         } else {
             self.resolve_servers(question).await
         };
@@ -300,38 +334,36 @@ impl Resolver {
         };
         // Counted from the answer, not the question: a failure that took the
         // whole timeout to arrive must still be remembered for its TTL.
-        Cached::new(answer, ttl, partial)
+        Ok(Cached::new(answer, ttl, partial))
     }
 
-    async fn resolve_system(&self, question: &Question<'_>) -> (Answer, Duration) {
+    async fn resolve_system(&self, user: Holder, question: &Question<'_>) -> Result<Answer, TooMany> {
         let absolute = format!("{}.", question.host);
         let only = question.only;
-        let ask = || {
-            let permit = system_lookups().clone().try_acquire_owned().ok()?;
+        let ask = |leave| {
+            let share = self.lookups.take(user, leave)?;
             let absolute = absolute.clone();
-            // The permit goes with the thread, not with this future: it is only
+            // The share goes with the thread, not with this future: it is only
             // free again once getaddrinfo has really returned.
             let lookup = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _share = share;
                 getaddrinfo(&absolute, only)
             });
-            Some(async { lookup.await.unwrap_or(Err(Failure::Failed)) })
+            Ok(async { lookup.await.unwrap_or(Err(Failure::Failed)) })
         };
-        let Some(first) = ask() else {
-            crate::log!(1, "dns_resolver_busy", max = MAX_SYSTEM_LOOKUPS);
-            return (Err(Failure::Failed), self.cfg.system_ttl);
-        };
-        // With a dead resolver, the second lookups leave room for new names.
-        let again = || {
-            (system_lookups().available_permits() > MAX_SYSTEM_LOOKUPS / 2)
-                .then(ask)
-                .flatten()
-        };
-        let answer = match timeout(self.cfg.timeout, or_again(first, again)).await {
+        let first = ask(1).map_err(|Refused { held, is_news }| {
+            if is_news {
+                crate::log!(1, "dns_resolver_busy", held = held, max = self.lookups.max);
+            }
+            TooMany
+        })?;
+        // With a dead resolver, the second lookups of a user take no more than
+        // half of the share, and leave the rest for new names.
+        let again = || ask(3).ok();
+        Ok(match timeout(self.cfg.timeout, or_again(first, again)).await {
             Err(_) => Err(Failure::Timeout),
             Ok(answer) => answer.map(Into::into),
-        };
-        (answer, self.cfg.system_ttl)
+        })
     }
 
     /// The answer, its TTL, and whether it is partial (see `combine`).
@@ -388,9 +420,9 @@ where
     }
 }
 
-fn system_lookups() -> &'static Arc<tokio::sync::Semaphore> {
-    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_SYSTEM_LOOKUPS)))
+fn system_lookups() -> &'static Arc<Shares> {
+    static S: std::sync::OnceLock<Arc<Shares>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(Shares::new(MAX_SYSTEM_LOOKUPS)))
 }
 
 /// The system resolver's addresses for `host`, without duplicates. A name

@@ -378,8 +378,20 @@ async fn a_late_refresh_does_not_replace_a_newer_answer() {
     let old = r.slot(&both("a.example"));
     pass(101).await;
     assert_eq!(r.lookup("a.example", None).await.unwrap()[0].to_string(), "192.0.2.2");
-    Arc::clone(&r).refresh(both("a.example"), old).await;
+    Arc::clone(&r).refresh(None, both("a.example"), old).await;
     assert_eq!(r.lookup("a.example", None).await.unwrap()[0].to_string(), "192.0.2.2");
+}
+
+#[tokio::test]
+async fn a_refresh_that_may_not_ask_leaves_it_to_the_next_caller() {
+    let nobody = Arc::new(Shares::new(0));
+    let r = Arc::new(Resolver::with_lookups(DnsConfig::default(), nobody));
+    let mut cached = Cached::new(Ok([Ipv4Addr::LOCALHOST.into()].into()), Duration::from_secs(60), false);
+    cached.refresh_at = Instant::now();
+    assert!(cached.claim_refresh());
+    let slot = Arc::new(OnceCell::new_with(Some(cached)));
+    r.refresh(None, both("a.example"), Arc::clone(&slot)).await;
+    assert!(slot.get().unwrap().claim_refresh());
 }
 
 #[tokio::test]
@@ -419,7 +431,7 @@ async fn a_partial_answer_is_not_stretched_by_min_ttl() {
         ..DnsConfig::default()
     }));
     assert!(r.cfg.min_ttl > FAILURE_TTL);
-    let Cached { answer, expires, .. } = r.resolve(&both("half.example")).await;
+    let Cached { answer, expires, .. } = r.resolve(None, &both("half.example")).await.unwrap();
     assert_eq!(&answer.unwrap()[..], &["192.0.2.9".parse::<IpAddr>().unwrap()]);
     assert!(expires <= Instant::now() + FAILURE_TTL);
 }
@@ -504,6 +516,30 @@ async fn cancelled_and_in_flight_lookups_respect_the_cache_size() {
     for h in held {
         h.abort();
     }
+}
+
+/// One user's names, however many of them hang, keep no name from another.
+#[tokio::test]
+async fn a_user_with_many_lookups_does_not_stop_another() {
+    let lookups = Arc::new(Shares::new(4));
+    let r = Arc::new(Resolver::with_lookups(DnsConfig::default(), Arc::clone(&lookups)));
+    let [alice, bob] = [1, 2].map(|n| Some([n; 16]));
+    let hang: Vec<_> = std::iter::from_fn(|| lookups.take(alice, 1).ok()).collect();
+    // Too long a label: the system says so without asking anyone.
+    let name = "a".repeat(64);
+    let ask = async |user| r.lookup_for(user, &name, None).await.unwrap_err();
+    assert_eq!(ask(alice).await.to_string(), "too many dns lookups");
+    assert_eq!(
+        ask(bob).await.kind(),
+        io::ErrorKind::NotFound,
+        "alice's refusal is not his"
+    );
+    assert_eq!(
+        ask(alice).await.kind(),
+        io::ErrorKind::NotFound,
+        "this answer is for all"
+    );
+    drop(hang);
 }
 
 /// `localhost` is loopback without asking anyone (it would otherwise be

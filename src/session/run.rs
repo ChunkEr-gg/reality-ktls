@@ -16,6 +16,7 @@ use super::stream::{self, Rx, Tx};
 use super::vision::TrafficState;
 use super::vless::{self, Command, DecodeError, Flow, Request};
 use super::{mux, tcp};
+use crate::config::User;
 use crate::crypto;
 use crate::ktls::accept::KtlsEstablished;
 use crate::net;
@@ -257,7 +258,7 @@ async fn dispatch(
     tx.set_prefix(vless::RESPONSE_HEADER);
     let started = tokio::time::Instant::now();
     let idle = shared.config.idle_timeout;
-    let name = &shared.config.users[user].name;
+    let User { name, uuid, .. } = &shared.config.users[user];
     let command = match request.command {
         Command::Tcp => "tcp",
         Command::Udp => "udp",
@@ -279,7 +280,11 @@ async fn dispatch(
             let Some((addr, port)) = request.dest else {
                 return abort(client);
             };
-            match shared.outbound.dial_tcp(&addr.host(), port, &shared.local).await {
+            match shared
+                .outbound
+                .dial_tcp(Some(*uuid), &addr.host(), port, &shared.local)
+                .await
+            {
                 Err(e) => Err(io::Error::new(e.kind(), format!("dial: {e}"))),
                 Ok(dest) => {
                     activity.touch();

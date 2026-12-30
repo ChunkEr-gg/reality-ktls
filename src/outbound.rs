@@ -18,6 +18,7 @@ use crate::dns::{Family, Resolver};
 use crate::net::{self, LocalAddrs};
 use crate::rules::Rules;
 use crate::session::vless::Address;
+use crate::shares::Holder;
 
 const HE_DELAY: Duration = Duration::from_millis(250);
 
@@ -142,6 +143,7 @@ impl Outbound {
     /// and port rules are checked before any DNS query is sent.
     async fn resolve(
         &self,
+        user: Holder,
         host: &str,
         port: u16,
         local: &LocalAddrs,
@@ -156,7 +158,7 @@ impl Outbound {
             Some(ip) => vec![SocketAddr::new(ip.to_canonical(), port)],
             None => self
                 .resolver
-                .lookup(bare, self.cfg.ip.only())
+                .lookup_for(user, bare, self.cfg.ip.only())
                 .await?
                 .iter()
                 .map(|ip| SocketAddr::new(ip.to_canonical(), port))
@@ -201,10 +203,11 @@ impl Outbound {
         Plan::Direct(addrs)
     }
 
-    /// Connects to `host:port` directly or through the proxy, as the rules say.
+    /// Connects to `host:port` for `user`, directly or through the proxy, as the
+    /// rules say.
     /// A refused destination is `PermissionDenied`. Sets TCP_NODELAY.
-    pub async fn dial_tcp(&self, host: &str, port: u16, local: &LocalAddrs) -> io::Result<TcpStream> {
-        let addrs = self.resolve(host, port, local, self.cfg.monitor).await?;
+    pub async fn dial_tcp(&self, user: Holder, host: &str, port: u16, local: &LocalAddrs) -> io::Result<TcpStream> {
+        let addrs = self.resolve(user, host, port, local, self.cfg.monitor).await?;
         match self.route_resolved(host, port, addrs) {
             Plan::Direct(addrs) => net::race_connect(addrs, HE_DELAY, self.cfg.connect_timeout).await,
             Plan::Proxy(targets) => {
@@ -231,6 +234,7 @@ impl Outbound {
     /// server's own address to a destination meant to see the proxy's.
     pub async fn resolve_udp(
         &self,
+        user: Holder,
         address: &Address,
         port: u16,
         local: &LocalAddrs,
@@ -253,7 +257,7 @@ impl Outbound {
             return Ok(SocketAddr::new(ip, port));
         }
         let host = address.host();
-        let addrs = self.resolve(&host, port, local, None).await?;
+        let addrs = self.resolve(user, &host, port, local, None).await?;
         let addrs = match self.route_resolved(&host, port, addrs) {
             Plan::Direct(addrs) => addrs,
             Plan::Proxy(_) => return Err(blocked("udp is not carried by the proxy")),

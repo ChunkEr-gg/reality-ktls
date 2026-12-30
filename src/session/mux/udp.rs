@@ -604,7 +604,7 @@ async fn udp_task(worker: Worker, closed: oneshot::Receiver<()>, lease: Lease, m
                     _ => {
                         let r = shared
                             .outbound
-                            .resolve_udp(&addr, port, &shared.local, prefer)
+                            .resolve_udp(worker.share.holder, &addr, port, &shared.local, prefer)
                             .await
                             .map(crate::net::canonical);
                         if matches!(&addr, Address::V4(_)) {
@@ -822,12 +822,13 @@ pub async fn serve_udp<R: PlainRead, W: PlainWrite>(
     let sock = DualUdp::bind()?;
     let prefer = if sock.v6 { None } else { sock.sock.local_addr().ok() };
     let outbound = &ctx.shared.outbound;
+    let user = Some(ctx.shared.config.users[ctx.user].uuid);
     let idle = ctx.idle_timeout();
     // The lookup is part of the session: it must not hold the connection's
     // slot past the idle deadline, which nothing else enforces before the
     // relay below starts.
     let target = tokio::select! {
-        t = outbound.resolve_udp(&dest.0, dest.1, &ctx.shared.local, prefer) => t?,
+        t = outbound.resolve_udp(user, &dest.0, dest.1, &ctx.shared.local, prefer) => t?,
         _ = ctx.activity.idle_expired(idle) => return Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
     };
     let target = SocketAddr::new(target.ip().to_canonical(), target.port());
