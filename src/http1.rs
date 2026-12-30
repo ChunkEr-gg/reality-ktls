@@ -1,5 +1,5 @@
-//! HTTP/1 request syntax shared by the local proxy and the monitor.
-//! Each listener chooses its own size limit, routing and body handling.
+//! HTTP/1 syntax for all that speak it here: the monitor, the fallback site,
+//! the local proxy and the updater. Each chooses its own limits and routing.
 
 /// RFC 9110 §5.6.2 HTTP token character (`tchar`).
 fn is_tchar(b: u8) -> bool {
