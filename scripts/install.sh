@@ -111,22 +111,23 @@ if [ "$HAS_GH" -eq 0 ] && ! command -v curl >/dev/null 2>&1; then
   die "curl (or an authenticated gh CLI) is required"
 fi
 
+# curl with the token, if there is one. It comes on standard input, because
+# every user of the machine can see the arguments of a program.
+fetch() {
+  if [ -n "$TOKEN" ]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsSL --config - "$@"
+  else
+    curl -fsSL "$@"
+  fi
+}
+
 # Fetch GitHub API JSON. Prefer curl (zero auth needed for public repos);
 # fall back to authenticated gh CLI if curl fails (e.g. private repo).
 api_get() {
   path="$1"
   if command -v curl >/dev/null 2>&1; then
-    if [ -n "$TOKEN" ]; then
-      if curl -fsSL -H "Accept: application/vnd.github+json" \
-           -H "Authorization: Bearer $TOKEN" \
-           "$API_BASE/$path" 2>/dev/null; then
-        return 0
-      fi
-    else
-      if curl -fsSL -H "Accept: application/vnd.github+json" \
-           "$API_BASE/$path" 2>/dev/null; then
-        return 0
-      fi
+    if fetch -H "Accept: application/vnd.github+json" "$API_BASE/$path" 2>/dev/null; then
+      return 0
     fi
   fi
   if [ "$HAS_GH" -eq 1 ]; then
@@ -276,15 +277,8 @@ download_file() {
   name="$1"
   out="$TMP/$name"
   if command -v curl >/dev/null 2>&1; then
-    if [ -n "$TOKEN" ]; then
-      if curl -fsSL -H "Authorization: Bearer $TOKEN" \
-           "$DL_BASE/$REPO/releases/download/$TAG/$name" -o "$out" 2>/dev/null; then
-        return 0
-      fi
-    else
-      if curl -fsSL "$DL_BASE/$REPO/releases/download/$TAG/$name" -o "$out" 2>/dev/null; then
-        return 0
-      fi
+    if fetch "$DL_BASE/$REPO/releases/download/$TAG/$name" -o "$out" 2>/dev/null; then
+      return 0
     fi
   fi
   if [ "$HAS_GH" -eq 1 ]; then

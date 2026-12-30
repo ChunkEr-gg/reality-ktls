@@ -65,8 +65,11 @@ class MockGitHub:
             f"/ChunkEr-gg/reality-ktls/releases/download/{tag}/provenance.sigstore.json": b'{"stub":true}\n',
         }
 
+        self.tokens = tokens = []
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                tokens.append(self.headers["Authorization"])
                 body = routes.get(self.path)
                 if body is None:
                     self.send_response(404)
@@ -179,6 +182,23 @@ class InstallScriptTests(unittest.TestCase):
                                      env=env, capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn(f"({tag})", res.stdout)
+
+    def test_the_token_is_for_github_only_and_not_for_other_users_of_the_machine(self):
+        archive = make_archive({"reality-ktls": FAKE_BIN})
+        with tempfile.TemporaryDirectory() as tmp, MockGitHub("reality-ktls-client-linux-x86_64.tar.gz", archive) as gh_api:
+            work = Path(tmp)
+            env = build_env(work, gh_api.base, fake_os="Linux", fake_arch="x86_64") | {"GITHUB_TOKEN": "s3cret"}
+            curl = work / "stub-bin" / "curl"
+            real, seen = curl.resolve(), work / "seen"
+            curl.unlink()
+            # What everybody can see of a program that runs.
+            curl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{seen}"\nexec "{real}" "$@"\n')
+            curl.chmod(0o755)
+            subprocess.run(["sh", str(SCRIPT), "--dir", str(work / "bin")],
+                           env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(set(gh_api.tokens), {"Bearer s3cret"})
+            self.assertIn("releases/download", seen.read_text())
+            self.assertNotIn("s3cret", seen.read_text())
 
     def test_macos_arm64_and_intel_rejection(self):
         archive = make_archive({"reality-ktls": FAKE_BIN})
