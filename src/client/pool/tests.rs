@@ -72,11 +72,25 @@ fn nothing_is_left_from_another_network() {
     let t = Now::get();
     let mut s = with_ready(t, &[(0, 1), (100, 2)]);
     s.retry_at = Some(t.mono + RETRY);
-    let mut waiting = s.wait();
-    s.start_over();
+    let (mut waiting, old_gen) = s.wait();
+    // An extra refill was also in flight on the old network.
+    s.opening += 1;
+    let (old, redial, new_gen) = s.start_over();
+    assert_eq!(old, [1, 2]);
+    assert_eq!(redial, 1);
+    assert_ne!(new_gen, old_gen);
     assert_eq!(s.take(at(t, 200), |_| true), None);
     assert_eq!(s.shortfall(2, at(t, 200)), 2);
-    assert!(s.settle(at(t, 200), Ok(3)).is_none());
+    // In-flight opens from the old network are discarded and never stall refills.
+    assert_eq!(s.settle(old_gen, at(t, 200), Ok(99)), Some(99));
+    assert!(
+        s.settle(old_gen, at(t, 200), Err(io::ErrorKind::ConnectionRefused.into()))
+            .is_none()
+    );
+    assert_eq!(s.shortfall(2, at(t, 200)), 2);
+    assert_eq!(s.take(at(t, 200), |_| true), None);
+    // The fresh dial on the new network serves the waiting connection.
+    assert!(s.settle(new_gen, at(t, 200), Ok(3)).is_none());
     assert_eq!(waiting.try_recv().unwrap().unwrap(), 3, "it is still served");
 }
 
@@ -107,7 +121,7 @@ fn spares_that_aged_out_take_no_room() {
     assert_eq!(s.shortfall(3, at(t, 2_900)), 0);
     assert_eq!(s.shortfall(3, at(t, 3_100)), 2);
     s.opening = 1;
-    assert!(s.settle(at(t, 3_100), Ok(4)).is_none());
+    assert!(s.settle(0, at(t, 3_100), Ok(4)).is_none());
     assert_eq!(s.ready.len(), 4);
 }
 
@@ -116,15 +130,15 @@ fn whichever_tunnel_opens_first_goes_to_the_longest_waiting_connection() {
     let t = Now::get();
     let mut s = Spares::<u32>::new(16);
     s.opening = 1; // a refill, under way before anyone waits
-    let (mut a, mut b) = (s.wait(), s.wait());
+    let ((mut a, _), (mut b, _)) = (s.wait(), s.wait());
     assert_eq!(s.opening, 3);
-    assert!(s.settle(t, Ok(1)).is_none());
+    assert!(s.settle(0, t, Ok(1)).is_none());
     assert_eq!(a.try_recv().unwrap().unwrap(), 1);
     assert!(b.try_recv().is_err());
-    assert!(s.settle(t, Ok(2)).is_none());
+    assert!(s.settle(0, t, Ok(2)).is_none());
     assert_eq!(b.try_recv().unwrap().unwrap(), 2);
     // Nobody waits any more: the last one is a spare.
-    assert!(s.settle(t, Ok(3)).is_none());
+    assert!(s.settle(0, t, Ok(3)).is_none());
     assert_eq!(s.take(t, |_| true), Some(3));
     assert_eq!(s.opening, 0);
 }
@@ -135,14 +149,14 @@ fn a_connection_fails_only_when_no_tunnel_is_left_to_wait_for() {
     let refused = || Err(io::ErrorKind::ConnectionRefused.into());
     let mut s = Spares::<u32>::new(16);
     s.opening = 1;
-    let (mut a, mut b) = (s.wait(), s.wait());
-    assert!(s.settle(t, refused()).is_none());
+    let ((mut a, _), (mut b, _)) = (s.wait(), s.wait());
+    assert!(s.settle(0, t, refused()).is_none());
     assert!(a.try_recv().is_err() && b.try_recv().is_err());
-    assert!(s.settle(t, refused()).is_none());
+    assert!(s.settle(0, t, refused()).is_none());
     let error = a.try_recv().unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     assert!(b.try_recv().is_err());
-    assert!(s.settle(t, Ok(1)).is_none());
+    assert!(s.settle(0, t, Ok(1)).is_none());
     assert_eq!(b.try_recv().unwrap().unwrap(), 1);
     assert_eq!(s.shortfall(1, t), 0, "a failure pauses refills");
 }
@@ -151,7 +165,7 @@ fn a_connection_fails_only_when_no_tunnel_is_left_to_wait_for() {
 fn tunnels_that_connections_wait_for_are_not_counted_as_spares() {
     let t = Now::get();
     let mut s = Spares::<u32>::new(4);
-    let _waiting: Vec<_> = (0..6).map(|_| s.wait()).collect();
+    let _waiting: Vec<_> = (0..6).map(|_| s.wait().0).collect();
     assert_eq!(s.opening, 6);
     assert_eq!(s.shortfall(3, t), 3);
     assert_eq!(s.shortfall(100, t), 4);
@@ -165,7 +179,7 @@ fn cancellations_in_a_burst_leave_only_surplus_tunnels_in_the_pool() {
     let mut s = Spares::<u32>::new(16);
     let mut waiting = Vec::new();
     for i in 0..1024 {
-        let receiver = s.wait();
+        let (receiver, _) = s.wait();
         if i % 4 != 1 {
             waiting.push(receiver);
         }
@@ -174,12 +188,12 @@ fn cancellations_in_a_burst_leave_only_surplus_tunnels_in_the_pool() {
     assert_eq!(s.shortfall(16, t), 0);
     let total = s.opening;
     for (i, mut receiver) in waiting.into_iter().enumerate() {
-        assert!(s.settle(t, Ok(i as u32)).is_none());
+        assert!(s.settle(0, t, Ok(i as u32)).is_none());
         assert_eq!(receiver.try_recv().unwrap().unwrap(), i as u32);
     }
     let mut surplus = 0;
     while s.opening > 0 {
-        surplus += usize::from(s.settle(t, Ok(123)).is_some());
+        surplus += usize::from(s.settle(0, t, Ok(123)).is_some());
     }
     assert!(s.waiting.is_empty());
     assert_eq!(s.ready.len(), 16);
@@ -190,11 +204,11 @@ fn cancellations_in_a_burst_leave_only_surplus_tunnels_in_the_pool() {
 fn a_failure_does_not_count_cancelled_waiters_behind_a_live_one() {
     let t = Now::get();
     let mut s = Spares::<u32>::new(1);
-    let mut live = s.wait();
+    let (mut live, _) = s.wait();
     drop(s.wait());
-    assert!(s.settle(t, Err(io::ErrorKind::ConnectionRefused.into())).is_none());
+    assert!(s.settle(0, t, Err(io::ErrorKind::ConnectionRefused.into())).is_none());
     assert!(live.try_recv().is_err());
-    assert!(s.settle(t, Ok(7)).is_none());
+    assert!(s.settle(0, t, Ok(7)).is_none());
     assert_eq!(live.try_recv().unwrap().unwrap(), 7);
 }
 
@@ -205,14 +219,14 @@ fn a_connection_that_gave_up_leaves_its_tunnel_as_a_spare() {
     s.max = 1;
     drop(s.wait());
     assert_eq!(s.shortfall(1, t), 0);
-    let mut next = s.wait();
-    assert!(s.settle(t, Ok(1)).is_none());
+    let (mut next, _) = s.wait();
+    assert!(s.settle(0, t, Ok(1)).is_none());
     assert_eq!(next.try_recv().unwrap().unwrap(), 1);
-    assert!(s.settle(t, Ok(2)).is_none());
+    assert!(s.settle(0, t, Ok(2)).is_none());
     assert_eq!(s.ready.len(), 1);
     // One more than the limit is given back to be closed.
     drop(s.wait());
-    assert_eq!(s.settle(t, Ok(3)), Some(3));
+    assert_eq!(s.settle(0, t, Ok(3)), Some(3));
     assert_eq!(s.ready.len(), 1);
 }
 
@@ -502,6 +516,30 @@ async fn an_unused_tunnel_closes_with_a_fin_despite_unread_tickets() {
         tunnel.discard().await;
         until("the tunnel is closed", || relay.ends.borrow().len() == 1).await;
         assert!(relay.ends.borrow()[0].is_ok(), "{:?}", relay.ends.borrow());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_over_discards_old_spares_and_ignores_stale_in_flight_dials() {
+    with_dialer(4, |dialer, relay| async move {
+        let _first = dialer.open(true, soon()).await.unwrap();
+        until("a spare is ready", || ready(&dialer) == 1).await;
+        // Start a refill that stalls mid-handshake, then switch networks.
+        relay.stall.set(1);
+        let before = *relay.accepted.borrow();
+        dialer.start_over();
+        until("old spare is discarded cleanly", || relay.ends.borrow().len() == 1).await;
+        assert!(relay.ends.borrow()[0].is_ok(), "{:?}", relay.ends.borrow());
+        assert_eq!(ready(&dialer), 0);
+        // Simulate a stale-generation dial that finishes after start_over().
+        let stale_gen = lock(&dialer.spares).generation.wrapping_sub(1);
+        let fresh = dialer.open(true, soon()).await.unwrap();
+        assert!(*relay.accepted.borrow() > before);
+        let surplus = dialer.with(|spares, now| spares.settle(stale_gen, now, Ok(fresh)));
+        assert!(surplus.is_some(), "stale-generation tunnel must not be pooled");
+        surplus.unwrap().discard().await;
+        assert_eq!(ready(&dialer), 1);
     })
     .await;
 }

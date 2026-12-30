@@ -79,9 +79,12 @@ struct Spares<T> {
     ready: VecDeque<(Now, T)>,
     /// Connections that found no spare, first come first served.
     waiting: VecDeque<oneshot::Sender<io::Result<T>>>,
-    /// Tunnels being opened: one for each connection that waits, the rest
-    /// spares.
+    /// Tunnels being opened in the current generation: one for each connection
+    /// that waits, the rest spares.
     opening: usize,
+    /// Bumped on every network change so dials started before it are discarded
+    /// rather than pooled or allowed to stall refills on the new network.
+    generation: u64,
     /// Connections per second of recent use: (start of the second, count).
     demand: VecDeque<(Instant, usize)>,
     retry_at: Option<Instant>,
@@ -96,6 +99,7 @@ impl<T> Spares<T> {
             ready: VecDeque::new(),
             waiting: VecDeque::new(),
             opening: 0,
+            generation: 0,
             demand: VecDeque::new(),
             retry_at: None,
             kept: false,
@@ -162,17 +166,22 @@ impl<T> Spares<T> {
         None
     }
 
-    /// Queues a connection for the next tunnel. The caller must open one.
-    fn wait(&mut self) -> oneshot::Receiver<io::Result<T>> {
+    /// Queues a connection for the next tunnel. The caller must open one in
+    /// the returned generation.
+    fn wait(&mut self) -> (oneshot::Receiver<io::Result<T>>, u64) {
         let (send, receive) = oneshot::channel();
         self.waiting.push_back(send);
         self.opening += 1;
-        receive
+        (receive, self.generation)
     }
 
-    /// Takes the outcome of opening a tunnel. Returns the tunnel if nobody
-    /// waits for it and there is no room to keep it.
-    fn settle(&mut self, now: Now, mut opened: io::Result<T>) -> Option<T> {
+    /// Takes the outcome of opening a tunnel. Returns the tunnel if it came
+    /// from a previous network, or if nobody waits for it and there is no room
+    /// to keep it.
+    fn settle(&mut self, generation: u64, now: Now, mut opened: io::Result<T>) -> Option<T> {
+        if generation != self.generation {
+            return opened.ok();
+        }
         self.opening -= 1;
         if opened.is_err() {
             self.retry_at = Some(now.mono + RETRY);
@@ -198,11 +207,17 @@ impl<T> Spares<T> {
         None
     }
 
-    /// The network is another one. Nobody hears the spares from the last one,
-    /// and what failed there may work here.
-    fn start_over(&mut self) {
-        self.ready.clear();
+    /// The network is another one. Returns spares from the last network to
+    /// discard, how many live waiters need a fresh dial, and the new
+    /// generation.
+    fn start_over(&mut self) -> (Vec<T>, usize, u64) {
+        self.generation = self.generation.wrapping_add(1);
+        let old = self.ready.drain(..).map(|(_, spare)| spare).collect();
         self.retry_at = None;
+        self.waiting.retain(|w| !w.is_closed());
+        let redial = self.waiting.len();
+        self.opening = redial;
+        (old, redial, self.generation)
     }
 
     /// Removes the spares that are too old to use.
@@ -264,8 +279,8 @@ impl Dialer {
                 self.fill(peak);
                 Ok(spare)
             }
-            Err(first) => {
-                self.dial(deadline);
+            Err((first, generation)) => {
+                self.dial(deadline, generation);
                 self.fill(peak);
                 match timeout_at(deadline + GRACE, first).await {
                     Ok(opened) => opened.unwrap_or_else(|_| Err(io::ErrorKind::Interrupted.into())),
@@ -283,28 +298,34 @@ impl Dialer {
     }
 
     /// Call this when the network is another one.
-    pub fn start_over(&self) {
-        self.with(|spares, _| spares.start_over());
+    pub fn start_over(self: &Arc<Self>) {
+        let (old, redial, generation) = self.with(|spares, _| spares.start_over());
+        for spare in old {
+            tokio::task::spawn_local(spare.discard());
+        }
+        for _ in 0..redial {
+            self.dial(Instant::now() + self.connect_timeout, generation);
+        }
     }
 
     /// Opens tunnels in the background until there are `want` spares.
     fn fill(self: &Arc<Self>, want: usize) {
-        let missing = self.with(|spares, now| {
+        let (missing, generation) = self.with(|spares, now| {
             let missing = spares.shortfall(want, now);
             spares.opening += missing;
-            missing
+            (missing, spares.generation)
         });
         for _ in 0..missing {
-            self.dial(Instant::now() + self.connect_timeout);
+            self.dial(Instant::now() + self.connect_timeout, generation);
         }
     }
 
     /// Opens one tunnel in the background, already counted in `opening`.
-    fn dial(self: &Arc<Self>, deadline: Instant) {
+    fn dial(self: &Arc<Self>, deadline: Instant, generation: u64) {
         let this = Arc::clone(self);
         tokio::task::spawn_local(async move {
             let opened = tunnel::open_by(&this.profile, true, deadline).await;
-            let surplus = this.with(|spares, now| spares.settle(now, opened));
+            let surplus = this.with(|spares, now| spares.settle(generation, now, opened));
             if let Some(tunnel) = surplus {
                 tunnel.discard().await;
             }
