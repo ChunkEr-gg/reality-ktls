@@ -32,6 +32,7 @@ use device::Device;
 use names::{Names, Reply};
 use nat::{Ends, Nat};
 use packet::{Head, Kind};
+use resolver::{DNS, MAX_QUESTIONS, PATIENCE, ask_network, is_resolver, public};
 
 mod device;
 pub mod helper;
@@ -39,6 +40,7 @@ mod names;
 mod nat;
 mod network;
 mod packet;
+mod resolver;
 mod services;
 mod takeover;
 
@@ -54,19 +56,12 @@ const PEER_V4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const V6: Ipv6Addr = Ipv6Addr::new(0xfd6e, 0x6f72, 0x7468, 0, 0, 0, 0, 1);
 const PEER_V6: Ipv6Addr = Ipv6Addr::new(0xfd6e, 0x6f72, 0x7468, 0, 0, 0, 0, 2);
 
-const DNS: u16 = 53;
 /// Only the client itself connects here, to see that this works.
 const CHECK: u16 = 1;
 const CHECK_TIME: Duration = Duration::from_secs(5);
 /// How many packets to take before others get their turn.
 const TURN: usize = 64;
 const FEW_APPS: usize = 64;
-/// How many questions wait for the resolvers of the network at a time.
-const MAX_QUESTIONS: usize = 64;
-/// How long an app waits for the answer to a question, more or less.
-const PATIENCE: Duration = Duration::from_secs(5);
-/// How long a resolver has until the next one is asked, too.
-const NEXT_RESOLVER: Duration = Duration::from_secs(1);
 /// How often to look whether the client is still in the same place, and how
 /// often at all of the network, if nothing fails. A Mac has to run some
 /// programs for that.
@@ -416,49 +411,10 @@ impl<'a> Stack<'a> {
     }
 }
 
-fn is_resolver(site: SocketAddr) -> bool {
-    PEERS.contains(&site.ip()) && site.port() == DNS
-}
-
-/// The resolver for what only the server should ask.
-fn public() -> Destination {
-    (PUBLIC.ip().into(), PUBLIC.port())
-}
-
 fn answer_app(device: &Device, app: SocketAddr, from: SocketAddr, data: &[u8]) {
     let mut packet = Vec::with_capacity(48 + data.len());
     if packet::write_udp(&mut packet, from, app, data) {
         device.write(&packet);
-    }
-}
-
-/// Asks the resolvers of the network what an app wants to know. If they cannot
-/// be asked and a public one knows as well, that one is.
-async fn ask_network(question: Vec<u8>, is_public: bool) -> io::Result<Vec<u8>> {
-    let around = around::current().ok_or(io::ErrorKind::NetworkDown)?;
-    let servers = around.outside().network.servers.clone();
-    let question: Arc<[u8]> = question.into();
-    let ask = |server: SocketAddr| {
-        let question = Arc::clone(&question);
-        async move {
-            let socket = crate::dns::send(server, &question).await?;
-            let mut answer = vec![0; 1 << 16];
-            loop {
-                let n = socket.recv(&mut answer).await?;
-                // They have the same number.
-                if n >= 12 && answer[..2] == question[..2] {
-                    answer.truncate(n);
-                    return Ok(answer);
-                }
-            }
-        }
-    };
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    match crate::net::race_addresses(&servers, deadline, NEXT_RESOLVER, ask).await {
-        Err(e) if is_public && e.kind() == io::ErrorKind::HostUnreachable => {
-            crate::net::race_addresses(&[PUBLIC], deadline, NEXT_RESOLVER, ask).await
-        }
-        answer => answer,
     }
 }
 
