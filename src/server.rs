@@ -1,5 +1,6 @@
 //! Listener, ClientHello router, shared state, reload.
 
+mod limiter;
 mod monitor;
 
 use std::net::SocketAddr;
@@ -26,8 +27,9 @@ use crate::session::ctx::Activity;
 use crate::session::mux::{SubLimit, XudpCache};
 use crate::session::{run, tcp};
 use crate::tls::hello::{ClientHello, Incoming, Stop};
-use crate::util::{checked, lock, read, write};
+use crate::util::{checked, read, write};
 use crate::worker::WorkerThreads;
+use limiter::{Admission, Limiter};
 
 /// Process-wide lightweight counters exposed on `/metrics`, carried across reloads.
 #[derive(Default)]
@@ -201,104 +203,6 @@ pub type Current = Arc<RwLock<Arc<Shared>>>;
 /// The settings in force now.
 pub fn latest(current: &Current) -> Arc<Shared> {
     Arc::clone(&read(current))
-}
-
-/// Admission control: one limit for the life of the process, resized in place
-/// on reload.
-///
-/// Replacing it instead would let connections admitted under the old one go
-/// uncounted (lowering 1000 to 500 with 1000 live would admit 500 more), and
-/// leave accept loops parked on the old, exhausted one. The limit and the count
-/// share one lock, so a connection ending while the limit shrinks cannot let a
-/// waiter in above the new limit.
-struct Limiter {
-    state: std::sync::Mutex<Slots>,
-    freed: tokio::sync::Notify,
-}
-
-struct Slots {
-    max: usize,
-    used: usize,
-}
-
-impl Limiter {
-    fn new(max: usize) -> Arc<Self> {
-        Arc::new(Limiter {
-            state: std::sync::Mutex::new(Slots { max, used: 0 }),
-            freed: tokio::sync::Notify::new(),
-        })
-    }
-
-    fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
-        lock(&self.state)
-    }
-
-    /// Changes the limit; true if it changed. Connections over a lowered limit
-    /// keep running; none is admitted until the count is under it.
-    fn resize(&self, new: usize) -> bool {
-        let old = std::mem::replace(&mut self.slots().max, new);
-        if new > old {
-            self.freed.notify_waiters();
-        }
-        new != old
-    }
-
-    /// Waits until a slot is available. Only the caller can cancel this wait.
-    async fn admit(self: &Arc<Self>) -> Admission {
-        if let Some(slot) = self.try_admit() {
-            return slot;
-        }
-        self.wait_for_slot().await
-    }
-
-    async fn wait_for_slot(self: &Arc<Self>) -> Admission {
-        loop {
-            // Register before rechecking to avoid missing a release.
-            let freed = self.freed.notified();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            if let Some(slot) = self.try_admit() {
-                return slot;
-            }
-            freed.await;
-        }
-    }
-
-    /// A slot if one is free now, without waiting.
-    fn try_admit(self: &Arc<Self>) -> Option<Admission> {
-        let mut s = self.slots();
-        if s.used < s.max {
-            s.used += 1;
-            return Some(Admission {
-                limiter: Arc::clone(self),
-            });
-        }
-        None
-    }
-
-    fn available(&self) -> usize {
-        let s = self.slots();
-        s.max.saturating_sub(s.used)
-    }
-}
-
-/// One admitted connection's place under the limit.
-struct Admission {
-    limiter: Arc<Limiter>,
-}
-
-impl Drop for Admission {
-    fn drop(&mut self) {
-        let wake = {
-            let mut s = self.limiter.slots();
-            s.used -= 1;
-            s.used < s.max
-        };
-        if wake {
-            // A woken waiter that has gone away passes this on to the next.
-            self.limiter.freed.notify_one();
-        }
-    }
 }
 
 /// File access, parsing and building user tables may take much longer than
