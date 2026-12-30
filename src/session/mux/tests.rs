@@ -358,7 +358,7 @@ async fn tcp_sessions_with_nonzero_ids() {
         assert_eq!(got[&5], b"one");
         assert_eq!(got[&60000], b"two");
         // Both wait for the destination again, without a read buffer.
-        assert_eq!(crate::util::spare::count(), 1);
+        assert_eq!(tcp::free_frame_count(), 1);
         up.send(frame(5, STATUS_KEEP, OPT_DATA, None, &[], Some(b"more")))
             .unwrap();
         assert_eq!(out.tcp_bytes(4).await[&5], b"more");

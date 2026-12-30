@@ -1,5 +1,6 @@
 //! TCP relay and queue limits for one Mux session. The uplink can wait
 //! for a slow destination without holding a borrow of the sub-session map.
+use std::cell::RefCell;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -13,7 +14,7 @@ use super::{Msg, PlainWrite, State, Sub, SubKind, Worker, codec, send_end};
 use crate::server::Shared;
 use crate::session::stream;
 use crate::session::vless::Destination;
-use crate::util::{spare, turn};
+use crate::util::turn;
 
 #[cfg(test)]
 mod tests;
@@ -395,6 +396,34 @@ pub(super) fn open(
     }
 }
 
+const FRAME_POOL: usize = 4;
+
+thread_local! {
+    static FREE_FRAMES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_frame(len: usize) -> Vec<u8> {
+    let mut f = FREE_FRAMES.with_borrow_mut(Vec::pop).unwrap_or_default();
+    f.resize(len, 0);
+    f
+}
+
+fn give_frame(mut f: Vec<u8>) {
+    if f.capacity() <= 16 * 1024 {
+        f.clear();
+        FREE_FRAMES.with_borrow_mut(|free| {
+            if free.len() < FRAME_POOL {
+                free.push(f);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn free_frame_count() -> usize {
+    FREE_FRAMES.with_borrow(Vec::len)
+}
+
 async fn tcp_task(
     worker: Worker,
     shared: Arc<Shared>,
@@ -427,28 +456,48 @@ async fn tcp_task(
         };
         let down = async {
             // Read up to the writer's current chunk cap (scaling from 8 KiB
-            // during Vision to 16 KiB once Vision finishes).
+            // during Vision to 16 KiB once Vision finishes), writing the 8-byte
+            // Mux header in place so bulk reads avoid an extra copy.
+            const HEADER: usize = 8;
             loop {
                 turn::readable(&sock).await?;
                 let payload = counters
                     .session
                     .cap
                     .load(Ordering::Relaxed)
-                    .saturating_sub(8)
-                    .clamp(1, 16 * 1024 - 8);
-                let mut buf = spare::take();
-                let read = sock.try_read(&mut buf.bytes[..payload]).map(|n| {
-                    let mut f = Vec::with_capacity(8 + n);
-                    codec::encode_tcp(&mut f, id, &buf.bytes[..n]);
-                    (n, f)
-                });
-                spare::give(buf);
-                let (n, f) = match read {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    read => read?,
+                    .saturating_sub(HEADER)
+                    .clamp(1, 16 * 1024 - HEADER);
+                let mut f = take_frame(HEADER + payload);
+                let n = match sock.try_read(&mut f[HEADER..]) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        give_frame(f);
+                        continue;
+                    }
+                    Err(e) => {
+                        give_frame(f);
+                        return Err(e);
+                    }
+                    Ok(n) => n,
                 };
                 turn::spend(n / turn::BYTES);
-                if n == 0 || worker.send(f).await.is_err() {
+                if n == 0 {
+                    give_frame(f);
+                    return Ok(());
+                }
+                let frame = if n >= super::SMALL_FRAME {
+                    f.truncate(HEADER + n);
+                    codec::write_tcp_header(f.first_chunk_mut::<HEADER>().expect("8-byte header"), id, n);
+                    f
+                } else {
+                    let mut compact = Vec::with_capacity(HEADER + n);
+                    let mut hdr = [0u8; HEADER];
+                    codec::write_tcp_header(&mut hdr, id, n);
+                    compact.extend_from_slice(&hdr);
+                    compact.extend_from_slice(&f[HEADER..HEADER + n]);
+                    give_frame(f);
+                    compact
+                };
+                if worker.send(frame).await.is_err() {
                     return Ok(());
                 }
             }

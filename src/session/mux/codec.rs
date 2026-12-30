@@ -165,9 +165,17 @@ pub(crate) fn encode_end(out: &mut Vec<u8>, id: u16, option: u8) {
     header(out, id, STATUS_END, option);
 }
 
+#[cfg(test)]
 pub(super) fn encode_tcp(out: &mut Vec<u8>, id: u16, data: &[u8]) {
     header(out, id, STATUS_KEEP, OPT_DATA);
     payload(out, data);
+}
+
+pub(super) fn write_tcp_header(dst: &mut [u8; 8], id: u16, len: usize) {
+    debug_assert!(len <= u16::MAX as usize);
+    let [hi, lo] = id.to_be_bytes();
+    let [lhi, llo] = (len as u16).to_be_bytes();
+    *dst = [0, 4, hi, lo, STATUS_KEEP, OPT_DATA, lhi, llo];
 }
 
 /// NEW carries a GlobalID. Subsequent requests and all replies use KEEP.
@@ -196,7 +204,7 @@ pub(crate) fn encode_udp(
     payload(out, data);
 }
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -221,25 +229,48 @@ mod tests {
             ]
         );
         for n in 0..first {
+            #[cfg(feature = "client")]
             assert!(parse_reply(&buf[..n]).unwrap().is_none());
             assert!(parse_frame(&buf[..n]).unwrap().is_none());
         }
         let (req, consumed) = parse_frame(&buf).unwrap().unwrap();
         assert_eq!(consumed, first);
         assert_eq!(req.global_id, Some([7; 8]));
-        let (reply, consumed) = parse_reply(&buf).unwrap().unwrap();
-        assert_eq!(consumed, first);
-        assert_eq!(reply.dest, Some((addr, 443)));
-        assert_eq!(reply.data, b"ab");
-        assert_eq!(reply.data.as_ptr(), buf[first - 2..].as_ptr());
-        let (keep, consumed) = parse_reply(&buf[first..]).unwrap().unwrap();
-        assert!(keep.data.is_empty());
-        assert_eq!(keep.option, OPT_DATA);
-        let (end, len) = parse_reply(&buf[first + consumed..]).unwrap().unwrap();
-        assert_eq!(end.status, STATUS_END);
-        assert_eq!(first + consumed + len, buf.len());
+        #[cfg(feature = "client")]
+        {
+            let (reply, consumed) = parse_reply(&buf).unwrap().unwrap();
+            assert_eq!(consumed, first);
+            assert_eq!(reply.dest, Some((addr, 443)));
+            assert_eq!(reply.data, b"ab");
+            assert_eq!(reply.data.as_ptr(), buf[first - 2..].as_ptr());
+            let (keep, consumed) = parse_reply(&buf[first..]).unwrap().unwrap();
+            assert!(keep.data.is_empty());
+            assert_eq!(keep.option, OPT_DATA);
+            let (end, len) = parse_reply(&buf[first + consumed..]).unwrap().unwrap();
+            assert_eq!(end.status, STATUS_END);
+            assert_eq!(first + consumed + len, buf.len());
+        }
     }
 
+    #[test]
+    fn write_tcp_header_matches_encode_tcp() {
+        let mut encoded = Vec::new();
+        encode_tcp(&mut encoded, 0x1234, b"hello");
+        let mut in_place = vec![0u8; 8 + 5];
+        in_place[8..].copy_from_slice(b"hello");
+        write_tcp_header(in_place.first_chunk_mut::<8>().unwrap(), 0x1234, 5);
+        assert_eq!(in_place, encoded);
+    }
+
+    #[test]
+    fn bad_frames_are_rejected() {
+        for bad in [&[0, 3][..], &[2, 1], &[0, 4, 0, 1, 5, 1], &[0, 6, 0, 1, 1, 1, 2, 0]] {
+            assert!(parse_frame(bad).is_err());
+        }
+        assert!(parse_frame(&[0, 4, 0, 1, STATUS_NEW, 1, 0, 1, 42]).is_err());
+    }
+
+    #[cfg(feature = "client")]
     #[test]
     fn downlink_allows_an_omitted_udp_source_and_consumes_keepalive_data() {
         for status in [STATUS_NEW, STATUS_KEEP] {
@@ -259,7 +290,6 @@ mod tests {
         assert_eq!((control.option, n), (0, 6));
         for bad in [&[0, 3][..], &[2, 1], &[0, 4, 0, 1, 5, 1], &[0, 6, 0, 1, 1, 1, 2, 0]] {
             assert!(parse_reply(bad).is_err());
-            assert!(parse_frame(bad).is_err());
         }
     }
 }
