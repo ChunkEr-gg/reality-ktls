@@ -65,36 +65,19 @@ pub enum Outcome {
 }
 
 /// Runs the whole REALITY server handshake for a client whose ClientHello
-/// SNI is in `server_names`. See DESIGN.md "REALITY handshake".
-#[cfg(test)]
+/// SNI is in `server_names`. `early` is the cover's connection if there is one
+/// already. See DESIGN.md "REALITY handshake".
 pub async fn accept(
-    state: &Arc<RealityState>,
-    client: &mut TcpStream,
-    hello: &ClientHello,
-    timeout: Duration,
-) -> Outcome {
-    accept_with(state, client, hello, None, timeout, || true).await
-}
-
-/// `accept`, where `early` is the cover's connection if there is one already,
-/// and `may_relay` is asked once authentication has failed and before the
-/// cover is dialled: `false` (no cover-relay slot) closes at once, so a full
-/// relay pool costs the cover no connection.
-pub async fn accept_with(
     state: &Arc<RealityState>,
     client: &mut TcpStream,
     hello: &ClientHello,
     early: Option<cover::Listening>,
     timeout: Duration,
-    may_relay: impl FnOnce() -> bool,
 ) -> Outcome {
     let deadline = Instant::now() + timeout;
     // Authentication is a few microseconds of CPU; do it before touching the
     // network so the cover sees the same bytes either way.
     let authed = state.auth.check(hello);
-    if authed.is_none() && !may_relay() {
-        return Outcome::Closed;
-    }
     // Each cover gets its own connect timeout, so trying several could run
     // well past the handshake deadline; the whole attempt is bounded by it.
     let reach = async {
@@ -176,7 +159,8 @@ mod tests {
         let (mut client_side, mut server_side) = pair().await;
         let st = state.clone();
         let h2 = hello.clone();
-        let server = tokio::spawn(async move { accept(&st, &mut server_side, &h2, Duration::from_secs(5)).await });
+        let server =
+            tokio::spawn(async move { accept(&st, &mut server_side, &h2, None, Duration::from_secs(5)).await });
 
         // Client: read ServerHello, CCS, one coalesced record of 5 + 0x400 bytes.
         let mut sh = [0_u8; 5];
@@ -249,7 +233,7 @@ mod tests {
         });
         hello.wire = b"hello-bytes".to_vec();
         let (_c, mut server_side) = pair().await;
-        let out = accept(&state, &mut server_side, &hello, Duration::from_secs(5)).await;
+        let out = accept(&state, &mut server_side, &hello, None, Duration::from_secs(5)).await;
         let Outcome::Fallback(mut cover) = out else {
             panic!("expected fallback")
         };
@@ -258,25 +242,6 @@ mod tests {
         peer.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello-bytes");
         let _ = cover.shutdown().await;
-    }
-
-    /// With no relay slot, a hello that fails authentication is closed
-    /// without the cover being dialled.
-    #[tokio::test]
-    async fn no_relay_slot_means_no_cover_dial() {
-        let cover_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (mut cfg, users) = at::config(90_000);
-        cfg.covers = vec![cover_l.local_addr().unwrap().to_string()];
-        let state = Arc::new(RealityState::build(&cfg, &users).unwrap());
-        let (hello, _) = at::transcript(&at::Spec {
-            short_id: [0xee; 8],
-            ..at::Spec::default()
-        });
-        let (_c, mut server_side) = pair().await;
-        let out = accept_with(&state, &mut server_side, &hello, None, Duration::from_secs(5), || false).await;
-        assert!(matches!(out, Outcome::Closed));
-        let dialled = tokio::time::timeout(Duration::from_millis(200), cover_l.accept()).await;
-        assert!(dialled.is_err(), "the cover was dialled");
     }
 
     /// A cover that never answers the connect (its accept queue is full, so
@@ -302,7 +267,7 @@ mod tests {
         let (hello, _) = at::transcript(&at::Spec::default());
         let (_c, mut server_side) = pair().await;
         let started = std::time::Instant::now();
-        let out = accept(&state, &mut server_side, &hello, Duration::from_millis(300)).await;
+        let out = accept(&state, &mut server_side, &hello, None, Duration::from_millis(300)).await;
         assert!(matches!(out, Outcome::Closed));
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         drop(fillers);

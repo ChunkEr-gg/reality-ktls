@@ -14,7 +14,6 @@ pub(super) struct Monitor {
     pub(super) workers: Arc<Workers>,
     pub(super) limiter: Arc<Limiter>,
     pub(super) handshakes: Arc<Limiter>,
-    pub(super) covers: Arc<Limiter>,
     pub(super) stats: Arc<Stats>,
 }
 
@@ -51,7 +50,7 @@ impl Monitor {
     }
 
     fn ready(&self) -> bool {
-        self.limiter.available() > 0
+        self.limiter.slots().has_room()
             && self.workers.senders.iter().all(|tx| !tx.is_closed())
             && self.workers.senders.iter().any(|tx| tx.capacity() > 0)
     }
@@ -61,14 +60,13 @@ impl Monitor {
             workers,
             limiter,
             handshakes,
-            covers,
             stats,
         } = self;
         // Use the same admission and queue samples for readiness and the
         // exported counts, taking the admission lock only once per scrape.
-        let (active, mut is_ready) = {
+        let (active, strangers, mut is_ready) = {
             let slots = limiter.slots();
-            (slots.used, slots.used < slots.max)
+            (slots.used, slots.strangers(), slots.has_room())
         };
         let mut queued = 0;
         let mut capacity = 0;
@@ -80,7 +78,6 @@ impl Monitor {
         }
         is_ready &= queued < capacity;
         let active_handshakes = handshakes.slots().used;
-        let active_covers = covers.slots().used;
         let rejected = workers.rejected.load(Ordering::Relaxed);
         let reality_ok = stats.reality_ok.load(Ordering::Relaxed);
         let reality_failed = stats.reality_failed.load(Ordering::Relaxed);
@@ -91,8 +88,8 @@ impl Monitor {
         format!(
             "reality_ktls_ready {}\n\
              reality_ktls_admitted_connections {active}\n\
+             reality_ktls_strangers_active {strangers}\n\
              reality_ktls_handshakes_active {active_handshakes}\n\
-             reality_ktls_cover_relays_active {active_covers}\n\
              reality_ktls_queue_depth {queued}\n\
              reality_ktls_queue_capacity {capacity}\n\
              reality_ktls_queue_rejections_total {rejected}\n\
@@ -173,9 +170,8 @@ mod tests {
         (
             Monitor {
                 workers: Arc::new(workers),
-                limiter: Limiter::new(1),
-                handshakes: Limiter::new(4),
-                covers: Limiter::new(4),
+                limiter: Limiter::new(1, 1),
+                handshakes: Limiter::new(4, 4),
                 stats: Arc::new(Stats::default()),
             },
             rx,
@@ -201,9 +197,11 @@ mod tests {
         drop(first);
         check(2, true);
         drop(second);
-        let permit = state.limiter.try_admit().unwrap();
+        let user = state.limiter.try_admit().unwrap();
+        check(0, true);
+        user.slot.logged_in();
         check(0, false);
-        drop(permit);
+        drop(user);
         drop(rx);
         check(0, false);
     }
@@ -212,9 +210,11 @@ mod tests {
     fn admission_saturation_changes_readiness_with_an_empty_queue() {
         let (state, _rx) = monitor();
         assert!(state.ready());
-        let permit = state.limiter.try_admit().unwrap();
+        let user = state.limiter.try_admit().unwrap();
+        assert!(state.ready(), "a stranger makes way");
+        user.slot.logged_in();
         assert!(!state.ready());
-        drop(permit);
+        drop(user);
         assert!(state.ready());
     }
 
@@ -338,10 +338,11 @@ mod tests {
     #[tokio::test]
     async fn metrics_endpoint_exposes_admission_and_session_counters() {
         let (state, _rx) = monitor();
-        state.limiter.resize(8);
-        let _conn = state.limiter.try_admit().unwrap();
+        state.limiter.resize(8, 4);
+        let user = state.limiter.try_admit().unwrap();
+        user.slot.logged_in();
+        let _stranger = state.limiter.try_admit().unwrap();
         let _hs = state.handshakes.try_admit().unwrap();
-        let _cov = state.covers.try_admit().unwrap();
         state.stats.record_session("reality", true, 1234, 5678);
         state.stats.record_session("ktls", false, 10, 0);
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -353,9 +354,9 @@ mod tests {
 
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp.contains("reality_ktls_ready 1\n"));
-        assert!(resp.contains("reality_ktls_admitted_connections 1\n"));
+        assert!(resp.contains("reality_ktls_admitted_connections 2\n"));
         assert!(resp.contains("reality_ktls_handshakes_active 1\n"));
-        assert!(resp.contains("reality_ktls_cover_relays_active 1\n"));
+        assert!(resp.contains("reality_ktls_strangers_active 1\n"));
         assert!(resp.contains("reality_ktls_sessions_total{path=\"reality\",outcome=\"ok\"} 1\n"));
         assert!(resp.contains("reality_ktls_sessions_total{path=\"ktls\",outcome=\"failed\"} 1\n"));
         assert!(resp.contains("reality_ktls_bytes_total{direction=\"up\"} 1244\n"));

@@ -93,7 +93,7 @@ module; short ones end its file.
   frame limit aborts the session). Batchers must split at that boundary.
 - `arrivals.rs`: `Arrivals::{prompt, steady, with, read, next}`, `Wait::on`, `try_read`: when a steady transfer rests before a read. `Room::{new, read, ran_dry}`: how much of a stream the kernel may hold.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, touch_at, idle_expired}`.
-- `server.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, subs: Arc<SubLimit>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (which samples the queues and the admission once per scrape).
+- `server.rs`, `server/limiter.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, subs: Arc<SubLimit>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (which samples the queues and the admission once per scrape).
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.
 - `fallback.rs`: ALPN-aware kTLS fallback relay (`http1`/`h2c`, optional PROXY v2) or built-in nginx-style HTTP/1 responder.
 - `share.rs`: `vless://` URI and Xray outbound JSON export (`links`, `prepare`, `MAX_LINK_SIZE = 16 KiB`).
@@ -171,15 +171,15 @@ stagger and 5 s `CONNECT_TIMEOUT`), and the index of the healthy one. A
 background `probe_loop` (every 600 s when all covers are healthy, 30 s
 otherwise) drives failover and carries learned ticket profiles across reloads
 (`inherit_profiles`). REALITY checks the ClientHello authentication before
-dialing the cover so the server can enforce its cover-relay admission limit.
-Only a hello that is not whole after 100 ms (`COVER_PATIENCE`) has the cover
-dialled earlier, if there is a relay slot. The cover then gets each part as it
+dialing the cover, so that the cover sees the same either way. Only a hello that
+is not whole after 100 ms (`COVER_PATIENCE`) has the cover dialled earlier. The
+cover then gets each part as it
 comes (`Listening`), while the server reads on for up to `client_hello_timeout`:
 a website hangs up on silent clients after a time of its own, and that has to
 run from the start. If the cover says something or leaves, the client is its
 business from then on. If the hello turns out to be one of ours, the same
 connection serves as the template; if it is for kTLS, the connection is dropped.
-When authentication fails and a slot is available, the server forwards the
+When authentication fails, the server forwards the
 original ClientHello and splices to the cover. For authenticated clients it
 reads the cover's handshake within a bounded time and byte budget, then drops
 the cover connection:
@@ -576,13 +576,17 @@ stalls or a session ends early.
   has failed. With TUN the client looks its server up before the device is switched
   on. After that the system only has placeholders, and the resolvers nearby may
   not answer the client itself.
-- Cover-relay limit (`server.rs`): a second resizable `Limiter` of half of
-  `max_connections` (at least 1), taken with `try_admit` before a cover is dialled and
-  held for the whole splice. With none free the client is reset at once
-  (`cover_slots_exhausted` at debug), so probes and unauthenticated traffic cannot take
-  every connection from real users. The cover decides how long a silent client may stay:
-  `idle_timeout` counts only from when it has hung up, for a client that does not follow.
-  An hour of silence (`COVER_SILENCE`) ends a relay whose cover never does.
+- Strangers (`server/limiter.rs`): every connection is one until it logs in, by a REALITY
+  ClientHello that authenticates or by a known UUID on a kTLS domain. Strangers may hold
+  half of `max_connections` (at least 1). When their share or the whole is full, the next
+  connection waits, first come, first served, until the stranger that has been here longest
+  has had `TIME_TO_LOG_IN` (2 s). That one is then reset, whatever it does: silent, in a
+  handshake, spliced to a cover or a visitor of the fallback. Without those two seconds, new
+  arrivals would push out users in the middle of their handshake. A user is never asked to
+  leave, so a flood has to keep opening `max_connections` / 4 connections a second to keep
+  users waiting. There is no limit per address. The cover decides how long a silent client
+  may stay otherwise: `idle_timeout` counts only from when it has hung up, for a client that
+  does not follow. An hour of silence (`COVER_SILENCE`) ends a relay whose cover never does.
 - System resolver (`dns.rs`): at most 64 `getaddrinfo` calls at once, each holding its
   permit on the blocking pool until it returns (a timed-out lookup still counts until
   the libc call ends). Past that, a lookup fails at once (`dns_resolver_busy`).

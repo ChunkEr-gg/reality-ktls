@@ -66,14 +66,14 @@ async fn read_request<R: PlainRead>(
 
 /// REALITY: the client already proved the shared secret, so a request that
 /// takes several records is fine; a bad UUID just closes.
-pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: TcpStream, est: Established) {
+pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: &TcpStream, est: Established) {
     let short_id = shared.config.users[est.user].short_id;
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
     // Probed once per generation in Shared::build, independent of [ktls], so a
     // REALITY-only deployment still gets kernel offload.
     let keys = (est.rx, est.tx);
-    let (mut rx, mut tx) = stream::pair(&client, keys, est.leftover, shared.kernel, &traffic, &activity);
+    let (mut rx, mut tx) = stream::pair(client, keys, est.leftover, shared.kernel, &traffic, &activity);
     // The flow is only known once the request is parsed: until Vision is
     // configured, the kernel must not take over RX.
     rx.hold_kernel();
@@ -83,30 +83,30 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: Tcp
         // when diagnosing, not in normal operation.
         Err(ReadRequestError::Timeout) => {
             crate::log!(3, "rejected", path = "reality", reason = "request_timeout");
-            return abort(&client);
+            return abort(client);
         }
         Err(ReadRequestError::Closed) => {
             crate::log!(3, "rejected", path = "reality", reason = "closed_before_request");
-            return abort(&client);
+            return abort(client);
         }
         Err(ReadRequestError::Failed(e)) => {
             crate::log!(3, "rejected", path = "reality", reason = "read_failed", error = e);
-            return abort(&client);
+            return abort(client);
         }
         Err(ReadRequestError::Bad) => {
             crate::log!(2, "rejected", path = "reality", reason = "bad_request");
-            return abort(&client);
+            return abort(client);
         }
     };
     // Clients open tunnels ahead of use: a reload since the handshake counts.
     shared = server::latest(current);
     if shared.reality.is_none() {
         crate::log!(2, "rejected", path = "reality", reason = "path_removed");
-        return abort(&client);
+        return abort(client);
     }
     let Some(user) = find_user(&shared, &request.uuid) else {
         crate::log!(2, "rejected", path = "reality", reason = "unknown_user");
-        return abort(&client);
+        return abort(client);
     };
     // Short ids are per user: a UUID only works behind its own short id, so
     // removing a user also revokes the short id they could share.
@@ -119,24 +119,24 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: Tcp
             reason = "short_id_mismatch",
             user = users[user].name
         );
-        return abort(&client);
+        return abort(client);
     }
     if request.flow == Flow::Vision {
         if request.command == Command::Udp {
             crate::log!(2, "rejected", path = "reality", reason = "vision_udp");
-            return abort(&client);
+            return abort(client);
         }
         rx.set_vision(request.uuid);
         tx.set_vision(request.uuid);
     }
     if let Err(e) = rx.unread(&head[request.len..]) {
         crate::log!(2, "rejected", path = "reality", reason = "vision", error = e);
-        return abort(&client);
+        return abort(client);
     }
     drop(head);
     rx.release_kernel();
-    net::enable_keepalive(&client);
-    dispatch(&shared, user, &client, &mut rx, &mut tx, request, &activity, "reality").await;
+    net::enable_keepalive(client);
+    dispatch(&shared, user, client, &mut rx, &mut tx, request, &activity, "reality").await;
 }
 
 /// kTLS domains: exactly one application-data record decides, so every
@@ -144,21 +144,22 @@ pub async fn run_reality(mut shared: Arc<Shared>, current: &Current, client: Tcp
 pub async fn run_ktls(
     shared: Arc<Shared>,
     current: &Current,
-    client: TcpStream,
+    client: &TcpStream,
     est: KtlsEstablished,
     peer: SocketAddr,
     local: SocketAddr,
+    logged_in: impl FnOnce(),
 ) {
     let activity = Activity::new();
     let traffic = RefCell::new(TrafficState::new());
     let keys = (est.rx, est.tx);
-    let (mut rx, mut tx) = stream::pair(&client, keys, est.leftover, shared.kernel, &traffic, &activity);
+    let (mut rx, mut tx) = stream::pair(client, keys, est.leftover, shared.kernel, &traffic, &activity);
     let first = match tokio::time::timeout(shared.config.client_hello_timeout, rx.read_chunk()).await {
         Ok(Ok(Some(chunk))) => chunk.to_vec(),
         Ok(Ok(None)) => return,
         Ok(Err(e)) => {
             crate::log!(3, "rejected", path = "ktls", reason = "read_failed", error = e);
-            return abort(&client);
+            return abort(client);
         }
         // A silent client: nginx would also wait and then send close_notify + FIN.
         Err(_) => {
@@ -167,7 +168,7 @@ pub async fn run_ktls(
                 tokio::time::timeout(Duration::from_secs(2), super::io::PlainWrite::close(&mut tx)).await,
                 Ok(Ok(()))
             ) {
-                abort(&client);
+                abort(client);
             }
             return;
         }
@@ -188,18 +189,19 @@ pub async fn run_ktls(
         Ok((user, request)) => {
             if let Err(e) = rx.unread(&first[request.len..]) {
                 crate::log!(3, "unread_failed", error = e);
-                return abort(&client);
+                return abort(client);
             }
+            logged_in();
             drop(first);
-            net::enable_keepalive(&client);
+            net::enable_keepalive(client);
             drop(shared);
-            dispatch(&now, user, &client, &mut rx, &mut tx, request, &activity, "ktls").await;
+            dispatch(&now, user, client, &mut rx, &mut tx, request, &activity, "ktls").await;
         }
         Err(reason) => {
             crate::log!(3, "ktls_fallback", reason = reason);
             crate::fallback::serve(
                 &shared,
-                &client,
+                client,
                 &mut rx,
                 &mut tx,
                 first,
@@ -421,7 +423,7 @@ mod tests {
                     tx,
                     leftover,
                 };
-                run_reality(before, &current, server, est).await;
+                run_reality(before, &current, &server, est).await;
             } else {
                 let est = KtlsEstablished {
                     rx,
@@ -429,7 +431,7 @@ mod tests {
                     alpn: None,
                     leftover,
                 };
-                run_ktls(before, &current, server, est, peer, addr).await;
+                run_ktls(before, &current, &server, est, peer, addr, || {}).await;
             }
         };
         let arrival = async {

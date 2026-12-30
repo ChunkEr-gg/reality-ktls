@@ -29,7 +29,7 @@ use crate::session::{run, tcp};
 use crate::tls::hello::{ClientHello, Incoming, Stop};
 use crate::util::{checked, read, write};
 use crate::worker::WorkerThreads;
-use limiter::{Admission, Limiter};
+use limiter::{Admission, Limiter, Slot};
 
 /// Process-wide lightweight counters exposed on `/metrics`, carried across reloads.
 #[derive(Default)]
@@ -238,9 +238,8 @@ pub async fn serve(
         .map(std::net::TcpListener::local_addr)
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(|e| format!("bound listener address: {e}"))?;
-    let limiter = Limiter::new(config.max_connections);
-    let handshakes = Limiter::new(config.max_handshakes);
-    let covers = Limiter::new(cover_slots(config.max_connections));
+    let limiter = Limiter::new(config.max_connections, strangers_share(config.max_connections));
+    let handshakes = Limiter::new(config.max_handshakes, config.max_handshakes);
     let metrics_listen = config.metrics_listen;
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
     // Finish every fallible setup step before starting the accept loops.
@@ -258,7 +257,7 @@ pub async fn serve(
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let current: Current = Arc::new(RwLock::new(Arc::clone(&shared)));
-    let (workers, threads) = spawn_workers(&current, &handshakes, &covers).await?;
+    let (workers, threads) = spawn_workers(&current, &handshakes).await?;
     let workers = Arc::new(workers);
 
     // Dropping the server future also cancels all listener and maintenance
@@ -280,7 +279,6 @@ pub async fn serve(
             workers: Arc::clone(&workers),
             limiter: Arc::clone(&limiter),
             handshakes: Arc::clone(&handshakes),
-            covers: Arc::clone(&covers),
             stats: Arc::clone(&shared.stats),
         };
         tasks.spawn(monitor.run(listener));
@@ -351,12 +349,13 @@ pub async fn serve(
                             task.abort();
                         }
                         prober = new.reality.as_ref().map(|r| tasks.spawn(r.covers.clone().probe_loop()));
-                        if limiter.resize(new.config.max_connections) {
-                            crate::log!(2, "reload_connections", max = new.config.max_connections);
+                        let max = new.config.max_connections;
+                        if limiter.resize(max, strangers_share(max)) {
+                            crate::log!(2, "reload_connections", max = max);
                         }
-                        covers.resize(cover_slots(new.config.max_connections));
-                        if handshakes.resize(new.config.max_handshakes) {
-                            crate::log!(2, "reload_handshakes", max = new.config.max_handshakes);
+                        let max = new.config.max_handshakes;
+                        if handshakes.resize(max, max) {
+                            crate::log!(2, "reload_handshakes", max = max);
                         }
                         // Release the lock before freeing the old generation's user tables.
                         let _retired = std::mem::replace(&mut *write(&current), Arc::new(new));
@@ -406,20 +405,19 @@ fn log_ready(shared: &Shared, no_kernel: bool) {
     }
 }
 
-/// Connections that may be relayed to the REALITY cover at once: half of
-/// `max_connections`. Anyone can open one, by sending nothing or a hello that
-/// is not ours, and each holds a connection slot for as long as the cover
-/// keeps it up; without a cap of their own they could take every slot and
-/// lock authenticated users out.
-fn cover_slots(max_connections: usize) -> usize {
-    (max_connections / 2).max(1)
+/// Connections that may be open at once without a login: half of
+/// `max_connections`. Anybody can open one: by sending nothing, by asking for the
+/// website of a kTLS domain, or with a hello that goes on to the REALITY cover,
+/// for as long as the cover likes. They must not lock authenticated users out.
+fn strangers_share(max_connections: usize) -> usize {
+    max_connections.div_ceil(2)
 }
 
 struct Job {
     sock: std::net::TcpStream,
     peer: SocketAddr,
     shared: Arc<Shared>,
-    permit: Admission,
+    admission: Admission,
 }
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
@@ -431,7 +429,6 @@ struct WorkerState {
     load: Arc<AtomicUsize>,
     current: Current,
     handshakes: Arc<Limiter>,
-    covers: Arc<Limiter>,
 }
 
 struct ActiveGuard(Rc<WorkerState>);
@@ -534,11 +531,7 @@ impl Workers {
 
 /// Thread-per-core: every connection lives on one worker's current-thread
 /// runtime for its whole life, so session state can use `Cell`/`RefCell`.
-async fn spawn_workers(
-    current: &Current,
-    handshakes: &Arc<Limiter>,
-    covers: &Arc<Limiter>,
-) -> Result<(Workers, WorkerThreads), String> {
+async fn spawn_workers(current: &Current, handshakes: &Arc<Limiter>) -> Result<(Workers, WorkerThreads), String> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut threads = WorkerThreads::new(|| {});
     let mut senders = Vec::with_capacity(n);
@@ -550,19 +543,28 @@ async fn spawn_workers(
             load: Arc::clone(&load),
             current: Arc::clone(current),
             handshakes: Arc::clone(handshakes),
-            covers: Arc::clone(covers),
         };
         threads
             .spawn(format!("worker-{i}"), move || async move {
                 let worker = Rc::new(worker);
                 while let Some(job) = rx.recv().await {
-                    let Ok(sock) = TcpStream::from_std(job.sock) else {
+                    let Ok(mut sock) = TcpStream::from_std(job.sock) else {
                         continue;
                     };
                     let guard = worker.start();
                     tokio::task::spawn_local(async move {
-                        handle(&guard.0, job.shared, sock, job.peer).await;
-                        drop(job.permit);
+                        let Admission { slot, asked } = job.admission;
+                        tokio::select! {
+                            biased;
+                            () = handle(&guard.0, job.shared, &mut sock, job.peer, &slot) => {}
+                            Ok(()) = asked => {
+                                crate::log!(3, "stranger_made_way");
+                                net::set_linger_zero(&sock);
+                            }
+                        }
+                        // Only a closed connection gives its slot back.
+                        drop(sock);
+                        drop(slot);
                     });
                 }
             })
@@ -658,7 +660,7 @@ async fn accept_loop(
                 continue;
             }
         };
-        let permit = limiter.admit().await;
+        let admission = limiter.admit().await;
         let shared = latest(&current);
         workers
             .dispatch(
@@ -666,7 +668,7 @@ async fn accept_loop(
                     sock,
                     peer,
                     shared,
-                    permit,
+                    admission,
                 },
                 &mut next,
             )
@@ -682,7 +684,7 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
     if let Some(slot) = handshakes.try_admit() {
         return Some(slot);
     }
-    match tokio::time::timeout(shared.config.handshake_timeout, handshakes.wait_for_slot()).await {
+    match tokio::time::timeout(shared.config.handshake_timeout, handshakes.admit()).await {
         Ok(slot) => Some(slot),
         Err(_) => {
             crate::log!(1, "handshake_slots_exhausted", max = shared.config.max_handshakes);
@@ -695,82 +697,67 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
 /// too. Nearly all of them send it right behind the handshake of TCP.
 const COVER_PATIENCE: Duration = Duration::from_millis(100);
 
-async fn handle(worker: &WorkerState, shared: Arc<Shared>, mut sock: TcpStream, peer: SocketAddr) {
+/// `slot`: told as soon as this turns out to be one of our users.
+async fn handle(worker: &WorkerState, shared: Arc<Shared>, sock: &mut TcpStream, peer: SocketAddr, slot: &Slot) {
     let WorkerState {
-        current,
-        handshakes,
-        covers,
-        ..
+        current, handshakes, ..
     } = worker;
-    crate::net::tune_stream(&sock);
+    crate::net::tune_stream(sock);
     let mut hello = Incoming::new();
     let mut early = None;
-    let read = match tokio::time::timeout(COVER_PATIENCE, hello.read(&mut sock)).await {
+    let read = match tokio::time::timeout(COVER_PATIENCE, hello.read(sock)).await {
         Ok(read) => read,
         Err(_) => {
             let rest = shared.config.client_hello_timeout.saturating_sub(COVER_PATIENCE);
-            let read = read_beside_cover(&shared, &mut sock, &mut hello, &mut early, covers);
+            let read = read_beside_cover(&shared, sock, &mut hello, &mut early);
             tokio::time::timeout(rest, read).await.unwrap_or(Err(Stop::Not))
         }
     };
     let hello = match read {
         Ok(hello) => hello,
         Err(Stop::Closed) if early.is_none() => return,
-        Err(_) => return to_cover(&shared, sock, hello.into_wire(), early, covers).await,
+        Err(_) => return to_cover(&shared, sock, hello.into_wire(), early).await,
     };
     let timeout = shared.config.handshake_timeout;
     match route(&shared, &hello) {
         Route::Ktls => {
             drop(early);
             let Some(k) = shared.ktls.as_ref() else { return };
-            let Some(slot) = handshake_slot(&shared, handshakes).await else {
-                return net::set_linger_zero(&sock);
+            let Some(turn) = handshake_slot(&shared, handshakes).await else {
+                return net::set_linger_zero(sock);
             };
-            let result = crate::ktls::accept::handshake(k, &mut sock, &hello, timeout, shared.kernel.any()).await;
-            drop(slot);
+            let result = crate::ktls::accept::handshake(k, sock, &hello, timeout, shared.kernel.any()).await;
+            drop(turn);
             // The parsed hello (two copies of up to 16 KiB and more) is done
             // with; don't carry it through the session.
             drop(hello);
             match result {
                 Ok(est) => {
                     let local = sock.local_addr().unwrap_or(peer);
-                    run::run_ktls(shared, current, sock, est, peer, local).await;
+                    run::run_ktls(shared, current, sock, est, peer, local, || slot.logged_in()).await;
                 }
                 Err(e) => crate::log!(3, "ktls_handshake_failed", error = e),
             }
         }
         Route::Reality => {
             let Some(r) = &shared.reality else { return };
-            let Some(slot) = handshake_slot(&shared, handshakes).await else {
-                return net::set_linger_zero(&sock);
+            let Some(turn) = handshake_slot(&shared, handshakes).await else {
+                return net::set_linger_zero(sock);
             };
-            // A client that fails authentication takes its relay slot before
-            // the cover is dialled, not after.
-            let (early, mut relay) = early.unzip();
-            let outcome = reality::accept_with(r, &mut sock, &hello, early, timeout, || {
-                relay = relay.take().or_else(|| cover_slot(covers));
-                relay.is_some()
-            })
-            .await;
-            drop(slot);
+            let outcome = reality::accept(r, sock, &hello, early, timeout).await;
+            drop(turn);
             drop(hello);
             match outcome {
                 Outcome::Established(est) => {
-                    drop(relay);
+                    slot.logged_in();
                     run::run_reality(shared, current, sock, est).await;
                 }
-                Outcome::Fallback(cover) => match relay.or_else(|| cover_slot(covers)) {
-                    Some(slot) => splice_cover(&shared, sock, cover, slot).await,
-                    None => {
-                        net::set_linger_zero(&sock);
-                        net::set_linger_zero(&cover);
-                    }
-                },
-                Outcome::Closed => net::set_linger_zero(&sock),
+                Outcome::Fallback(cover) => splice_cover(&shared, sock, cover).await,
+                Outcome::Closed => net::set_linger_zero(sock),
             }
         }
         // Only the wire bytes go on; the rest of the parse is dropped here.
-        Route::Cover => to_cover(&shared, sock, hello.into_wire(), early, covers).await,
+        Route::Cover => to_cover(&shared, sock, hello.into_wire(), early).await,
     }
 }
 
@@ -782,10 +769,9 @@ async fn read_beside_cover(
     shared: &Shared,
     sock: &mut TcpStream,
     hello: &mut Incoming,
-    early: &mut Option<(Listening, Admission)>,
-    covers: &Arc<Limiter>,
+    early: &mut Option<Listening>,
 ) -> Result<ClientHello, Stop> {
-    let (Some(r), Some(slot)) = (&shared.reality, cover_slot(covers)) else {
+    let Some(r) = &shared.reality else {
         return hello.read(sock).await;
     };
     let cover = tokio::select! {
@@ -795,7 +781,7 @@ async fn read_beside_cover(
     let Some(cover) = cover else {
         return hello.read(sock).await;
     };
-    let (cover, _) = early.insert((Listening::new(cover), slot));
+    let cover = early.insert(Listening::new(cover));
     let mut byte = [0];
     loop {
         if cover.tell(hello.wire()).await.is_err() {
@@ -813,40 +799,21 @@ async fn read_beside_cover(
     }
 }
 
-/// A cover-relay slot, or `None` (the connection is reset, before any cover
-/// is dialled) when they are all taken.
-fn cover_slot(covers: &Arc<Limiter>) -> Option<Admission> {
-    let slot = covers.try_admit();
-    if slot.is_none() {
-        crate::log!(3, "cover_slots_exhausted");
-    }
-    slot
-}
-
 /// Anything that is not ours goes to the REALITY cover byte for byte.
-async fn to_cover(
-    shared: &Shared,
-    sock: TcpStream,
-    already_read: Vec<u8>,
-    early: Option<(Listening, Admission)>,
-    covers: &Arc<Limiter>,
-) {
+async fn to_cover(shared: &Shared, sock: &TcpStream, already_read: Vec<u8>, early: Option<Listening>) {
     let Some(r) = shared.reality.as_ref() else { return };
     // Use the failover path: dialling `current()` alone leaves unknown-SNI and
     // non-TLS probes failing for up to a prober round while a healthy cover
     // sits unused, which is its own detection signal.
     // No outer deadline: `Covers::connect` already bounds each attempt, and a
     // total budget lets a slow primary consume it before any backup is tried.
-    let (mut cover, slot) = if let Some(early) = early {
+    let mut cover = if let Some(early) = early {
         early
     } else {
-        let Some(slot) = cover_slot(covers) else {
-            return net::set_linger_zero(&sock);
-        };
         let Some(cover) = r.covers.connect().await else {
             return;
         };
-        (Listening::new(cover), slot)
+        Listening::new(cover)
     };
     // Bounded: a cover that stops reading would otherwise hold the slot
     // here, before the relay's idle timer exists.
@@ -855,7 +822,7 @@ async fn to_cover(
         return;
     }
     drop(already_read);
-    splice_cover(shared, sock, cover.sock, slot).await;
+    splice_cover(shared, sock, cover.sock).await;
 }
 
 /// Which silence ends a relay to the cover. That is the cover's business, and
@@ -864,16 +831,15 @@ async fn to_cover(
 /// 600. This is only for a cover that never hangs up.
 const COVER_SILENCE: Duration = Duration::from_secs(3600);
 
-/// `_slot`: the cover-relay slot, held until the relay ends.
-async fn splice_cover(shared: &Shared, sock: TcpStream, cover: TcpStream, _slot: Admission) {
+async fn splice_cover(shared: &Shared, sock: &TcpStream, cover: TcpStream) {
     net::enable_keepalive(&cover);
     let activity = Activity::new();
     let r = tokio::select! {
-        r = tcp::splice_pair(&sock, &cover, &activity, shared.config.idle_timeout) => r,
+        r = tcp::splice_pair(sock, &cover, &activity, shared.config.idle_timeout) => r,
         _ = activity.idle_expired(COVER_SILENCE) => Err(std::io::ErrorKind::TimedOut.into()),
     };
     if r.is_err() {
-        net::set_linger_zero(&sock);
+        net::set_linger_zero(sock);
         net::set_linger_zero(&cover);
     }
 }

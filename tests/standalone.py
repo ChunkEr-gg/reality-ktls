@@ -293,6 +293,48 @@ uuid = "{uuid}"
                 assert pending.recv(1) == b""
     print("Standalone package passed userspace TLS, authenticated transfer, private egress, revocation and client shutdown checks.")
     check_management(binary, work, monitor)
+    check_strangers(binary, client_binary, work)
+
+
+def check_strangers(binary, client_binary, work):
+    """Visitors who keep their connections open must not keep a user out."""
+    port, socks = free_ports(2)
+    config = work / "strangers.toml"
+    config.write_text(f'''listen = ["127.0.0.1:{port}"]
+max_connections = 2
+allow_private_destinations = true
+[ktls]
+domains = ["standalone.test"]
+cert = "cert.pem"
+key = "key.pem"
+[[users]]
+name = "test"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+''')
+    env = {"PATH": "", "HOME": str(work)}
+    link = work / "strangers-profile"
+    link.write_bytes(subprocess.check_output([binary, "share", "-c", config, "test", "--address", "127.0.0.1"], env=env))
+    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert((work / "cert.pem").read_text())).hexdigest()
+    browser = ssl.create_default_context(cafile=work / "cert.pem")
+    with contextlib.ExitStack() as stack:
+        server = start(stack, binary, "run", "-c", config, "--no-kernel-tls", cwd=work)
+        wait_port(server, port)
+        client = start(stack, client_binary, "client", "--listen", f"127.0.0.1:{socks}", "--link-file", link,
+                       "--tls-pin", pin, "--spare-tunnels", "0", cwd=work)
+        wait_port(client, socks)
+        origin = stack.enter_context(http.server.HTTPServer(("127.0.0.1", 0), Origin))
+        threading.Thread(target=origin.serve_forever, daemon=True).start()
+        stack.callback(origin.shutdown)
+        for _ in range(2):
+            visitor = stack.enter_context(browser.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5),
+                                                              server_hostname="standalone.test"))
+            visitor.sendall(b"GET / HTTP/1.1\r\nHost: standalone.test\r\n\r\n")
+            assert visitor.recv(4096).startswith(b"HTTP/1.1 404")
+        # An anonymous visitor makes way after two seconds. It could stay for over a minute.
+        fetched = subprocess.run(["curl", "--disable", "-fsS", "--max-time", "8", "--noproxy", "", "--socks5-hostname",
+                                  f"127.0.0.1:{socks}", f"http://127.0.0.1:{origin.server_port}/"], capture_output=True)
+        assert fetched.stdout == b"standalone round trip", fetched
+    print("Visitors cannot take every connection.")
 
 
 if __name__ == "__main__":

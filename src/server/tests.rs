@@ -30,8 +30,7 @@ async fn a_relayed_cover_is_watched_for_a_dead_peer() {
     );
     let seen = TcpStream::connect(addr).await.unwrap().into_std().unwrap();
     let cover = TcpStream::from_std(seen.try_clone().unwrap()).unwrap();
-    let slot = Limiter::new(1).admit().await;
-    let relay = splice_cover(&shared, client, cover, slot);
+    let relay = splice_cover(&shared, &client, cover);
     let _ = tokio::time::timeout(Duration::from_millis(50), relay).await;
     let option = |level, name| getsockopt_int(seen.as_raw_fd(), level, name);
     // BSD systems return the option's flag, not 1.
@@ -40,12 +39,11 @@ async fn a_relayed_cover_is_watched_for_a_dead_peer() {
     assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT), 30_000);
 }
 
-fn one_slot_each(shared: &Arc<Shared>) -> WorkerState {
+fn one_handshake(shared: &Arc<Shared>) -> WorkerState {
     WorkerState {
         load: Arc::default(),
         current: Arc::new(RwLock::new(Arc::clone(shared))),
-        handshakes: Limiter::new(1),
-        covers: Limiter::new(1),
+        handshakes: Limiter::new(1, 1),
     }
 }
 
@@ -63,17 +61,23 @@ async fn beside_a_cover(client: impl AsyncFnOnce(TcpStream), cover: impl AsyncFn
         ..test_config()
     };
     let shared = Arc::new(Shared::build(config, true, None).unwrap());
-    let worker = one_slot_each(&shared);
+    let worker = one_handshake(&shared);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     app.set_nodelay(true).unwrap();
-    let (sock, peer) = listener.accept().await.unwrap();
-    let all = async { tokio::join!(handle(&worker, shared, sock, peer), client(app), cover(website)) };
+    let (mut sock, peer) = listener.accept().await.unwrap();
+    let limiter = Limiter::new(1, 1);
+    let slot = limiter.admit().await.slot;
+    let server = async {
+        handle(&worker, shared, &mut sock, peer, &slot).await;
+        drop(sock);
+    };
+    let all = async { tokio::join!(server, client(app), cover(website)) };
     // Well before the ten seconds that a ClientHello may take.
     tokio::time::timeout(Duration::from_secs(5), all)
         .await
         .expect("the cover was asked too late");
-    assert_eq!((worker.handshakes.available(), worker.covers.available()), (1, 1));
+    assert_eq!(worker.handshakes.available(), 1);
 }
 
 /// A website hangs up on a client that says nothing, or not enough, after a
@@ -159,61 +163,6 @@ async fn a_hello_that_comes_slowly_is_still_understood() {
     }
 }
 
-/// The website is asked beside a slow hello, which takes a relay slot. A visitor
-/// of our own certificate's name must not keep it: such sessions would fill the
-/// slots, and strangers would be reset instead of seeing the website.
-#[tokio::test]
-async fn a_slow_hello_to_our_own_certificate_gives_its_relay_slot_back() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let website = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dir = crate::ktls::accept::fixture::write_pair();
-    let mut config = test_config();
-    config.reality.as_mut().unwrap().covers = vec![website.local_addr().unwrap().to_string()];
-    config.ktls = Some(crate::config::Ktls {
-        domains: vec!["test.local".into()],
-        cert: dir.path().join("cert.pem"),
-        key: dir.path().join("key.pem"),
-        alpn: vec![b"http/1.1".to_vec()],
-        kernel: false,
-        fallback: crate::config::Fallback {
-            http1: None,
-            h2c: None,
-            proxy_protocol: false,
-        },
-    });
-    let shared = Arc::new(Shared::build(config, true, None).unwrap());
-    let worker = one_slot_each(&shared);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut app = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-    let (sock, peer) = listener.accept().await.unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let browser = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-    let mut hello = Vec::new();
-    rustls::ClientConnection::new(Arc::new(browser), "test.local".try_into().unwrap())
-        .unwrap()
-        .write_tls(&mut hello)
-        .unwrap();
-    let (first, rest) = hello.split_at(hello.len() / 2);
-    let visitor = async {
-        app.write_all(first).await.unwrap();
-        let _asked = website.accept().await.unwrap();
-        assert_eq!(worker.covers.available(), 0);
-        app.write_all(rest).await.unwrap();
-        // A handshake record: our own ServerHello.
-        assert_eq!(app.read_u8().await.unwrap(), 22);
-        assert_eq!(worker.covers.available(), 1);
-    };
-    tokio::select! {
-        () = handle(&worker, shared, sock, peer) => panic!("the session is over"),
-        done = tokio::time::timeout(Duration::from_secs(5), visitor) => done.unwrap(),
-    }
-}
-
 /// Many websites keep a silent connection for longer than `idle_timeout`, like
 /// Cloudflare for 400 seconds, and none of them ends it with a reset.
 #[tokio::test(start_paused = true)]
@@ -228,10 +177,9 @@ async fn the_cover_decides_how_long_a_stranger_may_be_silent() {
     let sock = listener.accept().await.unwrap().0;
     let cover = TcpStream::connect(addr).await.unwrap();
     let website = listener.accept().await.unwrap().0;
-    let slots = Limiter::new(1);
     let patience = Duration::from_secs(400);
     let mut buf = [0; 9];
-    let mut relay = std::pin::pin!(splice_cover(&shared, sock, cover, slots.admit().await));
+    let mut relay = std::pin::pin!(splice_cover(&shared, &sock, cover));
     tokio::select! {
         () = &mut relay => panic!("relay ended before the cover did"),
         _ = app.read(&mut buf) => panic!("stranger saw the end before the cover hung up"),
@@ -262,7 +210,7 @@ async fn the_cover_decides_how_long_a_stranger_may_be_silent() {
 #[tokio::test(start_paused = true)]
 async fn handshake_admission_only_waits_under_pressure() {
     let shared = Shared::build(test_config(), true, None).unwrap();
-    let slots = Limiter::new(1);
+    let slots = Limiter::new(1, 1);
     let start = tokio::time::Instant::now();
     let first = handshake_slot(&shared, &slots).await.unwrap();
     assert_eq!(start.elapsed(), Duration::ZERO);
@@ -342,7 +290,7 @@ async fn a_ready_listener_yields_when_the_task_budget_runs_out() {
     let shared = Shared::build(test_config(), true, None).unwrap();
     let current = Arc::new(RwLock::new(Arc::new(shared)));
     tokio::spawn(async move {
-        let mut accept = Box::pin(accept_loop(listener, current, Limiter::new(4), workers));
+        let mut accept = Box::pin(accept_loop(listener, current, Limiter::new(4, 4), workers));
         let mut poll_once = async || {
             std::future::poll_fn(|cx| {
                 assert!(accept.as_mut().poll(cx).is_pending());
@@ -414,8 +362,7 @@ async fn cancelling_a_local_job_before_first_poll_releases_its_load() {
     let worker = Rc::new(WorkerState {
         load: Arc::new(AtomicUsize::new(0)),
         current: Arc::new(RwLock::new(Arc::new(Shared::build(test_config(), true, None).unwrap()))),
-        handshakes: Limiter::new(1),
-        covers: Limiter::new(1),
+        handshakes: Limiter::new(1, 1),
     });
     let local = tokio::task::LocalSet::new();
     let active = worker.start();
@@ -443,9 +390,7 @@ async fn sub_sessions_from_before_a_reload_still_count() {
 async fn workers_release_their_state_when_dispatch_stops() {
     let shared = Shared::build(test_config(), true, None).unwrap();
     let current: Current = Arc::new(RwLock::new(Arc::new(shared)));
-    let (workers, threads) = spawn_workers(&current, &Limiter::new(1), &Limiter::new(1))
-        .await
-        .unwrap();
+    let (workers, threads) = spawn_workers(&current, &Limiter::new(1, 1)).await.unwrap();
     let active: Vec<_> = workers.active.iter().map(Arc::downgrade).collect();
     assert!(!active.is_empty());
     drop(workers);
@@ -464,18 +409,16 @@ async fn stopping_workers_releases_sessions_even_if_a_dispatcher_is_still_live()
     use tokio::io::AsyncReadExt;
     let shared = Arc::new(Shared::build(test_config(), true, None).unwrap());
     let current: Current = Arc::new(RwLock::new(Arc::clone(&shared)));
-    let (workers, threads) = spawn_workers(&current, &Limiter::new(1), &Limiter::new(1))
-        .await
-        .unwrap();
+    let (workers, threads) = spawn_workers(&current, &Limiter::new(1, 1)).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (sock, peer) = listener.accept().await.unwrap();
-    let limiter = Limiter::new(1);
+    let limiter = Limiter::new(1, 1);
     let job = Job {
         sock: sock.into_std().unwrap(),
         peer,
         shared,
-        permit: limiter.admit().await,
+        admission: limiter.admit().await,
     };
     workers.dispatch(job, &mut 0).await;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -493,6 +436,32 @@ async fn stopping_workers_releases_sessions_even_if_a_dispatcher_is_still_live()
     assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
 }
 
+/// Someone who connects and says nothing holds a slot, until another needs it.
+#[tokio::test]
+async fn a_silent_stranger_is_cut_off_for_the_next_connection() {
+    use tokio::io::AsyncReadExt;
+
+    let shared = Arc::new(Shared::build(test_config(), true, None).unwrap());
+    let current: Current = Arc::new(RwLock::new(Arc::clone(&shared)));
+    let (workers, threads) = spawn_workers(&current, &Limiter::new(1, 1)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (sock, peer) = listener.accept().await.unwrap();
+    let limiter = Limiter::new(1, 1);
+    let job = Job {
+        sock: sock.into_std().unwrap(),
+        peer,
+        shared,
+        admission: limiter.admit().await,
+    };
+    workers.dispatch(job, &mut 0).await;
+    let next = tokio::time::timeout(Duration::from_secs(5), limiter.admit()).await;
+    let _next = next.expect("the silent one kept its slot");
+    let end = client.read(&mut [0]).await.unwrap_err();
+    assert_eq!(end.kind(), std::io::ErrorKind::ConnectionReset);
+    threads.shutdown().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn queue_overflow_tries_other_workers_and_releases_rejected_permits() {
     let config = test_config();
@@ -500,12 +469,12 @@ async fn queue_overflow_tries_other_workers_and_releases_rejected_permits() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = listener.local_addr().unwrap();
     let sock = std::net::TcpStream::connect(peer).unwrap();
-    let limiter = Limiter::new(3);
+    let limiter = Limiter::new(3, 3);
     let job = || Job {
         sock: sock.try_clone().unwrap(),
         peer,
         shared: Arc::clone(&shared),
-        permit: limiter.try_admit().unwrap(),
+        admission: limiter.try_admit().unwrap(),
     };
     let (first, mut first_rx) = tokio::sync::mpsc::channel(1);
     let (second, mut second_rx) = tokio::sync::mpsc::channel(1);
@@ -560,12 +529,12 @@ async fn dispatch_rotates_equal_loads_and_wraps_past_a_closed_queue() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = listener.local_addr().unwrap();
     let sock = std::net::TcpStream::connect(peer).unwrap();
-    let limiter = Limiter::new(1);
+    let limiter = Limiter::new(1, 1);
     let mut job = Job {
         sock,
         peer,
         shared,
-        permit: limiter.try_admit().unwrap(),
+        admission: limiter.try_admit().unwrap(),
     };
     let (senders, mut queues): (Vec<_>, Vec<_>) = (0..3).map(|_| tokio::sync::mpsc::channel(1)).unzip();
     let workers = Workers {
@@ -592,7 +561,7 @@ async fn dispatch_prefers_least_loaded_worker() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = listener.local_addr().unwrap();
     let sock = std::net::TcpStream::connect(peer).unwrap();
-    let limiter = Limiter::new(4);
+    let limiter = Limiter::new(4, 4);
     let (tx0, mut rx0) = tokio::sync::mpsc::channel(4);
     let (tx1, mut rx1) = tokio::sync::mpsc::channel(4);
     let workers = Workers {
@@ -607,7 +576,7 @@ async fn dispatch_prefers_least_loaded_worker() {
                 sock: sock.try_clone().unwrap(),
                 peer,
                 shared: Arc::clone(&shared),
-                permit: limiter.try_admit().unwrap(),
+                admission: limiter.try_admit().unwrap(),
             },
             &mut next,
         )
@@ -616,18 +585,10 @@ async fn dispatch_prefers_least_loaded_worker() {
     assert!(rx1.try_recv().is_ok(), "lighter worker 1 should receive the job");
 }
 
-/// Cover relays get half the connection slots, never none, and a full
-/// cover limiter refuses at once instead of waiting.
 #[test]
-fn cover_relays_have_their_own_limit() {
-    assert_eq!(cover_slots(16_384), 8_192);
-    assert_eq!(cover_slots(1), 1);
-    let covers = Limiter::new(cover_slots(4));
-    let a = covers.try_admit().unwrap();
-    let _b = covers.try_admit().unwrap();
-    assert!(covers.try_admit().is_none(), "full: refused, not queued");
-    drop(a);
-    assert!(covers.try_admit().is_some(), "a slot freed is reusable");
+fn strangers_have_half_of_the_slots_and_never_none() {
+    assert_eq!(strangers_share(16_384), 8_192);
+    assert_eq!(strangers_share(1), 1);
 }
 
 #[test]

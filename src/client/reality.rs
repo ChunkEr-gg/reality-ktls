@@ -335,7 +335,7 @@ mod tests {
         let serve = async {
             let (mut sock, _) = server.accept().await.unwrap();
             let hello = hello_from(&mut sock).await;
-            let outcome = accept(&state, &mut sock, &hello, TIME).await;
+            let outcome = accept(&state, &mut sock, &hello, None, TIME).await;
             if let Outcome::Fallback(mut website) = outcome {
                 let _ = tokio::io::copy_bidirectional(&mut sock, &mut website).await;
                 return Outcome::Closed;

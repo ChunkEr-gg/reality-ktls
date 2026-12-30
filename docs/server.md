@@ -172,8 +172,13 @@ search domains and `/etc/hosts` do not apply.
 | `reality.handshake_rate` | 128 | how many more each second |
 
 - A user above their handshake limit sees only the cover, like a stranger.
-- Relays to the cover may take up half of `max_connections`. Past that they are reset.
-  How long a silent stranger stays connected is up to the cover, not `idle_timeout_secs`.
+- Connections that have not logged in may take up half of `max_connections`: silent ones,
+  relays to the cover, visitors of your website. Past that, or when there is no room at all,
+  the one that has been there longest is reset for the next, after two seconds at the
+  earliest. So strangers can delay your users, but not keep them out, and whoever has logged
+  in stays.
+- How long a silent stranger stays connected is otherwise up to the cover, not
+  `idle_timeout_secs`.
 - With several users, one alone cannot take all Mux sub-sessions of the server: some stay
   free for the others.
 
@@ -213,15 +218,15 @@ Set `metrics_listen = "127.0.0.1:9108"` and restart. The address answers GET and
 | Path | Answers |
 |---|---|
 | `/healthz` | whether the process is alive |
-| `/readyz` | whether it has room for connections and its workers run |
+| `/readyz` | whether it has room for another user and its workers run |
 | `/metrics` | Prometheus metrics |
 
 The metrics are:
 
 - `reality_ktls_ready`
 - `reality_ktls_admitted_connections`
+- `reality_ktls_strangers_active`, those of them that have not logged in
 - `reality_ktls_handshakes_active`
-- `reality_ktls_cover_relays_active`
 - `reality_ktls_sessions_total{path,outcome}`
 - `reality_ktls_bytes_total{direction}`
 - `reality_ktls_queue_depth`, `reality_ktls_queue_capacity` and
