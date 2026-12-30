@@ -177,6 +177,7 @@ search domains and `/etc/hosts` do not apply.
   the one that has been there longest is reset for the next, after two seconds at the
   earliest. So strangers can delay your users, but not keep them out, and whoever has logged
   in stays.
+- A handshake that stands still gives up its slot in the same way.
 - How long a silent stranger stays connected is otherwise up to the cover, not
   `idle_timeout_secs`.
 - With several users, one alone cannot take all Mux sub-sessions of the server: some stay

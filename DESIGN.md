@@ -598,7 +598,9 @@ stalls or a session ends early.
   timer; contended ones wait up to `handshake_timeout`. Reading the hello is
   bounded by `client_hello_timeout` and `max_connections` instead: taking a slot before
   it would let idle connections that never send a byte block real handshakes. Each
-  handshake runs under `handshake_timeout`.
+  handshake runs under `handshake_timeout`. When others wait, the one that has run
+  longest is reset after `TIME_TO_LOG_IN`: a hello and then silence costs a stranger
+  nothing.
 - Session accounting: `tcp::relay` keeps `Totals` in a `Cell` as bytes move, and `Ctx`
   counts Mux/UDP bytes, so `run::dispatch` logs one `session` line at info for every
   session, failed or not.

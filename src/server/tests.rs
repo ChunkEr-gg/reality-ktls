@@ -163,6 +163,65 @@ async fn a_hello_that_comes_slowly_is_still_understood() {
     }
 }
 
+/// A hello for our own certificate costs nothing, and a client that then goes
+/// silent has ten seconds. The next one must not wait for them.
+#[tokio::test]
+async fn a_stalled_handshake_makes_way_for_the_next() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = crate::ktls::accept::fixture::write_pair();
+    let mut config = test_config();
+    config.ktls = Some(crate::config::Ktls {
+        domains: vec!["test.local".into()],
+        cert: dir.path().join("cert.pem"),
+        key: dir.path().join("key.pem"),
+        alpn: vec![b"http/1.1".to_vec()],
+        kernel: false,
+        fallback: crate::config::Fallback {
+            http1: None,
+            h2c: None,
+            proxy_protocol: false,
+        },
+    });
+    let shared = Arc::new(Shared::build(config, true, None).unwrap());
+    let worker = one_handshake(&shared);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let browser = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let mut hello = Vec::new();
+    rustls::ClientConnection::new(Arc::new(browser), "test.local".try_into().unwrap())
+        .unwrap()
+        .write_tls(&mut hello)
+        .unwrap();
+    let limiter = Limiter::new(2, 2);
+    let serve = async || {
+        let (mut sock, peer) = listener.accept().await.unwrap();
+        let slot = limiter.admit().await.slot;
+        handle(&worker, Arc::clone(&shared), &mut sock, peer, &slot).await;
+    };
+    let clients = async {
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(&hello).await.unwrap();
+        // A handshake record: our own ServerHello.
+        assert_eq!(stalled.read_u8().await.unwrap(), 22);
+        let mut next = TcpStream::connect(addr).await.unwrap();
+        next.write_all(&hello).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), next.read_u8()).await;
+        assert_eq!(answer.expect("it waits for the stalled one").unwrap(), 22);
+        let end = stalled.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(end.kind(), std::io::ErrorKind::ConnectionReset);
+    };
+    tokio::select! {
+        _ = async { tokio::join!(serve(), serve()) } => panic!("both sessions are over"),
+        () = clients => {}
+    }
+}
+
 /// Many websites keep a silent connection for longer than `idle_timeout`, like
 /// Cloudflare for 400 seconds, and none of them ends it with a reset.
 #[tokio::test(start_paused = true)]

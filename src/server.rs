@@ -693,6 +693,24 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
     }
 }
 
+/// Runs a handshake in a slot of its own. `None`: there was no slot, or the
+/// client let it stand still while others waited. Reset it then.
+async fn in_handshake_slot<T>(
+    shared: &Shared,
+    handshakes: &Arc<Limiter>,
+    handshake: impl Future<Output = T>,
+) -> Option<T> {
+    let Admission { slot: _slot, asked } = handshake_slot(shared, handshakes).await?;
+    tokio::select! {
+        biased;
+        done = handshake => Some(done),
+        Ok(()) = asked => {
+            crate::log!(3, "handshake_made_way");
+            None
+        }
+    }
+}
+
 /// How long a client may take for its ClientHello before the cover is asked,
 /// too. Nearly all of them send it right behind the handshake of TCP.
 const COVER_PATIENCE: Duration = Duration::from_millis(100);
@@ -723,11 +741,10 @@ async fn handle(worker: &WorkerState, shared: Arc<Shared>, sock: &mut TcpStream,
         Route::Ktls => {
             drop(early);
             let Some(k) = shared.ktls.as_ref() else { return };
-            let Some(turn) = handshake_slot(&shared, handshakes).await else {
+            let handshake = crate::ktls::accept::handshake(k, sock, &hello, timeout, shared.kernel.any());
+            let Some(result) = in_handshake_slot(&shared, handshakes, handshake).await else {
                 return net::set_linger_zero(sock);
             };
-            let result = crate::ktls::accept::handshake(k, sock, &hello, timeout, shared.kernel.any()).await;
-            drop(turn);
             // The parsed hello (two copies of up to 16 KiB and more) is done
             // with; don't carry it through the session.
             drop(hello);
@@ -741,11 +758,10 @@ async fn handle(worker: &WorkerState, shared: Arc<Shared>, sock: &mut TcpStream,
         }
         Route::Reality => {
             let Some(r) = &shared.reality else { return };
-            let Some(turn) = handshake_slot(&shared, handshakes).await else {
+            let handshake = reality::accept(r, sock, &hello, early, timeout);
+            let Some(outcome) = in_handshake_slot(&shared, handshakes, handshake).await else {
                 return net::set_linger_zero(sock);
             };
-            let outcome = reality::accept(r, sock, &hello, early, timeout).await;
-            drop(turn);
             drop(hello);
             match outcome {
                 Outcome::Established(est) => {
