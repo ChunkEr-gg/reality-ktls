@@ -20,6 +20,7 @@ mod rules;
 mod server;
 mod session;
 mod share;
+mod shares;
 mod tls;
 mod update;
 mod util;

@@ -93,7 +93,7 @@ module; short ones end its file.
   frame limit aborts the session). Batchers must split at that boundary.
 - `arrivals.rs`: `Arrivals::{prompt, steady, with, read, next}`, `Wait::on`, `try_read`: when a steady transfer rests before a read. `Room::{new, read, ran_dry}`: how much of a stream the kernel may hold.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, touch_at, idle_expired}`.
-- `server.rs`, `server/limiter.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, subs: Arc<SubLimit>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (which samples the queues and the admission once per scrape).
+- `server.rs`, `server/limiter.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, subs: Arc<Shares>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (which samples the queues and the admission once per scrape).
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.
 - `fallback.rs`: ALPN-aware kTLS fallback relay (`http1`/`h2c`, optional PROXY v2) or built-in nginx-style HTTP/1 responder.
 - `share.rs`: `vless://` URI and Xray outbound JSON export (`links`, `prepare`, `MAX_LINK_SIZE = 16 KiB`).
@@ -428,7 +428,7 @@ Server behaviour (Xray `common/mux/server.go` + `common/xudp`):
   session and, process-wide, half the `RLIMIT_NOFILE` soft limit, which the program
   raises to 65,536 at its start if it may and it is lower. With several users
   configured, none may hold more of the process-wide ones than are still free
-  (`SubLimit`): one gets no more than half, the next one half of the rest, and so on.
+  (`shares.rs`): one gets no more than half, the next one half of the rest, and so on.
   A New past the per-session limit is answered `End|Error`; past the others it is also
   logged as `mux_subs_exhausted`, at most once a second. UDP never waits on
   a destination: datagrams are dropped when larger than 8192 bytes, past the session's

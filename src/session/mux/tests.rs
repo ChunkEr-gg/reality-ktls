@@ -60,7 +60,7 @@ pub(super) fn test_ctx_with(idle_secs: u64, tail: &str) -> Ctx {
         local: Arc::new(LocalAddrs::new()),
         outbound,
         xudp: Arc::new(XudpCache::new()),
-        subs: Arc::new(SubLimit::new()),
+        subs: Arc::new(room_for_subs()),
         stats: Arc::default(),
         kernel: crate::ktls::sol::KernelCaps::NONE,
     });
@@ -163,7 +163,7 @@ where
 fn one_of_three(max: usize) -> Ctx {
     let user = |name, digit: &str| format!("[[users]]\nname = \"{name}\"\nuuid = \"{}\"\n", uuid_of(digit));
     let mut ctx = test_ctx_with(30, &(user("b", "2") + &user("c", "3")));
-    Arc::get_mut(&mut ctx.shared).unwrap().subs = Arc::new(SubLimit::with_max(max));
+    Arc::get_mut(&mut ctx.shared).unwrap().subs = Arc::new(Shares::new(max));
     ctx
 }
 
@@ -178,38 +178,10 @@ fn uuid_of(digit: &str) -> String {
 }
 
 #[test]
-fn one_user_leaves_room_for_the_others() {
-    let ctx = one_of_three(8);
-    let (subs, users) = (&ctx.shared.subs, &ctx.shared.config.users);
-    let most = |user| {
-        std::iter::from_fn(|| subs.take(users, user))
-            .take(9)
-            .collect::<Vec<_>>()
-    };
-    let (a, b, c) = (most(0), most(1), most(2));
-    assert_eq!([a.len(), b.len(), c.len()], [4, 2, 1]);
-    drop(a);
-    assert_eq!(most(1).len(), 2, "with 4 of its own, 3 are free");
-    drop((b, c));
-    assert_eq!(most(2).len(), 4);
-    assert!(subs.live().users.is_empty(), "nobody is remembered");
-}
-
-#[test]
-fn refusals_are_logged_once_a_second() {
-    let mut live = Live::default();
-    let now = Instant::now();
-    let at = |ms| now + Duration::from_millis(ms);
-    let logged = [0, 1, 999, 1000, 1001, 2500].map(|ms| live.is_news(at(ms)));
-    assert_eq!(logged, [true, false, false, true, false, true]);
-}
-
-#[test]
 fn a_user_without_others_may_have_all_sub_sessions() {
     let mut ctx = test_ctx();
-    Arc::get_mut(&mut ctx.shared).unwrap().subs = Arc::new(SubLimit::with_max(8));
-    let (subs, users) = (&ctx.shared.subs, &ctx.shared.config.users);
-    let all: Vec<_> = std::iter::from_fn(|| subs.take(users, 0)).take(9).collect();
+    Arc::get_mut(&mut ctx.shared).unwrap().subs = Arc::new(Shares::new(8));
+    let all: Vec<_> = std::iter::from_fn(|| take_share(&ctx)).take(9).collect();
     assert_eq!(all.len(), 8);
 }
 

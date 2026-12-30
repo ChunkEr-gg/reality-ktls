@@ -24,8 +24,9 @@ use crate::outbound::Outbound;
 use crate::reality::cover::Listening;
 use crate::reality::{self, Outcome, RealityState};
 use crate::session::ctx::Activity;
-use crate::session::mux::{SubLimit, XudpCache};
+use crate::session::mux::{XudpCache, room_for_subs};
 use crate::session::{run, tcp};
+use crate::shares::Shares;
 use crate::tls::hello::{ClientHello, Incoming, Stop};
 use crate::util::{checked, read, write};
 use crate::worker::WorkerThreads;
@@ -72,7 +73,7 @@ pub struct Shared {
     /// Process-wide, so a reload does not split a XUDP GlobalID's mapping.
     pub xudp: Arc<XudpCache>,
     /// Process-wide, so sessions from before a reload count as well.
-    pub subs: Arc<SubLimit>,
+    pub subs: Arc<Shares>,
     /// Process-wide session & traffic counters for `/metrics`.
     pub stats: Arc<Stats>,
     /// Per-AEAD kernel TLS support, probed once per generation. Independent of
@@ -138,7 +139,7 @@ impl Shared {
             local: kept(previous, |p| &p.local, LocalAddrs::new),
             outbound,
             xudp: kept(previous, |p| &p.xudp, XudpCache::new),
-            subs: kept(previous, |p| &p.subs, SubLimit::new),
+            subs: kept(previous, |p| &p.subs, room_for_subs),
             stats: kept(previous, |p| &p.stats, Stats::default),
             kernel,
         })

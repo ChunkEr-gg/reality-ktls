@@ -1,6 +1,7 @@
 use super::super::tests::{MockTx, empty_state, test_ctx, test_ctx_with, v4};
 use super::super::{
     DOWN_BYTES, Frame, Msg, NET_TCP, OPT_DATA, SMALL_FRAME, STATUS_END, STATUS_KEEP, STATUS_NEW, downlink, parse_frame,
+    take_share,
 };
 use super::*;
 use tokio::io::AsyncReadExt;
@@ -193,7 +194,7 @@ async fn queued_data_and_end_cannot_reach_a_reused_id() {
     let st = empty_state();
     let (dl_tx, dl_rx) = mpsc::channel(4);
     let old = super::super::Worker {
-        _permit: ctx.shared.subs.take(&ctx.shared.config.users, 0).unwrap(),
+        _share: take_share(&ctx).unwrap(),
         id: 7,
         gen_id: 6,
         dl_tx,

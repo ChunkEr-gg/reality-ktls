@@ -15,11 +15,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -27,7 +25,7 @@ use tokio::task::JoinHandle;
 use super::ctx::Ctx;
 use super::io::{PlainRead, PlainWrite};
 use crate::config::User;
-use crate::util::lock;
+use crate::shares::{Refused, Share, Shares};
 
 pub(crate) mod codec;
 mod tcp;
@@ -90,105 +88,41 @@ impl Msg {
     }
 }
 
-/// Counts the sub-sessions of all Mux sessions in the process. Each holds at
+/// Room for the sub-sessions of all Mux sessions in the process. Each holds at
 /// least one socket, and `MAX_SUBS` is per session only: past half the fd
 /// limit a new one is refused, so accept() and other users' dials go on
-/// working. Nobody may have more of them than are still free: one user gets
-/// no more than half, the next one half of the rest, and so on.
-pub struct SubLimit {
-    max: usize,
-    live: Mutex<Live>,
+/// working.
+pub fn room_for_subs() -> Shares {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit.
+    let fds = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
+        usize::try_from(lim.rlim_cur).unwrap_or(usize::MAX)
+    } else {
+        1024
+    };
+    // Leave half the limit for client sockets, listeners, and other work.
+    Shares::new(fds / 2)
 }
 
-#[derive(Default)]
-struct Live {
-    total: usize,
-    /// By uuid: sessions from before a reload may have the user at another
-    /// index. Nobody is in here without a sub-session.
-    users: HashMap<[u8; 16], usize>,
-    /// When a refusal was logged.
-    logged: Option<Instant>,
-}
-
-impl Live {
-    /// Whether to log a refusal. A client may ask thousands of times a second.
-    fn is_news(&mut self, now: Instant) -> bool {
-        let is_news = self.logged.is_none_or(|at| now >= at + Duration::from_secs(1));
-        if is_news {
-            self.logged = Some(now);
-        }
-        is_news
+/// One more sub-session of all, if the user may still have one.
+fn take_share(ctx: &Ctx) -> Option<Share> {
+    let users = &ctx.shared.config.users;
+    let User { name, uuid, .. } = &users[ctx.user];
+    // Without other users there is nobody to leave room for.
+    let taken = ctx.shared.subs.take(Some(*uuid), usize::from(users.len() > 1));
+    if let Err(Refused { held, is_news: true }) = taken {
+        crate::log!(
+            1,
+            "mux_subs_exhausted",
+            user = name,
+            held = held,
+            max = ctx.shared.subs.max
+        );
     }
-}
-
-/// Held by the sub-session's task, so it is given back when the task ends or
-/// is aborted.
-struct SubPermit {
-    limit: Arc<SubLimit>,
-    user: [u8; 16],
-}
-
-impl SubLimit {
-    pub fn new() -> Self {
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit writes one rlimit.
-        let fds = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
-            usize::try_from(lim.rlim_cur).unwrap_or(usize::MAX)
-        } else {
-            1024
-        };
-        // Leave half the limit for client sockets, listeners, and other work.
-        Self::with_max(fds / 2)
-    }
-
-    fn with_max(max: usize) -> Self {
-        SubLimit {
-            max,
-            live: Mutex::default(),
-        }
-    }
-
-    fn live(&self) -> MutexGuard<'_, Live> {
-        lock(&self.live)
-    }
-
-    fn take(self: &Arc<Self>, users: &[User], user: usize) -> Option<SubPermit> {
-        let User { name, uuid, .. } = &users[user];
-        let mut live = self.live();
-        let held = live.users.get(uuid).copied().unwrap_or(0);
-        let free = self.max.saturating_sub(live.total);
-        // Without other users there is nobody to leave room for.
-        if free == 0 || (held >= free && users.len() > 1) {
-            let is_news = live.is_news(Instant::now());
-            drop(live);
-            if is_news {
-                crate::log!(1, "mux_subs_exhausted", user = name, held = held, max = self.max);
-            }
-            return None;
-        }
-        live.total += 1;
-        *live.users.entry(*uuid).or_default() += 1;
-        Some(SubPermit {
-            limit: Arc::clone(self),
-            user: *uuid,
-        })
-    }
-}
-
-impl Drop for SubPermit {
-    fn drop(&mut self) {
-        let mut live = self.limit.live();
-        live.total -= 1;
-        if let Entry::Occupied(mut held) = live.users.entry(self.user) {
-            *held.get_mut() -= 1;
-            if *held.get() == 0 {
-                held.remove();
-            }
-        }
-    }
+    taken.ok()
 }
 
 struct Sub {
@@ -206,9 +140,9 @@ impl Drop for Sub {
 }
 
 /// Identity and completion channel held by a running sub-session. Its
-/// permit covers the entire worker lifetime, including dial and teardown.
+/// share covers the entire worker lifetime, including dial and teardown.
 struct Worker {
-    _permit: SubPermit,
+    _share: Share,
     id: u16,
     gen_id: u64,
     dl_tx: mpsc::Sender<Msg>,
@@ -514,13 +448,13 @@ async fn dispatch(ctx: &Ctx, st: &State, dl_tx: &mpsc::Sender<Msg>, f: Frame<imp
                 return send_end(dl_tx, f.id, OPT_ERROR).await;
             }
             let Some(dest) = f.dest else { return };
-            let Some(permit) = ctx.shared.subs.take(&ctx.shared.config.users, ctx.user) else {
+            let Some(share) = take_share(ctx) else {
                 return send_end(dl_tx, f.id, OPT_ERROR).await;
             };
             let gen_id = st.next_gen.get();
             st.next_gen.set(gen_id + 1);
             let worker = Worker {
-                _permit: permit,
+                _share: share,
                 id: f.id,
                 gen_id,
                 dl_tx: dl_tx.clone(),
