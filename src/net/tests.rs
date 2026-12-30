@@ -207,6 +207,18 @@ fn local_addrs_reads_interfaces() {
 }
 
 #[test]
+fn a_failed_look_at_the_interfaces_changes_nothing_and_is_said_once() {
+    let l = LocalAddrs::with_addrs(vec![ip("8.8.4.4")]);
+    let failure = || Err(io::Error::from_raw_os_error(libc::EMFILE));
+    assert!(l.update(failure()), "nobody hears of it");
+    assert!(!l.update(failure()), "every minute the same");
+    assert!(l.contains(ip("8.8.4.4")));
+    assert!(!l.update(Ok(vec![ip("8.8.8.8")])));
+    assert!(l.contains(ip("8.8.8.8")) && !l.contains(ip("8.8.4.4")));
+    assert!(l.update(failure()));
+}
+
+#[test]
 fn proxy_v2_v4_bytes() {
     let h = proxy_v2_header("1.2.3.4:5678".parse().unwrap(), "5.6.7.8:443".parse().unwrap());
     let mut want = b"\r\n\r\n\0\r\nQUIT\n".to_vec();

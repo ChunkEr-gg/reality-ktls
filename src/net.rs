@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::Interest;
@@ -23,6 +23,8 @@ use crate::util::{checked, read, turn, write};
 /// so authenticated users cannot hairpin into local services.
 pub struct LocalAddrs {
     addrs: RwLock<Vec<IpAddr>>,
+    /// Whether the last look at the interfaces failed.
+    failed: AtomicBool,
 }
 
 impl Default for LocalAddrs {
@@ -42,15 +44,29 @@ impl LocalAddrs {
     pub fn with_addrs(addrs: Vec<IpAddr>) -> Self {
         Self {
             addrs: RwLock::new(addrs),
+            failed: AtomicBool::new(false),
         }
     }
 
     /// Re-reads interface addresses (getifaddrs). On failure the previous
-    /// list is kept.
+    /// list is kept, which is empty at the start.
     pub fn refresh(&self) {
-        if let Some(list) = read_interface_addrs() {
-            *write(&self.addrs) = list;
+        self.update(read_interface_addrs());
+    }
+
+    /// Whether this is news of a failure.
+    fn update(&self, found: io::Result<Vec<IpAddr>>) -> bool {
+        let error = found.map(|list| *write(&self.addrs) = list).err();
+        let is_news = !self.failed.swap(error.is_some(), Ordering::Relaxed) && error.is_some();
+        if let (true, Some(error)) = (is_news, error) {
+            crate::log!(
+                1,
+                "own_addresses_unknown",
+                error = error,
+                note = "users may reach services of this machine at an address it does not know of"
+            );
         }
+        is_news
     }
 
     /// The current list.
@@ -63,11 +79,11 @@ impl LocalAddrs {
     }
 }
 
-fn read_interface_addrs() -> Option<Vec<IpAddr>> {
+fn read_interface_addrs() -> io::Result<Vec<IpAddr>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `head` is a valid out-pointer; on success the list is freed below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     let mut out = Vec::new();
     let mut cur = head;
@@ -80,7 +96,7 @@ fn read_interface_addrs() -> Option<Vec<IpAddr>> {
     }
     // SAFETY: `head` came from a successful getifaddrs and is freed exactly once.
     unsafe { libc::freeifaddrs(head) };
-    Some(out)
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

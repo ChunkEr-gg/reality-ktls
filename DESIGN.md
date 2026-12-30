@@ -281,7 +281,9 @@ propagation. The User-Mode Linux suite exercises kernel TLS transmit and receive
 ## Sockets and destinations — `src/net.rs`
 
 `LocalAddrs` collects interface addresses through `getifaddrs`. The server
-refreshes the list every 60 seconds and on reload. Destination checks inspect embedded IPv4
+refreshes the list every 60 seconds and on reload. If that fails, as where a container
+forbids netlink sockets, it keeps the last list and logs `own_addresses_unknown` once.
+Destination checks inspect embedded IPv4
 addresses in mapped (`::ffff:0:0/96`), compatible (`::/96`), SIIT
 (`::ffff:0:0:0/96`), ISATAP (`0000:5efe:*` / `0200:5efe:*` interface IDs), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`
 unconditionally blocked), 6to4 (`2002::/16`), and Teredo (`2001::/32`) addresses. Even with private destinations enabled,
