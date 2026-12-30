@@ -243,6 +243,16 @@ pub(crate) mod tests {
         lowat(sock) == REST_BYTES
     }
 
+    /// Linux keeps quiet about less than the low-water mark only while it has
+    /// memory to spare. Otherwise, say next to a large build, it reports every
+    /// byte. That costs a relay its rests, but no data.
+    pub(crate) async fn memory_is_short() -> bool {
+        let (sock, mut peer) = pair().await;
+        net::set_receive_lowat(&sock, REST_BYTES).unwrap();
+        peer.write_all(b"few").await.unwrap();
+        timeout(Duration::from_millis(50), turn::readable(&sock)).await.is_ok()
+    }
+
     const QUICK: Duration = Duration::from_micros(300);
 
     #[tokio::test(start_paused = true)]
@@ -380,14 +390,9 @@ pub(crate) mod tests {
         let mut buf = [0; 100];
         peer.write_all(b"few").await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            turn::at_once(&mut std::pin::pin!(turn::readable(&sock)))
-                .await
-                .is_none()
-        );
-
         let rest = timeout(Duration::from_secs(5), Wait::Rest.on(&sock));
-        assert!(rest.await.expect("a rest is short").unwrap());
+        let unreported = rest.await.expect("a rest is short").unwrap();
+        assert!(unreported || memory_is_short().await);
         assert_eq!(try_read(&sock, &mut buf, true).unwrap(), 3);
         let nothing = try_read(&sock, &mut buf, true).unwrap_err();
         assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);

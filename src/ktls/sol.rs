@@ -848,7 +848,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_splice_that_rests_passes_on_everything() {
-        use crate::arrivals::tests::{rests, trickle};
+        use crate::arrivals::tests::{memory_is_short, rests, trickle};
 
         let ((mut source, from), (to, mut sink)) = (pair().await, pair().await);
         let data: Vec<u8> = (0..1_000_000_usize).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
@@ -882,7 +882,8 @@ mod tests {
         let (moved, ()) = tokio::join!(relay, feed);
         assert_eq!(moved.unwrap(), data.len() as u64 + 3);
         assert!(rested.get());
-        assert!(moves.get() < data.len() / 1448 / 2, "{} moves", moves.get());
+        let few = moves.get() < data.len() / 1448 / 2;
+        assert!(few || memory_is_short().await, "{} moves", moves.get());
     }
 
     #[cfg(target_os = "linux")]
