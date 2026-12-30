@@ -280,7 +280,8 @@ The menu and `reality-ktls user` never leave a half-written configuration:
 - The backup is `config.toml.bak`: the last version that passed the check. A broken version
   never takes its place. If the configuration itself uses a file of that name, nothing is
   saved.
-- After saving, they reload the service if it runs with this file. If they cannot tell, they
+- After saving, the menu reloads the service if it runs with this file; `reality-ktls user`
+  does the same when run as root and otherwise prints a reminder. If they cannot tell, they
   save and leave the service alone.
 - In the editor you work on a private copy. If the result is not valid, you can discard it, or
   save it to repair later without a reload.

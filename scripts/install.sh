@@ -195,33 +195,62 @@ parse_commit_sha() {
   '
 }
 
-# Extract the sha256 digest of a named asset from a GitHub release JSON object.
+# Extract the sha256 digest of a named asset from a GitHub release JSON object,
+# regardless of key order or nested objects (such as "uploader").
 parse_asset_sha256() {
   target="$1"
   tr '\n\r' '  ' | awk -v target="$target" '
-    {
-      s = $0
-      needle = "\"name\":\"" target "\""
-      # Normalize optional whitespace around colons for matching.
-      gsub(/"name"[[:space:]]*:[[:space:]]*"/, "\"name\":\"", s)
-      gsub(/"digest"[[:space:]]*:[[:space:]]*"/, "\"digest\":\"", s)
-      pos = index(s, needle)
-      if (pos == 0) exit
-      # Restrict search to this asset object (stop before next asset or download URL).
-      rest = substr(s, pos + length(needle))
-      nxt = index(rest, "\"browser_download_url\"")
-      if (nxt > 0) {
-        obj = substr(rest, 1, nxt)
-      } else {
-        obj = rest
-      }
+    function check_obj(obj,    d) {
+      gsub(/"name"[[:space:]]*:[[:space:]]*"/, "\"name\":\"", obj)
+      gsub(/"digest"[[:space:]]*:[[:space:]]*"/, "\"digest\":\"", obj)
+      if (index(obj, "\"name\":\"" target "\"") == 0) return 0
       if (match(obj, /"digest":"sha256:[0-9a-f]+"/)) {
         d = substr(obj, RSTART, RLENGTH)
         sub(/^"digest":"sha256:/, "", d)
         sub(/"$/, "", d)
         if (length(d) == 64) {
           print d
-          exit
+          return 1
+        }
+      }
+      return 0
+    }
+    {
+      s = $0
+      apos = match(s, /"assets"[[:space:]]*:[[:space:]]*\[/)
+      if (apos == 0) exit
+      i = apos + RLENGTH
+      n = length(s)
+      depth = 0
+      in_str = 0
+      esc = 0
+      obj = ""
+      for (; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (in_str) {
+          if (depth == 1) obj = obj c
+          if (esc) { esc = 0 }
+          else if (c == "\\") { esc = 1 }
+          else if (c == "\"") { in_str = 0 }
+          continue
+        }
+        if (c == "\"") {
+          in_str = 1
+          if (depth == 1) obj = obj c
+        } else if (c == "{") {
+          depth++
+          if (depth == 1) obj = "{"
+        } else if (c == "}") {
+          if (depth == 1) {
+            obj = obj "}"
+            if (check_obj(obj)) exit
+            obj = ""
+          }
+          if (depth > 0) depth--
+        } else if (c == "]" && depth == 0) {
+          break
+        } else if (depth == 1) {
+          obj = obj c
         }
       }
     }
@@ -276,14 +305,19 @@ trap cleanup EXIT INT TERM
 download_file() {
   name="$1"
   out="$TMP/$name"
+  curl_err="$TMP/curl.err"
+  : > "$curl_err"
   if command -v curl >/dev/null 2>&1; then
-    if fetch "$DL_BASE/$REPO/releases/download/$TAG/$name" -o "$out" 2>/dev/null; then
+    if fetch "$DL_BASE/$REPO/releases/download/$TAG/$name" -o "$out" 2>"$curl_err"; then
       return 0
     fi
   fi
   if [ "$HAS_GH" -eq 1 ]; then
     gh release download "$TAG" --repo "$REPO" --dir "$TMP" --pattern "$name"
     return 0
+  fi
+  if [ -s "$curl_err" ]; then
+    cat "$curl_err" >&2
   fi
   die "failed to download $name from release $TAG"
 }

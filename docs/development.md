@@ -18,6 +18,7 @@ the Xcode command line tools. All cryptography comes from aws-lc-rs.
 cargo test --locked
 cargo test --locked --no-default-features
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo fmt --check
 ```
 
@@ -72,9 +73,9 @@ its timings say nothing about real speed.
 ## CI and releases
 
 Each push runs [the workflow](../.github/workflows/server.yml): lints and tests on Linux and
-on a Mac, the suites above against a pinned Xray-core, and the release archives. The User-Mode
-Linux suite runs when the workflow is started by hand.
+on a Mac, the suites above against a pinned Xray-core (including the cached User-Mode Linux
+kernel TLS run), and the release archives.
 
-On `main`, CI also signs the archives. A release is a tag on such a commit, with exactly
-those files and `provenance.sigstore.json`. [Verify a build](install.md#verify-a-build)
-shows how to check one.
+On `main` and same-repository pull requests, CI also signs the archives once every job
+passes. A release is a tag on a `main` commit, with exactly those files and
+`provenance.sigstore.json`. [Verify a build](install.md#verify-a-build) shows how to check one.

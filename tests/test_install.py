@@ -30,20 +30,31 @@ def make_archive(members: dict[str, bytes]) -> bytes:
 
 class MockGitHub:
     def __init__(self, archive_name: str, archive_bytes: bytes, *,
-                 tag: str = "v2.0.0-alpha.6", others: tuple[str, ...] = (), tamper_sha: bool = False):
+                 tag: str = "v2.0.0-alpha.6", others: tuple[str, ...] = (),
+                 tamper_sha: bool = False, reorder_asset_keys: bool = False,
+                 missing_archive: bool = False):
         digest = hashlib.sha256(archive_bytes).hexdigest()
         if tamper_sha:
             digest = "0" * 64
+        if reorder_asset_keys:
+            asset_obj = {
+                "browser_download_url": f"http://example/releases/download/{tag}/{archive_name}",
+                "uploader": {"name": "other", "digest": "sha256:" + "f" * 64},
+                "digest": f"sha256:{digest}",
+                "name": archive_name,
+            }
+        else:
+            asset_obj = {
+                "name": archive_name,
+                "digest": f"sha256:{digest}",
+                "browser_download_url": f"http://example/releases/download/{tag}/{archive_name}",
+            }
         release_obj = {
             "tag_name": tag,
             "draft": False,
             "prerelease": True,
             "assets": [
-                {
-                    "name": archive_name,
-                    "digest": f"sha256:{digest}",
-                    "browser_download_url": f"http://example/releases/download/{tag}/{archive_name}",
-                },
+                asset_obj,
                 {
                     "name": "provenance.sigstore.json",
                     "digest": "sha256:" + "b" * 64,
@@ -61,9 +72,10 @@ class MockGitHub:
             "/repos/ChunkEr-gg/reality-ktls/releases?per_page=30": json.dumps(releases_list).encode(),
             f"/repos/ChunkEr-gg/reality-ktls/releases/tags/{tag}": json.dumps(release_obj).encode(),
             f"/repos/ChunkEr-gg/reality-ktls/commits/{tag}": json.dumps({"sha": COMMIT}).encode(),
-            f"/ChunkEr-gg/reality-ktls/releases/download/{tag}/{archive_name}": archive_bytes,
             f"/ChunkEr-gg/reality-ktls/releases/download/{tag}/provenance.sigstore.json": b'{"stub":true}\n',
         }
+        if not missing_archive:
+            routes[f"/ChunkEr-gg/reality-ktls/releases/download/{tag}/{archive_name}"] = archive_bytes
 
         self.tokens = tokens = []
 
@@ -112,7 +124,7 @@ esac
     uname.chmod(0o755)
 
     # Link only standard tools needed for curl-only mode (hide system gh unless with_gh=True).
-    for tool in ("curl", "tar", "gzip", "awk", "sed", "tr", "mktemp", "cp", "mv", "chmod", "mkdir", "rm", "dirname", "sha256sum", "sh"):
+    for tool in ("curl", "tar", "gzip", "awk", "sed", "tr", "cat", "mktemp", "cp", "mv", "chmod", "mkdir", "rm", "dirname", "sha256sum", "sh"):
         found = subprocess.run(["which", tool], capture_output=True, text=True)
         if found.returncode == 0:
             link = bin_dir / tool
@@ -264,6 +276,32 @@ class InstallScriptTests(unittest.TestCase):
                                      env=env, capture_output=True, text=True)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertFalse((dest / "reality-ktls").exists())
+
+    def test_parses_reordered_asset_json_and_surfaces_curl_error(self):
+        archive = make_archive({"reality-ktls": FAKE_BIN})
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with MockGitHub(
+                "reality-ktls-client-linux-x86_64.tar.gz",
+                archive,
+                reorder_asset_keys=True,
+            ) as reordered:
+                env = build_env(work / "r1", reordered.base, fake_os="Linux", fake_arch="x86_64")
+                dest = work / "d1"
+                res = subprocess.run(["sh", str(SCRIPT), "--dir", str(dest)],
+                                     env=env, capture_output=True, text=True, check=True)
+                self.assertIn("Verified SHA-256 checksum.", res.stdout)
+
+            with MockGitHub(
+                "reality-ktls-client-linux-x86_64.tar.gz",
+                archive,
+                missing_archive=True,
+            ) as missing:
+                env = build_env(work / "r2", missing.base, fake_os="Linux", fake_arch="x86_64")
+                res = subprocess.run(["sh", str(SCRIPT), "--dir", str(work / "d2")],
+                                     env=env, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("404", res.stderr)
 
 
 if __name__ == "__main__":
