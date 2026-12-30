@@ -6,13 +6,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -96,17 +96,36 @@ async fn connect((address, port): &Destination, limit: Duration) -> io::Result<T
     crate::net::race_connect(addrs, HE_DELAY, left).await
 }
 
+/// Half of the threads that tokio has for calls that block. The client needs
+/// some of them to look at the network, and to look up its server.
+static LOOKUPS: Semaphore = Semaphore::const_new(256);
+
 /// Asks the system the way any program does: the hosts file, the names of the
 /// local network and the search domains count too.
 async fn lookup(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    let found = tokio::net::lookup_host((name, port)).await;
+    let host = (name.to_owned(), port);
+    let ask = move || Ok(host.to_socket_addrs()?.collect());
     let unknown = |e| io::Error::new(io::ErrorKind::HostUnreachable, e);
-    let found = found.map_err(unknown)?.collect();
+    let found = blocking(&LOOKUPS, ask).await.map_err(unknown)?;
     let addrs = around::real(name, port, found).await.map_err(unknown)?;
     if addrs.is_empty() {
         return Err(io::ErrorKind::HostUnreachable.into());
     }
     Ok(addrs)
+}
+
+/// Makes a call that blocks, on a thread. The call goes on after its caller
+/// gave up, and so does its slot.
+async fn blocking<T: Send + 'static>(
+    slots: &'static Semaphore,
+    call: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let slot = slots.acquire().await.map_err(io::Error::other)?;
+    let call = move || {
+        let _slot = slot;
+        call()
+    };
+    tokio::task::spawn_blocking(call).await.map_err(io::Error::other)?
 }
 
 /// Lasts until both sides are done, or one of them is and nothing comes from

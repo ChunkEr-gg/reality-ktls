@@ -1,3 +1,4 @@
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -6,7 +7,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::timeout;
 
 use crate::client::around::{Around, Network};
 use crate::client::flows::List;
@@ -15,7 +17,7 @@ use crate::client::route::{Route, Routes, Routing};
 use crate::client::tests::{bytes, loopback_profile, next_datagram, socks_datagram, udp_associate, until};
 use crate::client::{Event, LocalProxy};
 
-use super::{Status, why};
+use super::{Status, blocking, why};
 
 /// A client whose server does not exist. It tells what it reports.
 fn proxy(routing: Routing, idle_timeout: Duration) -> (LocalProxy, mpsc::UnboundedReceiver<Event>) {
@@ -481,4 +483,17 @@ async fn direct_datagrams_come_in_bursts_and_by_ipv6() {
         assert_eq!(got, (0..BURST).map(|i| framed(&[i; 60])).collect::<Vec<_>>());
     };
     proxy.during(test).await;
+}
+
+/// The system takes long to give up on a name, much longer than an app.
+#[tokio::test]
+async fn a_lookup_keeps_its_slot_until_the_system_is_done() {
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let limit = Duration::from_millis(100);
+    let (answer, wait) = std::sync::mpsc::channel();
+    let slow = blocking(&SLOTS, move || wait.recv().map_err(io::Error::other));
+    assert!(timeout(limit, slow).await.is_err());
+    assert!(timeout(limit, blocking(&SLOTS, || Ok(()))).await.is_err());
+    answer.send(()).unwrap();
+    blocking(&SLOTS, || Ok(())).await.unwrap();
 }
