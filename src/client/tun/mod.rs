@@ -195,7 +195,7 @@ async fn check(name: &str) -> io::Result<()> {
 }
 
 /// Keeps what is known about the network fresh, without anybody waiting.
-async fn follow_network(dialer: &Dialer) -> io::Result<()> {
+async fn follow_network(dialer: &Arc<Dialer>) -> io::Result<()> {
     let mut last = None;
     while let Some(around) = around::current() {
         let looking = Arc::clone(&around);
@@ -215,6 +215,9 @@ async fn follow_network(dialer: &Dialer) -> io::Result<()> {
     Ok(())
 }
 
+type AppKey = (SocketAddr, Option<SocketAddr>);
+type UdpPacket = (Destination, Vec<u8>);
+
 /// Takes the packets of apps and knows what becomes of them.
 struct Stack<'a> {
     shared: Arc<Shared>,
@@ -223,7 +226,7 @@ struct Stack<'a> {
     proxy: &'a LocalProxy,
     threads: &'a Threads,
     /// By the app and whom it asks, if it does not know who answers.
-    apps: HashMap<(SocketAddr, Option<SocketAddr>), mpsc::Sender<Vec<u8>>>,
+    apps: HashMap<AppKey, mpsc::Sender<UdpPacket>>,
     /// When to forget those that are gone.
     sweep_at: usize,
     questions: Arc<Semaphore>,
@@ -350,7 +353,7 @@ impl<'a> Stack<'a> {
         };
         // Whoever has a real address answers from there, and others may, too.
         let asked = matches!(dest.0, Address::Domain(_)).then_some(site);
-        self.pass_on(app, asked, socks::datagram(&dest, data), None);
+        self.pass_on(app, asked, (dest, data.to_vec()), None);
     }
 
     fn take_question(&mut self, app: SocketAddr, site: SocketAddr, question: &[u8]) {
@@ -369,8 +372,7 @@ impl<'a> Stack<'a> {
                 });
             }
             Some(Reply::Public) => {
-                let question = socks::datagram(&public(), question);
-                self.pass_on(app, Some(site), question, Some(Arc::default()));
+                self.pass_on(app, Some(site), (public(), question.to_vec()), Some(Arc::default()));
             }
             None => {}
         }
@@ -378,7 +380,13 @@ impl<'a> Stack<'a> {
 
     /// Gives a datagram to whoever serves its app. It gets lost if that one is
     /// behind, or there is no room for another one.
-    fn pass_on(&mut self, app: SocketAddr, asked: Option<SocketAddr>, datagram: Vec<u8>, routes: Option<Arc<Routes>>) {
+    fn pass_on(
+        &mut self,
+        app: SocketAddr,
+        asked: Option<SocketAddr>,
+        datagram: (Destination, Vec<u8>),
+        routes: Option<Arc<Routes>>,
+    ) {
         let datagram = match self.apps.get(&(app, asked)).map(|send| send.try_reserve()) {
             Some(Ok(room)) => return room.send(datagram),
             Some(Err(TrySendError::Full(()))) => return,
@@ -391,7 +399,7 @@ impl<'a> Stack<'a> {
             self.apps.retain(|_, send| !send.is_closed());
             self.sweep_at = FEW_APPS.max(2 * self.apps.len());
         }
-        let (send, datagrams) = mpsc::channel(socks::UDP_QUEUE);
+        let (send, datagrams) = mpsc::channel(socks::TUN_UDP_QUEUE);
         let _ = send.try_send(datagram);
         self.apps.insert((app, asked), send);
         let work = Work::Datagrams(Datagrams {
@@ -452,7 +460,7 @@ pub struct Datagrams {
     asked: Option<SocketAddr>,
     /// Instead of the rules of the user.
     routes: Option<Arc<Routes>>,
-    datagrams: mpsc::Receiver<Vec<u8>>,
+    datagrams: mpsc::Receiver<(Destination, Vec<u8>)>,
 }
 
 /// The way back for the answers to an app.
@@ -498,7 +506,11 @@ pub async fn associate(new: Datagrams, proxy: &LocalProxy) -> io::Result<()> {
     let routes = routes.as_ref().unwrap_or(&proxy.routes);
     let stats = &proxy.dialer.stats;
     let state = App::new(app.ip(), app.port(), routes, stats);
-    let from = Source::Tun(Rc::clone(&back), datagrams);
+    let from = Source::Tun {
+        back: Rc::clone(&back),
+        datagrams,
+        list: Vec::new(),
+    };
     let sink = Sink::Tun(Rc::clone(&back));
     tokio::select! {
         ended = socks::carry(state, from, &sink, proxy) => ended,
@@ -867,6 +879,37 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(stats.active_connections.load(Ordering::Relaxed), 2);
             assert_eq!(stats.blocked.load(Ordering::Relaxed), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_full_turn_udp_burst_does_not_drop_datagrams() {
+        let (system, shared) = device();
+        let routes = rules(&[], &["127.0.0.1"]);
+        let proxy = proxy(loopback_profile(), ClientOptions::default(), routes, &shared);
+        let echo = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let site = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            loop {
+                let (n, from) = echo.recv_from(&mut buf).await.unwrap();
+                echo.send_to(&buf[..n], from).await.unwrap();
+            }
+        });
+        during(&proxy, system, async |system| {
+            // Queue a full `TURN` (64) datagrams before the worker runs.
+            for i in 0..TURN {
+                system.send_udp(at(APP), site, &(i as u32).to_be_bytes());
+            }
+            let mut seen = [false; TURN];
+            for _ in 0..TURN {
+                let (head, packet) = system.receive().await;
+                assert_eq!((head.from, head.to), (site, at(APP)));
+                let idx = u32::from_be_bytes(head.data(&packet).try_into().unwrap()) as usize;
+                seen[idx] = true;
+            }
+            assert!(seen.iter().all(|&ok| ok), "all {TURN} burst datagrams must arrive");
         })
         .await;
     }

@@ -22,6 +22,9 @@ use crate::session::mux::codec;
 use crate::session::vless::{Address, destination};
 
 pub(super) const UDP_QUEUE: usize = 32;
+/// Strictly larger than `tun::TURN` (64) so a full TUN read burst does not
+/// overflow an app's channel before its worker runs.
+pub(super) const TUN_UDP_QUEUE: usize = 128;
 const XUDP_QUEUE: usize = 64;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -153,15 +156,6 @@ pub async fn reply(sock: &mut (impl AsyncWrite + Unpin), status: u8, bound: Opti
     sock.write_all(&bytes).await
 }
 
-/// What an app of the SOCKS5 proxy sends for a datagram to `dest`.
-pub(super) fn datagram(dest: &Destination, data: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(3 + 19 + data.len());
-    bytes.extend_from_slice(&[0; 3]);
-    encode_destination(&mut bytes, dest);
-    bytes.extend_from_slice(data);
-    bytes
-}
-
 fn encode_destination(bytes: &mut Vec<u8>, (address, port): &Destination) {
     match address {
         Address::V4(ip) => {
@@ -181,24 +175,34 @@ fn encode_destination(bytes: &mut Vec<u8>, (address, port): &Destination) {
     bytes.extend_from_slice(&port.to_be_bytes());
 }
 
-/// Where the datagrams of an app come from, each with the header that SOCKS5
-/// gives it.
+/// Where the datagrams of an app come from.
 pub(super) enum Source {
     Socks(Rc<DualUdp>),
-    Tun(Rc<tun::Back>, mpsc::Receiver<Vec<u8>>),
+    Tun {
+        back: Rc<tun::Back>,
+        datagrams: mpsc::Receiver<(Destination, Vec<u8>)>,
+        list: Vec<(Destination, Vec<u8>)>,
+    },
 }
 
 impl Source {
     /// Waits for some of them, unless there will be no more.
-    async fn receive(&mut self, mut take: impl FnMut(&[(&[u8], SocketAddr)])) -> io::Result<bool> {
+    async fn receive(
+        &mut self,
+        app: &mut App,
+        tunnel: Option<&mpsc::Sender<UdpRequest>>,
+        pending: &mut Pending,
+    ) -> io::Result<bool> {
         match self {
-            Source::Socks(socket) => socket.recv_batch(take).await.map(|()| true),
-            Source::Tun(back, datagrams) => {
-                let mut list = Vec::new();
-                datagrams.recv_many(&mut list, UDP_QUEUE).await;
+            Source::Socks(socket) => socket
+                .recv_batch(|batch| app.receive(batch, tunnel, pending))
+                .await
+                .map(|()| true),
+            Source::Tun { back, datagrams, list } => {
+                list.clear();
+                datagrams.recv_many(list, TUN_UDP_QUEUE).await;
                 back.activity.touch();
-                let batch: Vec<_> = list.iter().map(|datagram| (&datagram[..], back.app)).collect();
-                take(&batch);
+                app.receive_tun(back.app, list, tunnel, pending);
                 Ok(!list.is_empty())
             }
         }
@@ -385,6 +389,44 @@ impl Datagrams {
         (Self { wire, stride, prefix }, count)
     }
 
+    /// Coalesces adjacent same-destination, same-length TUN datagrams directly
+    /// without going through SOCKS5 framing.
+    fn take_tun(batch: &[(Destination, Vec<u8>)], xudp: bool) -> (Self, usize) {
+        let (first_dest, first_data) = &batch[0];
+        let mut wire = Vec::new();
+        let prefix = if xudp {
+            codec::encode_udp(
+                &mut wire,
+                tunnel::XUDP_ID,
+                &first_dest.0,
+                first_dest.1,
+                None,
+                first_data,
+            );
+            wire.len() - first_data.len()
+        } else {
+            wire.extend_from_slice(&(first_data.len() as u16).to_be_bytes());
+            wire.extend_from_slice(first_data);
+            2
+        };
+        let stride = prefix + first_data.len();
+        let limit = (tunnel::MAX_XUDP_PAYLOAD / stride).clamp(1, 64);
+        let more = batch[1..]
+            .iter()
+            .take(limit - 1)
+            .take_while(|(dest, data)| dest == first_dest && data.len() == first_data.len())
+            .count();
+        let count = 1 + more;
+        if more > 0 {
+            wire.reserve(stride * more);
+            for (_, data) in &batch[1..count] {
+                wire.extend_from_within(..prefix);
+                wire.extend_from_slice(data);
+            }
+        }
+        (Self { wire, stride, prefix }, count)
+    }
+
     /// Rebuild just the first Keep as a New, including the GlobalID.
     pub(super) fn open_xudp(&self, dest: &Destination, global: &[u8; 8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire.len() + global.len());
@@ -462,6 +504,46 @@ impl App {
             self.flows.sent(source, "UDP", &dest, route, count * data.len());
             queue.push((dest, packets));
         }
+        Self::flush_tunnel(tunnel, pending);
+    }
+
+    fn receive_tun(
+        &mut self,
+        source: SocketAddr,
+        batch: &[(Destination, Vec<u8>)],
+        tunnel: Option<&mpsc::Sender<UdpRequest>>,
+        pending: &mut Pending,
+    ) {
+        debug_assert!(pending.tunnel.is_empty());
+        let mut i = 0;
+        while i < batch.len() {
+            let (dest, data) = &batch[i];
+            i += 1;
+            if dest.1 == 0 {
+                continue;
+            }
+            let route = self.routes.of(dest);
+            let (queue, xudp) = match route {
+                Route::Proxy if data.len() > tunnel::MAX_XUDP_PAYLOAD => continue,
+                Route::Proxy => (&mut pending.tunnel, true),
+                Route::Direct => (&mut pending.direct, false),
+                Route::Block => {
+                    self.source.get_or_insert(source);
+                    self.blocked = true;
+                    self.flows.sent(source, "UDP", dest, route, data.len());
+                    continue;
+                }
+            };
+            self.source.get_or_insert(source);
+            let (packets, count) = Datagrams::take_tun(&batch[i - 1..], xudp);
+            i += count - 1;
+            self.flows.sent(source, "UDP", dest, route, count * data.len());
+            queue.push((dest.clone(), packets));
+        }
+        Self::flush_tunnel(tunnel, pending);
+    }
+
+    fn flush_tunnel(tunnel: Option<&mpsc::Sender<UdpRequest>>, pending: &mut Pending) {
         let pending = &mut pending.tunnel;
         if !pending.is_empty()
             && let Some(tx) = tunnel
@@ -543,7 +625,7 @@ pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &L
                 answers.give();
                 continue;
             }
-            more = from.receive(|batch| app.receive(batch, tunnel.as_ref(), &mut pending)) => {
+            more = from.receive(&mut app, tunnel.as_ref(), &mut pending) => {
                 if !more? {
                     return Ok(());
                 }
