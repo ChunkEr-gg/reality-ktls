@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::config;
+use crate::host::HostAddrs;
 use crate::reality::cover::{ReadErr, RecReader};
 use crate::tls::conn::{self, invalid};
 use crate::tls::hello::ClientHello;
@@ -21,6 +22,9 @@ use crate::tls::record::{DirectionKeys, HEADER_LEN, record_len};
 /// Certificate + rustls config, rebuilt on reload.
 pub struct KtlsState {
     pub server_config: Arc<rustls::ServerConfig>,
+    /// The web servers behind, by the protocol that was agreed on.
+    pub http1: Option<HostAddrs>,
+    pub h2c: Option<HostAddrs>,
 }
 
 impl KtlsState {
@@ -31,8 +35,14 @@ impl KtlsState {
         server_config.send_tls13_tickets = 2;
         server_config.session_storage = rustls::server::ServerSessionMemoryCache::new(1024);
         server_config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(|e| format!("ticketer: {e}"))?;
+        let host = |addr: &Option<String>| {
+            let (host, port) = config::split_host_port(addr.as_ref()?)?;
+            Some(HostAddrs::new(host, port))
+        };
         Ok(KtlsState {
             server_config: Arc::new(server_config),
+            http1: host(&cfg.fallback.http1),
+            h2c: host(&cfg.fallback.h2c),
         })
     }
 }

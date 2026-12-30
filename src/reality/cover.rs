@@ -33,7 +33,6 @@ pub const FLIGHT_BUDGET: Duration = Duration::from_secs(3);
 const INTER_RECORD_BUDGET: Duration = Duration::from_millis(100);
 const COALESCED_THRESHOLD: usize = 512;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const COVER_HE_DELAY: Duration = Duration::from_millis(250);
 const REC_BUF_INIT: usize = 4096;
 
 static DEFAULT_TICKET_PROFILE: LazyLock<Arc<TicketProfile>> = LazyLock::new(|| Arc::new(TicketProfile::default()));
@@ -422,13 +421,7 @@ impl Covers {
     /// acknowledgement. `splice_cover` turns on keepalive for the others.
     async fn connect_index(&self, i: usize) -> Option<TcpStream> {
         let host = self.inner.addrs[i].as_ref()?;
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        let (addrs, _) = host.get(deadline).await.ok()?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let cover = crate::net::race_dial(addrs.to_vec(), COVER_HE_DELAY, remaining)
-            .await
-            .inspect_err(|_| host.forget(&addrs))
-            .ok()?;
+        let cover = host.dial(CONNECT_TIMEOUT).await.ok()?;
         let _ = cover.set_nodelay(true);
         Some(cover)
     }

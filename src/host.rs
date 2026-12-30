@@ -1,5 +1,5 @@
 //! The addresses of a host that this process itself dials again and again: a
-//! cover, or the server a client uses. They come from the system resolver, so
+//! cover, the fallback site, or the server a client uses. They come from the system resolver, so
 //! `/etc/hosts` and search domains apply.
 //!
 //! A resolver can fall silent while the host is as well as ever. So the last
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::net::lookup_host;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::SetOnce;
 use tokio::time::{Instant, timeout_at};
 
@@ -27,6 +27,8 @@ const REFRESH_AGE: Duration = Duration::from_secs(30);
 const PATIENCE: Duration = Duration::from_secs(5);
 /// How long a dial waits for new addresses if there are old ones to try.
 const OLD_DELAY: Duration = Duration::from_secs(1);
+
+const HE_DELAY: Duration = Duration::from_millis(250);
 
 /// The list itself also tells which lookup a dial used: a later one can have
 /// the same addresses.
@@ -170,6 +172,16 @@ impl HostAddrs {
         Ok((addrs, shared))
     }
 
+    /// Connects to the host within `limit`.
+    pub async fn dial(&self, limit: Duration) -> io::Result<TcpStream> {
+        let deadline = Instant::now() + limit;
+        let (addrs, _) = self.get(deadline).await?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        crate::net::race_dial(addrs.to_vec(), HE_DELAY, left)
+            .await
+            .inspect_err(|_| self.forget(&addrs))
+    }
+
     /// Has the addresses `used` by a dial that failed looked up again. Newer
     /// ones stay.
     pub fn forget(&self, used: &Addrs) {
@@ -289,6 +301,20 @@ mod tests {
                 .unwrap();
         }
         false
+    }
+
+    #[tokio::test]
+    async fn dials_use_one_answer_until_the_host_does_not_answer_there() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = HostAddrs::new("localhost", listener.local_addr().unwrap().port());
+        let limit = Duration::from_secs(5);
+        host.dial(limit).await.unwrap();
+        let first = latest(&host);
+        host.dial(limit).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &latest(&host)));
+        drop(listener);
+        assert!(host.dial(limit).await.is_err());
+        assert!(host.inner.known().latest.is_none(), "it may have moved");
     }
 
     #[tokio::test]

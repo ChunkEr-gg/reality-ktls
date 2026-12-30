@@ -167,7 +167,7 @@ message on the stack: Ed25519 signature (scheme 0x0807) over
 `0x20×64 ‖ "TLS 1.3, server CertificateVerify" ‖ 0x00 ‖ transcript_hash`.
 
 **Cover** (`cover.rs`). `Covers` holds the configured `host:port` list, cached
-`HostAddrs` entries (dialled via Happy Eyeballs `race_connect` with a 250 ms
+`HostAddrs` entries (dialled via Happy Eyeballs, `HostAddrs::dial`, with a 250 ms
 stagger and 5 s `CONNECT_TIMEOUT`), and the index of the healthy one. A
 background `probe_loop` (every 600 s when all covers are healthy, 30 s
 otherwise) drives failover and carries learned ticket profiles across reloads
@@ -566,8 +566,8 @@ stalls or a session ends early.
   or `ipv6_only`, only that family of a destination is looked up, by the system resolver
   too. The cache tells such answers from those for both families, which the SOCKS5 proxy's
   own name gets.
-- `host.rs`: the addresses of the hosts the process itself dials, which are the covers
-  and a client's server. Literal IPs are stored inline and bypass lookup/locking;
+- `host.rs`: the addresses of the hosts the process itself dials, which are the covers,
+  the fallback site and a client's server. Literal IPs are stored inline and bypass lookup/locking;
   names come from the system resolver and are used for 60 s (cache hits check
   age once). Dials that miss together share one lookup and its result, even a
   failure. The lookup runs on if a dial gives up; after 5 s without an answer,

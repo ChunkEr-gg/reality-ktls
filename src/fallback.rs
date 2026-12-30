@@ -28,22 +28,18 @@ pub async fn serve(
     local: SocketAddr,
     activity: &Activity,
 ) {
-    let Some(k) = shared.config.ktls.as_ref() else { return };
+    let (Some(k), Some(state)) = (&shared.config.ktls, &shared.ktls) else {
+        return;
+    };
     // Fallback has no VLESS prefix or Vision: move TX into the kernel right away
     // so even the very first HTTP response can splice zero-copy.
     tx.kernel_now();
-    let upstream = if alpn == Some(b"h2") {
-        k.fallback.h2c.as_ref()
-    } else {
-        k.fallback.http1.as_ref()
-    };
+    let upstream = if alpn == Some(b"h2") { &state.h2c } else { &state.http1 };
     let idle = shared.config.idle_timeout;
     let result = match upstream {
-        Some(addr) => {
+        Some(host) => {
             let relay = async {
-                let dest = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr.as_str()))
-                    .await
-                    .unwrap_or_else(|_| Err(io::Error::other("fallback connect")))?;
+                let dest = host.dial(Duration::from_secs(5)).await?;
                 net::tune_stream(&dest);
                 activity.touch();
                 let relay = async {
