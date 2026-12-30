@@ -147,8 +147,7 @@ pub fn install(path: &Path, previous: Option<&[u8]>, text: &str) -> Res<()> {
             .mode(0o750)
             .create(dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        system::give_group(dir, ACCOUNT)?;
-        fs::set_permissions(dir, Permissions::from_mode(0o750)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        system::share_dir(dir)?;
     }
     // Another setup may have finished while this wizard was asking questions.
     stage(path, text.as_bytes(), None, 0o640)?

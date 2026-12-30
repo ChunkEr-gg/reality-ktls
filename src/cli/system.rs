@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, fchown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -425,17 +425,19 @@ fn group_list(name: &CString, gid: libc::gid_t) -> Option<Vec<libc::gid_t>> {
     None
 }
 
-/// `chgrp group path`, the owner unchanged (only as root; a no-op otherwise).
-pub fn give_group(path: &Path, group: &str) -> Res<()> {
-    let (true, Some(gid)) = (is_root(), group_id(group)) else {
-        return Ok(());
+/// Lets the service into a directory of its own, and nobody else but the
+/// owner. As anyone but root the group stays.
+pub fn share_dir(path: &Path) -> Res<()> {
+    let share = || {
+        let dir = std::fs::File::open(path)?;
+        if is_root()
+            && let Some(gid) = group_id(ACCOUNT)
+        {
+            fchown(&dir, None, Some(gid))?;
+        }
+        dir.set_permissions(std::fs::Permissions::from_mode(0o750))
     };
-    let p = cstr(path)?;
-    // SAFETY: a valid C string; chown does not keep the pointer.
-    if unsafe { libc::chown(p.as_ptr(), libc::uid_t::MAX, gid) } != 0 {
-        return Err(format!("chown {}: {}", path.display(), std::io::Error::last_os_error()));
-    }
-    Ok(())
+    share().map_err(|e: std::io::Error| format!("{}: {e}", path.display()))
 }
 
 /// Creates the service account when it is missing; true when created.

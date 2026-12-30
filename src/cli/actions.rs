@@ -165,7 +165,7 @@ pub fn apply(t: &mut Term, path: &Path, action: EditApply) -> Res<()> {
     Ok(())
 }
 
-/// Never change permissions on a certificate managed through another path.
+/// Never change permissions on a file managed through another path.
 /// Change the group and permissions on the same open file, even if a renewal
 /// replaces its directory entry in between.
 fn share_file(t: &mut Term, path: &Path) {
@@ -175,6 +175,9 @@ fn share_file(t: &mut Term, path: &Path) {
         let file = match files::open_regular(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(std::io::Error::other("a link, and the file behind it stays as it is"));
+            }
             Err(e) => return Err(e),
         };
         if file.metadata()?.nlink() != 1 {
@@ -218,14 +221,12 @@ pub fn install_service(t: &mut Term, config_path: &Path, config: Option<&Config>
     let bin = system::install_binary()?;
     t.ok(&format!("binary at {}", bin.display()));
     let config_path = absolute_path(config_path)?;
-    if let Err(e) = system::give_group(&config_path, system::ACCOUNT) {
-        t.warn(&e);
-    }
-    // Only our own directory is regrouped; a directory shared with other
-    // files keeps its group.
+    share_file(t, &config_path);
+    // Only our own directory changes; one shared with other files keeps its
+    // group and mode.
     if let Some(dir) = config_path.parent() {
         if own_dir || Path::new(system::DEFAULT_CONFIG).parent() == Some(dir) {
-            if let Err(e) = system::give_group(dir, system::ACCOUNT) {
+            if let Err(e) = system::share_dir(dir) {
                 t.warn(&e);
             }
         } else if std::fs::metadata(dir).is_ok_and(|m| {
@@ -605,14 +606,12 @@ pub fn offer_certbot_hook(t: &mut Term, config: &Config, config_path: &Path, ren
     let cert_dir = Path::new(CERT_DIR);
     if !cert_dir.exists() {
         std::fs::create_dir_all(cert_dir).map_err(|e| format!("{CERT_DIR}: {e}"))?;
-        std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
-        system::give_group(cert_dir, system::ACCOUNT)?;
+        system::share_dir(cert_dir)?;
     } else if std::fs::metadata(cert_dir).is_ok_and(|m| {
         use std::os::unix::fs::MetadataExt;
         m.uid() == 0 && (m.gid() == 0 || m.mode() & 0o010 == 0)
     }) {
-        system::give_group(cert_dir, system::ACCOUNT)?;
-        let _ = std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750));
+        system::share_dir(cert_dir)?;
     }
     let hook = hook_for(domain, cert_dir, system::ACCOUNT, config_path, &bin)?;
     if let Some(dir) = Path::new(HOOK_PATH).parent() {

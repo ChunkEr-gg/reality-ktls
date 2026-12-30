@@ -136,7 +136,8 @@ the name of the certbot lineage. The hook:
 - needs `flock` from util-linux.
 
 **Your own certificate.** Put the pair where the `reality-ktls` account can read it. The
-installer adjusts permissions only on plain files in its own directories, not on links.
+installer adjusts permissions only on plain files in its own directories, not on links. There
+only root and that account can read the configuration, certificates and keys.
 
 An expired certificate does not stop the server, because that would take REALITY down too.
 `run`, `check` and each reload log `ktls_certificate_expired`.
