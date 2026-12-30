@@ -106,9 +106,16 @@ def check_management(binary, work, monitor):
                                         f"http://127.0.0.1:{monitor}/readyz"]) == b"ready\n"
     finally:
         stop(proc)
+    # Anybody could have put this one where the caller's shell looks first.
+    (work / "bin").mkdir()
+    trap = work / "bin/systemctl"
+    trap.write_text(f"#!/bin/sh\n: > {work}/trapped\n")
+    trap.chmod(0o755)
     def manage(*args):
-        return subprocess.check_output([binary, *args, "-c", config], cwd=work, timeout=10, env={"PATH": "", "HOME": str(work)})
+        return subprocess.check_output([binary, *args, "-c", config], cwd=work, timeout=10,
+                                       env={"PATH": f"{work}/bin", "HOME": str(work)})
     assert b"No active systemd service" in manage("reload")
+    assert not (work / "trapped").exists(), "a program from the caller's PATH ran"
     manage("user", "add", "temporary-user")
     assert b"temporary-user" in manage("user", "list")
     assert b":19443?" in manage("share", "temporary-user", "--port", "19443", "--address", "127.0.0.1")

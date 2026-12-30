@@ -2,7 +2,6 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
 use super::doc::Doc;
 use super::files;
@@ -455,7 +454,7 @@ fn renew_lineage(t: &mut Term, lineage: &str) -> Res<()> {
         t.note("It was validated by hand, which `certbot renew` cannot repeat;");
         t.note("certbot will ask for the challenge again.");
     }
-    system::run_foreground_checked(Command::new("certbot").args(args))
+    system::run_foreground_checked(system::command("certbot").args(args))
 }
 
 /// The deploy hook with everything about this install filled in: it must check
@@ -542,7 +541,7 @@ pub fn offer_certbot_hook(t: &mut Term, config: &Config, config_path: &Path, ren
         if system::run("certbot", &["--version"]).is_ok_and(|v| system::certbot_has_key_type(&v)) {
             args.extend(["--key-type", "ecdsa"]);
         }
-        system::run_foreground_checked(Command::new("certbot").args(args))?;
+        system::run_foreground_checked(system::command("certbot").args(args))?;
         if !live.exists() {
             return Err("certbot did not produce a certificate".into());
         }
@@ -631,7 +630,7 @@ pub fn offer_certbot_hook(t: &mut Term, config: &Config, config_path: &Path, ren
         return Ok(());
     }
     // Run it once now to copy the current certificate.
-    let out = std::process::Command::new(HOOK_PATH)
+    let out = system::command(HOOK_PATH)
         .env("RENEWED_LINEAGE", &live)
         .output()
         .map_err(|e| format!("{HOOK_PATH}: {e}"))?;

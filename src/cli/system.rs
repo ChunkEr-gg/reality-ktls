@@ -11,7 +11,7 @@ use super::files;
 use super::term::Res;
 use crate::net::Reload;
 pub use crate::util::is_root;
-use crate::util::lock;
+use crate::util::{SYSTEM_PATH, lock};
 
 pub const SERVICE: &str = "reality-ktls";
 pub const ACCOUNT: &str = "reality-ktls";
@@ -23,24 +23,35 @@ const MODULES_LOAD: &str = "/etc/modules-load.d/reality-ktls.conf";
 pub const SYSCTL_PATH: &str = "/etc/sysctl.d/90-reality-ktls.conf";
 const SYSCTL: &str = include_str!("../../deploy/sysctl.conf");
 
-/// Whether `cmd` is an executable file on PATH.
+/// Where only root puts programs. certbot is often a snap.
+fn program_path() -> String {
+    format!("{SYSTEM_PATH}:/usr/local/sbin:/usr/local/bin:/snap/bin")
+}
+
+/// A program of the system. The shell that started this one may look in other
+/// places first, where anybody can put something with that name.
+pub fn command(name: &str) -> Command {
+    let mut command = Command::new(name);
+    command.env("PATH", program_path());
+    command
+}
+
+/// Whether the system has the program `cmd`.
 pub fn have(cmd: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| {
-        std::env::split_paths(&p).any(|d| {
-            let full = d.join(cmd);
-            full.is_file()
-                && cstr(&full).is_ok_and(|c| {
-                    // SAFETY: `c` is a valid NUL-terminated path string.
-                    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
-                })
-        })
+    std::env::split_paths(&program_path()).any(|d| {
+        let full = d.join(cmd);
+        full.is_file()
+            && cstr(&full).is_ok_and(|c| {
+                // SAFETY: `c` is a valid NUL-terminated path string.
+                unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
+            })
     })
 }
 
 /// Runs a command to completion and returns its stdout; stderr becomes the
 /// error.
 pub fn run(cmd: &str, args: &[&str]) -> Res<String> {
-    let out = Command::new(cmd)
+    let out = command(cmd)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -108,7 +119,7 @@ pub fn status() -> Option<Status> {
     if !have("systemctl") || !Path::new("/run/systemd/system").exists() {
         return None;
     }
-    let out = Command::new("systemctl")
+    let out = command("systemctl")
         .args([
             "show",
             SERVICE,
@@ -376,7 +387,7 @@ pub fn readable_by(name: &str, files: &[&Path]) -> bool {
         .find(|p| Path::new(p).exists())
         .unwrap_or("test");
     for f in files {
-        let mut c = Command::new(test_bin);
+        let mut c = command(test_bin);
         c.arg("-r").arg(f);
         if let Some(groups) = groups.clone() {
             // SAFETY: only async-signal-safe syscalls between fork and exec; the

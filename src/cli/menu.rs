@@ -166,14 +166,14 @@ pub fn run(t: &mut Term, path: &Path) -> Res<()> {
             "2" => share(t, path),
             "3" => add_user(t, path),
             "4" => remove_user(t, path),
-            "5" => system::run_foreground(Command::new("systemctl").args(["status", SERVICE, "--no-pager"])),
+            "5" => system::run_foreground(system::command("systemctl").args(["status", SERVICE, "--no-pager"])),
             "6" => actions::start_service(t),
             "7" => service(t, "stop"),
             "8" => service(t, "restart"),
             "9" => actions::reload(t, path),
-            "10" => {
-                system::run_foreground(Command::new("journalctl").args(["-u", SERVICE, "-n", "50", "-f", "-o", "cat"]))
-            }
+            "10" => system::run_foreground(
+                system::command("journalctl").args(["-u", SERVICE, "-n", "50", "-f", "-o", "cat"]),
+            ),
             "11" => toggle_boot(t),
             "12" => check(t, path),
             "13" => check_covers(t, path),
@@ -432,22 +432,25 @@ fn toggle_bittorrent(t: &mut Term, path: &Path) -> Res<()> {
 }
 
 fn edit(t: &mut Term, path: &Path) -> Res<()> {
-    let editor = ["VISUAL", "EDITOR"]
+    let chosen = ["VISUAL", "EDITOR"]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
-        .map(|e| e.trim().to_owned())
-        .find(|e| !e.is_empty())
-        .or_else(|| {
-            ["nano", "vim", "vi"]
-                .into_iter()
-                .find(|e| system::have(e))
-                .map(str::to_owned)
-        })
-        .ok_or("no editor found; set EDITOR")?;
-    // EDITOR can name a program with arguments ("code --wait").
-    let mut parts = editor.split_whitespace();
-    let cmd = parts.next().ok_or("empty editor command")?;
-    edit_with(t, path, Command::new(cmd).args(parts))
+        .find(|editor| !editor.trim().is_empty());
+    let mut editor = match &chosen {
+        // It can name a program with arguments ("code --wait").
+        Some(editor) => {
+            let mut parts = editor.split_whitespace();
+            let mut command = Command::new(parts.next().expect("it is not empty"));
+            command.args(parts);
+            command
+        }
+        None => ["nano", "vim", "vi"]
+            .into_iter()
+            .find(|name| system::have(name))
+            .map(system::command)
+            .ok_or("no editor found; set EDITOR")?,
+    };
+    edit_with(t, path, &mut editor)
 }
 
 fn edit_with(t: &mut Term, path: &Path, editor: &mut Command) -> Res<()> {
