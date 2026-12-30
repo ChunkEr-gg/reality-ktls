@@ -62,7 +62,13 @@ mod tests {
 
     #[test]
     fn a_name_for_both_ways_and_keys_that_all_can_read_are_doubtful() {
-        let dir = crate::test_dir();
+        // macOS puts `std::env::temp_dir()` under a 0700 per-user directory, so
+        // `is_for_all` would never see files there as world-readable; `/tmp` is
+        // world-traversable on both Linux and macOS (`/private/tmp`).
+        let dir = tempfile::Builder::new()
+            .prefix("rk-doubts-")
+            .tempdir_in("/tmp")
+            .unwrap();
         let path = dir.path().join("config.toml");
         let mode = |name: &str, mode| set_permissions(dir.path().join(name), Permissions::from_mode(mode)).unwrap();
         std::fs::write(&path, CONFIG).unwrap();

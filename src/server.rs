@@ -841,7 +841,7 @@ async fn read_beside_cover(
 }
 
 /// Anything that is not ours goes to the REALITY cover byte for byte.
-async fn to_cover(shared: &Shared, sock: &TcpStream, already_read: Vec<u8>, early: Option<Listening>) {
+async fn to_cover(shared: &Shared, sock: &TcpStream, mut already_read: Vec<u8>, early: Option<Listening>) {
     let Some(r) = shared.reality.as_ref() else { return };
     // Use the failover path: dialling `current()` alone leaves unknown-SNI and
     // non-TLS probes failing for up to a prober round while a healthy cover
@@ -856,6 +856,18 @@ async fn to_cover(shared: &Shared, sock: &TcpStream, already_read: Vec<u8>, earl
         };
         Listening::new(cover)
     };
+    // Drain bytes already queued in `sock` so a rejected 5-byte header (such as
+    // an invalid TLS version) is forwarded to the cover in one flight instead of
+    // splitting a client segment and writing the remainder into a closed cover.
+    const COALESCE_MAX: usize = 64 * 1024;
+    let mut buf = [0u8; 4096];
+    while already_read.len() < COALESCE_MAX {
+        let room = (COALESCE_MAX - already_read.len()).min(buf.len());
+        match sock.try_read(&mut buf[..room]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => already_read.extend_from_slice(&buf[..n]),
+        }
+    }
     // Bounded: a cover that stops reading would otherwise hold the slot
     // here, before the relay's idle timer exists.
     let wrote = tokio::time::timeout(crate::reality::cover::CONNECT_TIMEOUT, cover.tell(&already_read)).await;

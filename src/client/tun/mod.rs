@@ -580,7 +580,14 @@ mod tests {
     }
 
     fn device() -> (System, Arc<Shared>) {
+        use std::os::fd::AsRawFd;
         let (system, client) = UnixDatagram::pair().unwrap();
+        // macOS defaults AF_UNIX SOCK_DGRAM buffers to 4 KiB (`net.local.dgram.recvspace`),
+        // which drops bursts of 64 test packets before the TUN reader runs.
+        for fd in [system.as_raw_fd(), client.as_raw_fd()] {
+            let _ = crate::net::setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, 256 * 1024);
+            let _ = crate::net::setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 256 * 1024);
+        }
         let system: OwnedFd = system.into();
         let device = Device::new(system.try_clone().unwrap()).unwrap();
         // SAFETY: the `AsyncFd` owns the descriptor.
@@ -885,10 +892,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_turn_udp_burst_does_not_drop_datagrams() {
+        use std::os::fd::AsRawFd;
         let (system, shared) = device();
         let routes = rules(&[], &["127.0.0.1"]);
         let proxy = proxy(loopback_profile(), ClientOptions::default(), routes, &shared);
         let echo = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let _ = crate::net::setsockopt_int(echo.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 256 * 1024);
         let site = echo.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = [0; 2048];

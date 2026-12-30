@@ -109,6 +109,31 @@ async fn a_client_that_does_not_go_on_gets_the_covers_timeout() {
     }
 }
 
+/// A rejected 5-byte TLS header (like TLS 5.5) must forward the rest of the
+/// client's segment in one flight so a cover that closes cleanly with FIN is
+/// not turned into a TCP reset by a late splice write into the closed cover.
+#[tokio::test]
+async fn a_cover_fin_after_bad_tls_version_is_not_turned_into_a_reset() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut bad = vec![0x16, 0x05, 0x05, 0x01, 0x27];
+    bad.resize(300, 0x41);
+    for _ in 0..10 {
+        let payload = bad.clone();
+        let client = async |mut app: TcpStream| {
+            app.write_all(&payload).await.unwrap();
+            assert_eq!(app.read(&mut [0; 9]).await.unwrap(), 0, "expected clean FIN, not RST");
+        };
+        beside_a_cover(client, async |website| {
+            let (mut seen, _) = website.accept().await.unwrap();
+            let mut got = vec![0; 300];
+            seen.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, bad);
+        })
+        .await;
+    }
+}
+
 /// A REALITY ClientHello as it goes over the wire.
 fn slow_hello(short_id: [u8; 8], sni: &'static str) -> Vec<u8> {
     use crate::reality::auth::tests as auth;

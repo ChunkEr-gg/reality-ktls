@@ -139,14 +139,26 @@ pub async fn splice_pair(client: &TcpStream, cover: &TcpStream, activity: &Activ
         Ok::<_, io::Error>(())
     };
     let (mut up, mut down) = (pin!(up), pin!(down));
+    let cover_closed = |e: &io::Error| matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset);
     tokio::select! {
         sent = &mut up => {
-            sent?;
-            down.await
+            match sent {
+                Ok(()) => down.await,
+                // If writing to the cover failed with EPIPE because the cover
+                // already closed, let `down` finish forwarding any alert + FIN
+                // (or propagate an actual RST from the cover) instead of
+                // turning a clean cover FIN into SO_LINGER(0) on the client.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => down.await,
+                Err(e) => Err(e),
+            }
         }
         received = &mut down => {
             received?;
-            tokio::time::timeout(rest, up).await.unwrap_or(Ok(()))
+            match tokio::time::timeout(rest, up).await {
+                Ok(Err(e)) if cover_closed(&e) => Ok(()),
+                Ok(res) => res,
+                Err(_) => Ok(()),
+            }
         }
     }
 }
