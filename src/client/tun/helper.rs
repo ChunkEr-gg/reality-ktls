@@ -213,13 +213,21 @@ fn take_over(from: &UnixStream) -> io::Result<(String, Option<OwnedFd>)> {
     };
     let mut control = Control::default();
     let mut message = message(&mut part, &mut control);
+    // Another thread may start a program at any time, which must not get the
+    // device. Only Linux can do that in one step.
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
     // SAFETY: the buffers outlive the call. The descriptor in the header, if
     // there is one, is new and belongs to nobody else.
     let (n, device) = unsafe {
-        let n = checked(libc::recvmsg(from.as_raw_fd(), &raw mut message, 0))?;
+        let n = checked(libc::recvmsg(from.as_raw_fd(), &raw mut message, flags))?;
         let head = libc::CMSG_FIRSTHDR(&raw const message);
-        let is_ours =
-            !head.is_null() && (*head).cmsg_level == libc::SOL_SOCKET && (*head).cmsg_type == libc::SCM_RIGHTS;
+        let is_ours = !head.is_null()
+            && (*head).cmsg_level == libc::SOL_SOCKET
+            && (*head).cmsg_type == libc::SCM_RIGHTS
+            && (*head).cmsg_len as usize == libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
         let device = is_ours.then(|| {
             let fd = libc::CMSG_DATA(head).cast::<libc::c_int>().read_unaligned();
             OwnedFd::from_raw_fd(fd)
