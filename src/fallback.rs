@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpStream;
 
+use crate::http1::{Body, Chunked, trim_cr};
 use crate::net;
 use crate::server::Shared;
 use crate::session::ctx::Activity;
@@ -84,8 +85,6 @@ pub async fn serve(
 const MAX_HEAD: usize = 16 * 1024;
 /// nginx's default `client_max_body_size`: a larger declared body gets 413.
 const MAX_BODY: u64 = 1024 * 1024;
-/// Maximum total bytes accepted in chunked trailers.
-const MAX_TRAILERS: usize = 8 * 1024;
 /// Overall deadline for receiving one HTTP request head in the decoy.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Overall deadline for draining a keep-alive request body in the decoy.
@@ -126,12 +125,6 @@ fn page(status: Status) -> String {
     format!(
         "<html>\r\n<head><title>{s}</title></head>\r\n<body>\r\n<center><h1>{s}</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
     )
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Body {
-    Fixed(u64),
-    Chunked,
 }
 
 /// What to send for one request head, and what to do after.
@@ -295,7 +288,7 @@ fn parse_head(buf: &[u8]) -> Option<Answer> {
         return Some(Answer::reject(Status::NotImplemented, head_only));
     }
     let body = if chunked == Some(true) {
-        Body::Chunked
+        Body::Chunked(Chunked::up_to(MAX_BODY))
     } else {
         Body::Fixed(length.unwrap_or(0))
     };
@@ -329,10 +322,6 @@ fn parse_version(v: &[u8]) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-fn trim_cr(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
 fn trim_spaces(mut s: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', rest @ ..] = s {
         s = rest;
@@ -341,94 +330,6 @@ fn trim_spaces(mut s: &[u8]) -> &[u8] {
         s = rest;
     }
     s
-}
-
-/// Where a chunked body being discarded has got to.
-#[derive(Debug, Default)]
-enum ChunkedPhase {
-    #[default]
-    Size,
-    Data(u64),
-    DataEnd,
-    Trailer,
-}
-
-#[derive(Debug, Default)]
-struct Chunked {
-    phase: ChunkedPhase,
-    total_body: u64,
-    trailer_bytes: usize,
-}
-
-impl Chunked {
-    /// Consumes what it can of `buf`: `Ok(true)` once the body has ended,
-    /// `Ok(false)` for more bytes, `Err` for a body nginx would not accept or
-    /// one that exceeds `MAX_BODY` / `MAX_TRAILERS`.
-    fn skip(&mut self, buf: &mut Vec<u8>) -> Result<bool, ()> {
-        let mut i = 0;
-        let r = loop {
-            match self.phase {
-                ChunkedPhase::Size | ChunkedPhase::Trailer => {
-                    let Some(nl) = find(&buf[i..], b"\n") else {
-                        break if buf.len() - i > 4096 { Err(()) } else { Ok(false) };
-                    };
-                    let line = trim_cr(&buf[i..i + nl]);
-                    i += nl + 1;
-                    if matches!(self.phase, ChunkedPhase::Trailer) {
-                        if line.is_empty() {
-                            break Ok(true);
-                        }
-                        self.trailer_bytes = self.trailer_bytes.saturating_add(nl + 1);
-                        if self.trailer_bytes > MAX_TRAILERS {
-                            break Err(());
-                        }
-                        continue;
-                    }
-                    let hex = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-                    let ext_ok = matches!(line.get(hex), None | Some(b';' | b' ' | b'\t'));
-                    if hex == 0 || hex > 15 || !ext_ok {
-                        break Err(());
-                    }
-                    let n = std::str::from_utf8(&line[..hex])
-                        .ok()
-                        .and_then(|h| u64::from_str_radix(h, 16).ok())
-                        .ok_or(())?;
-                    self.total_body = self.total_body.saturating_add(n);
-                    if self.total_body > MAX_BODY {
-                        break Err(());
-                    }
-                    self.phase = if n == 0 {
-                        ChunkedPhase::Trailer
-                    } else {
-                        ChunkedPhase::Data(n)
-                    };
-                }
-                ChunkedPhase::Data(n) => {
-                    let take = n.min((buf.len() - i) as u64);
-                    i += take as usize;
-                    if take < n {
-                        self.phase = ChunkedPhase::Data(n - take);
-                        break Ok(false);
-                    }
-                    self.phase = ChunkedPhase::DataEnd;
-                }
-                ChunkedPhase::DataEnd => match buf.get(i..).unwrap_or_default() {
-                    [] | [b'\r'] => break Ok(false),
-                    [b'\n', ..] => {
-                        i += 1;
-                        self.phase = ChunkedPhase::Size;
-                    }
-                    [b'\r', b'\n', ..] => {
-                        i += 2;
-                        self.phase = ChunkedPhase::Size;
-                    }
-                    _ => break Err(()),
-                },
-            }
-        };
-        buf.drain(..i);
-        r
-    }
 }
 
 /// Answers HTTP/1.x the way a default nginx with nothing to serve does: 404
@@ -477,7 +378,7 @@ async fn builtin<R: PlainRead, W: PlainWrite>(rx: &mut R, tx: &mut W, first: Vec
 async fn discard_body<R: PlainRead>(
     rx: &mut R,
     buf: &mut Vec<u8>,
-    body: Body,
+    mut body: Body,
     idle: Option<Duration>,
 ) -> io::Result<bool> {
     async fn more<R: PlainRead>(rx: &mut R, buf: &mut Vec<u8>, idle: Option<Duration>) -> io::Result<bool> {
@@ -495,27 +396,16 @@ async fn discard_body<R: PlainRead>(
             None => read.await,
         }
     }
-    match body {
-        Body::Fixed(mut left) => loop {
-            let take = left.min(buf.len() as u64);
-            buf.drain(..take as usize);
-            left -= take;
-            if left == 0 {
-                return Ok(true);
-            }
-            if !more(rx, buf, idle).await? {
-                return Ok(false);
-            }
-        },
-        Body::Chunked => {
-            let mut state = Chunked::default();
-            loop {
-                match state.skip(buf) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) if more(rx, buf, idle).await? => {}
-                    _ => return Ok(false),
-                }
-            }
+    loop {
+        let Ok((taken, ended)) = body.take(buf) else {
+            return Ok(false);
+        };
+        buf.drain(..taken);
+        if ended {
+            return Ok(true);
+        }
+        if !more(rx, buf, idle).await? {
+            return Ok(false);
         }
     }
 }

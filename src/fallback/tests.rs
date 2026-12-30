@@ -157,29 +157,6 @@ fn http09_gets_the_bare_page_and_head_gets_no_body() {
     assert!(teapot.head_only && teapot.bytes().ends_with(b"\r\n\r\n"));
 }
 
-#[test]
-fn a_chunked_body_is_skipped_across_reads() {
-    let body = b"5;ext=1\r\nhello\r\nA\r\n0123456789\r\n0\r\nTrailer: x\r\n\r\nNEXT";
-    // Fed a byte at a time, the skipper must end exactly at the body's end.
-    let mut st = Chunked::default();
-    let mut buf = Vec::new();
-    let mut done = false;
-    for &b in body.iter() {
-        buf.push(b);
-        if st.skip(&mut buf).unwrap() {
-            done = true;
-            break;
-        }
-    }
-    assert!(done);
-    assert!(buf.is_empty());
-    let mut buf = body.to_vec();
-    assert_eq!(Chunked::default().skip(&mut buf), Ok(true));
-    assert_eq!(buf, b"NEXT");
-    assert!(Chunked::default().skip(&mut b"zz\r\n".to_vec()).is_err());
-    assert!(Chunked::default().skip(&mut b"5\r\nhelloX".to_vec()).is_err());
-}
-
 struct MockRx(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>, Vec<u8>);
 impl PlainRead for MockRx {
     async fn read_chunk(&mut self) -> io::Result<Option<&[u8]>> {
