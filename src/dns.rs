@@ -454,6 +454,7 @@ fn getaddrinfo(host: &str, only: Option<Family>) -> Result<Vec<IpAddr>, Failure>
         });
     }
     let mut ips: Vec<IpAddr> = Vec::new();
+    let (mut v4, mut v6) = (0usize, 0usize);
     let mut p = res;
     while !p.is_null() {
         // SAFETY: a node of the list getaddrinfo returned, not yet freed.
@@ -465,9 +466,12 @@ fn getaddrinfo(host: &str, only: Option<Family>) -> Result<Vec<IpAddr>, Failure>
         let made_up = |ip: &IpAddr| only == Some(Family::V6) && ip.to_canonical().is_ipv4();
         if let Some(ip) = ip
             && !made_up(&ip)
-            && !ips.contains(&ip)
         {
-            ips.push(ip);
+            let count = if ip.is_ipv4() { &mut v4 } else { &mut v6 };
+            if *count < MAX_IPS_PER_FAMILY && !ips.contains(&ip) {
+                ips.push(ip);
+                *count += 1;
+            }
         }
         p = ai.ai_next;
     }

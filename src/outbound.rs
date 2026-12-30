@@ -198,8 +198,9 @@ impl Outbound {
             return Plan::Direct(addrs);
         }
         let rules = &self.cfg.via_proxy;
-        let is_name = || without_brackets(host).parse::<IpAddr>().is_err();
-        if rules.is_empty() || rules.port_hit(port) || (rules.domain_hit(host) && is_name()) {
+        let bare = without_brackets(host);
+        let is_name = || bare.parse::<IpAddr>().is_err();
+        if rules.is_empty() || rules.port_hit(port) || (rules.domain_hit(bare) && is_name()) {
             return Plan::Proxy(addrs);
         }
         if addrs.iter().any(|a| rules.ip_hit(a.ip())) {

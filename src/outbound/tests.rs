@@ -635,3 +635,17 @@ fn bittorrent_is_recognised() {
     assert!(!bittorrent_udp(&quic_initial, true));
     assert!(!bittorrent_udp(b"\x12\x34\x01\x00\x00\x01", true), "a DNS query");
 }
+
+#[test]
+fn via_proxy_strips_brackets_like_resolve() {
+    let o = outbound(OutboundConfig {
+        proxy: Some(Proxy {
+            addr: "127.0.0.1:1080".into(),
+            auth: None,
+        }),
+        via_proxy: rules(&["example.com"]),
+        ..OutboundConfig::default()
+    });
+    let addrs = vec![sa("93.184.216.34:443")];
+    assert!(matches!(o.route_resolved("[example.com]", 443, addrs), Plan::Proxy(_)));
+}

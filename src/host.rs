@@ -243,7 +243,13 @@ impl Inner {
         let (inner, running, answer) = (Arc::clone(self), Arc::clone(&lookup), look_up());
         tokio::spawn(async move {
             let found = answer.await;
-            let answer = inner.known().learn(found);
+            let mut known = inner.known();
+            let answer = if known.latest.as_ref().is_some_and(|l| Arc::ptr_eq(l, &running)) {
+                known.learn(found)
+            } else {
+                Answer::new(found)
+            };
+            drop(known);
             running.answer.set(answer)
         });
         Join::Pending {
@@ -529,5 +535,31 @@ mod tests {
             assert!(Arc::ptr_eq(&addrs, &again));
             assert!(host.inner.known().latest.is_none());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_superseded_lookup_cannot_overwrite_a_newer_answer() {
+        let (stale, fresh) = (addrs("192.0.2.1:443"), addrs("192.0.2.2:443"));
+        let host = HostAddrs::new("a.example", 443);
+        let release_stale = Arc::new(tokio::sync::Notify::new());
+        let wait_stale = Arc::clone(&release_stale);
+        let stale_out = Arc::clone(&stale);
+        // First lookup hangs past PATIENCE; caller times out before it resolves.
+        let _ = host
+            .get_with(Instant::now() + Duration::from_secs(1), async move || {
+                wait_stale.notified().await;
+                Ok(stale_out)
+            })
+            .await;
+        tokio::time::sleep(PATIENCE + Duration::from_secs(1)).await;
+        // Second lookup supersedes the first and resolves immediately with `fresh`.
+        let fresh_out = Arc::clone(&fresh);
+        let (got, _) = host.get_with(soon(), async move || Ok(fresh_out)).await.unwrap();
+        assert_eq!(*got, *fresh);
+        // Now the stale first lookup finally finishes: it must not overwrite `known.last`.
+        release_stale.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(host.inner.known().last.as_ref().unwrap().as_ref(), &*fresh);
     }
 }
