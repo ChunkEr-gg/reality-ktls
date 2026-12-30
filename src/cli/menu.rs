@@ -315,6 +315,9 @@ fn remove_user(t: &mut Term, path: &Path) -> Res<()> {
 fn check(t: &mut Term, path: &Path) -> Res<()> {
     let config = settings(path)?;
     crate::server::preflight(&config)?;
+    for doubt in crate::server::doubts::doubts(&config, path) {
+        t.warn(&doubt);
+    }
     t.ok("the configuration is valid");
     Ok(())
 }

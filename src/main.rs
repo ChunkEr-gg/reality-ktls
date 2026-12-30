@@ -249,6 +249,9 @@ fn real_main(args: &[String]) -> Result<(), String> {
             let config = config::load(&opts.config)?;
             if command == "check" {
                 server::preflight(&config)?;
+                for doubt in server::doubts::doubts(&config, &opts.config) {
+                    util::diagnostic(format_args!("warning: {doubt}"));
+                }
                 return cli::print_line("configuration OK");
             }
             let listeners =

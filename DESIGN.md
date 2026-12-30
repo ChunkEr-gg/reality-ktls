@@ -94,6 +94,7 @@ module; short ones end its file.
 - `arrivals.rs`: `Arrivals::{prompt, steady, with, read, next}`, `Wait::on`, `try_read`: when a steady transfer rests before a read. `Room::{new, read, ran_dry}`: how much of a stream the kernel may hold.
 - `session/ctx.rs`: `Ctx { shared, user, activity, up, down }`, `Activity::{touch, touch_at, idle_expired}`.
 - `server.rs`, `server/limiter.rs` & `server/monitor.rs`: `Shared { config, reality, ktls, local: Arc<LocalAddrs>, outbound: Outbound, xudp: Arc<XudpCache>, subs: Arc<Shares>, stats: Arc<Stats>, kernel: KernelCaps }` (`Outbound` owns the shared `Arc<Resolver>`), `preflight`, raw `accept4` over `AsyncFd`, least-loaded worker dispatch with 64-slot queues and 50 ms burst wait, a request judged by the settings in force when it arrives (clients open tunnels ahead of use, so a reload can fall between handshake and request), loopback `/healthz`, `/readyz`, `/metrics` (which samples the queues and the admission once per scrape).
+- `server/doubts.rs`: `doubts(config, path)`, what is allowed in a config, but hardly meant. `check` and the menu print it; the start and each reload log `config_doubt`.
 - `http1.rs`: shared HTTP/1 request-line and header-name validation used by `server/monitor.rs` and `client/http.rs`.
 - `fallback.rs`: ALPN-aware kTLS fallback relay (`http1`/`h2c`, optional PROXY v2) or built-in nginx-style HTTP/1 responder.
 - `share.rs`: `vless://` URI and Xray outbound JSON export (`links`, `prepare`, `MAX_LINK_SIZE = 16 KiB`).

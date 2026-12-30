@@ -1,5 +1,6 @@
 //! Listener, ClientHello router, shared state, reload.
 
+pub mod doubts;
 pub mod limiter;
 mod monitor;
 
@@ -242,6 +243,7 @@ pub async fn serve(
     let limiter = Limiter::new(config.max_connections, strangers_share(config.max_connections));
     let handshakes = Limiter::new(config.max_handshakes, config.max_handshakes);
     let metrics_listen = config.metrics_listen;
+    doubts::log(&config, &config_path);
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
     // Finish every fallible setup step before starting the accept loops.
     // A failed bind must never report ready.
@@ -336,6 +338,7 @@ pub async fn serve(
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
                         config.metrics_listen = metrics_listen;
                     }
+                    doubts::log(&config, &path);
                     Shared::build(config, no_kernel, Some(&previous))
                 }));
             }

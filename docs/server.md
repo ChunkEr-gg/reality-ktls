@@ -66,7 +66,12 @@ For scripts there is `reality-ktls user list | add NAME [UUID] | remove NAME`.
 default and a comment. A copy of it fails `check` until it has your own keys and UUIDs.
 
 `reality-ktls check` reads a configuration the way the server does, with its keys and
-certificates, and says what is wrong. The menu does this before it saves.
+certificates, and says what is wrong. The menu does this before it saves. `check`, the start
+and each reload also warn about two things that work, but are hardly meant:
+
+- a name in `reality.server_names` that `ktls.domains` has, too. kTLS comes first, so nobody
+  gets to REALITY with that name;
+- a configuration or a key that every user of the machine can read.
 
 Options on the command line take their value as `--option value` or `--option=value`, each
 at most once. For a file whose name begins with a dash, write `--config=-name`.
