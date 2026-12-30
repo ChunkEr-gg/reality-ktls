@@ -242,6 +242,7 @@ pub async fn serve(
         .map_err(|e| format!("bound listener address: {e}"))?;
     let limiter = Limiter::new(config.max_connections, strangers_share(config.max_connections));
     let handshakes = Limiter::new(config.max_handshakes, config.max_handshakes);
+    let listen = config.listen.clone();
     let metrics_listen = config.metrics_listen;
     doubts::log(&config, &config_path);
     let shared = Arc::new(Shared::build(config, no_kernel, None)?);
@@ -331,9 +332,14 @@ pub async fn serve(
                 notify("RELOADING=1");
                 let path = config_path.clone();
                 let previous = latest(&current);
+                let listen = listen.clone();
                 let builder = std::thread::Builder::new().name("config-reload".into());
                 reload.spawn(prepare_reload(builder, move || {
                     let (_, mut config) = crate::config::snapshot(&path)?;
+                    if config.listen != listen {
+                        crate::log!(1, "reload_listen_ignored", note = "listen addresses change only on restart");
+                        config.listen = listen;
+                    }
                     if config.metrics_listen != metrics_listen {
                         crate::log!(1, "reload_metrics_listen_ignored", note = "monitor address changes only on restart");
                         config.metrics_listen = metrics_listen;
@@ -686,6 +692,18 @@ async fn accept_loop(
     }
 }
 
+/// Rate-limit handshake exhaustion warnings to at most once per second.
+fn log_handshake_exhausted(max: usize) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = crate::util::lock(&LAST);
+    if last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1)) {
+        *last = Some(now);
+        drop(last);
+        crate::log!(1, "handshake_slots_exhausted", max = max);
+    }
+}
+
 /// A handshake slot, waited for at most one handshake timeout. `None` when
 /// every slot stayed busy: the connection is then reset, like any other
 /// handshake that does not finish in time.
@@ -697,7 +715,7 @@ async fn handshake_slot(shared: &Shared, handshakes: &Arc<Limiter>) -> Option<Ad
     match tokio::time::timeout(shared.config.handshake_timeout, handshakes.admit()).await {
         Ok(slot) => Some(slot),
         Err(_) => {
-            crate::log!(1, "handshake_slots_exhausted", max = shared.config.max_handshakes);
+            log_handshake_exhausted(shared.config.max_handshakes);
             None
         }
     }

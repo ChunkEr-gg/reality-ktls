@@ -33,6 +33,8 @@ pub const FLIGHT_BUDGET: Duration = Duration::from_secs(3);
 const INTER_RECORD_BUDGET: Duration = Duration::from_millis(100);
 const COALESCED_THRESHOLD: usize = 512;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Wait before starting the next cover in parallel when several are configured.
+const COVER_FAILOVER_DELAY: Duration = Duration::from_millis(1500);
 const REC_BUF_INIT: usize = 4096;
 
 static DEFAULT_TICKET_PROFILE: LazyLock<Arc<TicketProfile>> = LazyLock::new(|| Arc::new(TicketProfile::default()));
@@ -397,31 +399,83 @@ impl Covers {
         self.inner.current.store(first, Ordering::Relaxed);
     }
 
-    /// Connects to the current cover, then to the others in order.
+    /// Connects to the current cover, racing fallbacks under one `CONNECT_TIMEOUT`
+    /// budget so a blackholed primary cannot stall failover for 5 s per host.
     pub async fn connect(&self) -> Option<TcpStream> {
         let n = self.inner.list.len();
-        let start = self.inner.current.load(Ordering::Relaxed);
-        for k in 0..n {
-            let i = (start + k) % n;
-            if let Some(s) = self.connect_index(i).await {
-                if k > 0 {
-                    self.inner.healthy[i].store(true, Ordering::Relaxed);
-                    self.inner.current.store(i, Ordering::Relaxed);
-                }
+        if n == 0 {
+            return None;
+        }
+        let start = self.inner.current.load(Ordering::Relaxed) % n;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        if n == 1 {
+            if let Some(s) = self.connect_index_by(start, deadline).await {
                 return Some(s);
             }
-            self.inner.healthy[i].store(false, Ordering::Relaxed);
+            self.inner.healthy[start].store(false, Ordering::Relaxed);
             self.pick_current();
-            crate::log!(1, "cover_connect_failed", index = i);
+            crate::log!(1, "cover_connect_failed", index = start);
+            return None;
         }
-        None
+        let mut order = (0..n).map(|k| (start + k) % n);
+        let mut pending = tokio::task::JoinSet::new();
+        let mut next_launch = Instant::now();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if now >= next_launch
+                && let Some(i) = order.next()
+            {
+                let covers = self.clone();
+                pending.spawn(async move { (i, covers.connect_index_by(i, deadline).await) });
+                next_launch = now + COVER_FAILOVER_DELAY;
+            }
+            if pending.is_empty() {
+                return None;
+            }
+            let wait_next = if order.len() > 0 {
+                next_launch.min(deadline)
+            } else {
+                deadline
+            };
+            tokio::select! {
+                biased;
+                res = pending.join_next() => match res {
+                    Some(Ok((i, Some(s)))) => {
+                        if i != start {
+                            self.inner.healthy[i].store(true, Ordering::Relaxed);
+                            self.inner.current.store(i, Ordering::Relaxed);
+                        }
+                        return Some(s);
+                    }
+                    Some(Ok((i, None))) => {
+                        self.inner.healthy[i].store(false, Ordering::Relaxed);
+                        self.pick_current();
+                        crate::log!(1, "cover_connect_failed", index = i);
+                        next_launch = Instant::now();
+                    }
+                    Some(Err(_)) | None => {}
+                },
+                () = tokio::time::sleep_until(wait_next) => {}
+            }
+        }
     }
 
     /// Most covers only answer one ClientHello, whose end must not wait for an
     /// acknowledgement. `splice_cover` turns on keepalive for the others.
     async fn connect_index(&self, i: usize) -> Option<TcpStream> {
+        self.connect_index_by(i, Instant::now() + CONNECT_TIMEOUT).await
+    }
+
+    async fn connect_index_by(&self, i: usize, deadline: Instant) -> Option<TcpStream> {
         let host = self.inner.addrs[i].as_ref()?;
-        let cover = host.dial(CONNECT_TIMEOUT).await.ok()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let cover = host.dial(remaining).await.ok()?;
         let _ = cover.set_nodelay(true);
         Some(cover)
     }
@@ -751,5 +805,15 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_cover_failover_is_bounded_and_updates_current() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = l.local_addr().unwrap();
+        // Port 1 refuses immediately; connect() must fail over to the healthy second cover.
+        let c = Covers::new(&["127.0.0.1:1".into(), good.to_string()], &["example.com".into()]);
+        let _stream = c.connect().await.expect("failed over to second cover");
+        assert_eq!(c.current(), good.to_string());
     }
 }

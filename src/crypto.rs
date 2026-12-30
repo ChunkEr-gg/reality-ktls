@@ -102,7 +102,7 @@ impl AsRef<[u8]> for SecretBuf {
 
 impl std::fmt::Debug for SecretBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.as_slice().fmt(f)
+        write!(f, "SecretBuf([REDACTED; {}])", self.len)
     }
 }
 
