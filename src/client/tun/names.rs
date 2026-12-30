@@ -91,9 +91,10 @@ pub enum Reply {
     Public,
 }
 
-/// Names that end in one of `local` belong to the network, too. Nothing for
-/// what is no question.
-pub fn reply(message: &[u8], names: &mut Names, routes: &Routes, local: &[String]) -> Option<Reply> {
+/// The network has announced the domains `announced`. Any network can do that
+/// with any domain, so the user has to agree, and rules always come first.
+/// Nothing for what is no question.
+pub fn reply(message: &[u8], names: &mut Names, routes: &Routes, announced: &[String]) -> Option<Reply> {
     let question = Question::read(message)?;
     let name = question.name.as_str();
     let answer = |code, address| Some(Reply::Message(question.answer(code, address)));
@@ -101,10 +102,12 @@ pub fn reply(message: &[u8], names: &mut Names, routes: &Routes, local: &[String
         return answer(NO_SUCH_NAME, None);
     }
     let (route, why) = routes.why(&(Address::Domain(name.into()), 0));
-    if why == Why::LocalNetwork
-        || local.iter().any(|domain| is_within(name, domain))
-        || reversed(name).is_some_and(|ip| crate::net::is_private(ip.into()))
-    {
+    let is_local = || {
+        why == Why::LocalNetwork
+            || routes.network_domains && announced.iter().any(|domain| is_within(name, domain))
+            || reversed(name).is_some_and(|ip| crate::net::is_private(ip.into()))
+    };
+    if !matches!(why, Why::Rule(_)) && is_local() {
         return Some(Reply::Network);
     }
     match question.kind {
@@ -235,7 +238,7 @@ pub mod tests {
 
     fn ask(names: &mut Names, name: &str, kind: u16) -> Reply {
         let routes = routes("ads.example", "corp.example");
-        reply(&question(name, kind), names, &routes, &["office.example".into()]).unwrap()
+        reply(&question(name, kind), names, &routes, &[]).unwrap()
     }
 
     fn message(reply: Reply) -> Vec<u8> {
@@ -342,15 +345,45 @@ pub mod tests {
             "nas.lan",
             "printer",
             "My Printer._ipp._tcp.local",
-            "pc.office.example",
-            "Office.Example",
             "1.1.168.192.in-addr.arpa",
         ] {
             for kind in [A, AAAA, 12] {
                 assert_eq!(ask(&mut names, name, kind), Reply::Network, "{name}");
             }
         }
-        assert_ne!(ask(&mut names, "backoffice.example", A), Reply::Network);
+    }
+
+    #[test]
+    fn a_network_cannot_take_names_by_announcing_their_domains() {
+        let announced = ["example".into(), "office.test".into()];
+        let ask = |network_domains, name: &str, kind| {
+            let routing = Routing {
+                network_domains,
+                block: vec!["ads.example".into()],
+                direct: vec!["corp.example".into()],
+                proxy: vec!["www.office.test".into()],
+                ..Routing::default()
+            };
+            let routes = Routes::new(&routing, Path::new("")).unwrap();
+            reply(&question(name, kind), &mut Names::new(0), &routes, &announced).unwrap()
+        };
+        const MX: u16 = 15;
+        for name in ["pc.office.test", "Office.Test"] {
+            assert_eq!(message(ask(false, name, A))[7], 1, "a placeholder for {name}");
+            assert_eq!(ask(false, name, MX), Reply::Public);
+            assert_eq!(ask(true, name, A), Reply::Network);
+            assert_eq!(ask(true, name, MX), Reply::Network);
+        }
+        assert_eq!(message(ask(true, "backoffice.test", A))[7], 1);
+        // What the user says about a name counts in any case.
+        for trusted in [false, true] {
+            for name in ["www.office.test", "ads.example", "corp.example"] {
+                assert_eq!(message(ask(trusted, name, A))[7], 1, "a placeholder for {name}");
+            }
+            assert_eq!(ask(trusted, "www.office.test", MX), Reply::Public);
+            assert_eq!(message(ask(trusted, "ads.example", MX))[3], 0x83);
+            assert_eq!(ask(trusted, "corp.example", MX), Reply::Direct);
+        }
     }
 
     #[test]

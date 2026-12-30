@@ -330,7 +330,7 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
                 screen.expect("Disconnected.")
                 screen.press("j")
             print("PASS", name, "from the screen", flush=True)
-        screen.press("r\t \t")
+        screen.press("r\t \t\t")
         screen.paste("port:9")
         screen.press("\r")
         screen.expect("Saved. The next connection uses the changes.")

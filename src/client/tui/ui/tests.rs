@@ -204,6 +204,7 @@ fn the_routing_is_shown_in_short() {
             "Routing",
             "Server by default",
             "Local network direct",
+            "Announced domains",
             "Block",
             "ads.test, port:25",
             "Direct",
@@ -211,7 +212,7 @@ fn the_routing_is_shown_in_short() {
         ],
     );
     // The help of no field is cut.
-    for _ in 0..5 {
+    for _ in 0..6 {
         f.press(KeyCode::Tab);
         for width in [60, 80] {
             let Some(Modal::Routing(form)) = &f.app.modal else {

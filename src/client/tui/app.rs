@@ -620,6 +620,7 @@ impl App {
         let Routing {
             proxy_by_default,
             private_direct,
+            network_domains,
             block,
             direct,
             proxy,
@@ -640,6 +641,11 @@ impl App {
                 *private_direct,
                 "Reaches this machine and its network without the server, unless a rule below says otherwise.",
             ),
+            switch(
+                "Announced domains",
+                *network_domains,
+                "On: with the whole system, your network answers for all names under the domains it calls its own.",
+            ),
             text("Block", list(block), RULES_HELP),
             text("Direct", list(direct), RULES_HELP),
             text("Proxy", list(proxy), RULES_HELP),
@@ -650,9 +656,10 @@ impl App {
         let routing = Routing {
             proxy_by_default: form.switch(0),
             private_direct: form.switch(1),
-            block: rules(form.text(2)),
-            direct: rules(form.text(3)),
-            proxy: rules(form.text(4)),
+            network_domains: form.switch(2),
+            block: rules(form.text(3)),
+            direct: rules(form.text(4)),
+            proxy: rules(form.text(5)),
         };
         Routes::new(&routing, self.store.dir())?;
         let mut book = self.book.clone();

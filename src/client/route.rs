@@ -27,6 +27,11 @@ pub struct Routing {
     /// Whether this machine and its local network count as `direct`, unless
     /// another rule is about them.
     pub private_direct: bool,
+    /// Whether the domains that the network announces are its own: its
+    /// resolver then answers for them, unless a rule is about the name. Older
+    /// versions do not know this, so it is only written down if it is on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub network_domains: bool,
     pub block: Vec<String>,
     pub direct: Vec<String>,
     pub proxy: Vec<String>,
@@ -37,6 +42,7 @@ impl Default for Routing {
         Routing {
             proxy_by_default: true,
             private_direct: true,
+            network_domains: false,
             block: Vec::new(),
             direct: Vec::new(),
             proxy: Vec::new(),
@@ -58,6 +64,7 @@ pub struct Routes {
     proxy: Rules,
     proxy_by_default: bool,
     private_direct: bool,
+    pub network_domains: bool,
     test: Option<Destination>,
 }
 
@@ -70,6 +77,7 @@ impl Default for Routes {
             proxy: Rules::default(),
             proxy_by_default: true,
             private_direct: false,
+            network_domains: false,
             test: None,
         }
     }
@@ -84,6 +92,7 @@ impl Routes {
             proxy: compile(&routing.proxy, "proxy", dir)?,
             proxy_by_default: routing.proxy_by_default,
             private_direct: routing.private_direct,
+            network_domains: routing.network_domains,
             test: None,
         })
     }
@@ -243,6 +252,15 @@ mod tests {
             .parse::<IpAddr>()
             .map_or_else(|_| Address::Domain(host.into()), Address::from);
         routes.of(&(address, port))
+    }
+
+    #[test]
+    fn a_file_without_new_settings_stays_readable_for_older_versions() {
+        let mut routing = Routing::default();
+        assert!(!toml::to_string(&routing).unwrap().contains("network_domains"));
+        routing.network_domains = true;
+        let written = toml::to_string(&routing).unwrap();
+        assert_eq!(toml::from_str::<Routing>(&written).unwrap(), routing);
     }
 
     #[test]

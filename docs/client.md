@@ -132,6 +132,7 @@ reads a file like this:
 ```toml
 proxy_by_default = true   # false: only what `proxy` names goes through the server
 private_direct = true     # this machine and its local network, without the server
+network_domains = false   # true: the domains that your network announces are its own
 block = ["ads.example", "port:25", "file:blocklist.txt"]
 direct = ["example.org", "full:www.example.net", "keyword:intranet", "203.0.113.0/24"]
 proxy = ["vpn-only.example.org"]
@@ -192,8 +193,16 @@ anything you run.
 
 **How names work.** Apps ask for a name and get a placeholder from `198.18.0.0/15`. When they
 connect to it, the client goes to the *name*, so the rules see it and the server looks it up.
-Your network's own names are still answered by its resolver, which hears only of names that
-go there directly.
+Names without a dot, and those under `.local`, `.lan`, `.internal` and `.home.arpa`, are
+still answered by your network's resolver. Apart from them, it hears only of names that go
+there directly.
+
+**A company's network** often has names of its own under a public domain, such as
+`wiki.corp.example.com`. The client does not find them until you say so. Add the domain to
+`direct`, or set `network_domains = true` ("Announced domains" in the terminal UI) for all
+domains that the network announces. Only do the second in networks you trust: any Wi-Fi can
+announce any domain, and would then answer for the sites under it. Your `block`, `direct` and
+`proxy` rules come first in either case.
 
 **The server's own name** is looked up before the device is switched on, and again while it is
 used. If your network's DNS stops answering, the client goes on with the last address it

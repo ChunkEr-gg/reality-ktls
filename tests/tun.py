@@ -727,7 +727,8 @@ def main():
         (work / "bin").mkdir()
         (work / "bin/sudo").write_text(SUDO.replace("{sudo}", shutil.which("sudo") or ""))
         (work / "bin/sudo").chmod(0o755)
-        (work / "resolv.conf").write_text(f"nameserver {ROUTERS[0]}\nsearch lan\n")
+        # The network also claims a domain that is not its own.
+        (work / "resolv.conf").write_text(f"nameserver {ROUTERS[0]}\nsearch lan test\n")
         inside = [sys.executable, __file__, "--home", str(work), str(binary), pin]
         # With sudo the client itself has no special rights.
         if subprocess.run(["sudo", "-n", "true"], stderr=subprocess.DEVNULL).returncode == 0:

@@ -503,8 +503,10 @@ fn routing_is_checked_and_saved() {
         "full:www.example.com # but this\n",
     )
     .unwrap();
-    go_to(&mut f, "Local network direct");
-    f.press(KeyCode::Char(' '));
+    for label in ["Local network direct", "Announced domains"] {
+        go_to(&mut f, label);
+        f.press(KeyCode::Char(' '));
+    }
     f.press(KeyCode::Enter);
     assert!(f.app.modal.is_none(), "{}", f.error());
     assert_eq!(f.notice(), "Saved.");
@@ -513,6 +515,7 @@ fn routing_is_checked_and_saved() {
     let routing = Routing {
         proxy_by_default: true,
         private_direct: false,
+        network_domains: true,
         block: list(&["ads.test", "port:25", "keyword:track"]),
         direct: list(&["example.com", "10.0.0.0/8"]),
         proxy: list(&["file:my list.txt"]),
