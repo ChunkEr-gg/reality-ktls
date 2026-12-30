@@ -41,7 +41,7 @@ fn the_hook_and_service_keep_the_config_directory_for_relative_certificate_paths
     std::fs::write(&target, "settings").unwrap();
     let link = dir.path().join("config.toml");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    let hook = hook_for("vpn.example.org", &link, Path::new("/bin/true")).unwrap();
+    let hook = own_hook(dir.path(), &link, Path::new("/bin/true"));
     assert_eq!(absolute_path(&link).unwrap(), link);
     assert!(hook.contains(link.to_str().unwrap()));
     assert!(!hook.contains(target.to_str().unwrap()));
@@ -139,16 +139,18 @@ fn a_manual_lineage_without_a_hook_is_recognised() {
     ));
 }
 
-fn run_hook(script: &str, dest: &Path, lineage: &Path) -> std::process::Output {
+fn own_hook(dest: &Path, config: &Path, bin: &Path) -> String {
     let group = std::process::Command::new("id").arg("-gn").output().unwrap();
+    let group = String::from_utf8(group.stdout).unwrap();
+    hook_for("vpn.example.org", dest, group.trim(), config, bin).unwrap()
+}
+
+/// With names around that some shell may have exported for reasons of its own.
+fn run_hook(script: &str, lineage: &Path) -> std::process::Output {
     std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("systemctl() {{ return 1; }}\n{script}"))
-        .env_remove("DOMAIN")
-        .env_remove("CONFIG")
-        .env_remove("BIN")
-        .env("DEST", dest)
-        .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
+        .envs(["DOMAIN", "CONFIG", "BIN", "DEST", "GROUP"].map(|name| (name, "/nonexistent")))
         .env("RENEWED_LINEAGE", lineage)
         .output()
         .unwrap()
@@ -168,8 +170,8 @@ fn the_renewal_hook_asks_the_binary_to_reload_only_the_checked_config() {
     std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$DEST/actions\"\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = dir.path().join("operator's file.toml");
-    let hook = hook_for("vpn.example.org", &config, &bin).unwrap();
-    let out = run_hook(&hook, &dest, &live);
+    let hook = own_hook(&dest, &config, &bin);
+    let out = run_hook(&hook, &live);
     assert!(out.status.success(), "{:?}", out.stderr);
     let actions = std::fs::read_to_string(dest.join("actions")).unwrap();
     let name = config.to_str().unwrap();
@@ -194,7 +196,7 @@ fn the_hook_rolls_back_a_failed_second_rename_and_preserves_linked_originals() {
     std::fs::write(dest.join("old cert"), "old cert").unwrap();
     std::os::unix::fs::symlink("old cert", &cert).unwrap();
     std::fs::write(&key, "old key").unwrap();
-    let hook = hook_for("vpn.example.org", &dest.join("config.toml"), Path::new("/bin/true")).unwrap();
+    let hook = own_hook(&dest, &dest.join("config.toml"), Path::new("/bin/true"));
     let fail_key = r#"
 mv() {
     case "$*" in
@@ -203,7 +205,7 @@ mv() {
     esac
 }
 "#;
-    let failed = run_hook(&format!("{fail_key}\n{hook}"), &dest, &live);
+    let failed = run_hook(&format!("{fail_key}\n{hook}"), &live);
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("simulated key failure"));
     assert_eq!(std::fs::read_to_string(&cert).unwrap(), "old cert");
@@ -228,8 +230,8 @@ fn renewal_uses_private_staging_and_leaves_existing_scratch_names_alone() {
         std::fs::write(live.join(file), format!("renewed {file}")).unwrap();
         std::fs::write(dest.join(file), "old").unwrap();
     }
-    let hook = hook_for("vpn.example.org", &dest.join("config.toml"), Path::new("/bin/true")).unwrap();
-    let renewed = run_hook(&hook, &dest, &live);
+    let hook = own_hook(&dest, &dest.join("config.toml"), Path::new("/bin/true"));
+    let renewed = run_hook(&hook, &live);
     assert!(renewed.status.success(), "{:?}", renewed.stderr);
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "leave alone");
     assert!(dest.join("privkey.pem.old").is_symlink());
@@ -260,17 +262,11 @@ fn the_hook_renews_only_its_own_lineage() {
     let config = dest.join("config.toml");
     std::fs::write(&config, "").unwrap();
 
-    let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false")).unwrap();
-    assert!(hook.contains("DOMAIN=${DOMAIN:-vpn.example.org}"), "{hook}");
-    assert!(
-        hook.contains(&format!("CONFIG=${{CONFIG:-'{}'}}", config.display())),
-        "{hook}"
-    );
-    assert!(hook.contains("BIN=${BIN:-'/usr/bin/false'}"), "{hook}");
-    let out = run_hook(&hook, &dest, &other);
+    let hook = own_hook(&dest, &config, Path::new("/usr/bin/false"));
+    let out = run_hook(&hook, &other);
     assert!(out.status.success(), "another lineage is skipped quietly");
 
-    let out = run_hook(CERTBOT_HOOK, &dest, &other);
+    let out = run_hook(&format!("unset DOMAIN\n{CERTBOT_HOOK}"), &other);
     assert!(!out.status.success(), "no DOMAIN is an error");
     assert!(String::from_utf8_lossy(&out.stderr).contains("DOMAIN is not set"));
 
@@ -292,19 +288,7 @@ fn a_rejected_certificate_is_rolled_back() {
     std::fs::write(live.join("privkey.pem"), "wrong").unwrap();
     let config = dest.join("config.toml");
     std::fs::write(&config, "").unwrap();
-    let hook = hook_for("vpn.example.org", &config, Path::new("/usr/bin/false")).unwrap();
-    let run = |bin: &str| {
-        let group = std::process::Command::new("id").arg("-gn").output().unwrap();
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&hook)
-            .env("DEST", &dest)
-            .env("GROUP", String::from_utf8_lossy(&group.stdout).trim())
-            .env("RENEWED_LINEAGE", &live)
-            .env("BIN", bin)
-            .output()
-            .unwrap()
-    };
+    let run = |bin: &str| run_hook(&own_hook(&dest, &config, Path::new(bin)), &live);
     let names = |d: &Path| {
         let mut v: Vec<String> = std::fs::read_dir(d)
             .unwrap()

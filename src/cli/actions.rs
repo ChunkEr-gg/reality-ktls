@@ -457,17 +457,19 @@ fn renew_lineage(t: &mut Term, lineage: &str) -> Res<()> {
     system::run_foreground_checked(Command::new("certbot").args(args))
 }
 
-/// The deploy hook with this install's lineage and config path filled in: it
-/// must check the config the service runs with, and renew only its own
-/// certificate.
-fn hook_for(domain: &str, config_path: &Path, bin: &Path) -> Res<String> {
+/// The deploy hook with everything about this install filled in: it must check
+/// the config the service runs with, and renew only its own certificate. The
+/// environment has no say. With a `DOMAIN` from some shell, a renewal would
+/// pass for one of another site, and the old certificate would run out.
+fn hook_for(domain: &str, dest: &Path, group: &str, config_path: &Path, bin: &Path) -> Res<String> {
     // Absolute: certbot runs hooks from its own working directory.
     let config_path = absolute_path(config_path)?;
     let quote = |p: &Path| p.display().to_string().replace('\'', "'\\''");
-    let (domain, config, bin) = (shell_word(domain), quote(&config_path), quote(bin));
+    let (domain, group) = (shell_word(domain), shell_word(group));
+    let (dest, config, bin) = (quote(dest), quote(&config_path), quote(bin));
     Ok(CERTBOT_HOOK.replacen(
         "set -eu\n",
-        &format!("set -eu\nDOMAIN=${{DOMAIN:-{domain}}}\nCONFIG=${{CONFIG:-'{config}'}}\nBIN=${{BIN:-'{bin}'}}\n"),
+        &format!("set -eu\nDOMAIN={domain}\nDEST='{dest}'\nGROUP={group}\nCONFIG='{config}'\nBIN='{bin}'\n"),
         1,
     ))
 }
@@ -612,7 +614,7 @@ pub fn offer_certbot_hook(t: &mut Term, config: &Config, config_path: &Path, ren
         system::give_group(cert_dir, system::ACCOUNT)?;
         let _ = std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o750));
     }
-    let hook = hook_for(domain, config_path, &bin)?;
+    let hook = hook_for(domain, cert_dir, system::ACCOUNT, config_path, &bin)?;
     if let Some(dir) = Path::new(HOOK_PATH).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
