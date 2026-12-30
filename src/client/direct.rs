@@ -3,7 +3,7 @@
 //! the network is the same.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -215,9 +215,10 @@ pub(super) struct Datagrams {
 }
 
 impl Datagrams {
-    pub(super) fn bind() -> io::Result<Self> {
+    /// `is_blind`: the app cannot tell who answers.
+    pub(super) fn bind(is_blind: bool) -> io::Result<Self> {
         Ok(Datagrams {
-            sockets: Rc::new(Sockets::new(around::current())?),
+            sockets: Rc::new(Sockets::new(around::current(), is_blind)?),
             names: HashMap::new(),
         })
     }
@@ -253,16 +254,26 @@ impl Datagrams {
         });
     }
 
-    /// Waits for answers, whoever sends them.
+    /// Waits for answers, whoever sends them. Only a blind app has to have
+    /// asked them.
     pub(super) async fn receive(&self) -> io::Result<AnswerBatch> {
         let pack = |batch: &[(&[u8], SocketAddr)]| {
             let mut answers = AnswerBatch::take();
             for &(data, from) in batch {
-                answers.add(&destination(from), data);
+                let asked = self.sockets.asked.as_ref();
+                if asked.is_none_or(|asked| asked.borrow().contains(&site(from))) {
+                    answers.add(&destination(from), data);
+                }
             }
             answers
         };
-        self.sockets.receive(pack).await
+        loop {
+            let answers = self.sockets.receive(pack).await?;
+            if !answers.is_empty() {
+                return Ok(answers);
+            }
+            answers.give();
+        }
     }
 }
 
@@ -280,10 +291,16 @@ struct Sockets {
     changed: Notify,
     /// Which addresses the device would get.
     taken: RefCell<HashMap<IpAddr, bool>>,
+    /// Whom a blind app has sent something. It is one name.
+    asked: Option<RefCell<HashSet<(IpAddr, u16)>>>,
+}
+
+fn site(at: SocketAddr) -> (IpAddr, u16) {
+    (at.ip().to_canonical(), at.port())
 }
 
 impl Sockets {
-    fn new(around: Option<Arc<Around>>) -> io::Result<Self> {
+    fn new(around: Option<Arc<Around>>, is_blind: bool) -> io::Result<Self> {
         let socket = DualUdp::bind()?;
         socket.expect_bursts();
         Ok(Sockets {
@@ -292,10 +309,14 @@ impl Sockets {
             tied: RefCell::default(),
             changed: Notify::new(),
             taken: RefCell::default(),
+            asked: is_blind.then(RefCell::default),
         })
     }
 
     async fn send(&self, data: &socks::Datagrams, to: SocketAddr) {
+        if let Some(asked) = &self.asked {
+            asked.borrow_mut().insert(site(to));
+        }
         let tied = match &self.around {
             Some(around) if self.is_taken(around, to) => match self.tied(around, to) {
                 Ok(socket) => Some(socket),

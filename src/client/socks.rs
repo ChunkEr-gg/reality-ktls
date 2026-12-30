@@ -219,6 +219,11 @@ impl Sink {
             Sink::Tun(_) => "TUN",
         }
     }
+
+    /// Whether the app cannot tell who answers.
+    fn is_blind(&self) -> bool {
+        matches!(self, Sink::Tun(back) if back.asked.is_some())
+    }
 }
 
 /// The only app that may receive this tunnel's replies.
@@ -299,6 +304,10 @@ impl AnswerBatch {
     #[cfg(test)]
     pub(super) fn list(&self) -> Vec<&[u8]> {
         self.each().collect()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ends.is_empty()
     }
 
     /// Where each came from, and its data.
@@ -552,7 +561,7 @@ pub(super) async fn carry(mut app: App, mut from: Source, back: &Sink, proxy: &L
                 Some(direct) => direct,
                 None => {
                     proxy.dialer.stats.direct.fetch_add(1, Ordering::Relaxed);
-                    direct.insert(direct::Datagrams::bind()?)
+                    direct.insert(direct::Datagrams::bind(back.is_blind())?)
                 }
             };
             direct.send(dest, data, &mut tasks).await;

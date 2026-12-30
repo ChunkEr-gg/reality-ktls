@@ -460,7 +460,7 @@ pub struct Back {
     shared: Arc<Shared>,
     pub app: SocketAddr,
     /// Whom the app asked, if it does not know who answers.
-    asked: Option<SocketAddr>,
+    pub asked: Option<SocketAddr>,
     pub activity: Activity,
 }
 
@@ -816,6 +816,34 @@ mod tests {
                     assert!(flows.iter().all(|flow| flow.route == route));
                 })
                 .await;
+            }
+        })
+        .await;
+    }
+
+    /// An app cannot tell who answers for a name, as it only knows a placeholder.
+    #[tokio::test]
+    async fn nobody_else_answers_for_a_name() {
+        let (system, shared) = device();
+        let routes = rules(&[], &["127.0.0.1", "localhost"]);
+        let proxy = proxy(loopback_profile(), ClientOptions::default(), routes, &shared);
+        let [site, other] = [(); 2].map(|()| crate::net::DualUdp::bind().unwrap().sock);
+        let [at_site, at_other] =
+            [&site, &other].map(|sock| SocketAddr::new(Ipv4Addr::LOCALHOST.into(), sock.local_addr().unwrap().port()));
+        let named = SocketAddr::new(shared.names().address("localhost").into(), at_site.port());
+        during(&proxy, system, async |system| {
+            for (asked, answers) in [
+                (at_site, vec![(at_other, b"other"), (at_site, b"site!")]),
+                (named, vec![(named, b"site!")]),
+            ] {
+                system.send_udp(at(APP), asked, b"hello");
+                let (_, from) = site.recv_from(&mut [0; 9]).await.unwrap();
+                other.send_to(b"other", from).await.unwrap();
+                site.send_to(b"site!", from).await.unwrap();
+                for (from, data) in answers {
+                    let (head, packet) = system.receive().await;
+                    assert_eq!((head.from, head.data(&packet)), (from, &data[..]), "asked {asked}");
+                }
             }
         })
         .await;
