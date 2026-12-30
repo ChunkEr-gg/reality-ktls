@@ -334,7 +334,10 @@ impl Staged {
     fn check(&self) -> Result<(), String> {
         let version = &self.version;
         let failed = |e: io::Error| format!("the new program does not start: {e}");
-        let said = first_line(&self.new_exe()).map_err(failed)?;
+        let (said, status) = first_line(&self.new_exe()).map_err(failed)?;
+        if !status.success() {
+            return Err(format!("the new program failed its version check ({status})"));
+        }
         if said.trim_end() != format!("{PROGRAM} {version}") {
             return Err(format!("the new program does not say that it is version {version}"));
         }
@@ -353,12 +356,14 @@ impl Staged {
             .and_then(|()| fs::rename(&old, &backup))
             .map_err(|e| format!("cannot keep the old version as {}: {e}", backup.display()))?;
         fs::rename(self.new_exe(), &self.exe).map_err(|e| format!("cannot replace {}: {e}", self.exe.display()))?;
+        let folder = self.exe.parent().unwrap_or(Path::new("/"));
+        let _ = File::open(folder).and_then(|dir| dir.sync_all());
         Ok(backup)
     }
 }
 
-/// What a program says to `version`.
-fn first_line(program: &Path) -> io::Result<String> {
+/// What a program says to `version`, and its exit status.
+fn first_line(program: &Path) -> io::Result<(String, std::process::ExitStatus)> {
     let deadline = Instant::now() + START_TIME;
     let mut command = Command::new(program);
     command
@@ -385,7 +390,7 @@ fn first_line(program: &Path) -> io::Result<String> {
         std::thread::sleep(Duration::from_millis(10));
     }
     let output = child.wait_with_output()?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok((String::from_utf8_lossy(&output.stdout).into_owned(), output.status))
 }
 
 /// The file this program was started from.

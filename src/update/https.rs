@@ -49,9 +49,32 @@ fn broken(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("unexpected answer: {why}"))
 }
 
+fn resolve_by(host: &str, port: u16, deadline: Instant) -> io::Result<Vec<std::net::SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let wait = left(deadline)?;
+    let target = (host.to_owned(), port);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("update-dns".into())
+        .spawn(move || {
+            let res = target.to_socket_addrs().map(Iterator::collect);
+            let _ = tx.send(res);
+        })
+        .map_err(io::Error::other)?;
+    match rx.recv_timeout(wait) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("DNS lookup failed")),
+    }
+}
+
 pub fn direct(host: &str, port: u16, deadline: Instant) -> io::Result<TcpStream> {
     let mut failed = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
-    for addr in (host, port).to_socket_addrs()? {
+    for addr in resolve_by(host, port, deadline)? {
         match TcpStream::connect_timeout(&addr, left(deadline)?.min(CONNECT)) {
             Ok(tcp) => return Ok(tcp),
             Err(e) => failed = e,

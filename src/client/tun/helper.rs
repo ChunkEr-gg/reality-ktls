@@ -271,6 +271,7 @@ impl Link {
         let failed = |e: io::Error| format!("Could not start the helper: {e}");
         let (stream, its) = UnixStream::pair().map_err(failed)?;
         stream.set_read_timeout(Some(PATIENCE)).map_err(failed)?;
+        stream.set_write_timeout(Some(PATIENCE)).map_err(failed)?;
         start(its, may_ask)?;
         let (words, device) = take_over(&stream).map_err(silent)?;
         match device {

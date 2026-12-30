@@ -35,32 +35,39 @@ fn run_limited(limit: Duration) -> Runner {
             .process_group(0)
             .spawn()
             .map_err(error)?;
-        // Read on the side: a long answer would fill the pipe and stop there.
-        let stdout = child.stdout.take().expect("it is piped");
-        let answer = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            stdout.take(MAX_ANSWER).read_to_end(&mut text).map(|_| text)
-        });
+        // Read both pipes on the side: a long stdout or stderr would fill the
+        // pipe buffer and deadlock `try_wait`.
+        let drain = |pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                pipe.take(MAX_ANSWER).read_to_end(&mut text).map(|_| text)
+            })
+        };
+        let stdout = drain(Box::new(child.stdout.take().expect("it is piped")));
+        let stderr = drain(Box::new(child.stderr.take().expect("it is piped")));
         let deadline = Instant::now() + limit;
-        while child.try_wait().map_err(error)?.is_none() {
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(error)? {
+                break status;
+            }
             if Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("{program} did not finish."));
             }
             std::thread::sleep(Duration::from_millis(5));
-        }
-        let output = child.wait_with_output().map_err(error)?;
-        let text = answer.join().expect("reading does not panic").map_err(error)?;
+        };
+        let text = stdout.join().expect("reading does not panic").map_err(error)?;
+        let err_bytes = stderr.join().expect("reading does not panic").map_err(error)?;
         let text = String::from_utf8_lossy(&text).into_owned();
-        if output.status.success() && !text.contains("** Error") {
+        if status.success() && !text.contains("** Error") {
             return Ok(text);
         }
-        let all = text + &String::from_utf8_lossy(&output.stderr);
+        let all = text + &String::from_utf8_lossy(&err_bytes);
         let reason = all.lines().map(str::trim).filter(|line| !line.is_empty());
         let reason = reason.collect::<Vec<_>>().join(" ");
         Err(match reason.as_str() {
-            "" => format!("{program}: {}", output.status),
+            "" => format!("{program}: {status}"),
             reason => reason.into(),
         })
     })
@@ -132,5 +139,11 @@ pub mod tests {
                 .contains("did not finish")
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+        // Over 64 KiB on stderr must not fill the pipe and deadlock before exit.
+        let noisy = run_limited(Duration::from_secs(5))(
+            "/bin/sh",
+            &["-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; echo ok"],
+        );
+        assert_eq!(noisy.unwrap(), "ok\n");
     }
 }

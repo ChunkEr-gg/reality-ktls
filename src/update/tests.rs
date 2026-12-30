@@ -388,3 +388,14 @@ fn options_are_strict() {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn a_new_program_that_exits_nonzero_after_printing_version_is_rejected() {
+    let crashing = format!("#!/bin/sh\necho 'reality-ktls {NEW}'\nexit 1\n");
+    let source = github(vec![asset(NEW, pack(&[("reality-ktls", &crashing)]))]);
+    let release = source.newest().unwrap().unwrap();
+    let dir = crate::test_dir();
+    let err = source.stage(&release, &installed(dir.path())).err().unwrap();
+    assert!(err.contains("failed its version check"), "{err}");
+    assert_eq!(files(dir.path()), ["client"]);
+}
