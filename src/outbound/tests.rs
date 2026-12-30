@@ -142,6 +142,30 @@ fn proxy_routing_reuses_the_address_list() {
     assert_eq!(targets, [direct]);
 }
 
+/// `keyword:1` would otherwise send half of all addresses through the proxy,
+/// while `block` leaves the same ones alone.
+#[test]
+fn rules_about_names_do_not_look_at_addresses() {
+    let outbound = outbound(OutboundConfig {
+        proxy: Some(Proxy {
+            addr: "127.0.0.1:1080".into(),
+            auth: None,
+        }),
+        via_proxy: rules(&["keyword:1", "keyword:db8", "192.0.2.0/24"]),
+        ..OutboundConfig::default()
+    });
+    for (host, addr, by_proxy) in [
+        ("198.51.100.1", "198.51.100.1:80", false),
+        ("2001:db8::1", "[2001:db8::1]:80", false),
+        ("[2001:db8::1]", "[2001:db8::1]:80", false),
+        ("192.0.2.1", "192.0.2.1:80", true),
+        ("host1.example", "198.51.100.1:80", true),
+    ] {
+        let plan = outbound.route_resolved(host, 80, vec![sa(addr)]);
+        assert_eq!(matches!(plan, Plan::Proxy(_)), by_proxy, "{host}");
+    }
+}
+
 /// Whatever the proxy's own address looks like, IPv4 answers do not cut
 /// the wait for the IPv6 ones short where only those are of use.
 #[tokio::test(start_paused = true)]

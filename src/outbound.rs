@@ -114,6 +114,11 @@ fn blocked(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
+/// `::1` for `[::1]`.
+fn without_brackets(host: &str) -> &str {
+    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
+}
+
 enum Plan {
     Direct(Vec<SocketAddr>),
     /// The permitted addresses the proxy may be asked for, in order.
@@ -149,7 +154,7 @@ impl Outbound {
         local: &LocalAddrs,
         monitor: Option<SocketAddr>,
     ) -> io::Result<Vec<SocketAddr>> {
-        let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let bare = without_brackets(host);
         let literal = bare.parse::<IpAddr>().ok();
         if self.cfg.block.port_hit(port) || (literal.is_none() && self.cfg.block.domain_hit(bare)) {
             return Err(blocked("blocked by rule"));
@@ -193,7 +198,8 @@ impl Outbound {
             return Plan::Direct(addrs);
         }
         let rules = &self.cfg.via_proxy;
-        if rules.is_empty() || rules.domain_hit(host) || rules.port_hit(port) {
+        let is_name = || without_brackets(host).parse::<IpAddr>().is_err();
+        if rules.is_empty() || rules.port_hit(port) || (rules.domain_hit(host) && is_name()) {
             return Plan::Proxy(addrs);
         }
         if addrs.iter().any(|a| rules.ip_hit(a.ip())) {
