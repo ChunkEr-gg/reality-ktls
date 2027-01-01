@@ -388,7 +388,8 @@ def check_sudo(work, binary):
     folder = home / ("Library/Application Support" if sys.platform == "darwin" else ".config") / "reality-ktls"
     as_root = [sudo, "-n", binary, "client"]
     if sys.platform != "darwin":
-        as_root[2:2] = ["env", f"HOME={home}"]
+        # GitHub sets the other for everybody, in /etc/environment.
+        as_root[2:2] = ["env", "-u", "XDG_CONFIG_HOME", f"HOME={home}"]
 
     def client(*command, denied=False):
         with contextlib.ExitStack() as stack:
