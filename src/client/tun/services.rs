@@ -2,15 +2,14 @@
 //! past the device if they are nearby, so the client puts its own in place.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, fchown};
 use std::path::Path;
 
 use super::PEER_V4;
+use crate::client::dir::{Dir, explain};
 use crate::client::programs::{NETWORKSETUP, Runner, services};
-use crate::util::is_root;
 
 const RECORD: &str = "tun-resolvers";
 
@@ -110,32 +109,9 @@ pub struct Record(File);
 
 impl Record {
     fn open(dir: &Path) -> io::Result<Self> {
-        // On a Mac, `sudo` leaves an administrator in the home of the user,
-        // who has to get at what is new there without `sudo`, too.
-        let new_dirs: Vec<_> = dir.ancestors().take_while(|dir| !dir.exists()).collect();
-        let home = dir.ancestors().nth(new_dirs.len()).filter(|_| is_root());
-        let owner = home.map(Path::metadata).transpose()?;
-        let give = |new: &File| match &owner {
-            Some(owner) => fchown(new, Some(owner.uid()), Some(owner.gid())),
-            None => Ok(()),
-        };
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(libc::O_NOFOLLOW);
-        for dir in new_dirs {
-            give(&options.open(dir)?)?;
-        }
-        options.write(true).mode(0o600);
-        let path = dir.join(RECORD);
-        let file = match options.clone().create_new(true).open(&path) {
-            Ok(new) => {
-                give(&new)?;
-                new
-            }
-            // It may be a link to something else, so its owner stays.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => options.open(&path)?,
-            Err(e) => return Err(e),
-        };
+        let dir = Dir::create(dir)?;
+        let file = dir.lasting_file(RECORD)?;
+        dir.check(&file)?;
         match file.try_lock() {
             Ok(()) => Ok(Record(file)),
             Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
@@ -155,7 +131,7 @@ impl Record {
         };
         write().map_err(|e: io::Error| match e.kind() {
             io::ErrorKind::WouldBlock => "Another client already has a TUN device.".into(),
-            _ => format!("Could not save the DNS servers of macOS: {e}"),
+            _ => format!("Could not save the DNS servers of macOS: {}", explain(&e, dir)),
         })
     }
 
@@ -174,7 +150,7 @@ impl Record {
             Ok(record) => record,
             // That client is still there.
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            Err(e) => return Err(format!("{}: {e}", dir.join(RECORD).display())),
+            Err(e) => return Err(format!("{}: {}", dir.join(RECORD).display(), explain(&e, dir))),
         };
         let mut text = String::new();
         let read = record.0.rewind().and_then(|()| record.0.read_to_string(&mut text));
@@ -308,22 +284,36 @@ pub mod tests {
         assert_eq!(Record::recover(dir.path(), |servers| servers.put_back(&run)), Ok(false));
     }
 
-    /// Tells something only if an administrator runs it.
     #[test]
-    fn a_record_in_the_home_of_a_user_belongs_to_that_user() {
-        use std::os::unix::fs::chown;
-        let home = crate::test_dir();
-        let user = (54321, 54322);
-        if chown(home.path(), Some(user.0), Some(user.1)).is_err() {
+    fn a_record_belongs_to_the_owner_in_the_home_of_a_user() {
+        let Some((home, user)) = crate::home_of_a_user() else {
             return;
-        }
+        };
         let dir = home.path().join("Library/new");
         for _ in 0..2 {
             Record::write(&dir, &Servers::default()).unwrap().clear();
             for path in [dir.parent().unwrap(), &dir, &dir.join(RECORD)] {
-                let its = path.metadata().unwrap();
-                assert_eq!((its.uid(), its.gid()), user, "{}", path.display());
+                assert_eq!(crate::owner_and_mode(path).0, user, "{}", path.display());
             }
+        }
+    }
+
+    #[test]
+    fn a_link_is_no_record_in_the_home_of_a_user() {
+        let Some((home, _)) = crate::home_of_a_user() else {
+            return;
+        };
+        let outside = crate::test_dir();
+        let (other, record) = (outside.path().join("other"), home.path().join(RECORD));
+        std::fs::write(&other, "root").unwrap();
+        for hard in [false, true] {
+            match hard {
+                true => std::fs::hard_link(&other, &record).unwrap(),
+                false => std::os::unix::fs::symlink(&other, &record).unwrap(),
+            }
+            assert!(Record::write(home.path(), &Servers::default()).is_err());
+            assert_eq!(std::fs::read(&other).unwrap(), b"root");
+            std::fs::remove_file(&record).unwrap();
         }
     }
 

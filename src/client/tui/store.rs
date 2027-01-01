@@ -1,20 +1,26 @@
 //! Saved profiles and settings, in a file only the user can read.
 
-use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::ffi::c_int;
+use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::dir::{Dir, explain};
 use super::super::profile::{Security, ShareLink};
 use super::super::route::Routing;
 use super::super::{DEFAULT_LISTEN, MAX_CONNECTIONS_CAP, MAX_LINK_SIZE, MAX_SPARE_TUNNELS};
 
 const MAX_PROFILES: usize = 128;
 const MAX_BOOK_SIZE: u64 = 4 * 1024 * 1024;
+const LOCK: &str = "client.lock";
+const BOOK: &str = "client.toml";
+/// Whatever has the name of a file here, opening it must not block.
+const READ: c_int = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY;
 
 /// Only the deserializer uses Book<()>. Once validated, each record has
 /// immutable parsed details.
@@ -280,6 +286,17 @@ fn fingerprint(text: &str) -> Vec<u8> {
         .to_vec()
 }
 
+fn read_text(file: File) -> io::Result<String> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular profile file"));
+    }
+    let text = io::read_to_string(file.take(MAX_BOOK_SIZE + 1))?;
+    if text.len() as u64 > MAX_BOOK_SIZE {
+        return Err(io::Error::other("profile file is too large"));
+    }
+    Ok(text)
+}
+
 impl Store {
     pub fn open() -> Result<(Self, Book), String> {
         Self::open_at(super::super::config_dir()?)
@@ -289,43 +306,38 @@ impl Store {
         self.path.parent().expect("profile file has a parent directory")
     }
 
-    pub(super) fn open_at(dir: PathBuf) -> Result<(Self, Book), String> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| format!("Could not create the profile directory: {e}"))?;
+    pub(super) fn open_at(path: PathBuf) -> Result<(Self, Book), String> {
+        let dir = Dir::create(&path)
+            .map_err(|e| format!("Could not create the profile directory: {}", explain(&e, &path)))?;
         // A linked directory can be managed by a separate dotfile tool.
         // Tighten our own directory, leaving the link's target permissions alone.
-        if !dir.is_symlink() {
-            std::fs::set_permissions(&dir, Permissions::from_mode(0o700))
-                .map_err(|e| format!("Could not make the profile directory private: {e}"))?;
+        if !path.is_symlink() {
+            dir.set_permissions(Permissions::from_mode(0o700))
+                .map_err(|e| format!("Could not make the profile directory private: {}", explain(&e, &path)))?;
         }
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(dir.join("client.lock"))
-            .map_err(|e| format!("Could not open the profile lock: {e}"))?;
+        let lock = dir
+            .lasting_file(LOCK)
+            .map_err(|e| format!("Could not open the profile lock: {}", explain(&e, &path)))?;
         let meta = lock
             .metadata()
             .map_err(|e| format!("Could not inspect the profile lock: {e}"))?;
         if !meta.is_file() || meta.nlink() != 1 {
             return Err("The profile lock must be a regular file with a single link.".into());
         }
-        lock.set_permissions(Permissions::from_mode(0o600))
-            .map_err(|e| format!("Could not make the profile lock private: {e}"))?;
+        // One that an older client left to root stays as it is.
+        if dir.check(&lock).is_ok() {
+            lock.set_permissions(Permissions::from_mode(0o600))
+                .map_err(|e| format!("Could not make the profile lock private: {e}"))?;
+        }
         lock.try_lock()
             .map_err(|e| format!("Could not lock the profile store. Is another client open? {e}"))?;
         let mut store = Self {
-            path: dir.join("client.toml"),
+            path: path.join(BOOK),
             lock,
             saved: None,
         };
         let error = |e| format!("{}: {e}", store.path.display());
-        let source = Self::read(&store.path).map_err(|e| error(e.to_string()))?;
+        let source = Self::read(&dir).map_err(|e| error(explain(&e, &path)))?;
         let book = match source {
             Some(text) => {
                 store.saved = Some(fingerprint(&text));
@@ -336,24 +348,16 @@ impl Store {
         Ok((store, book))
     }
 
-    fn read(path: &Path) -> io::Result<Option<String>> {
-        let file = match File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("expected a regular profile file"));
+    fn read(dir: &Dir) -> io::Result<Option<String>> {
+        match dir.open_file(BOOK, READ) {
+            Ok(file) => read_text(file).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match dir.open_file(BOOK, READ | libc::O_NOFOLLOW) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                // A link that leads nowhere.
+                _ => Err(e),
+            },
+            Err(e) => Err(e),
         }
-        let text = io::read_to_string(file.take(MAX_BOOK_SIZE + 1))?;
-        if text.len() as u64 > MAX_BOOK_SIZE {
-            return Err(io::Error::other("profile file is too large"));
-        }
-        Ok(Some(text))
     }
 
     fn decode(text: &str) -> Result<Book, String> {
@@ -397,37 +401,48 @@ impl Store {
             return Err("The profile store is too large.".into());
         }
         let result = (|| {
-            let dir = self.dir();
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            let dir = Dir::open(self.dir())?;
+            let mut temp = dir.temp_file()?;
             temp.as_file().set_permissions(Permissions::from_mode(0o600))?;
             temp.write_all(encoded.as_bytes())?;
             temp.as_file().sync_all()?;
-            let directory = File::open(dir)?;
+            let directory = dir.file()?;
             let held = self.lock.metadata()?;
-            let current = dir.join("client.lock").symlink_metadata()?;
+            let current = dir.open_file(LOCK, READ | libc::O_NOFOLLOW)?.metadata()?;
             let changed =
                 || io::Error::other("Profile files changed outside the app. Restart the client before saving.");
             if current.nlink() != 1 || (held.dev(), held.ino()) != (current.dev(), current.ino()) {
                 return Err(changed());
             }
             if self.saved.is_some() {
-                if Self::read(&self.path)?.as_deref().map(fingerprint) != self.saved {
+                // A rename would silently separate this name from a managed file.
+                let linked = || {
+                    io::Error::other(
+                        "Cannot replace a linked client.toml. Link the whole profile directory to enable edits.",
+                    )
+                };
+                // What is read has to be the very file that is replaced.
+                let file = dir
+                    .open_file(BOOK, READ | libc::O_NOFOLLOW)
+                    .map_err(|e| match e.raw_os_error() {
+                        Some(libc::ELOOP) => linked(),
+                        Some(libc::ENOENT) => changed(),
+                        _ => e,
+                    })?;
+                let links = file.metadata()?.nlink();
+                if Some(fingerprint(&read_text(file)?)) != self.saved {
                     return Err(changed());
                 }
-                // A rename would silently separate this name from a managed file.
-                let file = self.path.symlink_metadata()?;
-                if !file.is_file() || file.nlink() != 1 {
-                    return Err(io::Error::other(
-                        "Cannot replace a linked client.toml. Link the whole profile directory to enable edits.",
-                    ));
+                if links != 1 {
+                    return Err(linked());
                 }
-                temp.persist(&self.path).map_err(|e| e.error)?;
+                dir.publish(temp, BOOK, true)?;
             } else {
                 // Protect a first save even if another tool creates the file
                 // between our last check and publication.
-                temp.persist_noclobber(&self.path).map_err(|e| match e.error.kind() {
+                dir.publish(temp, BOOK, false).map_err(|e| match e.kind() {
                     io::ErrorKind::AlreadyExists => changed(),
-                    _ => e.error,
+                    _ => e,
                 })?;
             }
             self.saved = Some(fingerprint(&encoded));

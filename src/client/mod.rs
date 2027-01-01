@@ -1,6 +1,7 @@
 //! Local SOCKS5 + optional HTTP/CONNECT client for the VLESS profiles emitted by `share`.
 
 pub mod around;
+mod dir;
 mod direct;
 mod flows;
 mod forward;

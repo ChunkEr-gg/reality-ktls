@@ -344,3 +344,26 @@ fn the_primary_service_is_the_one_with_the_default_route() {
     let mac = Mac::new();
     assert_eq!(primary_service(&mac.runner()).unwrap(), SERVICE);
 }
+
+#[test]
+fn the_record_of_root_is_for_the_owner_in_the_home_of_a_user() {
+    let Some((home, user)) = crate::home_of_a_user() else {
+        return;
+    };
+    let mac = Mac::new();
+    let proxy = SystemProxy::new(mac.runner(), home.path());
+    proxy.enable(SOCKS, None).unwrap();
+    let file = home.path().join("system-proxy.toml");
+    assert_eq!(crate::owner_and_mode(&file), (user, 0o600));
+    proxy.restore().unwrap();
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+
+    // It is as little a way out as the directory of the profiles.
+    let (outside, link) = (crate::test_dir(), home.path().join("link"));
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    std::fs::write(outside.path().join("system-proxy.toml"), "").unwrap();
+    let proxy = SystemProxy::new(mac.runner(), &link);
+    assert!(proxy.enable(SOCKS, None).is_err());
+    assert!(proxy.forget().is_err());
+    assert_eq!(std::fs::read(outside.path().join("system-proxy.toml")).unwrap(), b"");
+}

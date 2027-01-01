@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::super::dir::{Dir, explain};
 use super::super::programs::{NETWORKSETUP, ROUTE, Runner, service_of, services};
 use crate::util::lock;
 
@@ -24,6 +25,8 @@ const KINDS: [[&str; 3]; 3] = [
         "-setsocksfirewallproxystate",
     ],
 ];
+
+const RECORD: &str = "system-proxy.toml";
 
 /// Reached directly: this machine and private networks, where the server
 /// could not go anyway.
@@ -78,9 +81,13 @@ impl SystemProxy {
     pub fn new(run: Runner, dir: &Path) -> Self {
         SystemProxy {
             run,
-            file: dir.join("system-proxy.toml"),
+            file: dir.join(RECORD),
             state: Mutex::new(State::Off),
         }
+    }
+
+    fn dir(&self) -> &Path {
+        self.file.parent().expect("the record has a directory")
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -219,10 +226,11 @@ impl SystemProxy {
     }
 
     fn undo_leftovers(&self) -> Result<bool, String> {
-        let text = match std::fs::read_to_string(&self.file) {
+        let file = Dir::open(self.dir()).and_then(|dir| dir.open_file(RECORD, libc::O_RDONLY));
+        let text = match file.and_then(std::io::read_to_string) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("{}: {e}", self.file.display())),
+            Err(e) => return Err(format!("{}: {}", self.file.display(), explain(&e, self.dir()))),
         };
         let mut record: Record = toml::from_str(&text).map_err(|_| {
             format!(
@@ -332,20 +340,18 @@ impl SystemProxy {
 
     fn save(&self, record: &Record) -> Result<(), String> {
         let write = || {
-            let dir = self.file.parent().expect("the record has a directory");
-            // Only its owner can read a temporary file.
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            let dir = Dir::open(self.dir())?;
+            let mut file = dir.temp_file()?;
             let text = toml::to_string(record).map_err(std::io::Error::other)?;
             file.write_all(text.as_bytes())?;
             file.as_file().sync_all()?;
-            file.persist(&self.file)?;
-            Ok(())
+            dir.publish(file, RECORD, true)
         };
         write().map_err(|e: std::io::Error| format!("Could not save the proxy settings of macOS: {e}"))
     }
 
     fn forget(&self) -> Result<(), String> {
-        match std::fs::remove_file(&self.file) {
+        match Dir::open(self.dir()).and_then(|dir| dir.remove(RECORD)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", self.file.display())),
             _ => Ok(()),
         }

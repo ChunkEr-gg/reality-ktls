@@ -8,7 +8,8 @@ as its cover. TCP goes through the SOCKS5 and the HTTP proxy, UDP through
 SOCKS5, first with options and then with profiles added
 on the client's screen. Rules send some of it around the server, and the list
 of connections tells what went where. On a Mac of GitHub Actions the screen
-also switches the system proxy. Needs Python 3.9 or newer and openssl.
+also switches the system proxy. With passwordless sudo, what the client saves
+as root has to stay the user's. Needs Python 3.9 or newer and openssl.
 """
 import codecs
 import contextlib
@@ -20,6 +21,7 @@ import pty
 import re
 import resource
 import select
+import shutil
 import signal
 import socket
 import ssl
@@ -208,7 +210,10 @@ class Screen:
 
     def kill(self):
         if self.process.poll() is None:
-            self.process.kill()
+            try:
+                self.process.kill()
+            except PermissionError:  # It runs with sudo.
+                subprocess.run(["sudo", "-n", "kill", str(self.process.pid)], check=True)
             self.process.wait(5)
         self._stop.set()
         self._reader.join(2)
@@ -372,6 +377,58 @@ def check_screen(work, binary, pin, ports, tcp_port, udp_port):
         assert (folder / name).stat().st_mode & 0o777 == mode
 
 
+def check_sudo(work, binary):
+    """On a Mac, sudo leaves HOME as it is, so root saves in the home of the user."""
+    sudo = shutil.which("sudo")
+    if not sudo or subprocess.run([sudo, "-n", "true"], stderr=subprocess.DEVNULL).returncode:
+        print("SKIP the client with sudo, which wants a password", flush=True)
+        return
+    home = work / "it's a home"
+    home.mkdir()
+    folder = home / ("Library/Application Support" if sys.platform == "darwin" else ".config") / "reality-ktls"
+    as_root = [sudo, "-n", binary, "client"]
+    if sys.platform != "darwin":
+        as_root[2:2] = ["env", f"HOME={home}"]
+
+    def client(*command, denied=False):
+        with contextlib.ExitStack() as stack:
+            screen = Screen(stack, *command, cwd=home, path=os.environ["PATH"])
+            if denied:
+                assert screen.process.wait(20) == 1
+                screen._stop.set()
+                screen._reader.join(2)
+                return screen.output
+            if command[0] == sudo:
+                screen.expect("Add profiles")
+                screen.paste((work / "reality.link").read_text().strip() + "\r")
+                screen.press("\r")
+                screen.expect("Added 1 profile.")
+            else:
+                screen.expect("Transport")
+                screen.press("s\r")
+                screen.expect("Saved.")
+            screen.press("q")
+            assert screen.process.wait(20) == 0, screen.output
+
+    try:
+        client(*as_root)
+        files = [folder / "client.lock", folder / "client.toml"]
+        for path in (*home.rglob("*"), *files):
+            assert path.stat().st_uid == os.getuid(), (path, path.stat())
+        client(binary, "client")
+        print("PASS what a client with sudo saves is the user's", flush=True)
+        # As an older client left it. The command that the client shows has to repair it.
+        for paths in (files, files[1:], [folder]):
+            subprocess.run([sudo, "-n", "chown", "-R", "0:0", *paths], check=True)
+            error = client(binary, "client", denied=True)
+            assert "belongs to root" in error and "run: sudo chown -R " in error, error
+            subprocess.run(error.split("run: ")[1].strip(), shell=True, check=True)
+            client(binary, "client")
+        print("PASS the client shows how to get back what root has", flush=True)
+    finally:
+        subprocess.run([sudo, "-n", "chown", "-R", str(os.getuid()), home], check=True)
+
+
 def check_connections(screen, socks_port, tcp_port, udp_port):
     # Nothing is noted before the list is open.
     screen.press("c")
@@ -475,6 +532,7 @@ def smoke(work, archive):
             print("PASS", path, "SOCKS5 TCP, HTTP CONNECT and UDP", flush=True)
 
         check_screen(work, binary, pin, (socks_port, http_port), tcp_port, udp_port)
+        check_sudo(work, binary)
 
         # No tunnel opens with the wrong pin, so what gets through goes direct.
         (work / "list.txt").write_text(f"# Echo\nport:{tcp_port}\n\nport:{udp_port} # UDP\n")

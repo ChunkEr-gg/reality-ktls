@@ -410,6 +410,24 @@ fn test_dir() -> tempfile::TempDir {
         .unwrap()
 }
 
+/// A home whose owner is not root. Only root can make one, so without `sudo`
+/// the tests that need it tell nothing. CI runs those again with it: all that
+/// have `of_a_user` in their names.
+#[cfg(all(test, feature = "client"))]
+fn home_of_a_user() -> Option<(tempfile::TempDir, (u32, u32))> {
+    let (home, user) = (test_dir(), (54321, 54322));
+    std::os::unix::fs::chown(home.path(), Some(user.0), Some(user.1)).ok()?;
+    Some((home, user))
+}
+
+/// Who owns this, and its permissions.
+#[cfg(all(test, feature = "client"))]
+fn owner_and_mode(path: &std::path::Path) -> ((u32, u32), u32) {
+    use std::os::unix::fs::MetadataExt;
+    let its = path.symlink_metadata().unwrap();
+    ((its.uid(), its.gid()), its.mode() & 0o777)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -53,6 +53,10 @@ press `u`.
 - macOS: `~/Library/Application Support/reality-ktls/client.toml`
 - Linux: `${XDG_CONFIG_HOME:-~/.config}/reality-ktls/client.toml`
 
+They stay yours if you start the client with `sudo`, which uses the same directory on a Mac.
+Versions up to 2.0.0-alpha.12 left them to root, and then failed with `Permission denied`
+without `sudo`. If that happened to you, the client now shows the command that repairs it.
+
 ### Connections
 
 `c` lists what your apps connect to: the destination, the app's own address, the protocol,

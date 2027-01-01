@@ -329,3 +329,133 @@ fn importing_a_full_book_and_rejecting_overflow() {
     }
     assert_eq!(book.profiles.len(), MAX_PROFILES);
 }
+
+#[test]
+fn root_saves_for_the_owner_in_the_home_of_a_user() {
+    let Some((home, user)) = crate::home_of_a_user() else {
+        return;
+    };
+    let dir = home.path().join("Library/reality-ktls");
+    for port in [1, 2] {
+        let (mut store, mut book) = Store::open_at(dir.clone()).unwrap();
+        book.listen.set_port(port);
+        store.save(&book).unwrap();
+        store.save(&book).unwrap();
+        for (path, mode) in [
+            (dir.parent().unwrap(), 0o700),
+            (&dir, 0o700),
+            (&dir.join("client.lock"), 0o600),
+            (&dir.join("client.toml"), 0o600),
+        ] {
+            assert_eq!(crate::owner_and_mode(path), (user, mode), "{}", path.display());
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "something is left over");
+    }
+    // What an older client left to root can still be used, and is replaced.
+    let path = dir.join("client.toml");
+    for path in [&path, &dir.join("client.lock")] {
+        std::os::unix::fs::chown(path, Some(0), Some(0)).unwrap();
+    }
+    let (mut store, book) = Store::open_at(dir).unwrap();
+    assert_eq!(book.listen.port(), 2);
+    store.save(&book).unwrap();
+    assert_eq!(crate::owner_and_mode(&path), (user, 0o600));
+}
+
+#[test]
+fn root_keeps_what_is_its_own_outside_the_home_of_a_user() {
+    let Some((home, _)) = crate::home_of_a_user() else {
+        return;
+    };
+    std::os::unix::fs::chown(home.path(), Some(0), Some(0)).unwrap();
+    let dir = home.path().join("new/reality-ktls");
+    let (mut store, book) = Store::open_at(dir.clone()).unwrap();
+    store.save(&book).unwrap();
+    for path in [&dir, &dir.join("client.lock"), &dir.join("client.toml")] {
+        assert_eq!(crate::owner_and_mode(path).0.0, 0, "{}", path.display());
+    }
+}
+
+/// Everything in a directory of root, to see whether it changes.
+fn inventory(dir: &Path) -> Vec<String> {
+    let paths = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+    let mut all: Vec<_> = paths
+        .chain([dir.into()])
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            format!("{} {:?} {text}", path.display(), crate::owner_and_mode(&path))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn no_link_leads_root_out_of_the_home_of_a_user() {
+    use std::os::unix::fs::{lchown, symlink};
+    let Some((home, user)) = crate::home_of_a_user() else {
+        return;
+    };
+    let outside = crate::test_dir();
+    for name in ["client.lock", "client.toml", "other"] {
+        std::fs::write(outside.path().join(name), "# root\n").unwrap();
+        std::fs::set_permissions(outside.path().join(name), Permissions::from_mode(0o644)).unwrap();
+    }
+    std::fs::set_permissions(outside.path(), Permissions::from_mode(0o755)).unwrap();
+    let before = inventory(outside.path());
+    let link = |target: &Path, link: &Path| {
+        symlink(target, link).unwrap();
+        lchown(link, Some(user.0), Some(user.1)).unwrap();
+    };
+
+    // The directory, or the one above it.
+    let config = home.path().join("config");
+    link(outside.path(), &config);
+    assert!(Store::open_at(config.clone()).is_err());
+    assert!(Store::open_at(config.join("reality-ktls")).is_err());
+    assert_eq!(inventory(outside.path()), before);
+
+    // The lock.
+    let dir = home.path().join("dir");
+    drop(Store::open_at(dir.clone()).unwrap());
+    let lock = dir.join("client.lock");
+    for hard in [false, true] {
+        std::fs::remove_file(&lock).unwrap();
+        match hard {
+            true => std::fs::hard_link(outside.path().join("other"), &lock).unwrap(),
+            false => link(&outside.path().join("other"), &lock),
+        }
+        assert!(Store::open_at(dir.clone()).is_err());
+        assert_eq!(inventory(outside.path()), before);
+    }
+    std::fs::remove_file(&lock).unwrap();
+
+    // The file. It can be read, like one that another tool manages.
+    for hard in [false, true] {
+        let path = dir.join("client.toml");
+        match hard {
+            true => std::fs::hard_link(outside.path().join("other"), &path).unwrap(),
+            false => link(&outside.path().join("other"), &path),
+        }
+        let (mut store, book) = Store::open_at(dir.clone()).unwrap();
+        assert!(store.save(&book).is_err());
+        assert_eq!(inventory(outside.path()), before);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // The directory, once the client has it open.
+    let (mut store, book) = Store::open_at(dir.clone()).unwrap();
+    std::fs::rename(&dir, home.path().join("away")).unwrap();
+    link(outside.path(), &dir);
+    assert!(store.save(&book).is_err());
+    assert_eq!(inventory(outside.path()), before);
+
+    // A link to what is the user's own still works.
+    std::fs::remove_file(&dir).unwrap();
+    link(&home.path().join("away"), &dir);
+    store.save(&book).unwrap();
+    assert_eq!(
+        crate::owner_and_mode(&home.path().join("away/client.toml")),
+        (user, 0o600)
+    );
+}
